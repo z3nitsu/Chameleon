@@ -54,10 +54,16 @@ def _read_exact(fd: int, extent: int) -> bytes:
 
 
 def _require_progress(
-    before: capture._FileState, after: capture._FileState, limit: int, *, stopped: bool,
+    before: capture._FileState, after: capture._FileState, limit: int, *, stopped: bool, active_sample: bool = False,
 ) -> None:
     if stopped and before != after:
         raise ConsoleCaptureError("The stopped native probe console changed during capture")
+    if active_sample:
+        # Linux can update mtime and ctime before an append advances EOF.
+        # The active sample checks the same bytes twice and against its previous prefix.
+        if before.identity != after.identity or not before.size <= after.size <= limit:
+            raise ConsoleCaptureError("The active console shortened or exceeded the startup limit")
+        return
     capture._check_append_progress(before, after, limit)
 
 
@@ -87,7 +93,7 @@ class _HeldConsole:
             raise ConsoleCaptureError("The native probe console scope has closed")
 
     def _observe(
-        self, before: capture._FileState, *, stopped: bool = False, exact_private: bool = False,
+        self, before: capture._FileState, *, stopped: bool = False, exact_private: bool = False, active_sample: bool = False,
     ) -> capture._FileState:
         self._require_open()
         parent = self._chain[-1].fd
@@ -101,12 +107,12 @@ class _HeldConsole:
                 if status & (os.O_ACCMODE | os.O_APPEND) != required or os.get_inheritable(fd):
                     raise ConsoleCaptureError("A held native probe console descriptor has changed access flags")
                 current = capture._enrolled_console_state(os.fstat(fd), identity, self._owner_uid)
-                _require_progress(before, current, self._limit, stopped=stopped)
+                _require_progress(before, current, self._limit, stopped=stopped, active_sample=active_sample)
                 before = current
             entry = capture._enrolled_console_state(
                 boot._entry_stat(name, parent), identity, self._owner_uid
             )
-            _require_progress(before, entry, self._limit, stopped=stopped)
+            _require_progress(before, entry, self._limit, stopped=stopped, active_sample=active_sample)
             capture._check_rollovers(name, parent)
             boot._check_chain(self._chain, exact_private=exact_private)
         except (OSError, boot.BootArtifactError) as exc:
@@ -137,13 +143,13 @@ class _HeldConsole:
                 _require_progress(self._state, initial, self._limit, stopped=False)
                 self._observe(initial, stopped=True)
             else:
-                initial = self._observe(self._state)
+                initial = self._observe(self._state, active_sample=True)
             if previous is not None and initial.size < previous.observed_size_bytes:
                 raise ConsoleCaptureError("The enrolled native probe console shortened")
             first = _read_exact(self._reader, initial.size)
-            middle = self._observe(initial, stopped=stopped)
+            middle = self._observe(initial, stopped=stopped, active_sample=not stopped)
             second = _read_exact(self._reader, initial.size)
-            final = self._observe(middle, stopped=stopped)
+            final = self._observe(middle, stopped=stopped, active_sample=not stopped)
         except OSError as exc:
             raise ConsoleCaptureError("The enrolled native probe console could not be read") from exc
 

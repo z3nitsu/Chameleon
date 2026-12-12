@@ -139,6 +139,58 @@ class NativeUdpProbeConsoleTests(unittest.TestCase):
             self.filesystem.pread.side_effect = self.pread
             self.assertEqual(held.read_prefix(first).data, b"start-finished")
 
+    def test_active_prefix_accepts_timestamp_changes_before_size_grows(self):
+        with self.opened() as held:
+            self.replace_data(b"start\n")
+            original = held.read_prefix()
+            self.filesystem.pread.reset_mock()
+
+            def update_time_after_read(fd, size, offset):
+                result = self.pread(fd, size, offset)
+                self.time += 1
+                return result
+
+            self.filesystem.pread.side_effect = update_time_after_read
+            self.assertEqual(held.read_prefix(original), original)
+            self.assertEqual(self.filesystem.pread.call_args_list, [call(self.reader, 6, 0)] * 2)
+
+            self.filesystem.pread.side_effect = self.pread
+            self.replace_data(b"start\nsuccess\n")
+            self.assertEqual(held.read_prefix(original).data, b"start\nsuccess\n")
+
+    def test_active_prefix_rejects_same_size_rewrite(self):
+        with self.opened() as held:
+            self.replace_data(b"start\n")
+            held.read_prefix()
+
+            def replace_after_first_read(fd, size, offset):
+                result = self.pread(fd, size, offset)
+                if self.data == b"start\n":
+                    self.replace_data(b"other\n")
+                return result
+
+            self.filesystem.pread.side_effect = replace_after_first_read
+            with self.assertRaisesRegex(ConsoleCaptureError, "no longer preserves its observed prefix"):
+                held.read_prefix()
+
+            self.filesystem.pread.side_effect = self.pread
+            with self.assertRaisesRegex(ConsoleCaptureError, "no longer preserves its observed prefix"):
+                held.read_prefix()
+
+    def test_stopped_read_requires_exact_metadata_when_size_and_bytes_are_unchanged(self):
+        with self.opened() as held:
+            self.replace_data(b"terminated\n")
+            held.read_prefix()
+
+            def update_time_after_read(fd, size, offset):
+                result = self.pread(fd, size, offset)
+                self.time += 1
+                return result
+
+            self.filesystem.pread.side_effect = update_time_after_read
+            with self.assertRaisesRegex(ConsoleCaptureError, "stopped native probe console changed during capture"):
+                held.read_stopped()
+
     def test_rewrite_fails_even_without_explicit_previous_prefix(self):
         with self.opened() as held:
             self.replace_data(b"start")
