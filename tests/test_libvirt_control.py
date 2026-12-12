@@ -14,7 +14,7 @@ from chameleon.controller import Budget, RunCancelled
 from chameleon.libvirt_control import BoundLibvirtControl, LibvirtControlError, _run_virsh
 from chameleon.smoke_cli import load_smoke_lab
 from chameleon.storage import Qcow2Metadata, StorageError, StoragePolicy, StorageReceipt
-from chameleon.virtualization import LabBinding, PreflightError
+from chameleon.virtualization import LabBinding, PreflightError, StaticPreflight
 from test_virtualization import ACTIVE_XML, DOMAIN_INFO, DOMAIN_XML, PAUSED_INFO, PAUSED_REASON, SNAPSHOT_XML, binding_data
 
 
@@ -44,8 +44,12 @@ def static(*, first=DOMAIN_INFO, last=DOMAIN_INFO):
     return [(INFO, first), (INACTIVE, DOMAIN_XML), (SNAPSHOT, SNAPSHOT_XML), (INFO, last)]
 
 
+def current_domain(observations, *, last_current=EXPECTED_CURRENT):
+    return [(CURRENT, EXPECTED_CURRENT), *observations, (CURRENT, last_current)]
+
+
 def offline(storage=STORAGE, *, last_current=EXPECTED_CURRENT):
-    return [(CURRENT, EXPECTED_CURRENT), *static(), (None, storage), *static(), (CURRENT, last_current)]
+    return current_domain([*static(), (None, storage), *static()], last_current=last_current)
 
 
 def restore_cycle():
@@ -112,7 +116,7 @@ class BoundControlTests(unittest.TestCase):
         self.assertTrue(control.requires_reconciliation)
 
     def test_start_brackets_offline_checks_and_returns_only_a_paused_observation(self):
-        control = self.control([*restore_cycle(), *offline(), (START, b""), *paused()])
+        control = self.control([*restore_cycle(), *offline(), (START, b""), *current_domain(paused())])
         control.restore_offline(self.budget)
         receipt = control.start_paused(self.budget)
         self.assertEqual(receipt.lab_binding_sha256, BINDING.sha256)
@@ -124,12 +128,30 @@ class BoundControlTests(unittest.TestCase):
 
     def test_stop_only_after_paused_preflight_and_idempotent_when_already_off(self):
         control = self.control([
-            (STATE, b"paused\n"), *paused(), (STOP, b""), *static(),
-            (STATE, b"shut off\n"), *static(),
+            (STATE, b"paused\n"), *paused(), (STOP, b""), *current_domain(static()),
+            (STATE, b"shut off\n"), *current_domain(static()),
         ])
         self.assertEqual(control.stop_paused(self.budget).domain_uuid, BINDING.domain_uuid)
         self.assertEqual(control.stop_paused(self.budget).domain_uuid, BINDING.domain_uuid)
         self.assertFalse(control.requires_reconciliation)
+
+    def test_marker_drift_after_paused_start_requires_reconciliation(self):
+        control = self.control([
+            *restore_cycle(), *offline(), (START, b""), *current_domain(paused(), last_current=b"other"),
+        ])
+        control.restore_offline(self.budget)
+        with self.assertRaisesRegex(PreflightError, "bound snapshot as current"):
+            control.start_paused(self.budget)
+        self.assertTrue(control.requires_reconciliation)
+
+    def test_marker_drift_permits_scoped_stop_but_never_a_clean_idle_receipt(self):
+        for state, commands in ((b"paused", [*paused(), (STOP, b"")]), (b"shut off", [])):
+            with self.subTest(state=state):
+                control = self.control([(STATE, state), *commands, (CURRENT, b"other")])
+                with self.assertRaisesRegex(PreflightError, "bound snapshot as current"):
+                    control.stop_paused(self.budget)
+                self.assertEqual(control.requires_reconciliation, bool(commands))
+                self.assertEqual(self.schedule, [])
 
     def test_refuses_running_and_invalid_paused_state_without_stop(self):
         control = self.control([(STATE, b"running\n")])
@@ -204,7 +226,7 @@ class BoundControlTests(unittest.TestCase):
             control.start_paused(self.budget)
 
     def test_stop_and_failed_restore_invalidate_an_earlier_verified_restore(self):
-        control = self.control([*restore_cycle(), (STATE, b"shut off\n"), *static()])
+        control = self.control([*restore_cycle(), (STATE, b"shut off\n"), *current_domain(static())])
         control.restore_offline(self.budget)
         control.stop_paused(self.budget)
         with self.assertRaisesRegex(LibvirtControlError, "verified restore for this run"):
@@ -278,14 +300,14 @@ class BoundControlTests(unittest.TestCase):
     def test_start_and_stop_postcondition_failures_leave_adapter_latched(self):
         active = ACTIVE_XML.replace(b"<devices>", b"<devices><interface type='user'/>")
         control = self.control([
-            *restore_cycle(), *offline(), (START, b""), *paused(active=active)[:5],
+            *restore_cycle(), *offline(), (START, b""), (CURRENT, EXPECTED_CURRENT), *paused(active=active)[:5],
         ])
         control.restore_offline(self.budget)
         with self.assertRaises(PreflightError):
             control.start_paused(self.budget)
         self.assertTrue(control.requires_reconciliation)
 
-        control = self.control([(STATE, b"paused\n"), *paused(), (STOP, b""), (INFO, PAUSED_INFO)])
+        control = self.control([(STATE, b"paused\n"), *paused(), (STOP, b""), (CURRENT, EXPECTED_CURRENT), (INFO, PAUSED_INFO)])
         with self.assertRaises(PreflightError):
             control.stop_paused(self.budget)
         self.assertTrue(control.requires_reconciliation)
@@ -384,6 +406,10 @@ class NativeBlackoutIdleControlTests(unittest.TestCase):
         before = enrolled.inspect_idle(budget)
         other = "other" if binding.snapshot_name != "other" else "unselected"
         wrong_snapshot = replace(binding, snapshot_name=other)
+        standalone = StaticPreflight(lambda argv, limit: runner(argv, limit, budget))
+        self.assertEqual(standalone.check(binding).snapshot_name, binding.snapshot_name)
+        with self.assertRaisesRegex(PreflightError, "bound snapshot as current"):
+            standalone.check(wrong_snapshot)
         wrong_policy = replace(storage_policy, lab_binding_sha256=wrong_snapshot.sha256)
         with self.assertRaisesRegex(LibvirtControlError, "bound snapshot as current"):
             BoundLibvirtControl(wrong_snapshot, wrong_policy, runner=runner).inspect_idle(budget)

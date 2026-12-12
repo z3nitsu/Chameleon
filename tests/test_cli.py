@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch, sentinel
@@ -195,6 +196,64 @@ class CommandLineTests(unittest.TestCase):
         paused.return_value.check.assert_called_once()
         self.assertEqual(json.loads(stdout.getvalue())["scope"], "paused-blackout-domain")
         self.assertFalse(json.loads(stdout.getvalue())["live_containment_verified"])
+
+    def test_preflight_requires_the_bound_snapshot_to_remain_current(self) -> None:
+        from test_libvirt_control import (
+            ACTIVE, BINDING, CURRENT, EXPECTED_CURRENT, INACTIVE, INFO, POLICY, REASON, SNAPSHOT, STORAGE,
+        )
+        from test_virtualization import ACTIVE_XML, DOMAIN_INFO, DOMAIN_XML, PAUSED_INFO, PAUSED_REASON, SNAPSHOT_XML
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binding, policy = folder / "binding.json", folder / "storage.json"
+        binding.write_text(json.dumps(asdict(BINDING)), encoding="utf-8")
+        policy.write_text(json.dumps(asdict(POLICY)), encoding="utf-8")
+
+        def query(argv, limit):
+            observed.append(argv)
+            if argv == CURRENT:
+                return b"different" if observed.count(CURRENT) == wrong_marker else EXPECTED_CURRENT + b"\n"
+            self.assertIn(argv, replies)
+            self.assertLessEqual(len(replies[argv]), limit)
+            return replies[argv]
+
+        def inspect(enrolled, storage):
+            self.assertEqual((enrolled, storage), (BINDING, POLICY))
+            observed.append(sentinel.disk)
+            return STORAGE
+
+        for options in ([], ["--paused"], ["--storage-policy", str(policy)]):
+            replies = {INFO: DOMAIN_INFO, INACTIVE: DOMAIN_XML, SNAPSHOT: SNAPSHOT_XML}
+            expected = [CURRENT, INACTIVE, SNAPSHOT, CURRENT]
+            if "--paused" in options:
+                replies.update({INFO: PAUSED_INFO, REASON: PAUSED_REASON, ACTIVE: ACTIVE_XML})
+                expected = [CURRENT, INACTIVE, SNAPSHOT, ACTIVE, CURRENT]
+            if "--storage-policy" in options:
+                expected = [*expected, sentinel.disk, *expected]
+            for wrong_marker in (None, *range(1, expected.count(CURRENT) + 1)):
+                with self.subTest(mode=options[:1], wrong_marker=wrong_marker):
+                    observed = []
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+                        patch("chameleon.virtualization._run_virsh", query),
+                        patch("chameleon.storage.inspect_storage", inspect),
+                    ):
+                        code = main(["preflight", str(binding), *options])
+                    if wrong_marker is not None:
+                        self.assertEqual((code, stdout.getvalue()), (1, ""))
+                        error = json.loads(stderr.getvalue())
+                        self.assertIs(error["ok"], False)
+                        self.assertIn("current", error["error"])
+                        self.assertEqual(observed.count(CURRENT), wrong_marker)
+                        self.assertEqual(sentinel.disk in observed, wrong_marker > 2)
+                        continue
+                    self.assertEqual((code, stderr.getvalue()), (0, ""))
+                    report = json.loads(stdout.getvalue())
+                    self.assertIs(report["ok"], True)
+                    self.assertIs(report["live_containment_verified"], False)
+                    self.assertEqual(report["lab_binding_sha256"], BINDING.sha256)
+                    self.assertEqual(report.get("storage"), STORAGE.to_dict() if sentinel.disk in expected else None)
+                    self.assertEqual([op for op in observed if op not in (INFO, REASON)], expected)
 
     def test_unsafe_input_exits_nonzero_and_does_not_call_hypervisor(self) -> None:
         stderr = io.StringIO()

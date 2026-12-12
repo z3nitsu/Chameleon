@@ -22,6 +22,7 @@ from .virtualization import (
     PreflightError,
     PreflightReceipt,
     StaticPreflight,
+    _matches_current_snapshot,
 )
 
 _VIRSH = ("/usr/bin/virsh", "--connect", "qemu:///system", "--no-pkttyagent", "--quiet")
@@ -115,7 +116,10 @@ class BoundLibvirtControl:
             return self._static(budget)
         if state != b"paused":
             raise LibvirtControlError("The bound domain is neither off nor in the supported paused state")
-        self._paused(budget)
+        # A changed current marker must not prevent stopping an otherwise
+        # verified paused guest. The idle postcondition still requires it.
+        preflight = PausedPreflight(partial(self._invoke, budget=budget))
+        self._domain_check(preflight._inspect_paused, budget)
         return self._change(("destroy", self._binding.domain_uuid), budget, self._static)
 
     def _begin(self, budget: Budget) -> None:
@@ -148,8 +152,9 @@ class BoundLibvirtControl:
     def _offline_storage(self, budget: Budget) -> StorageReceipt:
         # snapshot-dumpxml selects by name and can still return the enrolled
         # bytes when the provider points at a different current snapshot.
+        preflight = StaticPreflight(partial(self._invoke, budget=budget))
         self._check_current_snapshot(budget)
-        self._static(budget)
+        self._domain_check(preflight._inspect_inactive, budget)
         try:
             receipt = self._inspect_storage(self._binding, self._policy)
         except PreflightError:
@@ -164,16 +169,13 @@ class BoundLibvirtControl:
             or receipt.owner_uid != self._policy.owner_uid
         ):
             raise LibvirtControlError("Offline storage inspection did not confirm the enrolled disk identity")
-        self._static(budget)
+        self._domain_check(preflight._inspect_inactive, budget)
         self._check_current_snapshot(budget)
         return receipt
 
     def _check_current_snapshot(self, budget: Budget) -> None:
         current = self._read(("snapshot-current", "--domain", self._binding.domain_uuid, "--name"), budget)
-        # Quiet virsh 12 emits the name without a newline. Allow the same
-        # exact name with one trailing newline on providers that emit it.
-        expected = self._binding.snapshot_name.encode("ascii")
-        if current not in (expected, expected + b"\n"):
+        if not _matches_current_snapshot(self._binding, current):
             raise LibvirtControlError("Libvirt did not report the bound snapshot as current")
 
     def _read(self, args: tuple[str, ...], budget: Budget) -> bytes:

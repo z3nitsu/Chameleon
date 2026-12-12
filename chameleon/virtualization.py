@@ -142,9 +142,20 @@ class PausedPreflightReceipt:
 CommandRunner = Callable[[tuple[str, ...], int], bytes]
 
 
+def _matches_current_snapshot(binding: LabBinding, current: bytes) -> bool:
+    # Quiet virsh may omit the final newline. Reject any other suffix.
+    expected = binding.snapshot_name.encode("ascii")
+    return current in (expected, expected + b"\n")
+
+
 class _ReadOnlyPreflight:
     def __init__(self, runner: CommandRunner | None = None) -> None:
         self._runner = _run_virsh if runner is None else runner
+
+    def _check_current_snapshot(self, binding: LabBinding) -> None:
+        current = self._query(("snapshot-current", "--domain", binding.domain_uuid, "--name"), _MAX_INFO_BYTES)
+        if not _matches_current_snapshot(binding, current):
+            raise PreflightError("Libvirt did not report the bound snapshot as current")
 
     def _reviewed_definition(self, binding: LabBinding, domain_name: str) -> ET.Element:
         domain_args = ("--domain", binding.domain_uuid)
@@ -174,6 +185,12 @@ class StaticPreflight(_ReadOnlyPreflight):
     """Check pinned configuration and reported idle state without admitting any run."""
 
     def check(self, binding: LabBinding) -> PreflightReceipt:
+        self._check_current_snapshot(binding)
+        receipt = self._inspect_inactive(binding)
+        self._check_current_snapshot(binding)
+        return receipt
+
+    def _inspect_inactive(self, binding: LabBinding) -> PreflightReceipt:
         domain_args = ("--domain", binding.domain_uuid)
         info = self._query(("dominfo", *domain_args), _MAX_INFO_BYTES)
         domain_name, _ = _check_domain_info(info, binding.domain_uuid, state="shut off")
@@ -203,6 +220,12 @@ class PausedPreflight(_ReadOnlyPreflight):
     """
 
     def check(self, binding: LabBinding) -> PausedPreflightReceipt:
+        self._check_current_snapshot(binding)
+        receipt = self._inspect_paused(binding)
+        self._check_current_snapshot(binding)
+        return receipt
+
+    def _inspect_paused(self, binding: LabBinding) -> PausedPreflightReceipt:
         domain_args = ("--domain", binding.domain_uuid)
         info = self._query(("dominfo", *domain_args), _MAX_INFO_BYTES)
         name, active_id = _check_domain_info(info, binding.domain_uuid, state="paused")

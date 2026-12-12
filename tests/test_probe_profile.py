@@ -13,7 +13,7 @@ from chameleon.probe_profile import (
     validate_simulator_probe_from_baseline,
 )
 from chameleon.virtualization import LabBinding, PreflightError, StaticPreflight
-from test_virtualization import ACTIVE_XML, DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML, binding_data
+from test_virtualization import ACTIVE_XML, CURRENT_NAME, DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML, binding_data
 
 
 KERNEL = "/var/lib/chameleon/probe/vmlinuz"
@@ -108,7 +108,7 @@ class ProbeProfileTests(unittest.TestCase):
         self.assertIsNone(verify(inactive=inactive, snapshot=snapshot, active=active, active_id=7))
 
     def test_unmodified_blackout_preflight_rejects_extensions_even_when_pinned(self):
-        runner = Mock(side_effect=[DOMAIN_INFO, INACTIVE])
+        runner = Mock(side_effect=[CURRENT_NAME, DOMAIN_INFO, INACTIVE])
         binding = LabBinding.from_mapping(binding_data(INACTIVE, SNAPSHOT))
         with self.assertRaisesRegex(PreflightError, "outside the Blackout profile"):
             StaticPreflight(runner).check(binding)

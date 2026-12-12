@@ -33,7 +33,7 @@ from .smoke_journal import Mutation, MutationIntent, ProcessGeneration, SmokeJou
 from .storage import StoragePolicy, StorageReceipt
 from .virtlogd import VirtlogdFacts, VirtlogdPolicy, inspect_virtlogd
 from .virtualization import (
-    LabBinding, PreflightError, _MAX_INFO_BYTES, _MAX_XML_BYTES, _check_domain_info, _parse_pinned_xml,
+    LabBinding, PreflightError, _MAX_INFO_BYTES, _MAX_XML_BYTES, _check_domain_info, _matches_current_snapshot, _parse_pinned_xml,
 )
 
 
@@ -228,8 +228,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
     def _snapshot(self, budget: Budget) -> bytes:
         binding = self.lab.binding
         current = self._domain(("snapshot-current", "--name"), budget)
-        expected = binding.snapshot_name.encode("ascii")
-        if current not in (expected, expected + b"\n"):
+        if not _matches_current_snapshot(binding, current):
             raise ContainmentRejected("The original direct-boot snapshot is no longer current")
         return self._domain(("snapshot-dumpxml", "--snapshotname", binding.snapshot_name), budget, _MAX_XML_BYTES)
 

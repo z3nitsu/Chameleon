@@ -18,6 +18,7 @@ from .qemu_runtime import QemuProcessPolicy, QemuRuntimeFacts, inspect_qemu_runt
 from .virtlogd import VirtlogdFacts, VirtlogdPolicy, inspect_virtlogd
 from .virtualization import (
     LabBinding, PreflightError, _MAX_INFO_BYTES, _MAX_XML_BYTES, _ReadOnlyPreflight, _check_domain_info,
+    _matches_current_snapshot,
 )
 
 
@@ -155,8 +156,7 @@ class _ProbeObserver(_ReadOnlyPreflight):
         if collect("domstate", _MAX_INFO_BYTES, "--reason").strip() != reason:
             raise PreflightError(f"The probe domain is outside the reviewed {state} state")
         current = collect("snapshot-current", _MAX_INFO_BYTES, "--name")
-        expected = binding.snapshot_name.encode("ascii")
-        if current not in (expected, expected + b"\n"):
+        if not _matches_current_snapshot(binding, current):
             raise PreflightError("The blank baseline is not the current snapshot during probe observation")
         return _ProbeDomain(
             name, int(active_id),

@@ -14,6 +14,7 @@ from chameleon.virtualization import LabBinding, PausedPreflight, PreflightError
 DOMAIN_UUID = "12345678-1234-4234-8234-123456789abc"
 DISK_PATH = "/var/lib/chameleon/lab/analysis.qcow2"
 SNAPSHOT_NAME = "blackout-clean-v1"
+CURRENT_NAME = SNAPSHOT_NAME.encode("ascii")
 DOMAIN_XML = f"""<domain type='kvm'>
   <name>chameleon-analysis</name>
   <uuid>{DOMAIN_UUID}</uuid>
@@ -87,7 +88,7 @@ def binding_data(domain=DOMAIN_XML, snapshot=SNAPSHOT_XML):
 
 
 def check(domain=DOMAIN_XML, snapshot=SNAPSHOT_XML, first=DOMAIN_INFO, last=DOMAIN_INFO):
-    runner = Mock(side_effect=[first, domain, snapshot, last])
+    runner = Mock(side_effect=[CURRENT_NAME, first, domain, snapshot, last, CURRENT_NAME])
     return StaticPreflight(runner).check(LabBinding.from_mapping(binding_data(domain, snapshot)))
 
 
@@ -132,14 +133,14 @@ def paused_check(
     binding=None,
 ):
     binding = binding or LabBinding.from_mapping(binding_data())
-    runner = Mock(side_effect=[first, first_reason, inactive, snapshot, active, last_reason, last])
+    runner = Mock(side_effect=[CURRENT_NAME, first, first_reason, inactive, snapshot, active, last_reason, last, CURRENT_NAME])
     return PausedPreflight(runner).check(binding), runner
 
 
 class PreflightTests(unittest.TestCase):
     def test_pinned_configuration_returns_static_receipt_using_only_scoped_queries(self):
         data = binding_data()
-        runner = Mock(side_effect=[DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML, DOMAIN_INFO])
+        runner = Mock(side_effect=[CURRENT_NAME, DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML, DOMAIN_INFO, CURRENT_NAME + b"\n"])
         receipt = StaticPreflight(runner).check(LabBinding.from_mapping(data)).to_dict()
         self.assertEqual(json.loads(json.dumps(receipt)), receipt)
         for key, value in data.items():
@@ -156,12 +157,28 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(
             [call.args[0] for call in runner.call_args_list],
             [
+                (*prefix, "snapshot-current", *domain, "--name"),
                 (*prefix, "dominfo", *domain),
                 (*prefix, "dumpxml", *domain, "--inactive"),
                 (*prefix, "snapshot-dumpxml", *domain, "--snapshotname", SNAPSHOT_NAME),
                 (*prefix, "dominfo", *domain),
+                (*prefix, "snapshot-current", *domain, "--name"),
             ],
         )
+
+    def test_snapshot_marker_must_match_before_and_after_static_and_paused_observations(self):
+        binding = LabBinding.from_mapping(binding_data())
+        for mode, replies in (
+            (StaticPreflight, [DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML, DOMAIN_INFO]),
+            (PausedPreflight, [PAUSED_INFO, PAUSED_REASON, DOMAIN_XML, SNAPSHOT_XML, ACTIVE_XML, PAUSED_REASON, PAUSED_INFO]),
+        ):
+            for invalid in (b"other", CURRENT_NAME + b"\n\n", CURRENT_NAME + b"\x00", b"", None):
+                for preceding in ([], [CURRENT_NAME, *replies]):
+                    with self.subTest(mode=mode.__name__, invalid=invalid, late=bool(preceding)):
+                        runner = Mock(side_effect=[*preceding, invalid])
+                        with self.assertRaisesRegex(PreflightError, "current"):
+                            mode(runner).check(binding)
+                        self.assertEqual(runner.call_count, 1 + len(preceding))
 
     def test_lab_binding_rejects_custom_command_uri_noncanonical_ids_and_paths(self):
         for field, value in (
@@ -230,7 +247,7 @@ class PreflightTests(unittest.TestCase):
             (DOMAIN_XML + b"\n", SNAPSHOT_XML, "domain"),
             (DOMAIN_XML, SNAPSHOT_XML + b"\n", "snapshot"),
         ):
-            runner = Mock(side_effect=[DOMAIN_INFO, domain, snapshot])
+            runner = Mock(side_effect=[CURRENT_NAME, DOMAIN_INFO, domain, snapshot])
             with self.subTest(source=source), self.assertRaisesRegex(PreflightError, f"{source} XML differs"):
                 StaticPreflight(runner).check(LabBinding.from_mapping(binding_data()))
 
@@ -319,7 +336,8 @@ class PreflightTests(unittest.TestCase):
         binding = LabBinding.from_mapping(binding_data(snapshot=snapshot))
         receipt, runner = paused_check(snapshot=snapshot, binding=binding)
         self.assertEqual(receipt.snapshot_name, SNAPSHOT_NAME)
-        self.assertEqual(runner.call_args_list[3].args[0][-2:], ("--snapshotname", SNAPSHOT_NAME))
+        selected = [call.args[0][-2:] for call in runner.call_args_list if "snapshot-dumpxml" in call.args[0]]
+        self.assertEqual(selected, [("--snapshotname", SNAPSHOT_NAME)])
 
         for parent in (
             b"<parent/>",
@@ -353,7 +371,7 @@ class PreflightTests(unittest.TestCase):
         ):
             with self.subTest(error=type(error)):
                 with self.assertRaises(PreflightError) as raised:
-                    StaticPreflight(Mock(side_effect=error)).check(binding)
+                    StaticPreflight(Mock(side_effect=[CURRENT_NAME, error])).check(binding)
                 self.assertEqual(str(raised.exception), "Could not complete the read-only virsh dominfo query.")
 
 
@@ -381,14 +399,15 @@ class PausedPreflightTests(unittest.TestCase):
         dom = ("--domain", DOMAIN_UUID)
         info = (*prefix, "dominfo", *dom)
         reason = (*prefix, "domstate", *dom, "--reason")
+        current = (*prefix, "snapshot-current", *dom, "--name")
         self.assertEqual(
             [call.args[0] for call in runner.call_args_list],
             [
-                info, reason,
+                current, info, reason,
                 (*prefix, "dumpxml", *dom, "--inactive"),
                 (*prefix, "snapshot-dumpxml", *dom, "--snapshotname", SNAPSHOT_NAME),
                 (*prefix, "dumpxml", *dom),
-                reason, info,
+                reason, info, current,
             ],
         )
 
