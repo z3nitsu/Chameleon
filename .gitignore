@@ -7,6 +7,9 @@ dist/
 *.egg-info/
 /runs/
 /lab/
+/.evidence-test-*/
+/.paired-test-*/
+/.quota-test-*/
 /web/node_modules/
 /AGENTS.md
 /docs/adr/
