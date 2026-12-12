@@ -74,6 +74,31 @@ Set `BASELINE_PLAN` and `CANDIDATE_PLAN` to the two plan files and `BASELINE_SHA
 
 A verified comparison can contain a failed study. Check each side's `recorded_outcomes_met`, the `configuration_differences` and the per-value counts in `observations`. Follow a contributing run ID to its entry in `baseline.cohort.runs` or `candidate.cohort.runs`. In the original comparison, the HTTP corroboration fraction stayed at two of two while the DNS timeout fraction changed from two of two to zero of two. [Comparison fields and limits](COMPARISON.md#compare-two-studies-with-one-replaced-cohort)
 
+## Check the filesystem control
+
+Did the DNS timeout coincide with a change in local file activity? The [v2 fixture](../fixtures/network_smoke_files.py) exercises a single scratch file before starting its network probes. All eleven selected runs recorded a create, a successful 26-byte write and a delete from one observed process per run. The temporary directory differed in every run. The eleven processes used six distinct PID values.
+
+We ran four [strict comparisons](COMPARISON.md). The first compared the first two Blackout controls listed in the plan with the third. The other three paired each source with its replay in Ghost Internet and the two Slow Internet deployments. The Broken and Custom runs contributed individual traces only. All four reports classified each file operation as `observed-in-both`. The twelve findings retained 27 original references across nine runs. The matching key used the reviewed fixture root and `activity.txt`. Matching literal paths would have missed every pair.
+
+To repeat the check, select a source and its replay from one enrollment. Confirm both manifest digests in the comparison against your saved pins. For the Blackout controls, supply two run IDs after `--baseline` and the third after `--candidate`.
+
+```sh
+chameleon compare "$ROOT" --baseline "$SOURCE_ID" --candidate "$REPLAY_ID"
+chameleon evidence file-activity "$ROOT" "$SOURCE_ID" --manifest-sha256 "$SOURCE_PIN"
+chameleon evidence file-activity "$ROOT" "$REPLAY_ID" --manifest-sha256 "$REPLAY_PIN"
+```
+
+For each side, match the finding's event ID and raw locator to the [file activity record](RESEARCH.md#file-activity). Set `FILE_EVENT` to `event.event_id` and `START_EVENT` to `process_start.event_id` for a linked operation. Use the corresponding run ID and pin.
+
+```sh
+chameleon evidence inspect "$ROOT" "$RUN_ID" "$FILE_EVENT" --manifest-sha256 "$PIN"
+chameleon evidence inspect "$ROOT" "$RUN_ID" "$START_EVENT" --manifest-sha256 "$PIN"
+```
+
+In the workspace, open the finding's evidence and choose **Open file history**. **Follow process** selects that particular start within the run.
+
+The three observations are consistent across these traces. The guest trace clock could not establish equivalent controller windows. Each of the 27 references belongs to a run entry with `count_complete` set to false and `comparison_limited_by` set to `clock-domain-unqualified`. Other activity outside this narrow control remains unknown.
+
 ## Inspect one DNS result
 
 Take `RUN_ID` and `PIN` from the selected run's `experiment_id` and `manifest_sha256`. Use the evidence root for that side. Set `QUERY_EVENT` to the run's `dns.tap_observation.request.event_id` when a request was retained.

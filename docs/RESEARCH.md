@@ -71,7 +71,7 @@ Each record contains the original `event`, its `attribution` and an optional `pr
 | `unresolved` | No start was available in this sequence. An exit or sequence gap can cause this. |
 | `ambiguous` | Multiple starts overlap for this PID. |
 
-A later PID reuse cannot redirect a previous link. Recorded paths retain their original spelling. Equal paths can refer to different files, and the operations alone cannot establish the final contents. An empty page supplies no evidence of absence. Read the collection coverage and any verified absence in the event response.
+A later PID reuse cannot redirect a previous link. Recorded paths retain their original spelling. Equal paths can refer to different files, and the operations alone cannot establish the final contents. An empty page supplies no evidence of absence. Read the collection coverage and any verified absence in the event response. The [five-world filesystem control](CASE_STUDY.md#check-the-filesystem-control) shows how to check a normalized match against different recorded paths.
 
 ## Managed run status
 
