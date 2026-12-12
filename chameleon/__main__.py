@@ -385,6 +385,12 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("root", type=Path, help="Private evidence root directory")
     verify.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     verify.add_argument("--manifest-sha256", help="Previously recorded digest of the sealed manifest")
+    tree = operations.add_parser("process-tree", help="Page process lifetimes and parent links from verified events")
+    tree.add_argument("root", type=Path, help="Private evidence root directory")
+    tree.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    tree.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    tree.add_argument("--after", type=int, default=0, help="Number of process nodes already read (default 0)")
+    tree.add_argument("--limit", type=int, default=64, help="Maximum process nodes to return (1 to 64, default 64)")
     inspect = operations.add_parser("inspect", help="Print one event and its original bytes encoded as base64")
     inspect.add_argument("root", type=Path, help="Private evidence root directory")
     inspect.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
@@ -1000,6 +1006,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
+            elif args.action == "process-tree":
+                from .research_api import ResearchAPI, ResearchAPIError
+
+                try:
+                    output = {"ok": True, **ResearchAPI(args.root).process_tree(
+                        args.experiment_id, manifest_sha256=args.manifest_sha256, after=args.after, limit=args.limit,
+                    )}
+                except ResearchAPIError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "inspect-paired-packets":
                 from .evidence import EvidenceBundle, EvidenceError
                 from .paired_packet_inspection import inspect_paired_packets
