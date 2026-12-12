@@ -67,6 +67,7 @@ from chameleon.qemu_native_launcher import NativeQemuExit
 from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
 from chameleon.worlds import load_world, validate_world
+from cgroup_fixtures import memory_sample, with_memory_control
 from test_broker_isolation import _packet as isolation_packet
 from test_controller import LAB_ID, LAB_BINDING_SHA256, SPEC, RecordingBackend, _fail
 from test_cgroup_workload_evidence import snapshot
@@ -413,6 +414,11 @@ try:
     retired = snapshot(101, 106, 1, peak=workload_peak, usage=183, pids=frozenset({measured.workload.controller_pid}))
     profile = launch_profile(tuple(role.guest for pair in batch.pairs for role in (pair.sender, pair.receiver)))
     workload = replace(measured.workload, retired=retired, launch_profile=profile)
+    ceiling = 2**64 - 1
+    workload = replace(workload,
+        before=memory_sample(workload.before, limit=ceiling, events=(2, 0, 0, 0, 0)),
+        admitted=memory_sample(workload.admitted, limit=ceiling, events=(3, 0, 0, 0, 0)),
+        retired=memory_sample(workload.retired, limit=ceiling, events=(5, 2**53 + 7, 2, 0, 0)))
     _, batch_report = batch.make_packet(result=replace(measured, workload=workload))
 finally:
     batch.doCleanups()
@@ -468,14 +474,17 @@ isolation_study_root = Path(sys.argv[6])
 for label, run_id, generate in (('measured', '1' * 32, measured_observations),
                                 ('unmeasured', '2' * 32, original_observations),
                                 ('legacy', '4' * 32, measured_observations),
+                                ('profiled', '5' * 32, measured_observations),
                                 ('startup', '3' * 32, listener_observations)):
     groups, result = generate()
     exits = tuple(replace(exit, owner=replace(exit.owner, run_id=run_id)) for exit in result.exits)
     workload = result.workload
     if workload is not None:
         retired = snapshot(100, 108, 1, peak=workload_peak, usage=14, pids=frozenset({workload.controller_pid}))
-        profile = launch_profile(tuple(item.guest for group in groups for item in group.guests)) if label == 'measured' else None
+        profile = launch_profile(tuple(item.guest for group in groups for item in group.guests)) if label != 'legacy' else None
         workload = replace(workload, run_id=run_id, retired=retired, launch_profile=profile)
+        if label == 'measured':
+            workload = with_memory_control(workload, limit=None, events=(1, 2**64 - 1, 0, 0, 0))
     result = replace(result, run_id=run_id, exits=exits, workload=workload)
     if result.listener_startup is not None:
         first, second, *other = result.listener_startup
@@ -833,6 +842,10 @@ try {
   assert.equal(await reverified.textContent(), brokerBytes.subarray(control.offset, control.offset + control.length).toString('utf8'));
 
   await checkInvalidGuestEvidence(page, session.origin, 'udp-probes', udpBatch, {
+    'an overflowing leaf limit': report => { report.workload_resources.memory_control.limit_bytes = '18446744073709551616'; },
+    'missing local events': report => { delete report.workload_resources.memory_control.events_delta.oom_kill; },
+    'a negative local event delta': report => { report.workload_resources.memory_control.events_delta.low = -1; },
+    'a leaf limit without a profile': report => { delete report.workload_resources.launch_profile; },
     'a duplicate traffic tag': ({ pairs }) => { pairs[1].traffic_tag_sha256 = pairs[0].traffic_tag_sha256; },
     'a resume at the exclusive window end': report => { report.resume_ack_ns.at(-1).monotonic_ns = report.window_end_ns; },
     'unordered receiver resumes': ({ resume_ack_ns: [a, b] }) => {
@@ -855,6 +868,17 @@ try {
   await page.getByRole('alert').filter({ hasText: 'launch profile differs' }).waitFor();
   assert.equal(await page.getByLabel('Kernel counter record', { exact: true }).count(), 0);
   assert.equal(await page.locator('.workload-launch').count(), 0);
+  await page.route(batchUrl, async route => {
+    const response = await route.fetch();
+    const json = readExactStudyJson(await response.text(), JSON.rawJSON);
+    json.workload_resources.memory_control.events_delta.low = 5;
+    await route.fulfill({ response, json });
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Verify packet again', exact: true }).click();
+  await page.getByRole('button', { name: 'Open kernel counter record', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'memory limit or local event counts differ' }).waitFor();
+  assert.equal(await page.getByLabel('Kernel counter record', { exact: true }).count(), 0);
+  assert.equal(await page.getByText('Leaf memory limit', { exact: true }).count(), 0);
   await page.getByRole('button', { name: 'Verify packet again', exact: true }).click();
   await page.getByRole('heading', { name: 'Concurrent UDP probe batch', exact: true }).waitFor();
   await page.getByText('Receiver barrier', { exact: true }).waitFor();
@@ -864,13 +888,15 @@ try {
   await page.getByRole('heading', { name: 'Workload resources', exact: true }).waitFor();
   await page.getByText('Exact PIDs checked at each sample', { exact: true }).waitFor();
   await page.getByText(`${workloadPeak} bytes`, { exact: true }).waitFor();
+  await page.getByText('18446744073709551615 bytes', { exact: true }).waitFor();
+  await page.getByText('low 3 · high 9007199254740999 · max 2 · oom 0 · oom_kill 0', { exact: true }).waitFor();
   const workload = udpBatch.workload_resources;
   assert.equal(workload.membership_verification, 'exact-pid-set');
   const workloadPath = `/api/v1/udp-probes/${udpBatch.run_id}/workload-resources`;
   const matchesWorkload = url => url.origin === session.origin && url.pathname === workloadPath;
   const workloadBytes = await readFile(join(udpPacketRoot, udpBatch.run_id, workload.artifact));
   const workloadArtifact = JSON.parse(workloadBytes.toString('utf8'));
-  assert.equal(workloadArtifact.schema_version, 3);
+  assert.equal(workloadArtifact.schema_version, 4);
   assert.deepEqual(workloadArtifact.launch_profile, workload.launch_profile);
   await checkLaunchProfile(page, udpBatch);
   const admittedPids = [workloadArtifact.controller_pid, ...workloadArtifact.guests.map(guest => guest.pid)].sort((a, b) => a - b);
@@ -1230,7 +1256,15 @@ try {
   const studyDetailPath = `/api/v1/isolation-studies/${measuredStudy.run_id}`;
   await studyRun.selectOption(isolationStudies.legacy.run_id);
   await page.getByText(/This measurement has no launch profile/).waitFor();
+  const unavailableLimit = page.getByText('Limit and local event counts unavailable in this record', { exact: true });
+  await unavailableLimit.waitFor();
   assert.equal(await page.locator('.workload-launch').count(), 0);
+  await studyRun.selectOption(isolationStudies.profiled.run_id);
+  await page.getByText('Recorded launch profile', { exact: true }).waitFor();
+  await unavailableLimit.waitFor();
+  await page.getByRole('button', { name: 'Inspect workload counters', exact: true }).click();
+  await studyRaw.waitFor();
+  assert.equal(JSON.parse(Buffer.from(await studyRaw.textContent(), 'base64')).schema_version, 3);
   await page.route(url => url.origin === session.origin && url.pathname === studyDetailPath, async route => {
     const response = await route.fetch();
     const json = await response.json();
@@ -1252,6 +1286,26 @@ try {
   await page.getByRole('alert').filter({ hasText: 'launch profile differs' }).waitFor();
   assert.equal(await page.locator('.workload-launch').count(), 0);
   assert.equal(await studyRaw.count(), 0);
+  await page.route(url => url.origin === session.origin && url.pathname === studyDetailPath, async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.workload_resources.memory_control.events_delta.high = JSON.rawJSON('18446744073709551615');
+    await route.fulfill({ response, json });
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'selected run and evidence layout' }).waitFor();
+  await page.route(url => url.origin === session.origin && url.pathname === studyDetailPath, async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.workload_resources.memory_control.limit_bytes = '0';
+    await route.fulfill({ response, json });
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
+  await page.getByText('0 bytes', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Inspect workload counters', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'memory limit or local event counts differ' }).waitFor();
+  assert.equal(await studyRaw.count(), 0);
+  assert.equal(await page.getByText('Leaf memory limit', { exact: true }).count(), 0);
   const studyDetail = page.waitForResponse(response => new URL(response.url()).pathname === studyDetailPath);
   await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
   const studyDetailResponse = await studyDetail;
@@ -1266,6 +1320,8 @@ try {
   assert.equal(studyReport.workload_resources.membership_verification, 'exact-pid-set');
   assert.equal(studyReport.workload_resources.lifetime_memory_peak_bytes, workloadPeak);
   await studyWorkload.waitFor();
+  await page.getByText('No leaf limit (max)', { exact: true }).waitFor();
+  await page.getByText('low 1 · high 18446744073709551615 · max 0 · oom 0 · oom_kill 0', { exact: true }).waitFor();
   await checkLaunchProfile(page, studyReport);
 
   const studyDirectory = join(isolationStudyRoot, measuredStudy.run_id);

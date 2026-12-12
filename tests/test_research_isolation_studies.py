@@ -15,7 +15,9 @@ from unittest.mock import patch
 from chameleon import isolation_study_packet as packet
 from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import create_research_server
+from cgroup_fixtures import with_memory_control
 from test_isolation_study_packet import RUN, listener_observations, original_observations
+from test_native_workload_study import launch_profile
 from test_research_http import _RequestStream
 
 
@@ -72,6 +74,23 @@ class ResearchIsolationStudyTests(unittest.TestCase):
 
     def inspect(self, kind, **selectors):
         return self.api.inspect_isolation_study_artifact(RUN, kind, manifest_sha256=self.pin, **selectors)
+
+    def test_leaf_limit_preserves_unavailable_unbounded_zero_and_wide_values(self):
+        self.assertNotIn("memory_control", self.api.isolation_study(RUN)["workload_resources"])
+        groups, result = listener_observations(measured=True)
+        profile = launch_profile(tuple(item.guest for group in groups for item in group.guests))
+        workload = replace(result.workload, launch_profile=profile)
+        maximum = 2**64 - 1
+        for limit in (None, 0, maximum):
+            with self.subTest(limit=limit):
+                measured = with_memory_control(workload, limit=limit, events=(0, maximum, 2, 1, 0))
+                self.install(groups, replace(result, workload=measured))
+                detail = self.api.isolation_study(RUN)["workload_resources"]
+                self.assertEqual(detail["memory_control"], {
+                    "limit_bytes": None if limit is None else str(limit),
+                    "events_delta": {"low": "0", "high": str(maximum), "max": "2", "oom": "1", "oom_kill": "0"},
+                })
+                self.assertEqual(b64decode(self.inspect("workload")["data"]), self.payloads[detail["artifact"]])
 
     def test_separate_inventory_and_exact_browser_precision(self):
         self.assertEqual(self.api.list_isolation_studies(), {"configured": True, "run_ids": [RUN], "next_after_run_id": None})

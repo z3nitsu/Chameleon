@@ -2,6 +2,7 @@
 """Research the original bytes of independently verified UDP packet batches."""
 
 from base64 import b64encode
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -14,6 +15,8 @@ from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProble
 from chameleon.udp_peer_probe_batch_packet import (
     BATCH_UDP_PROBE_SCOPE, _read_verified_udp_probe_batch_packet, verify_udp_probe_batch_packet,
 )
+from cgroup_fixtures import with_memory_control
+from test_native_workload_study import launch_profile
 import test_research_http as http_fixture
 import test_udp_peer_probe_batch_packet as batch_fixture
 import test_udp_peer_probe_packet as single_fixture
@@ -189,6 +192,23 @@ class ResearchUdpProbeBatchTests(unittest.TestCase):
             client.assert_error(client.exchange("GET", route + query), 400, "invalid_request")
         client.assert_error(client.exchange("GET", f"{route}&instance_id=foreign"), 404, "not_found")
         client.assert_error(client.exchange("GET", f"{detail}?instance_id=alpha"), 400, "invalid_request")
+
+    def test_http_workload_retains_exact_numeric_memory_counters(self):
+        client = http_fixture.ResearchHTTPTests()
+        self.addCleanup(client.doCleanups)
+        client.setUp()
+        client.server._api = self.api
+        result = self.batch.measured_result(exact_membership=True)
+        profile = launch_profile(tuple(role.guest for pair in self.batch.pairs for role in (pair.sender, pair.receiver)))
+        maximum = 2**64 - 1
+        measured = with_memory_control(replace(result.workload, launch_profile=profile),
+                                       limit=maximum, events=(1, 2**53 + 1, 3, 0, 0))
+        self.batch.make_packet(result=replace(result, workload=measured))
+        status, _, detail = client.exchange("GET", f"/api/v1/udp-probes/{_RUN}")
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["workload_resources"]["memory_control"], {
+            "limit_bytes": maximum, "events_delta": {"low": 1, "high": 2**53 + 1, "max": 3, "oom": 0, "oom_kill": 0},
+        })
 
     def test_http_workload_requires_authorization_a_closed_query_and_a_current_verified_packet(self):
         client = http_fixture.ResearchHTTPTests()

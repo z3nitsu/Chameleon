@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
 import { appendProcessPage, PROCESS_PAGE_SIZE, type ProcessTree, type ProcessTreePage } from './processTree';
+import {
+  isWorkloadCounter, matchesMemorySamples, MAX_UINT64, MEMORY_EVENTS, validMemoryControl, type MemoryControl, type WorkloadSample,
+} from './workloadCounters';
 
 export interface RunSummary {
   experiment_id: string;
@@ -105,6 +108,7 @@ export interface NativeWorkloadProfile {
 
 export interface UdpProbeWorkloadResources {
   launch_profile?: NativeWorkloadProfile;
+  memory_control?: MemoryControl;
   scope: 'native-udp-batch-cgroup-v2';
   scope_sha256: string;
   window_start_ns: RecordedInteger;
@@ -236,6 +240,7 @@ interface IsolationListenerStartup extends NativeGuest {
 
 export interface IsolationStudyWorkload extends Omit<UdpProbeWorkloadResources, 'scope' | 'membership_verification'> {
   scope: 'native-udp-isolation-study-cgroup-v2';
+  memory_control?: MemoryControl<string>;
   membership_verification: 'exact-pid-set';
   window_start_ns: string;
   window_end_ns: string;
@@ -844,7 +849,6 @@ const UDP_WORKLOAD_ARTIFACT = 'workload-resources.json';
 const MAX_UDP_WORKLOAD_BYTES = 128 * 1024;
 const MAX_UDP_WORKLOAD_BASE64_BYTES = 4 * Math.ceil(MAX_UDP_WORKLOAD_BYTES / 3);
 const MAX_UDP_WORKLOAD_RESPONSE_BYTES = MAX_UDP_WORKLOAD_BASE64_BYTES + 1024;
-const MAX_UINT64 = 18_446_744_073_709_551_615n;
 const MAX_MONOTONIC_NS = 9_223_372_036_854_775_807n;
 const DNS_MAX_BROKER_BYTES = 1024 * 1024;
 const DNS_MAX_CONSOLE_BYTES = 128 * 1024;
@@ -866,7 +870,7 @@ const ISOLATION_LISTENER_ORDER = ['alpha/receiver', 'alpha/witness', 'beta/recei
 const ISOLATION_RESUME_ORDER = [...ISOLATION_LISTENER_ORDER, 'alpha/sender', 'beta/sender'];
 const ISOLATION_DECIMAL_FIELDS: ReadonlySet<string> = new Set([
   ...DNS_CLOCK_FIELDS, 'listener_barrier_ns', 'start_ticks', 'cpu_usage_delta_usec',
-  'memory_peak_before_bytes', 'lifetime_memory_peak_bytes',
+  'memory_peak_before_bytes', 'lifetime_memory_peak_bytes', 'limit_bytes', ...MEMORY_EVENTS,
 ]);
 const ISOLATION_MAX_BROKER_BYTES = 64 * 1024;
 const ISOLATION_MAX_CONSOLE_BYTES = 128 * 1024;
@@ -896,11 +900,6 @@ function isUdpEnvironment(environment: UdpProbeEnvironment): boolean {
       && isUdpCounter(exchange.offset) && isUdpCounter(exchange.length) && String(exchange.length) !== '0'
       && isDigest(exchange.ingress_sha256) && (exchange.egress_sha256 === null || isDigest(exchange.egress_sha256)))
     && new Set(environment.exchanges.map(exchange => exchange.outcome)).size === UDP_OUTCOMES.size;
-}
-
-function isWorkloadCounter(value: unknown, maximum: bigint): value is RecordedInteger {
-  return typeof value === 'number' ? Number.isSafeInteger(value) && value >= 0
-    : typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= maximum;
 }
 
 function validLaunchProfile(profile: NativeWorkloadProfile, members: NativeGuest[]): boolean {
@@ -996,6 +995,7 @@ function isUdpWorkload(packet: UdpProbeBatchPacket): boolean {
       || workload.artifact !== UDP_WORKLOAD_ARTIFACT || !isDigest(workload.artifact_sha256)
       || workload.guest_count !== packet.pairs.length * 2
       || (workload.membership_verification !== 'count-only' && workload.membership_verification !== 'exact-pid-set')
+      || (workload.memory_control !== undefined && (!workload.launch_profile || !validMemoryControl(workload.memory_control, false)))
       || !isWorkloadCounter(workload.window_start_ns, MAX_MONOTONIC_NS)
       || !isWorkloadCounter(workload.window_end_ns, MAX_MONOTONIC_NS)
       || !isWorkloadCounter(workload.cpu_usage_delta_usec, MAX_UINT64)
@@ -1320,6 +1320,7 @@ function isIsolationWorkload(packet: IsolationStudyPacket, start: bigint, end: b
   if (workload?.scope !== 'native-udp-isolation-study-cgroup-v2' || !isDigest(workload.scope_sha256)
     || !isDigest(workload.artifact_sha256) || workload.artifact !== UDP_WORKLOAD_ARTIFACT
     || workload.guest_count !== ISOLATION_PORTS.length || workload.membership_verification !== 'exact-pid-set'
+    || (workload.memory_control !== undefined && (!workload.launch_profile || !validMemoryControl(workload.memory_control, true)))
     || !isDnsClock(workload.window_start_ns) || !isDnsClock(workload.window_end_ns)
     || ![workload.cpu_usage_delta_usec, workload.memory_peak_before_bytes, workload.lifetime_memory_peak_bytes]
       .every(value => typeof value === 'string' && isWorkloadCounter(value, MAX_UINT64))) return false;
@@ -1533,13 +1534,23 @@ export function canonicalConfigJson(config: WorldConfig | NetworkTopology | Nati
   });
 }
 
-function verifyWorkloadProfileBytes(bytes: Uint8Array<ArrayBuffer>, expected?: NativeWorkloadProfile): void {
-  const record = decodeJsonBytes(bytes) as { schema_version?: number; launch_profile?: NativeWorkloadProfile } | null;
-  if (expected === undefined
-    ? (record?.schema_version === 1 || record?.schema_version === 2) && record.launch_profile === undefined
-    : record?.schema_version === 3 && record.launch_profile
-      && canonicalConfigJson(record.launch_profile) === canonicalConfigJson(expected)) return;
-  throw new ResearchError('response', 'The launch profile differs from the original workload record.');
+function verifyWorkloadBytes(bytes: Uint8Array<ArrayBuffer>, workload: UdpProbeWorkloadResources | IsolationStudyWorkload): void {
+  const record = decodeJsonBytes(bytes) as {
+    schema_version: number; launch_profile?: NativeWorkloadProfile;
+    before: WorkloadSample; admitted: WorkloadSample; retired: WorkloadSample;
+  } | null;
+  const profile = workload.launch_profile;
+  if (!record || (profile === undefined
+    ? record.schema_version !== (workload.membership_verification === 'count-only' ? 1 : 2) || record.launch_profile !== undefined
+    : (record.schema_version !== 3 && record.schema_version !== 4) || !record.launch_profile
+      || canonicalConfigJson(record.launch_profile) !== canonicalConfigJson(profile))) {
+    throw new ResearchError('response', 'The launch profile differs from the original workload record.');
+  }
+  const memory = workload.memory_control;
+  if (memory === undefined ? record.schema_version === 4 : record.schema_version !== 4
+    || !matchesMemorySamples(memory, [record.before, record.admitted, record.retired])) {
+    throw new ResearchError('response', 'The memory limit or local event counts differ from the original workload record.');
+  }
 }
 
 async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, message: string, signal?: AbortSignal): Promise<string> {
@@ -1738,7 +1749,7 @@ export class ResearchClient {
     if (digest !== workload.artifact_sha256) {
       throw new ResearchError('response', 'The kernel counter record failed its SHA-256 check.');
     }
-    verifyWorkloadProfileBytes(bytes, workload.launch_profile);
+    verifyWorkloadBytes(bytes, workload);
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   }
 
@@ -1854,7 +1865,7 @@ export class ResearchClient {
     const bytes = Uint8Array.from(atob(raw.data), character => character.charCodeAt(0));
     const digest = await sha256Hex(bytes, 'This browser cannot hash the original isolation bytes.', signal);
     if (digest !== raw.sha256) throw new ResearchError('response', 'The original isolation bytes failed their SHA-256 check.');
-    if (kind === 'workload') verifyWorkloadProfileBytes(bytes, packet.workload_resources?.launch_profile);
+    if (kind === 'workload' && packet.workload_resources) verifyWorkloadBytes(bytes, packet.workload_resources);
     return raw;
   }
 

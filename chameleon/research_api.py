@@ -663,7 +663,15 @@ class ResearchAPI:
         if workload is not None:
             fields = ("window_start_ns", "window_end_ns", "cpu_usage_delta_usec",
                       "memory_peak_before_bytes", "lifetime_memory_peak_bytes")
-            document["workload_resources"] = workload | {key: str(workload[key]) for key in fields}
+            counters = workload | {key: str(workload[key]) for key in fields}
+            memory = cast(dict[str, object] | None, workload.get("memory_control"))
+            if memory is not None:
+                events = cast(dict[str, int], memory["events_delta"])
+                counters["memory_control"] = {
+                    "limit_bytes": None if memory["limit_bytes"] is None else str(memory["limit_bytes"]),
+                    "events_delta": {key: str(value) for key, value in events.items()},
+                }
+            document["workload_resources"] = counters
         return document
 
     def inspect_isolation_study_artifact(
