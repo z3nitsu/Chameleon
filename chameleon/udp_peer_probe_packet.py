@@ -20,7 +20,7 @@ from .ethernet_broker_evidence import _collect_rows
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, canonical_json, experiment_id
 from .guest_route_enrollment import compile_scoped_guest_routes
-from .linux_file_publication import rename_noreplace
+from .linux_file_publication import rename_noreplace, write_private_file as _write_new
 from .native_workload_profile import require_distinct_guest_arguments
 from .network_attribution import NetworkEnvironmentBindings
 from .network_dns_port import respond_to_dns_frame
@@ -293,34 +293,6 @@ def _known_names(entries: Iterator[os.DirEntry[str]], allowed: set[str]) -> set[
             raise EvidenceError("The UDP packet directory has unexpected entries")
         actual.add(entry.name)
     return actual
-
-
-def _write_new(directory_fd: int, file_flags: int, name: str, raw: bytes, uid: int) -> os.stat_result:
-    descriptor = os.open(name, (file_flags & ~os.O_ACCMODE) | os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                         0o600, dir_fd=directory_fd)
-    try:
-        initial = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(initial.st_mode) or stat.S_IMODE(initial.st_mode) != 0o600 or initial.st_uid != uid
-            or initial.st_nlink != 1 or initial.st_size != 0 or initial.st_dev != os.fstat(directory_fd).st_dev
-        ):
-            raise EvidenceError("A new UDP packet artifact is outside the private output policy")
-        pending = memoryview(raw)
-        while pending:
-            written = os.write(descriptor, pending)
-            if not 0 < written <= len(pending):
-                raise EvidenceError("A UDP packet artifact could not be written completely")
-            pending = pending[written:]
-        os.fsync(descriptor)
-        final = os.fstat(descriptor)
-        if (
-            boot._identity(initial) != boot._identity(final) or final.st_nlink != 1 or final.st_size != len(raw)
-            or boot._state(boot._entry_stat(name, directory_fd), exact=True) != boot._state(final, exact=True)
-        ):
-            raise EvidenceError("A UDP packet artifact changed during publication")
-        return final
-    finally:
-        os.close(descriptor)
 
 
 def _install_completion_marker(directory_fd: int) -> None:
