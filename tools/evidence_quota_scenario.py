@@ -401,17 +401,25 @@ def recover_publication(
     path = _open_journal(state, identities[0])
     store = _store(state, evidence, identities, policy, allow_new=False)
     baseline_hashes = receipt.baseline_manifest_sha256, receipt.baseline_console_sha256
-    if (
-        _bundle_hashes(evidence, receipt.baseline_run_id) != baseline_hashes
-        or _capture_hash(evidence, receipt.pending_run_id) != receipt.pending_capture_sha256
-    ):
-        raise QuotaScenarioError("Retained quota evidence differs from the interruption receipt")
-    _require_unpublished(evidence, receipt.pending_run_id)
+
+    def verify_sources() -> None:
+        if (
+            _roots(state, evidence) != identities
+            or _bundle_hashes(evidence, receipt.baseline_run_id) != baseline_hashes
+            or _capture_hash(evidence, receipt.pending_run_id) != receipt.pending_capture_sha256
+        ):
+            raise QuotaScenarioError("Retained quota evidence differs from the interruption receipt")
+        _require_unpublished(evidence, receipt.pending_run_id)
+
+    verify_sources()
     backend = _ScriptedBackend(load_world(_WORLD), store, recovery=True)
     controller = Controller(path, _LAB_ID, backend, lab_binding_sha256=_DEPLOYMENT, publisher=store)
     prior = _require_terminal(controller.get(receipt.pending_run_id), pending=True)
     recovered = _require_terminal(
-        controller.recover(expected_spec=backend.spec, expected_run_id=receipt.pending_run_id, expected_publication=prior),
+        controller.recover(
+            expected_spec=backend.spec, expected_run_id=receipt.pending_run_id, expected_publication=prior,
+            verify_publication=verify_sources,
+        ),
         pending=False,
     )
     if backend.calls or recovered.run_id != prior.run_id or recovered.end_utc != prior.end_utc:

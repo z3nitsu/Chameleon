@@ -533,6 +533,27 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.backend.calls, [])
         self.assertEqual(self.publisher.records, [])
 
+    def test_publication_inputs_are_rechecked_under_the_lease_before_any_retry_marker(self) -> None:
+        self.publisher.hook = lambda record, budget: _fail(budget)
+        original = self.controller.run(SPEC)
+        prior_events = self.controller.events(original.run_id)
+        peer = self.make_controller(RecordingBackend(), RecordingPublisher())
+        self.publisher.hook = None
+
+        def check_inputs():
+            with self.assertRaises(LabBusy):
+                peer.recover()
+            raise ValueError("changed staged inputs")
+
+        with self.assertRaisesRegex(ValueError, "requires a pinned"):
+            self.controller.recover(verify_publication=check_inputs)
+        with self.assertRaisesRegex(ValueError, "changed staged inputs"):
+            self.controller.recover(expected_publication=original, verify_publication=check_inputs)
+        self.assertEqual(self.controller.events(original.run_id), prior_events)
+        self.assertEqual(self.controller.get(original.run_id), original)
+        self.assertEqual(len(self.publisher.records), 1)
+        self.assertFalse(peer.recover(expected_publication=original).pending)
+
     def test_cleanup_failure_defers_publication_and_preserves_unsuccessful_outcome(self) -> None:
         self.backend.hooks["stop"] = _fail
         blocked = self.controller.run(SPEC)

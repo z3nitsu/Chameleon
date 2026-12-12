@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from chameleon import controller_status, evidence, smoke_cli
 from chameleon.console_capture import LogIdentity
-from chameleon.controller import STORAGE_CAPACITY_EXHAUSTED, CleanupStatus, EvidenceStatus, Outcome, Phase
+from chameleon.controller import STORAGE_CAPACITY_EXHAUSTED, CleanupStatus, Controller, EvidenceStatus, Outcome, Phase
 from chameleon.events import EventType
 from chameleon.evidence_storage import EvidenceStoragePolicy
 from chameleon.managed_evidence import PUBLICATION_DIRECTORY
@@ -222,18 +222,42 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         command.assert_not_called()
         self.assertEqual(self.writes, [])
 
+    def _replace_capture(self):
+        # Keep a valid staging header and identical trace. Only the console prefix changed.
+        stage = self.spool / self.pending.run_id / "console.stage"
+        original = _StagedCapture.decode(stage.read_bytes())
+        capture = replace(original.capture, data=b"S" + original.capture.data[1:])
+        altered = replace(original, capture=capture).encoded()
+        self.assertNotEqual(altered, self.staged["console.stage"])
+        stage.write_bytes(altered)
+
+    def test_replacement_before_acquiring_recovery_lease_never_seals_the_changed_capture(self):
+        acquire = Controller._lease
+        replacements = []
+
+        @contextmanager
+        def replace_before_lease(controller):
+            if self.pending is not None:
+                self._replace_capture()
+                replacements.append(self.pending.run_id)
+            with acquire(controller):
+                yield
+
+        with patch.object(Controller, "_lease", replace_before_lease), self.assertRaises(ValueError):
+            self._qualify()
+        self.assertEqual(replacements, [self.pending.run_id])
+        self.assertFalse((self.root / self.pending.run_id).exists())
+        snapshot = controller_status.inspect_controller_status(self.job.state, run_id=self.pending.run_id)
+        self.assertEqual(snapshot.record, self.pending)
+        self.assertEqual(snapshot.latest_event.error, STORAGE_CAPACITY_EXHAUSTED)
+        self.assertEqual(self.provider_calls, (tuple(self.provider.writes), tuple(self.provider.read_calls)))
+
     def test_recovery_refuses_reencoded_console_after_pressure_is_released(self):
         @contextmanager
         def change_capture():
             with self._exhausted() as receipt:
                 yield receipt
-            # Keep a valid staging header and identical trace. Only the console prefix changed.
-            stage = self.spool / self.pending.run_id / "console.stage"
-            original = _StagedCapture.decode(stage.read_bytes())
-            capture = replace(original.capture, data=b"S" + original.capture.data[1:])
-            altered = replace(original, capture=capture).encoded()
-            self.assertNotEqual(altered, self.staged["console.stage"])
-            stage.write_bytes(altered)
+            self._replace_capture()
 
         self.volume.exhausted = change_capture
         with patch.object(quota, "run_blackout_command", wraps=smoke_cli.run_blackout_command) as command:

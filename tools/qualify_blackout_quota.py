@@ -162,13 +162,19 @@ class _Session:
         # inconsistent spool stays pending for operator inspection.
         job = self.job
         run_id = pending.record.run_id
-        verify_inventory(self.volume.directory, first.record.run_id, current=run_id, failed_write=True)
-        self.check_baseline(first)
-        if self.observe(_record(job, run_id, pending=True), "pending") != pending:
+
+        def verify_sources() -> None:
+            verify_inventory(self.volume.directory, first.record.run_id, current=run_id, failed_write=True)
+            self.check_baseline(first)
+            if self.observe(pending.record, "pending") != pending:
+                raise QualificationError("The pending publication inputs changed before retry")
+
+        if _record(job, run_id, pending=True) != pending.record:
             raise QualificationError("The pending publication changed after releasing the filler")
+        verify_sources()
         result = run_blackout_command(
             "recover", lab_path=job.lab_path, state_path=job.state, world_path=job.world_path,
-            expected_run_id=run_id, expected_publication=pending.record,
+            expected_run_id=run_id, expected_publication=pending.record, verify_publication=verify_sources,
         )
         record = _record(job, run_id, pending=False)
         if result != _record_result(record, recover=True) or record != replace(

@@ -573,6 +573,7 @@ def run_blackout_command(
     control_factory: Callable[[SmokeLab, SmokeJournal, RunSpec], SmokeLibvirtControl] | None = None,
     expected_run_id: str | None = None, expected_publication: RunRecord | None = None,
     publication_scope: _PublicationScope | None = None,
+    verify_publication: Callable[[], None] | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Manage the enrolled fixture, with an optional internal qualification factory for a run."""
     if action not in ("run", "recover", "replay"):
@@ -581,6 +582,8 @@ def run_blackout_command(
         raise ConfigurationError("A Blackout qualification factory requires an original run")
     if publication_scope is not None and (not callable(publication_scope) or control_factory is None):
         raise ConfigurationError("A publication observer requires an enrolled qualification run")
+    if verify_publication is not None and (expected_publication is None or not callable(verify_publication)):
+        raise ConfigurationError("Publication input verification requires pinned recovery")
     if expected_publication is not None and (
         action != "recover" or type(expected_publication) is not RunRecord or expected_run_id != expected_publication.run_id
     ):
@@ -673,6 +676,7 @@ def run_blackout_command(
             if expected_publication is not None:
                 result = controller.recover(
                     expected_spec=spec, expected_run_id=expected_run_id, expected_publication=expected_publication,
+                    verify_publication=verify_publication,
                 )
             elif expected_run_id is None:
                 result = controller.recover(expected_spec=spec)

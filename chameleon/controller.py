@@ -770,9 +770,11 @@ class Controller:
 
     def recover(
         self, *, expected_spec: RunSpec | None = None, expected_run_id: str | None = None,
-        expected_publication: RunRecord | None = None,
+        expected_publication: RunRecord | None = None, verify_publication: Callable[[], None] | None = None,
     ) -> RunRecord | None:
         """Reconcile a pending run. A pinned publication can never dispatch VM cleanup."""
+        if verify_publication is not None and (expected_publication is None or not callable(verify_publication)):
+            raise ValueError("Publication input verification requires a pinned terminal record")
         if expected_publication is not None and (
             type(expected_publication) is not RunRecord or expected_publication.pending is not True
             or expected_publication.publication_pending is not True
@@ -800,6 +802,10 @@ class Controller:
                 with self._database() as db:
                     if row["publication_pending"] != 1 or self._record(db, row) != expected_publication:
                         raise RecoveryRequired("Recovery requires the original pending publication")
+                if verify_publication is not None:
+                    budget = self._budget(run_id)
+                    verify_publication()
+                    budget.check()
             self._record_event(run_id, Phase.RECOVER)
             if row["publication_pending"] and row["cleanup"] == CleanupStatus.VERIFIED:
                 with self._database() as db:

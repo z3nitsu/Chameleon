@@ -391,6 +391,8 @@ class SmokeCommandTests(unittest.TestCase):
         options = dict(lab_path=LAB_PATH, state_path=STATE_PATH, world_path=WORLD_PATH)
         with self.assertRaisesRegex(ConfigurationError, "qualification run"):
             smoke_cli.run_blackout_command("run", **options, publication_scope=scope)
+        with self.assertRaisesRegex(ConfigurationError, "pinned recovery"):
+            smoke_cli.run_blackout_command("recover", **options, verify_publication=Mock())
         with self.assertRaisesRegex(ConfigurationError, "original run"):
             smoke_cli.run_blackout_command("recover", **options, control_factory=Mock(), publication_scope=scope)
         with self.assertRaisesRegex(ConfigurationError, "independent Blackout evidence"):
@@ -433,11 +435,14 @@ class SmokeCommandTests(unittest.TestCase):
         self.controller.return_value.recover.return_value = self.record
         binding = Mock(root=Path(lab.evidence_storage.directory))
         with patch.object(smoke_cli, "_bind_blackout_evidence", return_value=nullcontext(binding)) as bound:
-            code, result = smoke_cli.run_blackout_command("recover", **options, expected_run_id=prior.run_id)
+            verify = Mock()
+            code, result = smoke_cli.run_blackout_command(
+                "recover", **options, expected_run_id=prior.run_id, verify_publication=verify,
+            )
         self.assertEqual((code, result["status"]), (0, "recovered"))
         bound.assert_called_once_with(lab, self.state, allow_new=False)
         self.controller.return_value.recover.assert_called_once_with(
-            expected_spec=prior.spec, expected_run_id=prior.run_id, expected_publication=prior,
+            expected_spec=prior.spec, expected_run_id=prior.run_id, expected_publication=prior, verify_publication=verify,
         )
 
     def test_qualification_factory_cannot_change_replay_or_recovery(self) -> None:
