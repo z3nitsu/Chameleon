@@ -548,6 +548,13 @@ def main(argv: list[str] | None = None) -> int:
     calibration = operations.add_parser("verify-netem-calibration", help="Verify retained guest-local netem calibration evidence")
     calibration.add_argument("console", type=Path, metavar="CONSOLE", help="Original console from the stopped calibration guest")
     calibration.add_argument("--sha256", required=True, metavar="DIGEST", help="Previously recorded SHA-256 of the console bytes")
+    device_checks = operations.add_parser(
+        "verify-device-refusals", help="Recheck a powered-off clean, NIC, clean, share and clean device series",
+    )
+    device_checks.add_argument(
+        "--receipt", action="append", required=True, nargs=2, metavar=("PATH", "SHA256"),
+        help="Private control receipt and its independently saved digest, repeated five times in observation order",
+    )
     link = operations.add_parser("verify-link-qualification", help="Verify retained guest bridge qualification records")
     link.add_argument("console", type=Path, help="Original console from the bridge qualification guest")
     link.add_argument("--sha256", required=True, help="Previously recorded SHA-256 of the console bytes")
@@ -1231,6 +1238,15 @@ def main(argv: list[str] | None = None) -> int:
                     raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-netem-calibration":
                 output = _verify_netem_calibration(args.console, args.sha256)
+            elif args.action == "verify-device-refusals":
+                from .device_refusal_evidence import verify_device_refusals
+                from .evidence_manifest import EvidenceError
+
+                try:
+                    receipts = tuple((Path(path), pin) for path, pin in args.receipt)
+                    output = {"ok": True, **verify_device_refusals(receipts)}
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-link-qualification":
                 from .link_qualification_console import verify_link_qualification_console
 

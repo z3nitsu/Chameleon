@@ -5,15 +5,19 @@ from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, call, patch
 
+from chameleon.device_refusal_evidence import verify_device_refusals
+from chameleon.storage import observe_storage_policy
 from chameleon.virtualization import PreflightError
 from test_libvirt_control import BINDING, CURRENT, EXPECTED_CURRENT, INACTIVE, INFO, POLICY, SNAPSHOT, STORAGE
-from test_libvirt_device_refusal import _verify_device_case
+from test_libvirt_device_refusal import _pin_observer, _verify_device_case
 from test_simulator_link import ANALYSIS, ANALYSIS_BLANK, DEDICATED_PORT, SECOND_FREE_PORT, SIMULATOR
+from test_storage import QEMU_IMG
 from test_virtualization import DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML
 
 
@@ -44,10 +48,49 @@ def _domain(device, baseline=ANALYSIS_BLANK):
     return baseline.replace(b"</devices>", device + b"</devices>", 1)
 
 
+def _capture_disk_series(case, root):
+    """Use an actual offline disk and directory with read-only scripted provider replies."""
+    disk = root / "blank.qcow2"
+    share = root / "empty"
+    share.mkdir(mode=0o700)
+    subprocess.run([QEMU_IMG, "create", "-q", "-f", "qcow2", str(disk), "8M"], check=True, timeout=10)
+    subprocess.run([QEMU_IMG, "snapshot", "-c", BINDING.snapshot_name, str(disk)], check=True, timeout=10)
+    disk.chmod(0o600)
+    initial = disk.read_bytes()
+    baseline = ANALYSIS_BLANK.replace(BINDING.disk_path.encode(), str(disk).encode())
+    saved = SNAPSHOT_XML.replace(DOMAIN_XML, baseline)
+    binding = replace(BINDING, disk_path=str(disk), domain_xml_sha256=sha256(baseline).hexdigest(),
+                      snapshot_xml_sha256=sha256(saved).hexdigest())
+    policy = observe_storage_policy(binding, owner_uid=disk.stat().st_uid, max_file_bytes=32 << 20, max_virtual_bytes=16 << 20)
+    replies = {_LIST: _UUID + b"\n", INFO[6:]: DOMAIN_INFO, CURRENT[6:]: EXPECTED_CURRENT, SNAPSHOT[6:]: saved}
+
+    def query(argv, limit, budget):
+        case.assertEqual(argv[:6], _PREFIX)
+        return replies[argv[6:]]
+
+    receipts = []
+    for name, device in (
+        ("clean", b""), ("disabled-nic", _NIC), ("clean", b""),
+        ("read-only-share", _SHARE.replace(_PATH.encode(), str(share).encode())), ("clean", b""),
+    ):
+        inactive = _domain(device, baseline)
+        replies[INACTIVE[6:]] = inactive
+        with ExitStack() as stack:
+            boot, namespaces = _pin_observer(stack)
+            receipts.append(_verify_device_case(
+                case, endpoint=ANALYSIS, binding=binding, policy=policy, baseline_xml=baseline, expected=name,
+                domain_sha256=sha256(inactive).hexdigest(), query=query,
+                share_path=str(share) if name == "read-only-share" else None, receipt_scope=(boot, "12:34", namespaces),
+            ))
+    case.assertEqual(disk.read_bytes(), initial)
+    case.assertEqual(list(share.iterdir()), [])
+    return receipts
+
+
 class DeviceRefusalControlTests(TestCase):
     def verify(
         self, expected, domain, *, pin=None, overrides=None, baseline=ANALYSIS_BLANK, endpoint=ANALYSIS, share=None,
-        storage_changes=None,
+        storage_changes=None, receipt_scope=None,
     ):
         saved = SNAPSHOT_XML.replace(DOMAIN_XML, baseline)
         binding = replace(BINDING, domain_xml_sha256=sha256(baseline).hexdigest(), snapshot_xml_sha256=sha256(saved).hexdigest())
@@ -86,8 +129,33 @@ class DeviceRefusalControlTests(TestCase):
                 self, endpoint=endpoint, binding=binding, policy=policy, baseline_xml=baseline, expected=expected,
                 domain_sha256=sha256(domain).hexdigest() if pin is None else pin, query=query,
                 share_path=(str(share) if share is not None else _PATH) if expected == "read-only-share" else None,
+                receipt_scope=receipt_scope,
             )
         return result, seen, inspect.call_args_list
+
+    @skipUnless(QEMU_IMG, "requires Linux and installed qemu-img")
+    def test_replay_after_retiring_the_temporary_qcow2_and_share(self):
+        with TemporaryDirectory() as private:
+            originals = _capture_disk_series(self, Path(private).resolve())
+        with TemporaryDirectory() as output:
+            receipts = []
+            for index, data in enumerate(originals):
+                path = Path(output) / f"control-{index}.json"
+                path.write_bytes(data)
+                receipts.append((path, sha256(data).hexdigest()))
+            report = verify_device_refusals(tuple(receipts))
+        self.assertEqual(report["refusal_count"], 4)
+        self.assertIs(report["live_containment_verified"], False)
+
+    @skipUnless(sys.platform == "linux", "requires Linux namespace descriptors")
+    def test_host_observer_identities_match_the_current_linux_namespaces(self):
+        with ExitStack() as stack:
+            boot, namespaces = _pin_observer(stack)
+            self.assertEqual(boot, Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+            for name in ("mnt", "time"):
+                current = (Path("/proc/thread-self/ns") / name).stat()
+                self.assertEqual(namespaces[name], (current.st_dev, current.st_ino))
+            self.assertEqual(_pin_observer(stack), (boot, namespaces))
 
     def test_clean_and_single_device_controls_use_the_bound_read_only_provider(self):
         for expected, device in (("clean", b""), ("disabled-nic", _NIC), ("read-only-share", _SHARE)):
@@ -195,7 +263,7 @@ class DeviceRefusalControlTests(TestCase):
         baseline = ANALYSIS_BLANK.replace(DEDICATED_PORT, DEDICATED_PORT + SECOND_FREE_PORT)
         for expected, device in (("disabled-nic", _NIC), ("read-only-share", _SHARE)):
             other = _domain(device.replace(b"0x02", b"0x03"), baseline)
-            with self.subTest(expected=expected), self.assertRaises(AssertionError):
+            with self.subTest(expected=expected), self.assertRaisesRegex(PreflightError, "reserved PCIe port"):
                 self.verify(expected, other, baseline=baseline)
             self.verify(expected, other, baseline=baseline, endpoint=replace(ANALYSIS, pci_bus=3))
 

@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Replay five private device receipts collected with a scripted powered-off provider."""
+
+from base64 import b64encode
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from chameleon.__main__ import main
+from chameleon.device_refusal_evidence import verify_device_refusals
+from chameleon.evidence_manifest import EvidenceError, canonical_json
+import test_device_refusal_controls as controls
+
+
+_SCOPE = ("10000000-0000-4000-8000-000000000001", "12:34", {"mnt": (4, 100), "time": (4, 200)})
+_CONTROLS = (
+    ("clean", b""), ("disabled-nic", controls._NIC), ("clean", b""),
+    ("read-only-share", controls._SHARE), ("clean", b""),
+)
+
+
+def _cli(receipts):
+    args = ["evidence", "verify-device-refusals"]
+    for path, digest in receipts:
+        args.extend(("--receipt", str(path), digest))
+    with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+        code = main(args)
+    return code, out.getvalue(), err.getvalue()
+
+
+def _replace_identity(row, old, new):
+    """Keep the individual query labels consistent when reusing another receipt's identity."""
+    if row["observation_id"] == old:
+        row["observation_id"] = new
+    for query in row["queries"]:
+        if query[0] == old:
+            query[0] = new
+    for rejection in row["rejected"]:
+        if rejection["run_id"] == old:
+            rejection["run_id"] = new
+
+
+class DeviceRefusalSequenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixture = controls.DeviceRefusalControlTests()
+        cls.originals = []
+        try:
+            for case, device in _CONTROLS:
+                raw, _, _ = fixture.verify(case, controls._domain(device), receipt_scope=_SCOPE)
+                cls.originals.append(raw)
+        finally:
+            fixture.doCleanups()
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.receipts = tuple(self._write(i, raw) for i, raw in enumerate(self.originals))
+        for target in (
+            "subprocess.Popen", "chameleon.libvirt_control._run_virsh",
+            "chameleon.libvirt_control.inspect_storage", "chameleon.storage._open_disk",
+        ):
+            self.enterContext(patch(target, side_effect=AssertionError("Offline review touched a live provider or disk")))
+
+    def _write(self, index, raw):
+        path = self.root / f"control-{index}.json"
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return path, sha256(raw).hexdigest()
+
+    def _private(self, text):
+        for value in (str(self.root), self.root.name, controls._PATH, controls.BINDING.disk_path, "/run/libvirt/"):
+            self.assertNotIn(value, text)
+
+    def _refuse(self, receipts):
+        with self.assertRaises(EvidenceError) as caught:
+            verify_device_refusals(receipts)
+        self._private(str(caught.exception))
+
+    def _refuse_resealed(self, index, row):
+        raw = canonical_json(row) + b"\n"
+        self.assertNotEqual(raw, self.originals[index])
+        changed = self._write("changed", raw)
+        self._refuse((*self.receipts[:index], changed, *self.receipts[index + 1:]))
+
+    def test_offline_report_binds_each_observation_and_keeps_private_inputs_out_of_cli_output(self):
+        report = verify_device_refusals(self.receipts)
+        self.assertEqual((report["schema_version"], report["scope"]), (1, "powered-off-device-refusals"))
+        self.assertIs(report["live_containment_verified"], False)
+        self.assertEqual(report["refusal_count"], 4)
+        for item, (case, _), raw in zip(report["observations"], _CONTROLS, self.originals, strict=True):
+            receipt = json.loads(raw)
+            self.assertEqual(item["case"], case)
+            self.assertEqual(item["observation_id"], receipt["observation_id"])
+            self.assertEqual(item["rejected_run_ids"], [refusal["run_id"] for refusal in receipt["rejected"]])
+            self.assertEqual(item["receipt_sha256"], sha256(raw).hexdigest())
+        code, out, err = _cli(self.receipts)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out), {"ok": True, **report})
+        self._private(out)
+        self.assertNotIn(b64encode(controls.ANALYSIS_BLANK).decode("ascii"), out)
+        self.assertEqual([path.read_bytes() for path, _ in self.receipts], self.originals)
+
+    def test_requires_all_five_distinct_controls_in_order_and_independent_pins(self):
+        a, b, c, d, e = self.receipts
+        stale = (b[0], "0" * 64)
+        for series in (
+            (a, b, c, d), (a, b, c, d, e, e), (a, d, c, b, e), (a, b, a, d, e),
+            (a, b, e, d, c), (a, stale, c, d, e), (a, (b[0], "x" * 64), c, d, e),
+        ):
+            with self.subTest(ids=[path.name for path, _ in series]):
+                self._refuse(series)
+        for series in ((a, b, c, d), (a, stale, c, d, e), (a, d, c, b, e)):
+            code, out, err = _cli(series)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIs(json.loads(err)["ok"], False)
+            self._private(err)
+        self._refuse((a, b, c, d, (self.root / "missing.json", e[1])))
+
+    def test_rejects_other_boot_socket_or_overlapping_and_invalid_windows(self):
+        prior = json.loads(self.originals[1])
+        for key, value in (
+            ("boot_id", "20000000-0000-4000-8000-000000000002"), ("socket_id", "12:35"),
+            ("namespaces", {"mnt": [4, 101], "time": [4, 200]}),
+            ("namespaces", {"mnt": [4, 100], "time": [4, 201]}),
+            ("namespaces", {"mnt": [4, 100], "time": [True, 200]}),
+            ("start_ns", prior["end_ns"] - 1), ("start_ns", prior["end_ns"]), ("start_ns", True), ("end_ns", 0),
+        ):
+            with self.subTest(field=key, value=value):
+                self._refuse_resealed(2, {**json.loads(self.originals[2]), key: value})
+        last = json.loads(self.originals[-1])
+        self._refuse_resealed(4, {**last, "end_ns": last["start_ns"] + 60_000_000_001})
+
+    def test_rejects_a_valid_but_different_storage_policy_between_checks(self):
+        row = json.loads(self.originals[2])
+        row["policy"]["max_file_bytes"] -= 4096
+        self._refuse_resealed(2, row)
+
+    def test_observation_and_controller_ids_are_distinct_across_the_entire_sequence(self):
+        earlier = json.loads(self.originals[1])
+        for previous in (earlier["observation_id"], earlier["rejected"][0]["run_id"]):
+            for identity in ("observation", "controller"):
+                row = json.loads(self.originals[3])
+                old = row["observation_id"] if identity == "observation" else row["rejected"][1]["run_id"]
+                _replace_identity(row, old, previous)
+                with self.subTest(identity=identity, previous=previous):
+                    self._refuse_resealed(3, row)
+
+    def test_rejects_valid_disk_changes_within_one_check_or_across_the_series(self):
+        for index, positions in ((2, (1,)), (3, (0, 1)), (4, (0, 1, 2))):
+            for section, field, value in (
+                (None, "allocated_bytes", 40960), ("qcow2", "snapshot_id", "2"), ("revision", "modified_ns", 99),
+            ):
+                with self.subTest(index=index, field=field):
+                    row = json.loads(self.originals[index])
+                    for position in positions:
+                        reading = row["readings"][position]
+                        (reading if section is None else reading[section])[field] = value
+                    self._refuse_resealed(index, row)
+
+    def test_each_rejection_requires_exact_controller_reason_phases_and_quarantine(self):
+        for index in (1, 3):
+            for trial in (0, 1):
+                for field, value in (
+                    ("reason", "Unrelated provider error"), ("outcome", "completed"), ("cleanup", "verified"),
+                    ("retry_blocked", False), ("recovery_required", False), ("binding_sha256", "f" * 64),
+                    ("retry_blocked", 1), ("recovery_required", 1),
+                    ("phases", [["validate", None], ["finish", None]]),
+                ):
+                    with self.subTest(index=index, trial=trial, field=field):
+                        row = json.loads(self.originals[index])
+                        row["rejected"][trial][field] = value
+                        self._refuse_resealed(index, row)
+
+    def test_rejects_reordered_missing_or_misattributed_provider_queries(self):
+        for index in (0, 1, 3):
+            row = json.loads(self.originals[index])
+            queries = row["queries"]
+            for changed in (
+                queries[:-1], queries + [queries[-1]], [queries[1], queries[0], *queries[2:]],
+                [["0" * 32, *queries[0][1:]], *queries[1:]],
+            ):
+                with self.subTest(index=index, count=len(changed)):
+                    self._refuse_resealed(index, {**row, "queries": changed})
+
+    def test_rejects_unused_missing_or_malformed_query_responses(self):
+        original = json.loads(self.originals[0])
+        for key in ("unused", "missing", "malformed"):
+            row = json.loads(self.originals[0])
+            digest = row["queries"][0][2]
+            if key == "unused":
+                row["blobs"][sha256(b"extra").hexdigest()] = b64encode(b"extra").decode("ascii")
+            elif key == "missing":
+                del row["blobs"][digest]
+            else:
+                row["blobs"][digest] = "!"
+            with self.subTest(change=key):
+                self._refuse_resealed(0, row)
+        self._refuse_resealed(0, {**original, "unrecognized": True})
+
+    def test_rechecks_original_xml_and_blob_integrity_after_repinning_the_receipt(self):
+        for index, original, changed in (
+            (1, controls._domain(controls._NIC), controls._domain(controls._NIC.replace(b"down", b"up"))),
+            (3, controls._domain(controls._SHARE), controls._domain(controls._SHARE.replace(b"<readonly/>", b""))),
+            (4, controls._SAVED, controls._SAVED + b"\n"),
+            (2, controls.DOMAIN_INFO, controls.DOMAIN_INFO.replace(b"shut off", b"running")),
+        ):
+            old_digest, new_digest = (sha256(raw).hexdigest() for raw in (original, changed))
+            for repin_blob in (False, True):
+                with self.subTest(index=index, repin_blob=repin_blob):
+                    row = json.loads(self.originals[index])
+                    self.assertEqual(row["blobs"][old_digest], b64encode(original).decode("ascii"))
+                    if repin_blob:
+                        del row["blobs"][old_digest]
+                        for query in row["queries"]:
+                            if query[2] == old_digest:
+                                query[2] = new_digest
+                        if row["domain_sha256"] == old_digest:
+                            row["domain_sha256"] = new_digest
+                            reviewed = replace(controls._BINDING, domain_xml_sha256=new_digest)
+                            row["rejected"][1]["binding_sha256"] = reviewed.sha256
+                    row["blobs"][new_digest if repin_blob else old_digest] = b64encode(changed).decode("ascii")
+                    self._refuse_resealed(index, row)
