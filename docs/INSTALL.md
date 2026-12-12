@@ -307,7 +307,9 @@ nft --json --file "$FIREWALL"
 chameleon paired check-link --enrollment "$LINK_ENROLLMENT" --operator-authorized --include-channels
 ```
 
-The optional `--include-channels` flag adds `tap_channels` to the report. The controller checks both TAPs even when you omit the flag. Save the output and its digest if you need to inspect the original queue readings later.
+Use `--include-channels` for just the additional `tap_channels` readings or replace it with `--include-observation` for the complete idle link observation. The two options are mutually exclusive. All three output modes perform the same live checks on both TAPs.
+
+The full report includes the channels under `link_observation.tap_channels`. It also records the inspection identifier, sysfs view, interface and namespace identities, firewall metadata, ruleset generation, hook inventory, root queue handles, TCX slots and packet socket observations. `link_observation_sha256` covers the canonical JSON bytes of `link_observation`. Save the report privately and preserve its digest separately. The [disposable guest](WORLDS.md#qualify-the-paired-link-commands-in-a-disposable-guest) records an additional native firewall listing for offline verification.
 
 In `tap_channels` version 1, `before` and `after` each contain an `analysis` and a `simulator` reading. Each reading includes the enrolled interface index, the host monotonic read completion time in nanoseconds, `max_combined`, `combined_count` and the 36-byte `ETHTOOL_GCHANNELS` reply as lowercase `reply_hex`. At idle, the expected maximum is one and the active count is zero. `before_ns` and `after_ns` mark the completion of each topology snapshot, after its two reads. [Channel reader](../chameleon/tap_channels.py)
 

@@ -614,7 +614,7 @@ None of the guest records can exclude delivery to an unobserved endpoint. Keep t
 
 ### Qualify the paired link commands in a disposable guest
 
-This fixture prepares one bridge and two persistent TAPs in a guest that boots with loopback as its sole interface. It runs the documented `paired prepare-link`, renders the image policy and the firewall from the saved enrollment, checks and installs that firewall, then runs `paired check-link --include-channels`. Before boot, independently confirm that the disposable VM has zero NICs, disks, shared filesystems, and passed-through devices. Use direct boot and a bounded output-only console. [Paired link setup](INSTALL.md#check-the-isolated-host-link) · [Guest fixture](../tools/qualify_paired_link_guest.py)
+This fixture prepares one bridge and two persistent TAPs in a guest that boots with loopback as its sole interface. It runs the documented `paired prepare-link`, renders the image policy and the firewall from the saved enrollment, checks and installs that firewall, then runs `paired check-link --include-observation`. Before boot, independently confirm that the disposable VM has zero NICs, disks, shared filesystems, and passed-through devices. Use direct boot and a bounded output-only console. [Paired link setup](INSTALL.md#check-the-isolated-host-link) · [Guest fixture](../tools/qualify_paired_link_guest.py)
 
 Stage the reviewed Linux package filesystem with Python 3.14, iproute2, nftables, the matching standard library with ctypes and SQLite, and their shared libraries. The stager resolves the declared ELF dependencies from the reviewed package tree. Choose a new output directory under a protected parent. Retain the `manifest_sha256` from the completed stage before building the image.
 
@@ -635,7 +635,13 @@ Supply `chameleon.paired_link_qualification=1` and enable the output-only serial
 chameleon evidence verify-paired-link-qualification "$CONSOLE" --sha256 "$CONSOLE_SHA256"
 ```
 
-The current fixture emits `CHAMELEON_PAIRED_LINK_QUALIFICATION_V2` with `schema_version` 2. The [console verifier](../chameleon/paired_link_qualification_console.py) checks all four idle readings in `link_check.tap_channels` against the enrolled interface indices, collection order and expected driver bytes. It still accepts an original version 1 record, which contains no queue readings. Require version 2 when qualifying idle queue counts. The [bridge frame tests](#verify-a-retained-guest-bridge-qualification) use a separate fixture and record format.
+The fixture emits one `CHAMELEON_PAIRED_LINK_QUALIFICATION_V3` record. Its canonical JSON payload is limited to 96 KiB. The guest checks the write-only serial terminal and waits for it to drain before requesting shutdown. Reject the run if the host deadline expires, the guest requires forced retirement or the console cannot be collected in full.
+
+The [console verifier](../chameleon/paired_link_qualification_console.py) reconstructs `link_check.link_observation` from the enrolled namespace, sysfs view, link policy and recorded measurements. It checks the standalone inspection identifier, all four idle driver replies, two empty packet socket observations, root queue handles, six TCX slots, hook inventory and firewall facts. The inspection must fit within the 45-second guest command window recorded by `check_started_ns` and `check_finished_ns`. The verifier recomputes `link_observation_sha256` from that complete observation.
+
+The fixture reads the full native nftables listing once more after the check. The original bytes are in `ruleset_base64` with a decoded limit of 48 KiB. The verifier checks both dedicated tables, rejects unrelated objects and compares the exact listing digest and metadata against the observation. Record the provider's independent boot and shutdown checks with the console digest. A successful check covers idle devices inside the disposable guest only.
+
+Earlier consoles remain readable. Version 2 retains four idle driver replies in `link_check.tap_channels` but lacks the rest of the observation needed to recompute its digest. Version 1 has no queue readings. The [bridge frame tests](#verify-a-retained-guest-bridge-qualification) use a separate fixture and record format.
 
 ### Guest-local netem calibration
 
