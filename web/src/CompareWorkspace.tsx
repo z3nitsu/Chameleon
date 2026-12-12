@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
+import { downloadReport } from "./downloadReport";
 import { isDigest } from "./api";
 import type {
   ComparisonReport, EvidenceSource, FixtureProfileReport, RecordedWorldSelection, ReportDocument, ResearchClient, RunSummary,
@@ -459,17 +460,6 @@ function findingTimeline(finding: Finding): TimelineFocus | null {
     baseline: baseline && { ...baseline, ...source },
     candidate: candidate && { ...candidate, ...source },
   } : null;
-}
-
-function downloadReport(result: ReportDocument<unknown>, kind: "comparison" | "fixture-profiles") {
-  const url = URL.createObjectURL(result.file);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `chameleon-${kind}.${result.sha256}.json`;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function selectedRuns(group: WorldGroup | undefined, draft: Draft) {

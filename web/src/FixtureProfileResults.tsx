@@ -3,10 +3,10 @@ import { useEffect, useRef, useState } from "react";
 import type {
   EvidenceSource, FixtureNetworkCorroborationReport, FixtureProfileIdentity, FixtureProfileReport, FixtureProfileRun,
   FixtureReceipt, FixtureReceiptKind,
-  RawInspection, RawReference, RecordedWorldSelection, ResearchClient, ResearchEvent, WorldConfig,
+  RecordedWorldSelection, ResearchClient, ResearchEvent, WorldConfig,
 } from "./api";
 import { FixtureNetworkCorroboration } from "./FixtureNetworkCorroboration";
-import { hexDump } from "./runEvidence";
+import { useFixtureInspection, type FixtureInspectionTarget } from "./FixtureInspection";
 import type { PinnedEvidenceSelection } from "./RunWorkspace";
 
 const COHORTS = ["baseline", "candidate"] as const;
@@ -23,23 +23,6 @@ const FIELD_LABELS: Record<string, string> = {
   "lab.baseline_sha256": "Baseline snapshot digest", collectors: "Collectors", required_coverage: "Required coverage",
   world_sha256: "World digest", timeout_seconds: "Timeout", "world.name": "World", "world.network": "Network settings",
 };
-
-interface RawTarget {
-  run: string;
-  manifestSha256: string;
-  source: EvidenceSource;
-  cohort: Cohort;
-  locator: RawReference;
-  label: string;
-  reference: { kind: "receipt"; id: FixtureReceiptKind } | { kind: "event"; id: string } | { kind: "syn-ack"; id: "syn-ack" };
-  networkCheck?: true;
-}
-
-type PreviewState = { target: RawTarget } & (
-  | { status: "loading" }
-  | { status: "error"; message: string }
-  | { status: "ready"; text: string | null; bytes: Uint8Array }
-);
 
 type CorroborationState = {
   report: FixtureProfileReport;
@@ -94,7 +77,7 @@ function ReceiptCell({ run, cohort, source, kind, inspect }: {
   cohort: Cohort;
   source: EvidenceSource;
   kind: FixtureReceiptKind;
-  inspect: (target: RawTarget) => void;
+  inspect: (target: FixtureInspectionTarget) => void;
 }) {
   const receipt = run.fixture_receipts[kind];
   if (!receipt) return <span className="subtle">{run.fixture_receipts.artifact_id === null ? "Missing artifact" : "Missing receipt"}</span>;
@@ -115,7 +98,7 @@ function ReceiptCell({ run, cohort, source, kind, inspect }: {
     <span>{description}</span>
     <button type="button" className="compare-evidence-link" onClick={() => inspect({
       run: run.experiment_id, manifestSha256: run.manifest_sha256,
-      source, cohort, locator: receipt.raw_ref, label,
+      source, context: COHORT_LABEL[cohort], locator: receipt.raw_ref, label,
       reference: { kind: "receipt", id: kind },
     })}>Inspect {label}</button>
   </div>;
@@ -125,13 +108,13 @@ function TraceCell({ run, cohort, source, inspect }: {
   run: FixtureProfileRun;
   cohort: Cohort;
   source: EvidenceSource;
-  inspect: (target: RawTarget) => void;
+  inspect: (target: FixtureInspectionTarget) => void;
 }) {
   const { references, recorded_exit_reference: exit } = run.trace;
   function reference(event: ResearchEvent, label: string) {
     return <button type="button" className="compare-evidence-link" onClick={() => inspect({
       run: run.experiment_id, manifestSha256: run.manifest_sha256,
-      source, cohort, locator: event.raw_ref, label,
+      source, context: COHORT_LABEL[cohort], locator: event.raw_ref, label,
       reference: { kind: "event", id: event.event_id },
     })}>Inspect {label}</button>;
   }
@@ -142,28 +125,6 @@ function TraceCell({ run, cohort, source, inspect }: {
   </ul>;
 }
 
-function preview(raw: RawInspection, target: RawTarget): { text: string | null; bytes: Uint8Array } {
-  const expected = target.locator;
-  if (raw.experiment_id !== target.run || raw.event_id !== target.reference.id || raw.encoding !== "base64"
-    || raw.raw_ref.artifact_id !== expected.artifact_id || raw.raw_ref.offset !== expected.offset
-    || raw.raw_ref.length !== expected.length || raw.data.length > 43_692) {
-    throw new Error("The returned bytes do not match the selected evidence locator.");
-  }
-  const binary = atob(raw.data);
-  if (binary.length !== expected.length || binary.length > 32_768) throw new Error("The raw byte span has an unexpected length.");
-  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-  let text: string | null = null;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes).replace(
-      /[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
-      (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-    );
-  } catch {
-    // The original bytes remain readable in hex when UTF-8 decoding fails.
-  }
-  return { text, bytes };
-}
-
 export function FixtureProfileResults({ client, report, candidateSource, onEvidence, onOpenWorld, onExport }: {
   client: ResearchClient;
   report: FixtureProfileReport;
@@ -172,10 +133,7 @@ export function FixtureProfileResults({ client, report, candidateSource, onEvide
   onOpenWorld: (selection: RecordedWorldSelection) => void;
   onExport: () => void;
 }) {
-  const [raw, setRaw] = useState<PreviewState | null>(null);
-  const [format, setFormat] = useState<"text" | "hex">("text");
-  const pending = useRef<AbortController | null>(null);
-  const inspector = useRef<HTMLElement>(null);
+  const { inspect, clear, inspector, networkCheck } = useFixtureInspection(client, "Fixture profile original bytes");
   const [checked, setChecked] = useState<CorroborationState | null>(null);
   const checkRequest = useRef<AbortController | null>(null);
   const checkPanel = useRef<HTMLElement>(null);
@@ -184,49 +142,17 @@ export function FixtureProfileResults({ client, report, candidateSource, onEvide
   const check = checked?.report === report && checked.client === client && checked.source === sources[checked.cohort]
     ? checked : null;
 
-  useEffect(() => () => {
-    pending.current?.abort();
-    checkRequest.current?.abort();
-  }, [client, report, candidateSource]);
-  const currentTarget = raw?.target;
   useEffect(() => {
-    if (currentTarget) inspector.current?.focus();
-  }, [currentTarget]);
+    clear();
+    return () => checkRequest.current?.abort();
+  }, [client, report, candidateSource, clear]);
   useEffect(() => {
     if (check?.status === "loading") checkPanel.current?.focus();
   }, [check?.run, check?.status]);
 
-  async function inspect(target: RawTarget) {
-    pending.current?.abort();
-    const controller = new AbortController();
-    pending.current = controller;
-    setFormat("text");
-    setRaw({ status: "loading", target });
-    try {
-      const reference = target.reference;
-      let result: RawInspection;
-      if (reference.kind === "receipt") {
-        result = await client.inspectFixtureReceipt(target.run, reference.id, target.source, controller.signal, target.manifestSha256);
-      } else if (reference.kind === "syn-ack") {
-        result = await client.inspectTcpSynAck(target.run, target.manifestSha256, target.source, controller.signal);
-      } else {
-        result = await client.inspect(target.run, reference.id, controller.signal, target.source, target.manifestSha256);
-      }
-      const bytes = preview(result, target);
-      if (!controller.signal.aborted) setRaw({ status: "ready", target, ...bytes });
-    } catch (error) {
-      if (!controller.signal.aborted) setRaw({
-        status: "error", target, message: error instanceof Error ? error.message : "Original bytes are unavailable.",
-      });
-    } finally {
-      if (pending.current === controller) pending.current = null;
-    }
-  }
-
   async function checkNetwork(run: FixtureProfileRun, cohort: Cohort) {
     checkRequest.current?.abort();
-    pending.current?.abort();
-    setRaw(null);
+    clear();
     const controller = new AbortController();
     checkRequest.current = controller;
     const source = sources[cohort];
@@ -249,7 +175,6 @@ export function FixtureProfileResults({ client, report, candidateSource, onEvide
     }
   }
 
-  const showingText = raw?.status === "ready" && raw.text !== null && format === "text";
   return <section className="panel compare-profile-results">
     <div className="section-head">
       <h3>Fixture profile results</h3>
@@ -299,10 +224,7 @@ export function FixtureProfileResults({ client, report, candidateSource, onEvide
         <button className="button" type="button" onClick={() => {
           checkRequest.current?.abort();
           setChecked(null);
-          if (raw?.target.networkCheck) {
-            pending.current?.abort();
-            setRaw(null);
-          }
+          if (networkCheck) clear();
           checkButton.current?.focus();
         }}>Close check</button>
       </div>
@@ -316,31 +238,15 @@ export function FixtureProfileResults({ client, report, candidateSource, onEvide
       {check.status === "error" && <p className="error" role="alert">{check.message}</p>}
       {check.status === "ready" && <FixtureNetworkCorroboration report={check.evidence} inspectEvent={(reference, label) => {
         void inspect({ run: check.run.experiment_id, manifestSha256: check.run.manifest_sha256,
-          source: check.source, cohort: check.cohort, locator: reference.raw_ref, label,
+          source: check.source, context: COHORT_LABEL[check.cohort], locator: reference.raw_ref, label,
           reference: { kind: "event", id: reference.event_id }, networkCheck: true });
       }} inspectSynAck={(locator) => {
         void inspect({ run: check.run.experiment_id, manifestSha256: check.run.manifest_sha256,
-          source: check.source, cohort: check.cohort, locator, label: "TAP SYN-ACK",
+          source: check.source, context: COHORT_LABEL[check.cohort], locator, label: "TAP SYN-ACK",
           reference: { kind: "syn-ack", id: "syn-ack" }, networkCheck: true });
       }} />}
     </section>}
-    {raw && <section className="inspector compare-profile-inspector" aria-label="Fixture profile original bytes" tabIndex={-1}
-      ref={inspector} aria-busy={raw.status === "loading"}>
-      <h4>Original bytes</h4>
-      <p>{COHORT_LABEL[raw.target.cohort]} · {raw.target.label} · <code className="mono">{raw.target.run}</code></p>
-      <p className="subtle mono">{raw.target.locator.artifact_id} · offset {raw.target.locator.offset} · {raw.target.locator.length} bytes</p>
-      {raw.status === "loading" && <p role="status">Loading original bytes…</p>}
-      {raw.status === "error" && <p className="error" role="alert">{raw.message}</p>}
-      {raw.status === "ready" && <>
-        <label className="field compare-mode">
-          Raw byte display
-          <select value={showingText ? "text" : "hex"} onChange={(event) => setFormat(event.target.value === "hex" ? "hex" : "text")}>
-            <option value="text" disabled={raw.text === null}>UTF-8</option><option value="hex">Hex</option>
-          </select>
-        </label>
-        <pre className="compare-normalized" tabIndex={0}>{showingText ? raw.text : hexDump(raw.bytes, raw.target.locator.offset)}</pre>
-      </>}
-    </section>}
+    {inspector}
     <h4>Profile differences</h4>
     {report.differences.length ? <div className="compare-table-scroll compare-profile-table">
       <table className="data-table" aria-label="Profile differences">
