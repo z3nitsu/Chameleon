@@ -556,6 +556,20 @@ chameleon paired replay "$SOURCE_ID" --lab LAB.json --state STATE_DIRECTORY \
   --manifest-sha256 "$SOURCE_MANIFEST_SHA256"
 ```
 
+#### Qualify interrupted packet collection
+
+Use a dedicated Linux deployment with exclusive operator control. This checkout tool **starts both enrolled guests once** and exercises the normal snapshot, admission and cleanup path. Obtain authorization for that run and the host inspections. Use an existing registered state directory and a successful network-smoke v2 experiment from the same deployment. Record its manifest SHA-256 independently. A replay reference also requires the retained original. The reference needs a corroborated DNS exchange and a closed capture without a socket drop or capture limit. It can include TCP. Both DNS packets need a valid full or partial UDP checksum.
+
+```sh
+python -B -m tools.qualify_paired_interruption \
+  --lab "$LAB" --state "$STATE" --reference "$REFERENCE_ID" \
+  --manifest-sha256 "$REFERENCE_SHA256" --authorize-packet-interruption
+```
+
+The new run selects DNS capture only. After the analysis guest shuts down, the controller checks for exactly one query and its enrolled answer at the analysis TAP. The test interrupts collection before the socket returns final statistics. Missing or unexpected traffic, external cancellation and incomplete cleanup all fail qualification. The tool never retries automatically. If it fails, check `chameleon status "$STATE" --history` and the returned run ID when available. Preserve the journals and evidence. Resolve any pending recovery under separate authorization before another launch.
+
+Success requires both resumes and resets in the role journals, a cancelled experiment with verified cleanup, an unknown controller exit code, partial evidence and replay refusal. The tool checks both powered-off baselines, the original deployment and reference, and byte equality between the triggering batch and the sealed diagnostic prefix. Retain the result and manifest digest outside the evidence store. The prefix supports [packet inspection](COLLECTION.md#inspect-paired-packets). Both DNS scopes remain unavailable and there are zero normalized packet events.
+
 #### Paired DNS measurements
 
 Build the analysis image with `python -m tools.build_network_smoke --fixture-version dns-measurement` using the paired peer enrollment and reviewed runtime manifest. Include `usr/lib/python3.14/ipaddress.py` in that manifest. Enroll the new image receipt and archive digest in a connected world with simulated DNS enabled. The image contains only the reviewed DNS measurement workload. Keep the original artifacts and the matching source revision for replay. [Image builder](../tools/build_network_smoke.py) · [Verify a paired DNS measurement](COMPARISON.md#verify-a-paired-dns-measurement)
