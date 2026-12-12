@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check that only the intended offline device change qualifies as a refusal."""
 
+from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
-from unittest import TestCase
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, call, patch
 
 from chameleon.virtualization import PreflightError
@@ -41,7 +45,9 @@ def _domain(device, baseline=ANALYSIS_BLANK):
 
 
 class DeviceRefusalControlTests(TestCase):
-    def verify(self, expected, domain, *, pin=None, overrides=None, baseline=ANALYSIS_BLANK, endpoint=ANALYSIS):
+    def verify(
+        self, expected, domain, *, pin=None, overrides=None, baseline=ANALYSIS_BLANK, endpoint=ANALYSIS, share=None,
+    ):
         saved = SNAPSHOT_XML.replace(DOMAIN_XML, baseline)
         binding = replace(BINDING, domain_xml_sha256=sha256(baseline).hexdigest(), snapshot_xml_sha256=sha256(saved).hexdigest())
         policy = replace(POLICY, lab_binding_sha256=binding.sha256)
@@ -65,11 +71,18 @@ class DeviceRefusalControlTests(TestCase):
                 raise RuntimeError("The scripted response exceeds the requested bound")
             return raw
 
-        with patch("chameleon.libvirt_control.inspect_storage", return_value=storage) as inspect:
+        with ExitStack() as stack:
+            inspect = stack.enter_context(patch("chameleon.libvirt_control.inspect_storage", return_value=storage))
+            if expected == "read-only-share" and share is None:
+                # Portable XML-only cases use a synthetic POSIX path.
+                stack.enter_context(patch("test_libvirt_device_refusal._pin_private_share", return_value=Mock()))
+            if share is not None:
+                domain = domain.replace(_PATH.encode(), str(share).encode())
+                replies[INACTIVE[6:]] = domain
             result = _verify_device_case(
                 self, endpoint=endpoint, binding=binding, policy=policy, baseline_xml=baseline, expected=expected,
                 domain_sha256=sha256(domain).hexdigest() if pin is None else pin, query=query,
-                share_path=_PATH if expected == "read-only-share" else None,
+                share_path=(str(share) if share is not None else _PATH) if expected == "read-only-share" else None,
             )
         return result, seen, inspect.call_args_list
 
@@ -81,6 +94,59 @@ class DeviceRefusalControlTests(TestCase):
                 self.assertEqual(set(seen), {_LIST, INFO[6:], CURRENT[6:], SNAPSHOT[6:], INACTIVE[6:]})
                 self.assertGreaterEqual(seen.count(INACTIVE[6:]), 2)
                 self.assertEqual(checks, [call(_BINDING, _POLICY)] * (3 if expected == "clean" else 2))
+
+    @skipUnless(sys.platform == "linux", "requires native no-follow directory checks")
+    def test_matching_read_only_share_must_be_empty_and_private(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        share = root / "share"
+        share.mkdir(mode=0o700)
+        self.verify("read-only-share", _domain(_SHARE), share=share)
+        (share / "entry").touch()
+        with self.assertRaises(PreflightError):
+            self.verify("read-only-share", _domain(_SHARE), share=share)
+        public = root / "public"
+        public.mkdir()
+        public.chmod(0o755)
+        with self.assertRaises(PreflightError):
+            self.verify("read-only-share", _domain(_SHARE), share=public)
+
+    @skipUnless(sys.platform == "linux", "requires native no-follow directory checks")
+    def test_share_refuses_symlinked_source_or_parent_before_any_provider_query(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        parent = root / "parent"
+        share = parent / "share"
+        share.mkdir(mode=0o700, parents=True)
+        alias = root / "alias"
+        alias.symlink_to(share, target_is_directory=True)
+        indirect = root / "indirect"
+        indirect.symlink_to(parent, target_is_directory=True)
+        for path in (alias, indirect / "share"):
+            query = Mock(return_value=_UUID + b"\n")
+            with self.subTest(path=path.name), self.assertRaises(PreflightError):
+                self.verify("read-only-share", _domain(_SHARE), share=path, overrides={_LIST: query})
+            query.assert_not_called()
+
+    @skipUnless(sys.platform == "linux", "requires native no-follow directory checks")
+    def test_share_refuses_a_late_entry_or_another_empty_directory_during_observation(self):
+        for replace_directory in (False, True):
+            root = Path(self.enterContext(TemporaryDirectory()))
+            share = root / "share"
+            share.mkdir(mode=0o700)
+
+            def change_source():
+                if replace_directory:
+                    share.rename(root / "original")
+                    share.mkdir(mode=0o700)
+                else:
+                    (share / "entry").touch()
+                return DOMAIN_INFO
+
+            # The final dominfo response closes the second inspection.
+            calls = iter((lambda: DOMAIN_INFO,) * 5 + (change_source,))
+            info = Mock(side_effect=lambda: next(calls)())
+            with self.subTest(replaced=replace_directory), self.assertRaises(PreflightError):
+                self.verify("read-only-share", _domain(_SHARE), share=share, overrides={INFO[6:]: info})
+            self.assertEqual(info.call_count, 6)
 
     def test_even_a_matching_domain_and_snapshot_must_have_the_reviewed_free_port(self):
         for endpoint, baseline, reason in (

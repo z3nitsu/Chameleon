@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read-only admission checks on a separately provisioned, powered-off domain."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
@@ -117,6 +118,27 @@ def _require_rejected(case, binding, policy, read, reason):
             controller.run(spec)
 
 
+def _pin_private_share(path: str, stack: ExitStack) -> Callable[[], None]:
+    """Keep the disposable source pinned and empty while the domain stays off."""
+    if not _canonical_path(path):
+        raise PreflightError("The device control requires a canonical share path")
+    flags, _ = boot_artifacts._linux_flags()
+    chain = boot_artifacts._directory_chain(path, os.geteuid(), flags, stack)
+    directory = chain[-1]
+    if directory.initial.st_mode & 0o077:
+        raise PreflightError("The device control share must be private to the operator")
+
+    def verify() -> None:
+        boot_artifacts._check_chain(chain)
+        with os.scandir(directory.fd) as entries:
+            if next(entries, None) is not None:
+                raise PreflightError("The device control share must be empty")
+        boot_artifacts._check_chain(chain)
+
+    verify()
+    return verify
+
+
 def _verify_device_case(case, *, endpoint, binding, policy, baseline_xml, expected, domain_sha256, query, share_path=None):
     case.assertIn(expected, {"clean", "disabled-nic", "read-only-share"})
     case.assertEqual(policy.lab_binding_sha256, binding.sha256)
@@ -133,11 +155,16 @@ def _verify_device_case(case, *, endpoint, binding, policy, baseline_xml, expect
     snapshot = (*_READ_VIRSH, "snapshot-dumpxml", *domain, "--snapshotname", binding.snapshot_name)
     provider = _read_only_provider(_URI, query)
     budget = Budget(uuid4().hex, monotonic() + 60)
+    check_share = _pin_private_share(share_path, case.enterContext(ExitStack())) if share_path is not None else None
 
     def read(argv, limit, operation):
         case.assertIn(argv, (inventory, info, current, inactive, snapshot))
         budget.check()
+        if check_share is not None:
+            check_share()
         raw = provider(argv, limit, operation)
+        if check_share is not None:
+            check_share()
         if argv == inactive:
             case.assertEqual(sha256(raw).hexdigest(), domain_sha256, "Unreviewed inactive XML")
         return raw
