@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { checkPairedPackets } from './paired-packets.mjs';
+import { checkPairedPackets, checkReportPackets } from './paired-packets.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const python = process.env.CHAMELEON_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
@@ -1962,6 +1962,7 @@ try {
   await inspectCorroboration(beforeCheck, setup.ack, 'Inspect TAP ACK', tcp.ack, transport);
   await inspectCorroboration(beforeCheck, beforeCheck.report.http.independent.pairs[0].response,
     'Inspect simulator access row', corroborationInputs.primary.http);
+  await checkReportPackets(page, session, beforeCheck, 4);
 
   await page.setViewportSize({ width: 390, height: 850 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
@@ -2019,6 +2020,7 @@ try {
     { pcap: 'paired-dns-pcap' });
   await inspectCorroboration(candidateCheck, candidateCheck.report.http.independent.pairs[0].response,
     'Inspect simulator access row', corroborationInputs.candidate.http);
+  await checkReportPackets(page, session, candidateCheck, 2);
 
   const pendingTap = candidateCheck.report.dns.independent.pairs[0].request.event_id;
   const tapRoute = url => isRunRoute(url, candidateCheck.run.experiment_id, `events/${pendingTap}/raw`);
@@ -2041,6 +2043,7 @@ try {
 
   const legacyCheck = await checkIndependent(corroborationInputs.legacy, 'candidate');
   assert.equal(legacyCheck.report.dns.status, 'scope-required');
+  assert.equal(await corroborationPanel.getByRole('button', { name: 'Open packet sequence' }).count(), 0);
   await matchedDns.getByRole('cell', { name: 'Capture scope unavailable', exact: true }).last().waitFor();
   assert.equal(await matchedDns.getByRole('button', { name: /^Inspect TAP/ }).count(), 0);
   await matchedHttp.getByText('Corroborated', { exact: true }).waitFor();

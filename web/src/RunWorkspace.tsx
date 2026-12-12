@@ -4,7 +4,7 @@ import { canonicalConfigJson } from './api';
 import { hexDump, sameLocator, useLoad, type Request } from './runEvidence';
 import { PacketWorkspace } from './PacketWorkspace';
 import type {
-  EvidenceSource, RawReference, RecordedWorldSelection, ReplayLineage, ReplayLineageSelection, ReplayNetworkEnvironment,
+  EvidenceSource, FixtureNetworkCorroborationReport, RawReference, RecordedWorldSelection, ReplayLineage, ReplayLineageSelection, ReplayNetworkEnvironment,
   ReplayNetworkPlan, ReplayPlan, ResearchClient, RunSummary,
 } from './api';
 import './run-workspace.css';
@@ -28,13 +28,11 @@ const views = {
 } satisfies Record<string, readonly EventKind[]>;
 type View = keyof typeof views;
 
-export interface PinnedEvidenceSelection {
+export type PinnedEvidenceSelection = {
   runId: string;
-  eventId: string;
-  rawRef: RawReference;
   manifestSha256: string;
   source: EvidenceSource;
-}
+} & ({ eventId: string; rawRef: RawReference } | { capture: FixtureNetworkCorroborationReport });
 
 export interface RunWorkspaceProps {
   client: ResearchClient;
@@ -278,11 +276,12 @@ function ReplayEnvironments({ environments, plans }: {
 }
 
 function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps & { runId: string }) {
-  const focusEventId = pin?.eventId;
+  const focusEventId = pin && 'eventId' in pin ? pin.eventId : undefined;
+  const reportCapture = pin && 'capture' in pin ? pin.capture : undefined;
   const manifestSha256 = pin?.manifestSha256 ?? run?.manifest_sha256 ?? undefined;
   const source = pin?.source;
   const [view, setView] = useState<View>('Timeline');
-  const [packets, setPackets] = useState<{ anchor?: RawReference }>();
+  const [packets, setPackets] = useState<{ anchor?: RawReference } | undefined>(reportCapture ? {} : undefined);
   const [eventType, setEventType] = useState<EventKind | ''>('');
   const [collector, setCollector] = useState('');
   const [search, setSearch] = useState('');
@@ -301,19 +300,24 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const selectedId = selection.client === client ? selection.id : focusEventId;
 
   useEffect(() => {
+    if (reportCapture) heading.current?.focus();
+  }, [reportCapture]);
+
+  useEffect(() => {
     if (!selectedId) return;
     inspector.current?.focus({ preventScroll: true });
     inspector.current?.scrollIntoView({ block: 'nearest' });
   }, [selectedId]);
 
-  const fetchPage = useMemo<Request<Page> | null>(() => canReadEvidence ? async signal => {
+  const showEvents = canReadEvidence && !(reportCapture && packets);
+  const fetchPage = useMemo<Request<Page> | null>(() => showEvents ? async signal => {
     const page = await client.events(runId, {
       event_type: eventType || undefined, collector_id: collector || undefined, after, limit: 32, manifest_sha256: manifestSha256,
       source,
     }, signal);
     if (page.experiment_id !== runId) throw new Error('The service returned observations for a different run.');
     return page;
-  } : null, [client, runId, canReadEvidence, eventType, collector, after, retry, manifestSha256, source]);
+  } : null, [client, runId, showEvents, eventType, collector, after, retry, manifestSha256, source]);
   const fetchRaw = useMemo<Request<InspectedEvidence> | null>(() => canReadEvidence && selectedId ? async signal => {
     let observation: Observation | undefined;
     if (pin) {
@@ -321,7 +325,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
       const anchor = context.events[0];
       if (context.experiment_id !== runId || context.anchor_event_id !== selectedId || context.events.length !== 1 || !anchor ||
           anchor.experiment_id !== runId || anchor.event_id !== selectedId ||
-          (selectedId === pin.eventId && !sameLocator(anchor.raw_ref, pin.rawRef))) {
+          ('eventId' in pin && selectedId === pin.eventId && !sameLocator(anchor.raw_ref, pin.rawRef))) {
         throw new Error('The selected observation does not match its report reference.');
       }
       observation = anchor;
@@ -355,8 +359,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const replayResult = useLoad(fetchReplay);
   const lineageResult = useLoad(fetchLineage);
   const page = pageResult.phase === 'ready' ? pageResult.value : undefined;
-  const packetCollectorSelected = page?.collectors.some(item => item.id === 'paired-enrollment')
-    && page.collectors.some(item => item.id === 'host-pcap');
+  const packetCollectorSelected = reportCapture !== undefined || (page?.collectors.some(item => item.id === 'paired-enrollment')
+    && page.collectors.some(item => item.id === 'host-pcap'));
   const showPackets = Boolean(packets && packetCollectorSelected && manifestSha256);
   const outcome = page?.outcome ?? run?.outcome;
   const cleanup = page?.cleanup ?? run?.cleanup;
@@ -451,7 +455,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
           <button type="button" aria-pressed={showPackets} onClick={() => setPackets({})}>Packets</button>}
       </nav>
       {showPackets && manifestSha256 ? <PacketWorkspace client={client} source={source ?? 'primary'} runId={runId}
-        manifest={manifestSha256} anchor={packets?.anchor} /> : <>
+        manifest={manifestSha256} anchor={packets?.anchor} report={reportCapture} /> : <>
       <div className="toolbar run-toolbar">
         <label className="field">Kind<select value={eventType} onChange={event => { setEventType(event.target.value as EventKind | ''); setHistory([0]); }}>
           <option value="">All kinds</option>{kinds.map(kind => <option key={kind} value={kind}>{kindLabel(kind)}</option>)}
@@ -524,7 +528,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
 }
 
 export function RunWorkspace({ client, run, pin, onOpenWorld }: RunWorkspaceProps) {
-  if (pin) return <RunSession key={`${pin.source}/${pin.runId}/${pin.eventId}/${pin.manifestSha256}`} client={client}
+  if (pin) return <RunSession key={`${pin.source}/${pin.runId}/${'eventId' in pin ? pin.eventId : 'packets'}/${pin.manifestSha256}`} client={client}
     runId={pin.runId} run={undefined} pin={pin} onOpenWorld={onOpenWorld} />;
   if (!run) return <section className="panel run-workspace" aria-label="Run evidence"><p className="empty">Select a run to inspect its evidence.</p></section>;
   return <RunSession key={`${run.experiment_id}/${run.manifest_sha256}`} client={client} runId={run.experiment_id} run={run} onOpenWorld={onOpenWorld} />;

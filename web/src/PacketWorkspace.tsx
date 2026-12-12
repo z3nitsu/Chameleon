@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { EvidenceSource, RawReference, ResearchClient } from './api';
+import type { EvidenceSource, FixtureNetworkCorroborationReport, RawReference, ResearchClient } from './api';
 import type { PacketCapture, PacketRecord } from './pairedPackets';
 import { hexDump, sameLocator, useLoad, type Request } from './runEvidence';
 import './packet-workspace.css';
@@ -11,6 +11,28 @@ interface Props {
   manifest: string;
   source: EvidenceSource;
   anchor?: RawReference;
+  report?: FixtureNetworkCorroborationReport;
+}
+
+function matchesReport(capture: PacketCapture, report: FixtureNetworkCorroborationReport): boolean {
+  const { health, pairs } = report.dns.independent;
+  if (!health || capture.packet_records !== health.packet_records || capture.kernel_packets !== health.kernel_packets
+    || capture.kernel_drops !== health.kernel_drops || capture.limit !== health.capture_limit
+    || capture.experiment_id !== report.experiment_id || capture.manifest_sha256 !== report.manifest_sha256) return false;
+
+  function matches(ref: { raw_ref: RawReference; timestamp_ns?: string } | null, reply: boolean, flags?: number) {
+    if (!ref) return true;
+    const packet = capture.records.find(row => sameLocator(row.raw_ref, ref.raw_ref));
+    return packet !== undefined && packet.direction === (reply ? 'simulator-to-analysis' : 'analysis-to-simulator')
+      && (flags === undefined ? packet.protocol === 'udp' : packet.protocol === 'tcp' && packet.tcp_flags === flags)
+      && (ref.timestamp_ns === undefined || ref.timestamp_ns === packet.timestamp_ns);
+  }
+  const dns = report.dns.tap_observation;
+  const tcp = report.tcp_tap;
+  return pairs.every(pair => matches(pair.request, false) && matches(pair.response, true))
+    && matches(dns.request, false) && matches(dns.response, true)
+    && (!tcp || (capture.protocol_scope.includes('tcp-http-control')
+      && matches(tcp.syn, false, 2) && matches(tcp.syn_ack, true, 18) && matches(tcp.ack, false, 16)));
 }
 
 function packetLabel(packet: PacketRecord): string {
@@ -156,10 +178,15 @@ function CaptureTable({ client, capture, anchor }: { client: ResearchClient; cap
   </>;
 }
 
-export function PacketWorkspace({ client, source, runId, manifest, anchor }: Props) {
+export function PacketWorkspace({ client, source, runId, manifest, anchor, report }: Props) {
   const [retry, setRetry] = useState(0);
-  const request = useMemo<Request<PacketCapture>>(() =>
-    signal => client.pairedPackets(runId, manifest, source, signal), [client, source, runId, manifest, retry]);
+  const request = useMemo<Request<PacketCapture>>(() => async signal => {
+    const capture = await client.pairedPackets(runId, manifest, source, signal);
+    if (report && !matchesReport(capture, report)) {
+      throw new Error('The packet sequence differs from the comparison evidence.');
+    }
+    return capture;
+  }, [client, source, runId, manifest, report, retry]);
   const result = useLoad(request);
   if (result.phase === 'error') return <div className="run-request-error">
     <p role="alert" className="error">{result.message} A verified paired capture with a recorded TAP scope is required.</p>

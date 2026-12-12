@@ -7,6 +7,53 @@ import { join } from 'node:path';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
+export async function checkReportPackets(page, session, { report, run, source, directory }, number) {
+  const panel = page.getByRole('region', { name: 'Network corroboration', exact: true });
+  const evidence = page.getByRole('region', { name: 'Run evidence', exact: true });
+  const table = evidence.getByRole('table', { name: 'Paired TAP packets' });
+  const path = `/api/v1/runs/${run.experiment_id}/paired-packets`;
+  const route = url => url.origin === session.origin && url.pathname === path;
+  const compare = page.getByRole('navigation', { name: 'Workspace views' }).getByRole('button', { name: 'Compare', exact: true });
+  const open = panel.getByRole('button', { name: 'Open packet sequence' });
+  const check = async (button, record) => {
+    const requested = page.waitForResponse(response => route(new URL(response.url())));
+    await button.click();
+    const response = await requested;
+    const params = new URL(response.url()).searchParams;
+    assert.equal(response.status(), 200);
+    assert.equal(params.get('source'), source);
+    assert.equal(params.get('manifest_sha256'), run.manifest_sha256);
+    assert.equal(params.get('record'), record === undefined ? null : String(record));
+    return response.json();
+  };
+  // Each altered overview is internally well-formed but conflicts with the pinned comparison.
+  await page.route(route, async intercepted => {
+    const response = await intercepted.fetch({ maxRedirects: 0 });
+    const capture = await response.json();
+    if (source === 'primary') capture.records[number - 1].timestamp_ns = '1800000001000000075';
+    else capture.kernel_packets += 1;
+    await intercepted.fulfill({ response, json: capture });
+  }, { times: 1 });
+  await check(open);
+  await evidence.getByRole('alert').filter({ hasText: 'differs from the comparison evidence' }).waitFor();
+  assert.equal(await table.count(), 0);
+  const overview = await check(evidence.getByRole('button', { name: 'Retry capture', exact: true }));
+  assert.equal(overview.packet_records, report.dns.independent.health.packet_records);
+  await evidence.getByText(run.manifest_sha256, { exact: true }).first().waitFor();
+  await evidence.getByText(source === 'primary' ? 'Primary' : 'Candidate', { exact: true }).waitFor();
+  const detail = await check(table.getByRole('button', { name: `Inspect packet ${number}`, exact: true }), number);
+  const reference = report.tcp_tap?.syn_ack ?? report.dns.tap_observation.response;
+  const { artifact_id: artifact, offset, length } = reference.raw_ref;
+  const original = await readFile(join(directory, run.experiment_id, `artifact-${artifact}.raw`));
+  assert.deepEqual(detail.records[0].raw_ref, reference.raw_ref);
+  assert.deepEqual(Buffer.from(detail.records[0].raw_base64, 'base64'), original.subarray(offset, offset + length));
+  const selected = evidence.getByRole('region', { name: 'Selected packet' });
+  await selected.getByText(reference.timestamp_ns, { exact: true }).waitFor();
+  if (source === 'candidate') await selected.getByText('Unavailable', { exact: true }).waitFor();
+  await compare.click();
+  await open.waitFor();
+}
+
 export async function checkPairedPackets(page, session, root, seed) {
   const directory = join(root, seed.id);
   const manifest = sha256(await readFile(join(directory, 'manifest.json')));

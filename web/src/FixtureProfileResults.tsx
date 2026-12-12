@@ -6,6 +6,8 @@ import type {
   RawInspection, RawReference, RecordedWorldSelection, ResearchClient, ResearchEvent, WorldConfig,
 } from "./api";
 import { FixtureNetworkCorroboration } from "./FixtureNetworkCorroboration";
+import { hexDump } from "./runEvidence";
+import type { PinnedEvidenceSelection } from "./RunWorkspace";
 
 const COHORTS = ["baseline", "candidate"] as const;
 type Cohort = typeof COHORTS[number];
@@ -162,19 +164,11 @@ function preview(raw: RawInspection, target: RawTarget): { text: string | null; 
   return { text, bytes };
 }
 
-function hexDump(bytes: Uint8Array, offset: number) {
-  const rows: string[] = [];
-  for (let index = 0; index < bytes.length; index += 16) {
-    const hex = Array.from(bytes.subarray(index, index + 16), (byte) => byte.toString(16).padStart(2, "0")).join(" ");
-    rows.push(`${(offset + index).toString(16).padStart(8, "0")}  ${hex}`);
-  }
-  return rows.join("\n");
-}
-
-export function FixtureProfileResults({ client, report, candidateSource, onOpenWorld, onExport }: {
+export function FixtureProfileResults({ client, report, candidateSource, onEvidence, onOpenWorld, onExport }: {
   client: ResearchClient;
   report: FixtureProfileReport;
   candidateSource: EvidenceSource;
+  onEvidence: (selection: PinnedEvidenceSelection) => void;
   onOpenWorld: (selection: RecordedWorldSelection) => void;
   onExport: () => void;
 }) {
@@ -313,6 +307,11 @@ export function FixtureProfileResults({ client, report, candidateSource, onOpenW
         }}>Close check</button>
       </div>
       <p>{COHORT_LABEL[check.cohort]} run <code className="mono">{check.run.experiment_id}</code></p>
+      {check.status === "ready" && check.evidence.dns.independent.health &&
+        <button type="button" className="compare-evidence-link" onClick={() => onEvidence({
+          runId: check.run.experiment_id, source: check.source, manifestSha256: check.run.manifest_sha256,
+          capture: check.evidence,
+        })}>Open packet sequence</button>}
       {check.status === "loading" && <p role="status">Checking retained observations…</p>}
       {check.status === "error" && <p className="error" role="alert">{check.message}</p>}
       {check.status === "ready" && <FixtureNetworkCorroboration report={check.evidence} inspectEvent={(reference, label) => {

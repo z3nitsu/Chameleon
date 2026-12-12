@@ -826,7 +826,8 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
       {current?.status === "strict-ready" && <ComparisonResults client={client} report={current.document.report}
         candidateSource={current.candidateSource} onEvidence={onEvidence} onExport={() => downloadReport(current.document, "comparison")} />}
       {current?.status === "profiles-ready" && <FixtureProfileResults client={client} report={current.document.report}
-        candidateSource={current.candidateSource} onOpenWorld={onOpenWorld} onExport={() => downloadReport(current.document, "fixture-profiles")} />}
+        candidateSource={current.candidateSource} onEvidence={onEvidence} onOpenWorld={onOpenWorld}
+        onExport={() => downloadReport(current.document, "fixture-profiles")} />}
     </div>
   );
 }
