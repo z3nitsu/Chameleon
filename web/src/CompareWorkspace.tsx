@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
+import { isDigest } from "./api";
 import type {
   ComparisonReport, EvidenceSource, FixtureProfileReport, RecordedWorldSelection, ReportDocument, ResearchClient, RunSummary,
 } from "./api";
@@ -32,7 +33,7 @@ interface WorldGroup {
 
 interface Draft {
   world: string;
-  ids: string[];
+  runs: RunSummary[];
 }
 
 type ReadyReport = { candidateSource: EvidenceSource; reopened?: boolean } & (
@@ -60,7 +61,7 @@ const INVENTORY_PAGE_SIZE = 20;
 const MAX_INVENTORY_PAGES = Math.ceil(512 / INVENTORY_PAGE_SIZE);
 const ROLES = ["baseline", "candidate"] as const;
 const ROLE_NAMES = { baseline: "Baseline", candidate: "Candidate" };
-const EMPTY_DRAFT: Draft = { world: "", ids: [] };
+const EMPTY_DRAFT: Draft = { world: "", runs: [] };
 const EMPTY_COHORTS = { baseline: EMPTY_DRAFT, candidate: EMPTY_DRAFT };
 const FINDING_LABELS: Record<Finding["classification"], string> = {
   "baseline-only": "Baseline only",
@@ -103,7 +104,7 @@ function worldGroups(runs: RunSummary[]): WorldGroup[] {
   const groups = new Map<string, WorldGroup>();
   const seen = new Set<string>();
   for (const run of runs) {
-    if (run.availability !== "sealed" || !run.world_sha256 || !run.world || seen.has(run.experiment_id)) continue;
+    if (run.availability !== "sealed" || !isDigest(run.manifest_sha256) || !run.world_sha256 || !run.world || seen.has(run.experiment_id)) continue;
     seen.add(run.experiment_id);
     let group = groups.get(run.world_sha256);
     if (!group) {
@@ -188,20 +189,21 @@ function CohortSelector({ role, groups, group, draft, other, disabled, onChange,
   onChange: (draft: Draft) => void;
   pagination?: ReactNode;
 }) {
-  const selected = new Set(draft.ids);
+  const selected = new Set(draft.runs.map((run) => run.experiment_id));
   const reserved = new Set(other);
-  function toggle(id: string) {
+  function toggle(run: RunSummary) {
+    const id = run.experiment_id;
     if (!group || reserved.has(id)) return;
-    const ids = selected.has(id) ? draft.ids.filter((entry) => entry !== id) : [...draft.ids, id];
-    if (ids.length <= MAX_RUNS) onChange({ world: group.hash, ids });
+    const runs = selected.has(id) ? draft.runs.filter((entry) => entry.experiment_id !== id) : [...draft.runs, run];
+    if (runs.length <= MAX_RUNS) onChange({ world: group.hash, runs });
   }
 
   return (
     <fieldset className="compare-cohort" disabled={disabled}>
-      <legend>{ROLE_NAMES[role]} <span className="subtle">{draft.ids.length} / {MAX_RUNS}</span></legend>
+      <legend>{ROLE_NAMES[role]} <span className="subtle">{draft.runs.length} / {MAX_RUNS}</span></legend>
       <label className="field">
         World
-        <select value={group?.hash ?? ""} onChange={(event) => onChange({ world: event.target.value, ids: [] })}>
+        <select value={group?.hash ?? ""} onChange={(event) => onChange({ world: event.target.value, runs: [] })}>
           {!group && <option value="">Choose an available world</option>}
           {groups.map((item) => (
             <option key={item.hash} value={item.hash}>{readable(item.name)} · {item.hash.slice(0, 12)}</option>
@@ -218,7 +220,7 @@ function CohortSelector({ role, groups, group, draft, other, disabled, onChange,
               <li key={id}>
                 <label className="compare-run-option">
                   <input type="checkbox" checked={checked}
-                    disabled={assigned || (!checked && selected.size === MAX_RUNS)} onChange={() => toggle(id)} />
+                    disabled={assigned || (!checked && selected.size === MAX_RUNS)} onChange={() => toggle(run)} />
                   <span className="compare-run-option-text">
                     <code className="mono">{id}</code>
                     <span className="subtle">
@@ -470,10 +472,17 @@ function downloadReport(result: ReportDocument<unknown>, kind: "comparison" | "f
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function matchesCohort(runs: readonly Pick<ResultRun, "experiment_id" | "manifest_sha256">[], selected: readonly string[]) {
-  const expected = [...selected].sort();
+function selectedRuns(group: WorldGroup | undefined, draft: Draft) {
+  return group?.runs.filter((run) => draft.runs.some((selected) =>
+    selected.experiment_id === run.experiment_id && selected.manifest_sha256 === run.manifest_sha256
+  )) ?? [];
+}
+
+function matchesCohort(runs: readonly Pick<ResultRun, "experiment_id" | "manifest_sha256">[], selected: readonly RunSummary[]) {
+  const pins = new Map(selected.map((run) => [run.experiment_id, run.manifest_sha256]));
+  const expected = [...pins.keys()].sort();
   return runs.length === expected.length && runs.every((run, index) => (
-    run.experiment_id === expected[index] && typeof run.manifest_sha256 === "string" && /^[0-9a-f]{64}$/.test(run.manifest_sha256)
+    run.experiment_id === expected[index] && isDigest(run.manifest_sha256) && run.manifest_sha256 === pins.get(run.experiment_id)
   ));
 }
 
@@ -668,8 +677,8 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
       ?? (profiles ? candidateGroups[0] : candidateGroups[1] ?? candidateGroups[0]),
   };
   const selections = {
-    baseline: chosenGroups.baseline?.runs.filter((run) => drafts.baseline.ids.includes(run.experiment_id)) ?? [],
-    candidate: chosenGroups.candidate?.runs.filter((run) => drafts.candidate.ids.includes(run.experiment_id)) ?? [],
+    baseline: selectedRuns(chosenGroups.baseline, drafts.baseline),
+    candidate: selectedRuns(chosenGroups.candidate, drafts.candidate),
   };
   const fixtures = new Set([...selections.baseline, ...selections.candidate].flatMap(
     (run) => run.fixture_id ? [run.fixture_id] : []
@@ -677,7 +686,8 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
   const fixtureConflict = fixtures.size > 1;
   const current = requestState?.client === client && requestState.mode === mode ? requestState : null;
   const loading = current?.status === "loading";
-  const canCompare = Boolean(selections.baseline.length && selections.candidate.length && !fixtureConflict);
+  const missingSelection = ROLES.some((role) => selections[role].length !== drafts[role].runs.length);
+  const canCompare = Boolean(selections.baseline.length && selections.candidate.length && !fixtureConflict && !missingSelection);
 
   useEffect(() => () => { pending.current?.abort(); }, [client]);
 
@@ -711,8 +721,8 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
         ? { client, mode, status: "profiles-ready", candidateSource: "candidate", document: await client.fixtureProfiles(baseline, candidate, controller.signal) }
         : { client, mode, status: "strict-ready", candidateSource: "primary", document: await client.compare(baseline, candidate, controller.signal) };
       const report = settled.document.report;
-      if (!matchesCohort(report.baseline.runs, baseline) || !matchesCohort(report.candidate.runs, candidate)) {
-        throw new Error("The comparison report does not match the selected cohorts.");
+      if (!matchesCohort(report.baseline.runs, selections.baseline) || !matchesCohort(report.candidate.runs, selections.candidate)) {
+        throw new Error("The comparison does not match the selected evidence. Refresh the run inventory and select the runs again.");
       }
       if (!controller.signal.aborted) setRequestState(settled);
     } catch (error) {
@@ -765,7 +775,7 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
             <div className="compare-two-columns">
               {ROLES.map((role) => <CohortSelector key={role} role={role}
                 groups={role === "baseline" ? baselineGroups : candidateGroups} group={chosenGroups[role]}
-                draft={{ ...drafts[role], ids: selections[role].map((run) => run.experiment_id) }}
+                draft={{ ...drafts[role], runs: selections[role] }}
                 other={selections[role === "baseline" ? "candidate" : "baseline"].map((run) => run.experiment_id)}
                 disabled={loading} onChange={(draft) => update(role, draft)}
                 pagination={profiles && <ProfileInventoryControls role={role}
@@ -775,7 +785,9 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
               <button className="button primary" type="submit" disabled={!canCompare || loading}>
                 {current?.status === "loading" && current.action === "compare" ? "Verifying evidence…" : "Compare"}
               </button>
-              {fixtureConflict
+              {missingSelection
+                ? <p className="error" role="status">A selected revision is missing from the loaded inventory. Load more runs or update your selection.</p>
+                : fixtureConflict
                 ? <p className="error" role="status">Choose runs from the same fixture.</p>
                 : <p className="subtle">{profiles
                   ? "Choose distinct network-smoke runs with one world, deployment, and collector policy per cohort."

@@ -826,7 +826,7 @@ function isUdpCounter(value: unknown): value is RecordedInteger {
     : typeof value === 'string' && /^(?:0|[1-9][0-9]{0,18})$/.test(value);
 }
 
-function isDigest(value: unknown): value is string {
+export function isDigest(value: unknown): value is string {
   return typeof value === 'string' && SHA256.test(value);
 }
 

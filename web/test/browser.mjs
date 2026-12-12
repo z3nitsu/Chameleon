@@ -1348,6 +1348,7 @@ try {
   const compareMode = comparison.getByLabel('Comparison mode', { exact: true });
   const exportReport = comparison.getByRole('button', { name: 'Export report JSON', exact: true });
   const reportPosts = [];
+  const requestedReports = [];
   function reportRoute(request) {
     const url = new URL(request.url());
     if (request.method() === 'POST' && url.origin === session.origin &&
@@ -1358,11 +1359,40 @@ try {
     if (path) reportPosts.push(path);
   });
   async function compareReport(path) {
+    requestedReports.push(path);
     const pending = page.waitForResponse(response => reportRoute(response.request()) === path);
     await comparison.getByRole('button', { name: 'Compare', exact: true }).click();
     const response = await pending;
     assert.equal(response.status(), 200);
     return response.body();
+  }
+  async function compareAfterPinMismatch(path, cohort) {
+    const message = 'The comparison does not match the selected evidence. Refresh the run inventory and select the runs again.';
+    let original;
+    await page.route(url => url.origin === session.origin && url.pathname === path, async route => {
+      const upstream = await route.fetch();
+      const wire = await upstream.text();
+      original = JSON.parse(wire)[cohort].runs[0];
+      const pin = original.manifest_sha256;
+      const changed = `${pin[0] === '0' ? '1' : '0'}${pin.slice(1)}`;
+      // Replace only the digest so the strict report's 64-bit measurements retain their original digits.
+      await route.fulfill({ response: upstream, body: wire.replace(pin, changed) });
+    }, { times: 1 });
+    const stale = JSON.parse((await compareReport(path)).toString('utf8'))[cohort].runs[0];
+    assert.equal(stale.experiment_id, original.experiment_id);
+    assert.match(stale.manifest_sha256, /^[0-9a-f]{64}$/);
+    assert.notEqual(stale.manifest_sha256, original.manifest_sha256);
+    assert.equal(await comparison.getByRole('alert').filter({ hasText: message }).innerText(), message);
+    assert.equal(await comparison.getByRole('heading', { name: /^(Findings|Fixture profile results)$/ }).count(), 0);
+    assert.equal(await exportReport.count(), 0);
+
+    const retried = await compareReport(path);
+    const restored = JSON.parse(retried.toString('utf8'))[cohort].runs[0];
+    assert.equal(restored.experiment_id, original.experiment_id);
+    assert.equal(restored.manifest_sha256, original.manifest_sha256);
+    await exportReport.waitFor();
+    assert.equal(await comparison.getByText(message, { exact: true }).count(), 0);
+    return retried;
   }
   async function assertReportExport(bytes, stem) {
     const count = reportPosts.length;
@@ -1390,7 +1420,7 @@ try {
   assert.ok(ghostWorld);
   await candidate.getByRole('combobox').selectOption(ghostWorld);
   await candidate.getByRole('checkbox', { name: /bbbbbbbb/ }).check();
-  const strictBytes = await compareReport('/api/v1/compare');
+  const strictBytes = await compareAfterPinMismatch('/api/v1/compare', 'baseline');
   await comparison.getByRole('heading', { name: 'Findings' }).waitFor();
   await comparison.getByRole('heading', { name: 'Recorded wall duration' }).waitFor();
   await comparison.getByRole('heading', { name: 'Run timelines' }).waitFor();
@@ -1686,7 +1716,7 @@ try {
   const candidateProfile = candidate.getByRole('checkbox', { name: /dddddddd/ });
   await candidateProfile.check();
   await exportReport.waitFor({ state: 'hidden' });
-  const profileBytes = await compareReport('/api/v1/fixture-profiles');
+  const profileBytes = await compareAfterPinMismatch('/api/v1/fixture-profiles', 'candidate');
   const profileReport = JSON.parse(profileBytes.toString('utf8'));
   await comparison.getByRole('heading', { name: 'Fixture profile results' }).waitFor();
   assert.match(await comparison.getByRole('row').filter({ hasText: /cccccccc/ }).innerText(), /unavailable/i);
@@ -1741,6 +1771,27 @@ try {
   await exportReport.waitFor({ state: 'hidden' });
   await candidateProfile.check();
   await exportReport.waitFor({ state: 'hidden' });
+
+  // Returning to a draft after an inventory reload must not select a replacement revision by ID.
+  await compareMode.selectOption('strict');
+  await page.route(url => url.origin === session.origin && url.pathname === '/api/v1/runs'
+    && url.searchParams.get('source') === 'candidate', async route => {
+    const upstream = await route.fetch();
+    const inventory = await upstream.json();
+    const changed = inventory.runs.find(run => run.experiment_id === candidateRunId);
+    assert.equal(changed.manifest_sha256, profileReport.candidate.runs[0].manifest_sha256);
+    changed.manifest_sha256 = '0'.repeat(64);
+    await route.fulfill({ response: upstream, json: inventory });
+  }, { times: 1 });
+  await compareMode.selectOption('fixture-profiles');
+  await candidateProfile.waitFor();
+  assert.equal(await candidateProfile.isChecked(), false);
+  assert.equal(await comparison.getByRole('button', { name: 'Compare', exact: true }).isEnabled(), false);
+  await comparison.getByRole('status').filter({ hasText: 'A selected revision is missing' }).waitFor();
+  await compareMode.selectOption('strict');
+  await compareMode.selectOption('fixture-profiles');
+  await candidateProfile.waitFor();
+  assert.equal(await candidateProfile.isChecked(), true);
 
   const savedReportInput = comparison.getByLabel('Saved report', { exact: true });
   const savedReportSource = comparison.getByLabel('Candidate evidence source', { exact: true });
@@ -2401,7 +2452,7 @@ try {
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
-  assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles', '/api/v1/fixture-profiles', '/api/v1/compare']);
+  assert.deepEqual(reportPosts, requestedReports);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
   console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
