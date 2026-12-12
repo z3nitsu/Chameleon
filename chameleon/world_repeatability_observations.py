@@ -8,7 +8,7 @@ from .collection import FIXTURE_STDOUT_COLLECTOR
 from .config import MAX_CONFIG_BYTES, decode_json_object
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .evidence import EvidenceBundle
-from .events import Event, EventType, RawReference
+from .events import Event, RawReference
 from .fixture_receipts import MAX_FIXTURE_STDOUT_BYTES
 from .fixture_network_corroboration import _corroborate_with_events
 from .host_link_identity import NetworkNamespaceIdentity
@@ -18,10 +18,12 @@ from .network_smoke_evidence import (
     NETWORK_SMOKE_CONSOLE_COLLECTOR, NETWORK_SMOKE_WAIT_COLLECTOR, _CONSOLE_ID, _STDOUT_ID, _TRACE_ID, _WAIT_ID,
     _trace_coverage, network_smoke_collection_profile, verify_network_smoke_trace,
 )
+from .network_smoke_resources import read_zero_nic_resource_events
 from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX,
     read_paired_network_smoke_provenance, verify_paired_network_smoke_readiness,
 )
+from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
 from .resource_qualification import _resource_report, _retained_bytes
 from .simulation import SIMULATOR_ADDRESS
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, Stream, decode_network_smoke_capture
@@ -139,29 +141,6 @@ def _paired_observations(bundle: EvidenceBundle) -> tuple[str | None, dict[str, 
     }
 
 
-def _unpaired_resources(bundle: EvidenceBundle, events: tuple[Event, ...]) -> dict[str, object]:
-    """No resource collector exists for the single-guest network fixture."""
-    manifest = bundle.manifest
-    profile = network_smoke_collection_profile(NETWORK_SMOKE_FILES_FIXTURE_SHA256)
-    artifacts = {
-        _TRACE_ID: profile.trace.id, _CONSOLE_ID: NETWORK_SMOKE_CONSOLE_COLLECTOR.id,
-        _STDOUT_ID: FIXTURE_STDOUT_COLLECTOR.id, _WAIT_ID: NETWORK_SMOKE_WAIT_COLLECTOR.id,
-    }
-    if (
-        dict(manifest.run.collectors) != {source.id: source.version for source in profile.collectors}
-        or manifest.run.required_coverage != profile.required_coverage
-        or any(artifacts.get(item.artifact_id) != item.collector_id for item in manifest.artifacts)
-        or any(scope.event_type is EventType.RESOURCE_SAMPLE for scope in manifest.coverage)
-        or any(event.event_type is EventType.RESOURCE_SAMPLE for event in events)
-    ):
-        raise WorldRepeatabilityObservationError("Unexpected resource or collector profile in unpaired network smoke")
-    return {
-        "schema_version": 1, "scope": "unpaired-network-smoke",
-        "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest.sha256,
-        "resources": {}, "retained_bytes": _retained_bytes(bundle),
-    }
-
-
 def assess_world_repeatability_run(
     bundle: EvidenceBundle, *, world: WorldPlan, manifest_sha256: str,
     dns_scope: tuple[NetworkNamespaceIdentity, int] | None, include_resources: bool = False,
@@ -199,7 +178,16 @@ def assess_world_repeatability_run(
         wait = _complete_trace(bundle, events)
         enrollment_sha256, readiness = _paired_observations(bundle) if connected else (None, None)
         if include_resources:
-            retained["qemu_resources"] = _resource_report(bundle, events) if connected else _unpaired_resources(bundle, events)
+            if not connected and QEMU_RESOURCE_COLLECTOR.id not in dict(manifest.run.collectors):
+                # Preserve the original report bytes for controls recorded without the optional collector.
+                read_zero_nic_resource_events(bundle, verified_events=events)
+                retained["qemu_resources"] = {
+                    "schema_version": 1, "scope": "unpaired-network-smoke",
+                    "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest.sha256,
+                    "resources": {}, "retained_bytes": _retained_bytes(bundle),
+                }
+            else:
+                retained["qemu_resources"] = _resource_report(bundle, events)
         verify_ordinary_network_smoke_analysis(bundle, events)
     except WorldRepeatabilityObservationError:
         raise

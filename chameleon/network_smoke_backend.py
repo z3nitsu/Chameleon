@@ -6,8 +6,11 @@ from .fixture_receipts import FixtureId
 from .network_smoke_control import NetworkSmokeLibvirtControl, PausedNetworkSmokeFacts
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_SHA256
 from .network_smoke_evidence import network_smoke_collection_profile
+from .network_smoke_resources import zero_nic_collector_profiles
 from .network_smoke_store import NetworkSmokeEvidenceStore
 from .replay import ReplayError, ReplayLab, ReplayPlan
+from .smoke_control import _generation
+from .smoke_resource_sampling import resource_sampler
 from .worlds import WorldPlan, validate_world
 
 
@@ -36,8 +39,8 @@ def network_smoke_replay_spec(
     if plan.run_spec() != spec:
         raise ReplayError("The source fixture differs from the pinned network smoke fixture")
     profile = network_smoke_collection_profile(fixture_sha256)
-    collectors = tuple(sorted((collector.id, collector.version) for collector in profile.collectors))
-    if plan.collectors != collectors or plan.required_coverage != profile.required_coverage:
+    profiles = zero_nic_collector_profiles(fixture_sha256)
+    if plan.collectors not in profiles or plan.required_coverage != profile.required_coverage:
         raise ReplayError("The source collectors or coverage differ from the network smoke policy")
     return spec
 
@@ -48,13 +51,17 @@ class NetworkSmokeBackend:
     def __init__(
         self, control: NetworkSmokeLibvirtControl, evidence: NetworkSmokeEvidenceStore, world: WorldPlan,
         *, replay_of: str | None = None, replay_source_manifest_sha256: str | None = None,
+        capture_resources: bool = False,
     ) -> None:
+        if type(capture_resources) is not bool:
+            raise ValueError("Network smoke resource capture requires an explicit Boolean setting")
         self._control = control
         self._evidence = evidence
         self._world = world
         self._spec = network_smoke_run_spec(world, fixture_sha256=control.lab.image.fixture_sha256)
         self._replay_of = replay_of
         self._replay_source_manifest_sha256 = replay_source_manifest_sha256
+        self._capture_resources = capture_resources
         self._paused: PausedNetworkSmokeFacts | None = None
         self._resumed: PausedNetworkSmokeFacts | None = None
 
@@ -83,7 +90,7 @@ class NetworkSmokeBackend:
             budget.run_id, spec=spec, world=self._world, lab_binding_sha256=lab.sha256,
             vm_uuid=lab.binding.domain_uuid, snapshot_name=lab.binding.snapshot_name,
             baseline_sha256=lab.binding.snapshot_xml_sha256, replay_of=self._replay_of,
-            replay_source_manifest_sha256=self._replay_source_manifest_sha256,
+            replay_source_manifest_sha256=self._replay_source_manifest_sha256, capture_resources=self._capture_resources,
         )
 
     def _receipt(self, spec: RunSpec, facts: PausedNetworkSmokeFacts) -> ContainmentReceipt:
@@ -98,6 +105,8 @@ class NetworkSmokeBackend:
         receipt = self._receipt(spec, facts)
         if receipt.run_id != budget.run_id:
             raise ContainmentRejected("Paused network smoke facts belong to a different run")
+        if self._capture_resources:
+            self._evidence.stage_zero_nic_admission(budget.run_id, _generation(facts.qemu))
         self._paused = facts
         return receipt
 
@@ -106,9 +115,12 @@ class NetworkSmokeBackend:
         facts, self._paused = self._paused, None
         if facts is None or receipt != self._receipt(spec, facts) or facts.run_id != budget.run_id:
             raise ContainmentRejected("Resume requires the current same-run network smoke receipt")
+        sample = None
+        if self._capture_resources:
+            sample = resource_sampler(budget, self._evidence.stage_zero_nic_resources, expected=_generation(facts.qemu))
         self._control.resume(budget, facts)
         self._resumed = facts
-        graceful = self._control.wait_for_shutdown(budget)
+        graceful = self._control.wait_for_shutdown(budget, on_running=sample)
         capture = self._control.capture_admitted(budget, facts)
         observation = self._evidence.stage_capture(budget.run_id, capture, interrupted=not graceful)
         if not graceful or observation.exit_code is None:

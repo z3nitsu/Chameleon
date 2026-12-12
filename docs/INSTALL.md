@@ -220,6 +220,8 @@ chameleon network-smoke replay "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
   --manifest-sha256 "$SOURCE_MANIFEST_SHA256" --operator-authorized
 ```
 
+For a new run, add `--capture-resources` to sample the admitted analysis QEMU process. Use the same choice for every Blackout control in a study. Recovery uses the original reservation and replay inherits the source selection. Neither command accepts this option. [Verify the resource samples](COLLECTION.md#verify-retained-resource-samples)
+
 Use a private state directory dedicated to this provider and fixture. Recovery takes the original world. Replay uses the original lab state, fixture, world, and collector policy from the sealed source. Take `SOURCE_MANIFEST_SHA256` from the prepared replay plan. The zero-NIC qualification expects the fixture's exit code `1` because its simulated services are unavailable. A successful controller operation reports `status: "completed"` and retains the observed fixture code separately. [Manifest-pinned replay](COMPARISON.md#preparing-a-replay)
 
 ### Paired connected worlds

@@ -10,7 +10,8 @@ from .network_smoke_evidence import (
     _CAPTURE_INCOMPLETE_LIMITATION, _CONSOLE_ID, _EXIT_UNVERIFIED_LIMITATION, _INTERRUPTED_LIMITATION, _STDOUT_ID,
     NETWORK_SMOKE_CONSOLE_COLLECTOR, _assess_network_smoke_console, network_smoke_collection_profile,
 )
-from .network_smoke_store import _claims_paired_run, _retained_bytes
+from .network_smoke_resources import read_zero_nic_resource_events
+from .network_smoke_store import _claims_paired_run, _retained_bytes, claims_zero_nic_resource_evidence
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 
 
@@ -18,8 +19,14 @@ class NetworkSmokeAnalysisEvidenceError(EvidenceError):
     """The sealed analysis observations disagree with the reviewed capture."""
 
 
+def _verify_optional_samples(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+    if claims_zero_nic_resource_evidence(bundle):
+        read_zero_nic_resource_events(bundle, verified_events=events)
+
+
 def verify_completed_network_smoke_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> bytes:
     """Verify the full analysis projection and return the original framed stdout."""
+    _verify_optional_samples(bundle, events)
     streams = _verified_analysis_streams(bundle, events, require_completed=True)
     return streams[_STDOUT_ID][1]
 
@@ -86,6 +93,7 @@ def verify_ordinary_network_smoke_analysis(bundle: EvidenceBundle, events: tuple
     digest = run.to_dict()["fixture"]["sha256"]
     if digest not in NETWORK_SMOKE_FIXTURE_DIGESTS:
         return
+    _verify_optional_samples(bundle, events)
     names = {record.artifact_id for record in manifest.artifacts}
     collectors = dict(run.collectors)
     if _CONSOLE_ID in names:

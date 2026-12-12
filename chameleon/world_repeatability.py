@@ -14,6 +14,7 @@ from .evidence_allocation import EvidenceAllocationError, _AllocationTarget, _ho
 from .evidence_manifest import canonical_json
 from .fixture_profile_report import _cohort_identity
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
+from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
 from .world_repeatability_observations import assess_world_repeatability_run
 from .world_repeatability_plan import (
     RepeatabilityRun, RepeatabilityWorld, WorldRepeatabilityPlan, _require_cohort_size, _run_identifier,
@@ -31,7 +32,6 @@ _RESOURCE_LIMITATIONS = (
     "Resource summaries include every selected run, including runs with unmet outcomes. Check per-run generation binding.",
     "CPU deltas span each role's sample window. Sampled RSS can include shared pages and can miss a higher peak.",
     "Retained bytes cover raw artifacts and normalized events. They exclude metadata and filesystem allocation.",
-    "The unpaired network fixture has no QEMU resource collector. An empty set of roles supplies no measurement.",
 )
 _STORAGE_LIMITATIONS = (
     "Storage covers the selected sealed bundles and their directories, including runs with unmet outcomes.",
@@ -179,6 +179,21 @@ def _dns_tap_summary(reports: list[dict[str, object]]) -> dict[str, object]:
     }
 
 
+def _resource_limitations(cohorts: Iterable[_WorldEvidence]) -> tuple[str, ...]:
+    # Studies can compare two Blackout cohorts with different collector selections.
+    if any(
+        QEMU_RESOURCE_COLLECTOR.id in dict(bundle.manifest.run.collectors)
+        for cohort in cohorts if cohort.selection.name == "blackout"
+        for _, bundle in cohort.runs
+    ):
+        return _RESOURCE_LIMITATIONS + (
+            "Blackout samples cover only the admitted analysis QEMU process. An empty set of roles supplies no measurement.",
+        )
+    return _RESOURCE_LIMITATIONS + (
+        "The unpaired network fixture has no QEMU resource collector. An empty set of roles supplies no measurement.",
+    )
+
+
 def _resource_summary(reports: list[dict[str, object]]) -> dict[str, object]:
     """Summarize the selected samples without combining different QEMU roles or CPU windows."""
     runs = [cast(dict[str, Any], report["qemu_resources"]) for report in reports]
@@ -202,7 +217,10 @@ def _resource_summary(reports: list[dict[str, object]]) -> dict[str, object]:
     return {
         "roles": roles,
         "generation_verification_counts": {
-            status: sum(run.get("paired_generation_verification") == status for run in runs)
+            status: sum(
+                run.get("paired_generation_verification", run.get("zero_nic_generation_verification")) == status
+                for run in runs
+            )
             for status in ("admission-bound", "legacy-unbound")
         },
         "retained_bytes": {
@@ -351,10 +369,10 @@ def verify_world_repeatability(
     storage = None
     if include_storage:
         results, storage = _review_storage(cohorts, targets)
-        limitations = _LIMITATIONS + _RESOURCE_LIMITATIONS + _STORAGE_LIMITATIONS
+        limitations = _LIMITATIONS + _resource_limitations(cohorts) + _STORAGE_LIMITATIONS
     else:
         results = [_review_world(cohort, include_resources=include_resources) for cohort in cohorts]
-        limitations = _LIMITATIONS + (_RESOURCE_LIMITATIONS if include_resources else ())
+        limitations = _LIMITATIONS + (_resource_limitations(cohorts) if include_resources else ())
     report = {
         "schema_version": 3 if include_storage else 2 if include_resources else 1,
         "scope": "recorded-world-repeatability",

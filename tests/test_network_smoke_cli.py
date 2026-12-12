@@ -54,6 +54,7 @@ class NetworkSmokeCliTests(unittest.TestCase):
         args, kwargs = self.session.run.call_args
         self.assertEqual(args, (self.world,))
         self.assertIsInstance(kwargs["cancellation"], threading.Event)
+        self.assertIs(kwargs["capture_resources"], False)
         self.assertEqual((code, response["status"], response["record"]["exit_code"]), (0, "completed", 1))
 
     def test_replay_uses_the_sealed_source_without_a_world_override(self):
@@ -76,6 +77,8 @@ class NetworkSmokeCliTests(unittest.TestCase):
             ("run", {"operator_authorized": False}), ("run", {"world_path": None}),
             ("replay", {"source_experiment_id": "../foreign"}), ("recover", {"source_experiment_id": _SOURCE}),
             ("run", {"source_manifest_sha256": "3" * 64}),
+            ("run", {"capture_resources": 1}), ("recover", {"capture_resources": True}),
+            ("replay", {"source_experiment_id": _SOURCE, "capture_resources": True}),
             ("replay", {"source_experiment_id": _SOURCE, "source_manifest_sha256": "F" * 64}),
         ):
             with self.subTest(action=action, options=options), self.assertRaises(ConfigurationError):
@@ -121,6 +124,19 @@ class NetworkSmokeCliTests(unittest.TestCase):
             main(["network-smoke", "replay", _SOURCE, "--lab", str(_LAB), "--state", str(_STATE)])
         self.assertEqual(result.exception.code, 2)
         self.load_lab.assert_not_called()
+
+    def test_only_a_new_run_can_select_host_resource_sampling(self):
+        common = ["--lab", str(_LAB), "--operator-authorized", "--capture-resources"]
+        state = ["--state", str(_STATE)]
+        world = ["--world", str(_WORLD)]
+        for args in (["preflight"], ["recover", *state, *world], ["replay", _SOURCE, *state]):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
+                main(["network-smoke", *args, *common])
+            self.assertEqual(result.exception.code, 2)
+        self.load_lab.assert_not_called()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["network-smoke", "run", *state, *world, *common]), 0)
+        self.assertIs(self.session.run.call_args.kwargs["capture_resources"], True)
 
 
 if __name__ == "__main__":

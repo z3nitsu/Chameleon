@@ -181,17 +181,21 @@ New managed Blackout runs attempt the first sample when libvirt confirms the enr
 
 Managed replay reproduces the exact collector profile in the source bundle. Use runs with the same collector profile in comparison cohorts. Pre-resource bundles and pending reservations preserve their original collector list.
 
+For the zero-NIC network fixture, use `network-smoke run --capture-resources` or `NetworkSmokeSession.run(world, capture_resources=True)`. Both reviewed fixture versions support the same single-process limits and coverage rules. The controller commits the paused VM identity before resume. It checks the process against the mutation journal when it stages samples and again at publication, including after a restart. Each new capture must preserve every earlier sample byte. With no guest console, retained samples still provide partial host evidence. They cannot establish the fixture exit or the absence of guest activity. [Single-guest sampling](../chameleon/smoke_resource_sampling.py) · [Admission and readback](../chameleon/network_smoke_resources.py)
+
 For paired network smoke, select `--capture-resources` or set `capture_resources=True` in the Python session. After the acknowledged analysis resume, the controller samples the original analysis and simulator QEMU generations during verified running polls. The collectors `host-qemu-stat-analysis` and `host-qemu-stat-simulator` each retain up to 64 samples, with at most one sampling attempt per role per second. The simulator starts earlier, so its samples cover only the joint observation window. CPU counters include work performed before the first sample. RSS can include shared pages across roles, so report each process separately.
 
 The controller commits each accepted addition to the private spool. Before publication, it verifies both QEMU generation pins against the durable readiness journal. Each sealed role artifact binds the run, deployment, and both process generations, and contains that role's original records. New resource-bearing runs also retain the two original role identities in the host admission receipt. The verifier recomputes their readiness digests and matches each sampled PID and start time to the admitted generation. Coverage is partial for a sampled role and unavailable when it has no samples. Replay rechecks the selected profile, artifact role, generation pins, and exact normalized events. A valid run may finish before resources can be sampled, and recovery uses any committed prefix. [Paired collector](../chameleon/paired_network_smoke_backend.py) · [Paired resource format](../chameleon/paired_resource_evidence.py)
 
 ### Verify retained resource samples
 
-Use a previously recorded sealed manifest SHA-256 to verify a managed `blackout-smoke` bundle or paired `network-smoke` bundle.
+Use a previously recorded sealed manifest SHA-256 to verify a managed Blackout bundle, a paired network run or a zero-NIC network run that selected resource capture.
 
 ```sh
 chameleon evidence verify-qemu-resources "$EVIDENCE_ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
 ```
+
+For the zero-NIC network fixture the report contains only the analysis role. When samples exist, `zero_nic_generation_verification` is `admission-bound`. The verifier matches the run, deployment and guest UUID in the sealed admission record, checks each sample against its PID and start ticks, and rebuilds the events and coverage. A selected collector with no samples reports `unavailable`. A zero-NIC network run without this collector has no standalone resource report.
 
 The report rechecks original resource records against their normalized events and reports `sampled`, `unavailable`, or `not-selected` per role. A successful verification can include unavailable or unselected roles. Invalid manifest pins, changed evidence, and unsupported fixture profiles produce an error. Blackout reports the analysis role. Paired runs report analysis and simulator separately. When samples exist, `paired_generation_verification` is `admission-bound` if both process generation pins match the sealed role identities. Earlier readable captures without those identities report `legacy-unbound`.
 

@@ -9,7 +9,7 @@ from .comparison import MAX_REPORT_BYTES
 from .evidence_manifest import canonical_json
 from .fixture_profile_report import _differences
 from .world_repeatability import (
-    WorldRepeatabilityError, _LIMITATIONS, _RESOURCE_LIMITATIONS, _WorldEvidence, _open_run,
+    WorldRepeatabilityError, _LIMITATIONS, _WorldEvidence, _open_run, _resource_limitations,
     _require_canonical_plan, _require_study_roots, _review_world, _study_timeout, _world_evidence,
 )
 from .world_repeatability_plan import RepeatabilityWorld, WorldRepeatabilityPlan
@@ -101,7 +101,7 @@ def compare_world_repeatability(
         "configuration_differences": _differences(left.identity, right.identity),
         "observations": _observations(before, after),
         "limitations": [
-            *_LIMITATIONS, *_RESOURCE_LIMITATIONS,
+            *_LIMITATIONS, *_resource_limitations((*controls, left, right)),
             "Controls are the same recordings in both plans. A shared run is not an independent repeat.",
             "Fractions describe selected runs. Missing observations remain unknown. Changes do not establish causation.",
         ],

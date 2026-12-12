@@ -12,6 +12,7 @@ from chameleon.events import RawReference
 from chameleon.world_repeatability_plan import decode_world_repeatability_plan
 from chameleon.worlds import WORLD_NAMES
 from test_fixture_network_corroboration import exchange
+from test_qemu_resource_capture import observation
 import test_world_repeatability_integration as fixtures
 
 
@@ -129,6 +130,22 @@ class WorldStudyComparisonTests(unittest.TestCase):
             self.assertIsNone(entry["value"])
             self.assertEqual((entry["baseline"]["count"], entry["candidate"]["count"]), (3, 3))
             self.assertIs(entry["fraction_changed"], False)
+
+    def test_replacing_blackout_can_add_resource_sampling_without_relabeling_legacy_controls(self):
+        self.case.bundles[SLOW] = [self.before]
+        self.case.roots["blackout"] = self.candidate_root
+        samples = ((100_000_000, observation(pid=100, start=200)),)
+        self.case.bundles["blackout"] = [self.case.seal("blackout", i, resource_samples=samples) for i in range(10, 13)]
+        code, out, err = self.compare(candidate=self.case.plan())
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(out)
+        self.assertEqual([row["field"] for row in report["configuration_differences"]], ["collectors"])
+        self.assertFalse(any("has no QEMU resource collector" in item for item in report["limitations"]))
+        self.assertEqual(report["baseline"]["cohort"]["resource_summary"]["roles"], {})
+        after = report["candidate"]["cohort"]["resource_summary"]
+        self.assertEqual(set(after["roles"]), {"analysis"})
+        self.assertEqual(after["roles"]["analysis"]["sample_count"], 3)
+        self.assertEqual(after["generation_verification_counts"], {"admission-bound": 3, "legacy-unbound": 0})
 
     def test_unmet_shared_control_affects_both_studies(self):
         name = "ghost-internet"

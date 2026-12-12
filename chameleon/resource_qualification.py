@@ -2,6 +2,7 @@
 """Verify managed QEMU resource observations against their original sample records."""
 
 import re
+from typing import cast
 
 from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS
 from .blackout_resource_evidence import BlackoutResourceEvidenceError, read_blackout_resource_events
@@ -9,7 +10,8 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError
 from .events import Collector, Event, EventType, ResourceSample
 from .fixture_receipts import FixtureId
-from .network_smoke_store import PAIRED_RESOURCE_ARTIFACTS, _read_verified_paired_resources
+from .network_smoke_resources import read_zero_nic_resource_events
+from .network_smoke_store import PAIRED_RESOURCE_ARTIFACTS, _read_verified_paired_resources, claims_zero_nic_resource_evidence
 from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .qemu_resource_capture import (
@@ -18,7 +20,7 @@ from .qemu_resource_capture import (
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-_BLACKOUT_ROLES = (("analysis", QEMU_RESOURCE_COLLECTOR),)
+_SINGLE_ROLES = (("analysis", QEMU_RESOURCE_COLLECTOR),)
 _PAIRED_ROLES = tuple(zip(("analysis", "simulator"), PAIRED_RESOURCE_COLLECTORS, strict=True))
 _PAIRED_COLLECTOR_IDS = frozenset(collector.id for _, collector in _PAIRED_ROLES)
 
@@ -55,9 +57,15 @@ def _read_samples(
     bundle: EvidenceBundle, events: tuple[Event, ...],
 ) -> tuple[tuple[tuple[str, Collector], ...], tuple[Event, ...] | None, str | None]:
     try:
-        if bundle.manifest.run.fixture_id in BLACKOUT_FIXTURE_DIGESTS:
-            return _BLACKOUT_ROLES, read_blackout_resource_events(bundle, verified_events=events), None
-        if bundle.manifest.run.fixture_id == FixtureId.NETWORK:
+        run = bundle.manifest.run
+        if run.fixture_id in BLACKOUT_FIXTURE_DIGESTS:
+            return _SINGLE_ROLES, read_blackout_resource_events(bundle, verified_events=events), None
+        if run.fixture_id == FixtureId.NETWORK:
+            if cast(dict[str, object], run.to_dict()["world"])["name"] == "blackout":
+                samples = read_zero_nic_resource_events(bundle, verified_events=events)
+                if samples is None:
+                    raise ResourceQualificationError("The zero-NIC network fixture did not enroll QEMU resource collection")
+                return _SINGLE_ROLES, samples, "admission-bound" if samples else None
             samples, generation_verification = _paired_samples(bundle, events)
             return _PAIRED_ROLES, samples, generation_verification
     except (BlackoutResourceEvidenceError, EvidenceError) as exc:
@@ -98,7 +106,8 @@ def verify_qemu_resource_events(bundle: EvidenceBundle, events: tuple[Event, ...
         _read_samples(bundle, events)
     elif QEMU_RESOURCE_COLLECTOR.id in collectors:
         digest = BLACKOUT_FIXTURE_DIGESTS.get(run.fixture_id)
-        if digest is not None and run.to_dict()["fixture"] == {"id": run.fixture_id, "sha256": digest}:
+        managed_network = run.fixture_id == FixtureId.NETWORK and claims_zero_nic_resource_evidence(bundle)
+        if managed_network or (digest is not None and run.to_dict()["fixture"] == {"id": run.fixture_id, "sha256": digest}):
             _read_samples(bundle, events)
         else:
             _verify_standalone_samples(bundle, events)
@@ -179,5 +188,6 @@ def _resource_report(bundle: EvidenceBundle, events: tuple[Event, ...]) -> dict[
         "retained_bytes": _retained_bytes(bundle),
     }
     if generation_verification is not None:
-        report["paired_generation_verification"] = generation_verification
+        field = "zero_nic_generation_verification" if roles == _SINGLE_ROLES else "paired_generation_verification"
+        report[field] = generation_verification
     return report

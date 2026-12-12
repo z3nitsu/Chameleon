@@ -29,9 +29,11 @@ from chameleon.paired_http_console import encode_http_console_row
 from chameleon.paired_http_evidence import PairedHttpEvidence
 from chameleon.paired_network_smoke_evidence import PAIRED_ENROLLMENT_ARTIFACT, read_paired_network_smoke_provenance
 from chameleon.paired_resource_evidence import PairedResourceCapture
+from chameleon.qemu_resource_capture import encode_qemu_resource_capture
 from chameleon.resource_qualification import verify_qemu_resources
 from chameleon.simulator_supervisor import SimulatorProviderPins
 from chameleon.simulation import SIMULATOR_ADDRESS
+from chameleon.smoke_journal import ProcessGeneration
 from chameleon.world_repeatability_plan import decode_world_repeatability_plan
 from chameleon.worlds import WORLD_NAMES, validate_world
 from fixtures import blackout_smoke_supervisor as supervisor
@@ -180,6 +182,10 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
             store.stage_http_capture(run_id, PairedHttpEvidence.from_capture(
                 run_id=run_id, provenance=paired, startup_prefix=prefix, capture=result(console),
             ))
+        elif resource_samples is not None:
+            store.stage_zero_nic_admission(run_id, ProcessGeneration(1, 100, 200))
+            if resource_samples:
+                store.stage_zero_nic_resources(run_id, encode_qemu_resource_capture(resource_samples, experiment_id=run_id))
 
         exit_code, observed = fixture_capture(
             None if dns_timeout else dns_code, http_code, f"{index:08x}".encode("ascii"),
@@ -271,6 +277,10 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         report = json.loads(out)
         self.assertEqual((original["schema_version"], report["schema_version"]), (1, 2))
+        self.assertIn(
+            "The unpaired network fixture has no QEMU resource collector. An empty set of roles supplies no measurement.",
+            report["limitations"],
+        )
         for review in (original, report):
             self.assertNotIn("storage_summary", review)
             for world in review["worlds"]:
@@ -302,6 +312,44 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 self.assertEqual(row["status_counts"], {"sampled": 2 - missing, "unavailable": missing, "not-selected": 0})
                 self.assertEqual((row["sample_count"], row["interval_runs"]), (count, intervals))
                 self.assertEqual((row["peak_sampled_rss_bytes"], row["peak_rss_runs"]), (rss * 4096, peaks))
+
+    def test_blackout_resource_study_preserves_empty_windows_and_exact_sample_references(self):
+        peak = (100_000_000, observation(pid=100, start=200, rss=900))
+        last = (1_400_000_000, observation(pid=100, start=200, user=39, rss=320))
+        self.bundles["blackout"] = [
+            self.seal("blackout", index, resource_samples=samples)
+            for index, samples in enumerate(((peak, last), (peak,), ()), 8)
+        ]
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        options = ("--include-resources", "--include-storage") if sys.platform == "linux" else ("--include-resources",)
+        for option in options:
+            with self.subTest(option=option):
+                code, out, err = self._verify_prepared(self.roots, option)
+                self.assertEqual((code, err), (0, ""))
+                report = json.loads(out)
+                self.assertTrue(report["recorded_outcomes_met"])
+                self.assertFalse(any("has no QEMU resource collector" in item for item in report["limitations"]))
+                world = next(item for item in report["worlds"] if item["name"] == "blackout")
+                summary = world["resource_summary"]
+                self.assertEqual(summary["generation_verification_counts"], {"admission-bound": 2, "legacy-unbound": 0})
+                self.assertEqual(set(summary["roles"]), {"analysis"})
+                self.assertEqual(summary["roles"]["analysis"], {
+                    "status_counts": {"sampled": 2, "unavailable": 1, "not-selected": 0},
+                    "sample_count": 3, "interval_runs": 1, "peak_sampled_rss_bytes": 900 * 4096,
+                    "peak_rss_runs": [bundle.manifest.run.experiment_id for bundle in self.bundles["blackout"][:2]],
+                })
+                for run, bundle in zip(world["runs"], self.bundles["blackout"], strict=True):
+                    measured = run["qemu_resources"]
+                    self.assertEqual(measured, verify_qemu_resources(bundle, manifest_sha256=bundle.manifest.sha256))
+                    sample = measured["resources"]["analysis"]["peak_rss_sample"]
+                    if sample is not None:
+                        self.assertEqual(bundle.inspect(RawReference.from_mapping(sample["raw_ref"])), frame(*peak))
+
+    def test_blackout_cohort_rejects_a_mixture_of_selected_and_unselected_collectors(self):
+        self.bundles["blackout"][0] = self.seal("blackout", 8, resource_samples=())
+        code, out, err = self.invoke(self.plan())
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("matching collectors", json.loads(err)["error"])
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux filesystem allocation counters")
     def test_storage_uses_selected_sealed_files_and_directories_including_unmet_outcomes(self):

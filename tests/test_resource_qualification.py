@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Replay resource measurements from original bytes in sealed paired bundles."""
+"""Replay resource measurements from original bytes in sealed network fixture bundles."""
 
 from dataclasses import replace
 from io import BytesIO
@@ -13,9 +13,12 @@ from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.events import Event, RawReference
 from chameleon.network_smoke_store import PAIRED_RESOURCE_ARTIFACTS
 from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS, PairedResourceCapture, encode_paired_resources
-from chameleon.resource_qualification import ResourceQualificationError, verify_qemu_resources
+from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, encode_qemu_resource_capture, normalize_qemu_resource_capture
+from chameleon.resource_qualification import ResourceQualificationError, verify_qemu_resource_events, verify_qemu_resources
+from chameleon.smoke_journal import ProcessGeneration
 from test_network_smoke_evidence import result, transcript
 from test_network_smoke_store import DEPLOYMENT, RUN
+import test_network_smoke_store as single_fixture
 import test_paired_network_smoke_store as paired_fixture
 from test_qemu_resource_capture import frame, observation
 
@@ -56,6 +59,18 @@ class ResourceQualificationTests(unittest.TestCase):
 
     def _verify(self, bundle):
         return verify_qemu_resources(bundle, manifest_sha256=bundle.manifest.sha256)
+
+    def _seal_zero_nic(self, samples):
+        lab = single_fixture.NetworkSmokeStoreTests()
+        self.addCleanup(lab.doCleanups)
+        lab.setUp()
+        lab.store.reserve(RUN, **lab.reservation, capture_resources=samples is not None)
+        if samples is not None:
+            lab.store.stage_zero_nic_admission(RUN, ProcessGeneration(1, 100, 200))
+            if samples:
+                lab.store.stage_zero_nic_resources(RUN, encode_qemu_resource_capture(samples, experiment_id=RUN))
+        lab.store.stage_capture(RUN, result(lab.raw))
+        return lab.store.publish(lab.terminal())
 
     def _reseal(self, original, *, events=None, artifacts=None):
         manifest = original.manifest
@@ -142,6 +157,62 @@ class ResourceQualificationTests(unittest.TestCase):
         report = self._verify(self._seal(selected=False))["resources"]
         for role, collector in zip(("analysis", "simulator"), PAIRED_RESOURCE_COLLECTORS, strict=True):
             self._assert_no_samples(report[role], collector, "not-selected")
+
+    def test_zero_nic_reports_only_the_admitted_analysis_process(self):
+        samples = self.capture.analysis_samples
+        bundle = self._seal_zero_nic(samples)
+        report = self._verify(bundle)
+        self.assertEqual(report["zero_nic_generation_verification"], "admission-bound")
+        self.assertNotIn("paired_generation_verification", report)
+        self.assertEqual(set(report["resources"]), {"analysis"})
+        summary = report["resources"]["analysis"]
+        self.assertEqual(summary["collector_id"], QEMU_RESOURCE_COLLECTOR.id)
+        self.assertEqual((summary["status"], summary["sample_count"]), ("sampled", 2))
+        self.assertEqual(summary["sample_interval_ns"], 1_300_000_000)
+        self.assertEqual(summary["cpu_counter_delta_ns"], 90_000_000)
+        self.assertEqual(summary["peak_sampled_rss_bytes"], 900 * 4096)
+        first, last = (event for event in bundle.verify() if event.collector == QEMU_RESOURCE_COLLECTOR)
+        self._assert_reference(bundle, summary["peak_rss_sample"], first, samples[0])
+        self._assert_reference(bundle, summary["last_sample"], last, samples[1])
+
+    def test_unsampled_zero_nic_does_not_claim_a_verified_generation(self):
+        report = self._verify(self._seal_zero_nic(()))
+        self.assertNotIn("zero_nic_generation_verification", report)
+        self.assertNotIn("paired_generation_verification", report)
+        self.assertEqual(set(report["resources"]), {"analysis"})
+        self._assert_no_samples(report["resources"]["analysis"], QEMU_RESOURCE_COLLECTOR, "unavailable")
+        with self.assertRaises(ResourceQualificationError):
+            self._verify(self._seal_zero_nic(None))
+
+    def test_zero_nic_rejects_resealed_generation_even_with_the_same_normalized_metrics(self):
+        timestamp, sample = self.capture.analysis_samples[0]
+        original = self._seal_zero_nic(((timestamp, sample),))
+        event, = (item for item in original.verify() if item.collector == QEMU_RESOURCE_COLLECTOR)
+        replacement = observation(pid=100, start=201, rss=sample.rss_pages)
+        raw = encode_qemu_resource_capture(((timestamp, replacement),), experiment_id=RUN)
+        rewritten = self._reseal(original, artifacts={event.raw_ref.artifact_id: raw})
+        events = rewritten.verify()
+        self.assertEqual(events, original.verify())
+        with self.assertRaises(ResourceQualificationError):
+            self._verify(rewritten)
+        with self.assertRaises(ResourceQualificationError):
+            verify_qemu_resource_events(rewritten, events)
+
+    def test_standalone_network_samples_do_not_claim_managed_admission(self):
+        metadata = self._seal_zero_nic(None).manifest.run.to_dict()
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        writer = EvidenceWriter(root, metadata | {"collectors": [QEMU_RESOURCE_COLLECTOR.to_dict()], "required_coverage": []})
+        raw = encode_qemu_resource_capture(self.capture.analysis_samples, experiment_id=RUN)
+        writer.add_artifact("standalone-samples", QEMU_RESOURCE_COLLECTOR.id, BytesIO(raw))
+        events = normalize_qemu_resource_capture(raw, experiment_id=RUN, artifact_id="standalone-samples")
+        for sample in events:
+            writer.add_event(sample.to_dict())
+        writer.seal(ended_at="2026-12-08T00:00:02Z", outcome="failed", exit_code=None, cleanup="verified",
+                    coverage=[], limitations=[])
+        bundle = EvidenceBundle.open(root, RUN)
+        verify_qemu_resource_events(bundle, bundle.verify())
+        with self.assertRaises(ResourceQualificationError):
+            self._verify(bundle)
 
     def test_rejects_a_different_manifest_pin(self):
         bundle = self._seal(capture=self.capture)

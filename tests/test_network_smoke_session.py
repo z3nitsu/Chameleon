@@ -16,7 +16,8 @@ from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, Recover
 from chameleon.direct_log_config import DirectLogConfigFacts
 from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy
 from chameleon.evidence import EvidenceBundle
-from chameleon.evidence_manifest import canonical_json
+from chameleon.evidence_manifest import CoverageStatus, canonical_json
+from chameleon.events import EventType
 from chameleon.network_smoke_definition import PreparedNetworkSmokeDefinition, build_network_smoke_definition
 from chameleon.network_smoke_direct_logs import (
     NetworkSmokeDirectLogPolicy, NetworkSmokeDirectLogs, NetworkSmokeDirectProvider, NetworkSmokeDirectProviderPolicy,
@@ -24,7 +25,9 @@ from chameleon.network_smoke_direct_logs import (
 from chameleon.qemu_console_attachment import NetworkSmokeDirectConsoleAttachment
 from chameleon.qemu_diagnostic_log import QemuDiagnosticLog
 from chameleon.qemu_executable import PinnedQemuExecutable, QemuExecutableError
+from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
 from chameleon.replay import ReplayError
+from chameleon.replay_verification import verify_replay_bundles
 from chameleon.smoke_journal import Mutation
 from chameleon.worlds import load_world, validate_world
 from test_libvirt_control import POLICY, STORAGE
@@ -32,6 +35,7 @@ from test_network_smoke_control import ASSOCIATION_PIN, HOST, IMAGE, POLICY_PIN,
 from test_network_smoke_evidence import result, transcript
 from test_network_smoke_direct_logs import capacity, facts
 from test_qemu_console_attachment import EXECUTABLE
+from test_qemu_resource_capture import observation as qemu_sample
 from test_smoke_admission import BINDING, BOOT, BOOT_POLICY, ENROLLED, LOGGER, QEMU
 from test_smoke_control import DIRECTORY_ID, OUTPUT_ID, RESUME
 from test_virtualization import DOMAIN_XML
@@ -57,6 +61,7 @@ class NetworkSmokeSessionTests(unittest.TestCase):
         ))
         self.session = session.NetworkSmokeSession(self.lab, self.state, operator_authorized=True, observe_console=self.observer)
         self.provider = None
+        self.shutdown_on_resume = True
         self.enterContext(patch.object(session, "NetworkSmokeLibvirtControl", side_effect=self.make_control))
         self.enterContext(patch.object(control, "read_host_boot_id", return_value=HOST))
         self.enterContext(patch.object(control, "inspect_network_smoke_zero_nic_runtime", side_effect=self.runtime))
@@ -79,9 +84,20 @@ class NetworkSmokeSessionTests(unittest.TestCase):
 
     def run_provider(self, argv, limit, budget):
         observed = self.provider.run(argv, limit, budget)
-        if argv == RESUME:
+        if argv == RESUME and self.shutdown_on_resume:
             self.provider.reason = b"shut off (shutdown)"
         return observed
+
+    def sample_one_poll(self):
+        def shutdown(_timeout):
+            self.provider.reason = b"shut off (shutdown)"
+
+        self.shutdown_on_resume = False
+        self.enterContext(patch.object(control, "sleep", side_effect=shutdown))
+        return self.enterContext(patch(
+            "chameleon.smoke_resource_sampling.inspect_qemu_resources",
+            return_value=qemu_sample(pid=QEMU.pid, start=QEMU.start_ticks),
+        ))
 
     def runtime(self, binding, **fields):
         return self.provider.runtime(binding, **fields)
@@ -116,6 +132,101 @@ class NetworkSmokeSessionTests(unittest.TestCase):
             call(BINDING, self.lab.sha256, self.state, self.identity, registration="existing"),
         ])
         self.assertEqual(self.observer.call_count, 4)
+
+    def test_replay_inherits_resource_policy_and_collects_new_samples(self):
+        inspect = self.sample_one_poll()
+        run = self.session.run(self.world, capture_resources=True)
+        self.assertEqual((run.outcome, run.evidence, run.pending), (Outcome.COMPLETED, EvidenceStatus.COMPLETE, False))
+        original = EvidenceBundle.open(self.root, run.run_id)
+        first = inspect.return_value
+        inspect.return_value = qemu_sample(pid=QEMU.pid, start=QEMU.start_ticks, rss=391)
+        replay = self.session.replay(run.run_id, manifest_sha256=original.manifest.sha256)
+        self.assertEqual((replay.outcome, replay.pending), (Outcome.COMPLETED, False))
+        successor = EvidenceBundle.open(self.root, replay.run_id)
+        verify_replay_bundles(original, successor)
+        self.assertEqual(inspect.call_args_list, [call(pid=QEMU.pid, start_ticks=QEMU.start_ticks)] * 2)
+        for bundle, sample in ((original, first), (successor, inspect.return_value)):
+            collectors = dict(bundle.manifest.run.collectors)
+            self.assertEqual(collectors[QEMU_RESOURCE_COLLECTOR.id], QEMU_RESOURCE_COLLECTOR.version)
+            observed, = [event for event in bundle.verify() if event.event_type is EventType.RESOURCE_SAMPLE]
+            self.assertEqual(observed.payload.memory_bytes, sample.rss_bytes)
+            self.assertTrue(bundle.inspect(observed.raw_ref).endswith(sample.raw_stat))
+
+    def test_selected_collector_reports_unavailable_when_guest_exits_before_the_first_poll(self):
+        with patch("chameleon.smoke_resource_sampling.inspect_qemu_resources") as inspect:
+            run = self.session.run(self.world, capture_resources=True)
+        inspect.assert_not_called()
+        self.assertEqual((run.outcome, run.evidence, run.pending), (Outcome.COMPLETED, EvidenceStatus.COMPLETE, False))
+        bundle = EvidenceBundle.open(self.root, run.run_id)
+        coverage, = [item for item in bundle.manifest.coverage if item.event_type is EventType.RESOURCE_SAMPLE]
+        self.assertIs(coverage.status, CoverageStatus.UNAVAILABLE)
+        self.assertNotIn(EventType.RESOURCE_SAMPLE, {event.event_type for event in bundle.verify()})
+
+    def test_lost_guest_console_preserves_only_attributed_host_samples(self):
+        inspect = self.sample_one_poll()
+        with patch.object(control, "_recover_probe_console", side_effect=OSError("console unavailable")):
+            run = self.session.run(self.world, capture_resources=True)
+        self.assertEqual((run.outcome, run.exit_code, run.cleanup, run.evidence, run.pending),
+                         (Outcome.FAILED, None, CleanupStatus.VERIFIED, EvidenceStatus.PARTIAL, False))
+        bundle = EvidenceBundle.open(self.root, run.run_id)
+        sample, = bundle.verify()
+        self.assertIs(sample.event_type, EventType.RESOURCE_SAMPLE)
+        self.assertTrue(bundle.inspect(sample.raw_ref).endswith(inspect.return_value.raw_stat))
+        for item in bundle.manifest.coverage:
+            expected = CoverageStatus.PARTIAL if item.event_type is EventType.RESOURCE_SAMPLE else CoverageStatus.UNAVAILABLE
+            self.assertIs(item.status, expected)
+
+    def test_publication_recovery_preserves_original_resource_selection_without_resampling(self):
+        self.use_dedicated_provider()
+        inspect = self.sample_one_poll()
+        with patch.object(session.NetworkSmokeEvidenceStore, "publish_terminal", side_effect=OSError):
+            run = self.session.run(self.world, capture_resources=True)
+        self.assertTrue(run.publication_pending)
+        writes = list(self.provider.writes)
+        identity = self.provider.journal.identity(run.run_id)
+        stale = replace(identity, process=replace(identity.process, start_ticks=QEMU.start_ticks + 1))
+        with patch.object(session.SmokeJournal, "identity", return_value=stale):
+            self.assertTrue(self.session.recover(self.world).publication_pending)
+        self.assertFalse((self.root / run.run_id).exists())
+        recovered = self.session.recover(self.world)
+        self.assertEqual((recovered.run_id, recovered.pending, recovered.evidence),
+                         (run.run_id, False, EvidenceStatus.COMPLETE))
+        self.assertEqual(self.provider.writes, writes)
+        inspect.assert_called_once_with(pid=QEMU.pid, start_ticks=QEMU.start_ticks)
+        bundle = EvidenceBundle.open(self.root, run.run_id)
+        sample, = [event for event in bundle.verify() if event.event_type is EventType.RESOURCE_SAMPLE]
+        self.assertTrue(bundle.inspect(sample.raw_ref).endswith(inspect.return_value.raw_stat))
+
+    def test_invalid_resource_policy_cannot_register_a_lab(self):
+        with self.assertRaises(ConfigurationError):
+            self.session.run(self.world, capture_resources=1)
+        self.prepare.assert_not_called()
+        self.registration.assert_not_called()
+
+    def test_replay_refuses_resealed_resource_disagreement_before_registration(self):
+        inspect = self.sample_one_poll()
+        run = self.session.run(self.world, capture_resources=True)
+        expected = EvidenceBundle.open(self.root, run.run_id).verify()
+        directory = self.root / run.run_id
+        path = directory / "manifest.json"
+        manifest = decode_json_object(path.read_bytes())
+        sample, = [event for event in expected if event.event_type is EventType.RESOURCE_SAMPLE]
+        host, = [record for record in manifest["artifacts"] if record["artifact_id"] == sample.raw_ref.artifact_id]
+        artifact = directory / f"artifact-{host['artifact_id']}.raw"
+        changed = qemu_sample(pid=QEMU.pid, start=QEMU.start_ticks, rss=391)
+        raw = artifact.read_bytes().replace(inspect.return_value.raw_stat, changed.raw_stat)
+        self.assertNotEqual(raw, artifact.read_bytes())
+        artifact.write_bytes(raw)
+        host.update(size_bytes=len(raw), sha256=sha256(raw).hexdigest())
+        path.write_bytes(canonical_json(manifest) + b"\n")
+        resealed = EvidenceBundle.open(self.root, run.run_id)
+        self.assertEqual(resealed.verify(), expected)
+        self.prepare.reset_mock()
+        self.registration.reset_mock()
+        with self.assertRaises(ReplayError):
+            self.session.replay(run.run_id, manifest_sha256=resealed.manifest.sha256)
+        self.prepare.assert_not_called()
+        self.registration.assert_not_called()
 
     def test_pinned_replay_refuses_a_valid_same_id_reseal_before_opening_state(self):
         run = self.session.run(self.world)

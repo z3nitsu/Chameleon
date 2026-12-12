@@ -389,6 +389,8 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--manifest-sha256", help="Expected source manifest SHA-256 from the replay plan")
         elif action != "preflight":
             operation.add_argument("--world", required=True, type=Path, help="Reviewed Blackout v1 world JSON")
+        if action == "run":
+            operation.add_argument("--capture-resources", action="store_true", help="Sample the enrolled host QEMU process")
 
     blackout = commands.add_parser("blackout", help="Run or recover the fixed Blackout smoke on an enrolled lab")
     blackout_actions = blackout.add_subparsers(dest="action", required=True)
@@ -970,6 +972,7 @@ def main(argv: list[str] | None = None) -> int:
             pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}
             exit_code, output = run_network_smoke_command(
                 args.action, lab_path=args.lab, state_path=getattr(args, "state", None), operator_authorized=args.operator_authorized,
+                capture_resources=getattr(args, "capture_resources", False),
                 world_path=getattr(args, "world", None), source_experiment_id=getattr(args, "experiment_id", None), **pin,
             )
             print(json.dumps(output, indent=2, sort_keys=True))

@@ -27,10 +27,14 @@ from .network_smoke_enrollment import (
     PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS,
 )
 from .network_smoke_evidence import (
+    NETWORK_SMOKE_CONSOLE_COLLECTOR,
     _NetworkCaptureAssessment,
     _assess_network_smoke_capture,
     _require_capture,
     network_smoke_collection_profile,
+)
+from .network_smoke_resources import (
+    MAX_ZERO_NIC_ADMISSION_BYTES, ZERO_NIC_ADMISSION, ZeroNicResources, ZeroNicResourceScope,
 )
 from .packet_capture_pcap import MAX_MANAGED_PCAP_BYTES
 from .paired_dns_capture_evidence import (
@@ -75,6 +79,7 @@ from .paired_resource_evidence import (
     read_paired_resources,
 )
 from .pcap import PCAP_COLLECTOR
+from .qemu_resource_capture import MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .simulator_paired_console import PairedSimulatorConsoleReadiness, SimulatorPairedConsoleError
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
@@ -93,7 +98,9 @@ from .smoke_evidence import (
     _directory,
     _present,
     _replace_resources,
+    _stage_resource_prefix,
 )
+from .smoke_journal import ProcessGeneration, SmokeRunIdentity
 from .worlds import WorldPlan, validate_connected_world_plan, validate_world
 
 
@@ -112,6 +119,8 @@ _INVALID_HTTP_EXPORT = b"invalid-http-export\n"
 _QDISC_STAGE = "paired-qdisc.stage"
 _QDISC_STAGE_BYTES = MAX_PAIRED_QDISC_INDEX_BYTES + MAX_PAIRED_QDISC_CONSOLE_BYTES
 _RESOURCE_STAGE = f"{PAIRED_RESOURCE_KIND}.stage"
+_ZERO_NIC_ADMISSION_STAGE = f"{ZERO_NIC_ADMISSION}.stage"
+_ZERO_NIC_RESOURCE_STAGE = "resources.stage"
 _RESOURCE_SAMPLE_FIELDS = ("analysis_samples", "simulator_samples")
 PAIRED_RESOURCE_ARTIFACTS = (f"{PAIRED_RESOURCE_KIND}-analysis", f"{PAIRED_RESOURCE_KIND}-simulator")
 _RESOURCE_ARTIFACT_COLLECTORS = dict(zip(PAIRED_RESOURCE_ARTIFACTS, PAIRED_RESOURCE_COLLECTORS, strict=True))
@@ -179,7 +188,7 @@ class _Reservation:
         if self.capture_http:
             collectors += (HTTP_LOG_COLLECTOR,)
         if self.capture_resources:
-            collectors += PAIRED_RESOURCE_COLLECTORS
+            collectors += PAIRED_RESOURCE_COLLECTORS if self.paired is not None else (QEMU_RESOURCE_COLLECTOR,)
         if self.capture_qdisc:
             collectors += (PAIRED_QDISC_COLLECTOR,)
         result = {
@@ -203,7 +212,7 @@ class _Reservation:
 
     def encoded(self) -> bytes:
         if self.paired is None:
-            return canonical_json({"schema_version": 1, **self.initial()}) + b"\n"
+            return canonical_json({"schema_version": 8 if self.capture_resources else 1, **self.initial()}) + b"\n"
         paired = {"schema_version": 2, **self.initial(), "paired": self.paired.to_dict()}
         if self.dns_scope is not None:
             namespace, ifindex = self.dns_scope
@@ -280,8 +289,8 @@ def _make_reservation(
         raise NetworkSmokeStoreError("HTTP access capture requires an explicit paired simulator enrollment")
     if capture_http and settings["network"]["http"]["enabled"] is not True:
         raise NetworkSmokeStoreError("HTTP access capture requires HTTP enabled in the enrolled simulator world")
-    if type(capture_resources) is not bool or (capture_resources and paired is None):
-        raise NetworkSmokeStoreError("QEMU resource capture requires an explicit paired simulator enrollment")
+    if type(capture_resources) is not bool:
+        raise NetworkSmokeStoreError("QEMU resource capture requires an explicit boolean")
     if type(capture_qdisc) is not bool or (capture_qdisc and paired is None):
         raise NetworkSmokeStoreError("Qdisc statistics require an explicit paired simulator enrollment")
     if spec.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256 and not capture_qdisc:
@@ -308,7 +317,7 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         capture_qdisc = version == 7
         if not capture_qdisc and len(payload) > _RESOURCE_RESERVATION_BYTES:
             raise NetworkSmokeStoreError("The network smoke reservation exceeds its byte limit")
-        capture_resources = version == 6 or (capture_qdisc and saved.get("resources") is True)
+        capture_resources = version in (6, 8) or (capture_qdisc and saved.get("resources") is True)
         capture_http = version == 5 or (version in (6, 7) and saved.get("http_access") is True)
         include_tcp = version == 4 or (version in (5, 6, 7) and saved.get("include_tcp") is True)
         if version in (2, 3, 4, 5, 6, 7):
@@ -574,7 +583,7 @@ def _assessment(
     interrupted: bool, dns_capture: PairedDnsCaptureEvidence | PairedPacketPrefix | None = None,
     http_capture: PairedHttpEvidence | None = None,
     http_rejected: bool = False, resource_capture: PairedResourceCapture | None = None,
-    qdisc_capture: PairedQdiscEvidence | None = None,
+    qdisc_capture: PairedQdiscEvidence | None = None, zero_nic: ZeroNicResources | None = None,
 ) -> _NetworkCaptureAssessment:
     if type(interrupted) is not bool:
         raise NetworkSmokeStoreError("Network smoke interruption must be an explicit Boolean")
@@ -586,7 +595,9 @@ def _assessment(
         fixture_sha256=reservation.spec.fixture_sha256,
     )
     if paired is None:
-        return assessment
+        if reservation.capture_resources != (zero_nic is not None):
+            raise NetworkSmokeStoreError("Zero-NIC resource observations disagree with the selected policy")
+        return zero_nic.include(assessment) if zero_nic is not None else assessment
     artifacts = assessment.artifacts + ((PAIRED_ENROLLMENT_ARTIFACT, PAIRED_ENROLLMENT_COLLECTOR.id, paired.encoded()),)
     limitations = assessment.observation.limitations + ("Simulator startup bytes describe guest-local configuration and readiness.",)
     coverage, evidence = assessment.observation.coverage, assessment.observation.evidence
@@ -796,6 +807,17 @@ def _claims_paired_run(collectors: dict[str, str], artifact_names: set[str]) -> 
     return (
         PAIRED_ENROLLMENT_COLLECTOR.id in collectors or PAIRED_STARTUP_COLLECTOR.id in collectors
         or bool(artifact_names & {PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX})
+    )
+
+
+def claims_zero_nic_resource_evidence(bundle: EvidenceBundle) -> bool:
+    """Distinguish managed sampling from standalone resource and trace imports."""
+    manifest = bundle.manifest
+    names = {item.artifact_id for item in manifest.artifacts}
+    collectors = dict(manifest.run.collectors)
+    return ZERO_NIC_ADMISSION in names or (
+        QEMU_RESOURCE_COLLECTOR.id in collectors
+        and (NETWORK_SMOKE_CONSOLE_COLLECTOR.id in collectors or _claims_paired_run(collectors, names))
     )
 
 
@@ -1016,7 +1038,11 @@ def _read_verified_paired_resources(
 class NetworkSmokeEvidenceStore:
     """Keep immutable source bytes under the caller's private root and exclusive lab lease."""
 
-    def __init__(self, root: Path, *, verify_root: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self, root: Path, *, verify_root: Callable[[], None] | None = None,
+        resource_identity: Callable[[str], SmokeRunIdentity | None] | None = None,
+    ) -> None:
+        self._resource_identity = resource_identity
         self._verify_root = verify_root
         self._require_root()
         self._root = _directory(Path(root).absolute(), create=False)
@@ -1067,7 +1093,7 @@ class NetworkSmokeEvidenceStore:
             limit = _PAIRED_RESERVATION_BYTES if paired is not None else _MAX_RESERVATION_BYTES
             if reservation.capture_qdisc:
                 limit = _QDISC_RESERVATION_BYTES
-            elif reservation.capture_resources:
+            elif reservation.capture_resources and paired is not None:
                 limit = _RESOURCE_RESERVATION_BYTES
             elif dns_scope is not None:
                 limit = _DNS_RESERVATION_BYTES
@@ -1213,6 +1239,55 @@ class NetworkSmokeEvidenceStore:
         ):
             raise NetworkSmokeStoreError("Staged QEMU resource evidence differs from the durable paired process generations")
 
+    def _check_zero_nic_identity(self, run_id: str, process: ProcessGeneration) -> None:
+        if self._resource_identity is not None:
+            identity = self._resource_identity(run_id)
+            if type(identity) is not SmokeRunIdentity or identity.process != process:
+                raise NetworkSmokeStoreError("Zero-NIC QEMU admission differs from the durable process generation")
+
+    def stage_zero_nic_admission(self, run_id: str, process: ProcessGeneration) -> None:
+        """Commit the paused generation before a resource-enabled guest resumes."""
+        directory, reservation = self._reservation(run_id)
+        if not reservation.capture_resources or reservation.paired is not None:
+            raise NetworkSmokeStoreError("The reservation does not enroll zero-NIC resource capture")
+        scope = ZeroNicResourceScope(run_id, reservation.lab_binding_sha256, reservation.vm_uuid)
+        raw = scope.admission(process)
+        self._check_zero_nic_identity(run_id, process)
+        path = directory / _ZERO_NIC_ADMISSION_STAGE
+        if not _present(path) and (_present(self._root / run_id) or _present(directory / _ZERO_NIC_RESOURCE_STAGE)):
+            raise NetworkSmokeStoreError("Zero-NIC admission cannot be added after sampling or publication")
+        _commit_once(path, raw, MAX_ZERO_NIC_ADMISSION_BYTES)
+
+    def _zero_nic_resources(self, directory: Path, reservation: _Reservation) -> ZeroNicResources | None:
+        admission = directory / _ZERO_NIC_ADMISSION_STAGE
+        capture = directory / _ZERO_NIC_RESOURCE_STAGE
+        if not reservation.capture_resources or reservation.paired is not None:
+            if _present(admission) or _present(capture):
+                raise NetworkSmokeStoreError("Unselected zero-NIC resource evidence in the private spool")
+            return None
+        if not _present(admission):
+            if _present(capture):
+                raise NetworkSmokeStoreError("Zero-NIC resource samples require their original paused admission")
+            return ZeroNicResources(None, None)
+        scope = ZeroNicResourceScope(reservation.run_id, reservation.lab_binding_sha256, reservation.vm_uuid)
+        raw = _bounded_file(admission, MAX_ZERO_NIC_ADMISSION_BYTES)
+        process = scope.process(raw)
+        self._check_zero_nic_identity(reservation.run_id, process)
+        samples = None
+        if _present(capture):
+            samples = scope.samples(_bounded_file(capture, MAX_QEMU_RESOURCE_CAPTURE_BYTES), process)
+        return ZeroNicResources(raw, samples)
+
+    def stage_zero_nic_resources(self, run_id: str, capture: bytes) -> None:
+        """Validate the full sample series and extend its immutable prefix under the lab lease."""
+        directory, reservation = self._reservation(run_id)
+        previous = self._zero_nic_resources(directory, reservation)
+        if previous is None or previous.admission is None:
+            raise NetworkSmokeStoreError("Zero-NIC resource sampling requires a selected collector and paused admission")
+        scope = ZeroNicResourceScope(run_id, reservation.lab_binding_sha256, reservation.vm_uuid)
+        staged = scope.samples(capture, scope.process(previous.admission))
+        _stage_resource_prefix(directory, self._root / run_id, staged, previous.samples)
+
     def stage_resources(self, run_id: str, capture: PairedResourceCapture) -> None:
         """Commit a growing two-role resource prefix under the caller's exclusive lab lease."""
         directory, reservation = self._reservation(run_id)
@@ -1253,6 +1328,9 @@ class NetworkSmokeEvidenceStore:
     ) -> SmokeEvidenceObservation:
         directory, reservation = self._reservation(run_id)
         _require_capture(capture, interrupted)
+        zero_nic = self._zero_nic_resources(directory, reservation)
+        if zero_nic is not None and zero_nic.admission is None:
+            raise NetworkSmokeStoreError("Guest output requires its selected zero-NIC resource admission")
         path = directory / "console.stage"
         if not _present(path) and _present(self._root / run_id):
             raise NetworkSmokeStoreError("A capture cannot be added after network smoke publication")
@@ -1261,7 +1339,8 @@ class NetworkSmokeEvidenceStore:
         _commit_once(path, staged.encoded(), _CAPTURE_BYTES)
         _confirm_directory(directory)
         return _observation(_assessment(
-            reservation, staged, startup, interrupted=interrupted, dns_capture=_dns_capture(directory, reservation),
+            reservation, staged, startup, interrupted=interrupted, zero_nic=zero_nic,
+            dns_capture=_dns_capture(directory, reservation),
             http_capture=_http_capture(directory, reservation, startup),
             http_rejected=_http_rejected(directory, reservation, startup),
             resource_capture=_resource_capture(directory, reservation, startup),
@@ -1272,7 +1351,7 @@ class NetworkSmokeEvidenceStore:
         directory, reservation = self._reservation(run_id)
         startup = _startup(directory, reservation)
         return _observation(_assessment(
-            reservation, _capture(directory), startup,
+            reservation, _capture(directory), startup, zero_nic=self._zero_nic_resources(directory, reservation),
             interrupted=interrupted, dns_capture=_dns_capture(directory, reservation),
             http_capture=_http_capture(directory, reservation, startup),
             http_rejected=_http_rejected(directory, reservation, startup),
@@ -1311,6 +1390,7 @@ class NetworkSmokeEvidenceStore:
                 return True
             if any(_present(directory / name) for name in (
                 "console.stage", _STARTUP_STAGE, _DNS_STAGE, _HTTP_STAGE, _HTTP_REJECTION, _RESOURCE_STAGE, _QDISC_STAGE,
+                _ZERO_NIC_ADMISSION_STAGE, _ZERO_NIC_RESOURCE_STAGE,
             )):
                 raise NetworkSmokeStoreError("A staged network smoke capture has no reservation")
         publication = self._spool / PUBLICATION_DIRECTORY
@@ -1338,7 +1418,7 @@ class NetworkSmokeEvidenceStore:
         staged = _capture(directory)
         startup = _startup(directory, reservation)
         assessment = _assessment(
-            reservation, staged, startup,
+            reservation, staged, startup, zero_nic=self._zero_nic_resources(directory, reservation),
             interrupted=record.evidence is not EvidenceStatus.COMPLETE or record.outcome not in (Outcome.COMPLETED, Outcome.FAILED),
             dns_capture=_dns_capture(directory, reservation),
             http_capture=_http_capture(directory, reservation, startup),

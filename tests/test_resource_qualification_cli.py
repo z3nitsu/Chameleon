@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify CLI resource reports against the real sealed paired evidence store."""
+"""Verify CLI resource reports against the sealed network fixture evidence store."""
 
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -11,6 +11,9 @@ from chameleon.__main__ import main
 from chameleon.evidence import _raw_path
 from chameleon.events import RawReference
 from chameleon.network_smoke_store import PAIRED_RESOURCE_ARTIFACTS
+from chameleon.qemu_resource_capture import encode_qemu_resource_capture
+from chameleon.smoke_journal import ProcessGeneration
+from test_network_smoke_evidence import result
 import test_network_smoke_store as network_fixture
 import test_paired_resource_store as paired_fixture
 
@@ -84,7 +87,28 @@ class ResourceQualificationCliTests(unittest.TestCase):
         self.assertEqual((code, stdout), (1, ""))
         self.assertIs(json.loads(stderr)["ok"], False)
 
-    def test_valid_zero_nic_network_fixture_is_outside_the_resource_profile(self):
+    def test_selected_zero_nic_profile_checks_the_manifest_and_original_stat_record(self):
+        lab = network_fixture.NetworkSmokeStoreTests()
+        self.addCleanup(lab.doCleanups)
+        lab.setUp()
+        self.root = lab.root
+        samples = self.fixture.analysis_samples
+        last = samples[-1][1]
+        lab.store.reserve(RUN, **lab.reservation, capture_resources=True)
+        lab.store.stage_zero_nic_admission(RUN, ProcessGeneration(1, last.pid, last.start_ticks))
+        lab.store.stage_zero_nic_resources(RUN, encode_qemu_resource_capture(samples, experiment_id=RUN))
+        lab.store.stage_capture(RUN, result(lab.raw))
+        bundle = lab.store.publish(lab.terminal())
+        code, stdout, stderr = self.invoke(bundle.manifest.sha256)
+        self.assertEqual((code, stderr), (0, ""))
+        report = json.loads(stdout)
+        self.assertEqual(report["zero_nic_generation_verification"], "admission-bound")
+        self.assertEqual(set(report["resources"]), {"analysis"})
+        peak = report["resources"]["analysis"]["peak_rss_sample"]
+        self.assertTrue(bundle.inspect(RawReference.from_mapping(peak["raw_ref"])).endswith(last.raw_stat))
+        self.assertEqual(self.invoke("0" * 64)[:2], (1, ""))
+
+    def test_unselected_zero_nic_network_fixture_is_outside_the_resource_profile(self):
         zero_nic = network_fixture.NetworkSmokeStoreTests()
         self.addCleanup(zero_nic.doCleanups)
         zero_nic.setUp()

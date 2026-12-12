@@ -13,6 +13,7 @@ from .network_smoke_control import (
     NetworkSmokeConsoleAttribution, NetworkSmokeConsoleContext, NetworkSmokeLab, NetworkSmokeLibvirtControl,
 )
 from .network_smoke_direct_logs import NetworkSmokeDirectProviderPolicy
+from .network_smoke_resources import zero_nic_collector_profiles
 from .network_smoke_store import NetworkSmokeEvidenceStore
 from .replay import ReplayLab, prepare_bundle_replay
 from .smoke_cli import (
@@ -71,22 +72,26 @@ class NetworkSmokeSession:
 
     def _controller(
         self, world: WorldPlan, *, replay_of: str | None = None, replay_source_manifest_sha256: str | None = None,
+        capture_resources: bool = False,
     ) -> Controller:
         lab = self._lab
         journal = SmokeJournal(self._state / _MUTATION_DB, deployment_sha256=lab.sha256)
         journal.require_settled()
         control = NetworkSmokeLibvirtControl(lab, journal, operator_authorized=True, observe_console=self._observe_console)
-        evidence = NetworkSmokeEvidenceStore(self._state / "evidence")
+        evidence = NetworkSmokeEvidenceStore(self._state / "evidence", resource_identity=journal.identity)
         backend = NetworkSmokeBackend(
             control, evidence, world, replay_of=replay_of, replay_source_manifest_sha256=replay_source_manifest_sha256,
+            capture_resources=capture_resources,
         )
         return Controller(self._state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence)
 
-    def run(self, world: WorldPlan, *, cancellation: Event | None = None) -> RunRecord:
+    def run(self, world: WorldPlan, *, cancellation: Event | None = None, capture_resources: bool = False) -> RunRecord:
         """Start an explicit run on the registered zero-NIC deployment."""
+        if type(capture_resources) is not bool:
+            raise ConfigurationError("Network smoke resource capture requires an explicit Boolean setting")
         spec = network_smoke_run_spec(world, fixture_sha256=self._lab.image.fixture_sha256)
         self._register(allow_new=True)
-        return self._controller(world).run(spec, cancellation=cancellation)
+        return self._controller(world, capture_resources=capture_resources).run(spec, cancellation=cancellation)
 
     def recover(self, world: WorldPlan) -> RunRecord | None:
         """Reconcile a pending run with its original world, without resuming it."""
@@ -106,8 +111,10 @@ class NetworkSmokeSession:
         binding = self._lab.binding
         lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
         spec = network_smoke_replay_spec(plan, lab, fixture_sha256=self._lab.image.fixture_sha256)
+        capture_resources = zero_nic_collector_profiles(spec.fixture_sha256)[plan.collectors]
         self._register(allow_new=False)
         controller = self._controller(
             plan.world, replay_of=plan.source_experiment_id, replay_source_manifest_sha256=plan.source_manifest_sha256,
+            capture_resources=capture_resources,
         )
         return controller.run(spec, cancellation=cancellation)

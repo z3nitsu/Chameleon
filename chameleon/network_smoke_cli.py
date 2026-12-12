@@ -42,10 +42,13 @@ def _run_idle_preflight(lab_path: Path) -> tuple[int, dict[str, object]]:
 def run_network_smoke_command(
     action: str, *, lab_path: Path, state_path: Path | None = None, operator_authorized: bool,
     world_path: Path | None = None, source_experiment_id: str | None = None, source_manifest_sha256: str | None = None,
+    capture_resources: bool = False,
 ) -> tuple[int, dict[str, object]]:
     """Inspect the idle deployment or use its controller for a fixed fixture."""
     if operator_authorized is not True:
         raise ConfigurationError("Zero-NIC network smoke requires explicit operator authorization")
+    if type(capture_resources) is not bool or (capture_resources and action != "run"):
+        raise ConfigurationError("Only a new network smoke run may select QEMU resource capture")
     if action == "preflight":
         if any(value is not None for value in (state_path, world_path, source_experiment_id, source_manifest_sha256)):
             raise ConfigurationError("Idle network smoke preflight accepts only the authorized lab enrollment")
@@ -79,7 +82,7 @@ def run_network_smoke_command(
             with _cancellation_signals() as cancellation:
                 if source_experiment_id is None:
                     assert world is not None
-                    record = session.run(world, cancellation=cancellation)
+                    record = session.run(world, cancellation=cancellation, capture_resources=capture_resources)
                 else:
                     record = session.replay(
                         source_experiment_id, cancellation=cancellation, manifest_sha256=source_manifest_sha256,
