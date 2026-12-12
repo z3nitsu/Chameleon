@@ -224,6 +224,14 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
         self.processes.assert_not_called()
         self.recheck.assert_not_called()
 
+    def test_missing_workload_interfaces_cannot_downgrade_a_requested_measurement(self):
+        for name in ("memory.max", "memory.events.local"):
+            with self.subTest(name=name), patch.dict(self.entries):
+                del self.entries[name]
+                with self.assertRaisesRegex(CgroupResourceError, "pinned memory controls"):
+                    self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
+        self.processes.assert_not_called()
+
     def test_standalone_cli_omits_original_membership_even_with_distinct_reads(self):
         with patch("chameleon.cgroup_resources.open_current_cgroup", return_value=nullcontext(self.group)):
             code, stdout, stderr = _run_cli()
@@ -384,7 +392,10 @@ class CgroupResourceCliTests(unittest.TestCase):
         self.assertEqual(report["lifetime_memory_peak_bytes"], int(report["raw"]["memory.peak"]))
 
         budget = Budget("cgroup-counter-test", monotonic() + 10)
-        with open_current_cgroup(budget=budget) as group:
+        with open_current_cgroup(budget=budget) as basic:
+            self.assertNotIn("memory.max", basic.entries)
+            self.assertNotIn("memory.events.local", basic.entries)
+        with open_current_cgroup(budget=budget, workload_controls=True) as group:
             with self.assertRaisesRegex(CgroupResourceError, "roster differs"):
                 group.observe(budget, expected_pids=frozenset())
             if len(processes_after) <= MAX_MACHINES + 1:

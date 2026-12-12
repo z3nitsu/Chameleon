@@ -320,7 +320,8 @@ class NativeIsolationStudyTests(unittest.TestCase):
             return memory_sample(sample, limit=2097152 if phase == "retired" and changed_final_limit else limit)
 
         @contextmanager
-        def open_cgroup(*, budget):
+        def open_cgroup(*, budget, workload_controls):
+            self.assertIs(workload_controls, True)
             self.assertIs(budget, execution_budget)
             self.assertIsNone(self.journal.active_run_id())
             observations.append("open")

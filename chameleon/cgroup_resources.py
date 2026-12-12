@@ -16,8 +16,7 @@ from .boot_artifacts import _linux_flags
 from .cgroup_counters import (
     MAX_CGROUP_COUNTER_BYTES, MAX_CGROUP_MEMBERSHIP_BYTES, MAX_CGROUP_PROCESSES_BYTES, MAX_CGROUP_STATS_BYTES,
     CgroupResourceError, _MAX_COUNTER, _MAX_PID, parse_cgroup_counter, parse_cgroup_membership, parse_cgroup_processes,
-    parse_cgroup_stats,
-    parse_memory_control,
+    parse_cgroup_stats, parse_memory_control,
 )
 from .controller import Budget, ContainmentRejected
 from .direct_log_storage import _read_mountinfo
@@ -37,10 +36,10 @@ _CPU_FIELDS = ("usage_usec", "user_usec", "system_usec")
 _TREE_FIELDS = ("nr_descendants", "nr_dying_descendants")
 _COUNTER_LIMITS = {
     "memory.current": MAX_CGROUP_COUNTER_BYTES, "memory.peak": MAX_CGROUP_COUNTER_BYTES,
-    "memory.max": MAX_CGROUP_COUNTER_BYTES, "memory.events.local": MAX_CGROUP_STATS_BYTES,
     "cpu.stat": MAX_CGROUP_STATS_BYTES, "cgroup.stat": MAX_CGROUP_STATS_BYTES,
     "cgroup.procs": MAX_CGROUP_PROCESSES_BYTES, "cgroup.type": 64,
 }
+_WORKLOAD_LIMITS = {"memory.max": MAX_CGROUP_COUNTER_BYTES, "memory.events.local": MAX_CGROUP_STATS_BYTES}
 
 
 def _require_cgroup2(directory: int) -> None:
@@ -187,6 +186,8 @@ class _CurrentCgroup:
             or self.pid not in expected_pids
         ):
             raise CgroupResourceError("Retaining cgroup membership requires a bounded exact workload roster")
+        if retain_membership and not _WORKLOAD_LIMITS.keys() <= self.entries.keys():
+            raise CgroupResourceError("Workload measurement requires pinned memory controls")
         start = monotonic_ns()
         self._recheck(budget)
         processes, tree, tree_raw, process_text = self._roster(budget)
@@ -232,8 +233,10 @@ class _CurrentCgroup:
 
 
 @contextmanager
-def open_current_cgroup(*, budget: Budget) -> Iterator[_CurrentCgroup]:
-    """Pin the calling process's existing domain without creating, moving, or resetting it."""
+def open_current_cgroup(*, budget: Budget, workload_controls: bool = False) -> Iterator[_CurrentCgroup]:
+    """Pin the calling domain and only the interfaces required for this observation."""
+    if type(workload_controls) is not bool:
+        raise CgroupResourceError("Cgroup workload controls require a Boolean selection")
     if sys.platform != "linux":
         raise CgroupResourceError("Cgroup resource inspection requires Linux")
     try:
@@ -273,7 +276,8 @@ def open_current_cgroup(*, budget: Budget) -> Iterator[_CurrentCgroup]:
                     raise CgroupResourceError("The cgroup path crossed its mount boundary")
                 chain.append(child)
             directory = chain[-1]
-            entries = {name: _open_entry(stack, directory, name, limit, fdinfo, mount) for name, limit in _COUNTER_LIMITS.items()}
+            limits = _COUNTER_LIMITS | _WORKLOAD_LIMITS if workload_controls else _COUNTER_LIMITS
+            entries = {name: _open_entry(stack, directory, name, limit, fdinfo, mount) for name, limit in limits.items()}
             scope = sha256(canonical_json({
                 "kind": "linux-cgroup-v2-domain-v1", "boot_id": boot_id, "mount_id": mount,
                 "namespaces": {name: identity for name, (_, identity) in namespaces.items()},

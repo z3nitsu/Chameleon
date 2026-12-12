@@ -306,7 +306,8 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
                                  events=(0, int(phase == "retired"), 0, 0, 0))
 
         @contextmanager
-        def open_group(*, budget):
+        def open_group(*, budget, workload_controls):
+            self.assertIs(workload_controls, True)
             self.assertIs(budget, self.budget)
             self.events.append("cgroup opened")
             try:

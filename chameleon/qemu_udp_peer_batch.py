@@ -279,7 +279,7 @@ def run_native_udp_peer_probe_batch(
         cgroup_handles = ExitStack()
         # Close the read-only pin without passing unrelated run errors into its context manager.
         handles.callback(cgroup_handles.close)
-        group = cgroup_handles.enter_context(open_current_cgroup(budget=budget))
+        group = cgroup_handles.enter_context(open_current_cgroup(budget=budget, workload_controls=True))
         before = _observe_workload_cgroup(
             group, namespace, budget, frozenset({group.pid}), required_leaf_memory_bytes=required_leaf_memory_bytes,
         )

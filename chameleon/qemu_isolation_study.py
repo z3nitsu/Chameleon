@@ -335,7 +335,7 @@ def run_native_isolation_study(
         cgroup_handles = ExitStack()
         # Close the captured cgroup without passing unrelated provider errors through it.
         handles.callback(cgroup_handles.close)
-        group = cgroup_handles.enter_context(open_current_cgroup(budget=budget))
+        group = cgroup_handles.enter_context(open_current_cgroup(budget=budget, workload_controls=True))
         before = _observe_workload_cgroup(
             group, namespace, budget, frozenset({group.pid}), required_leaf_memory_bytes=required_leaf_memory_bytes,
         )
