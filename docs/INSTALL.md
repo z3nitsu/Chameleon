@@ -387,6 +387,15 @@ The controller account must own both enrolled boot and serial directories and ha
 
 Before opening a controller for a fresh execution or paused qualification, Chameleon verifies both saved baseline pins and confirms that each selected PCIe NIC bus is free and its root port has hotplug disabled. Use the original enrollment when reconciling an existing run.
 
+To test an authorized pair while both guests are powered off, exclude other writers and run the following command in the enrolled provider namespace from the reviewed checkout.
+
+```sh
+CHAMELEON_NATIVE_PAIRED_PREFLIGHT_LAB="$LAB" \
+  python3 -B -m unittest discover -s tests -p test_paired_idle_preflight.py -v
+```
+
+Check that `NativePairedIdleControlTests` ran. For each role it changes the expected current snapshot name, snapshot XML digest, inactive domain digest and disk inode in memory. Separate fault cases substitute an empty response or a digest-matched copy of the inactive XML with an extra interface or shared filesystem. The test restricts libvirt requests to read-only inventory and enrolled domain queries. It checks the original provider, boot files, disks and host link before and after. No device is attached and neither guest starts. Paused and running checks remain separate. [Idle controls](../tests/test_paired_idle_preflight.py)
+
 The paired controller repeats the host link checks. Both topology observations use a complete kernel link inventory and reject an unexpected interface even when it is administratively down. [Link inspection](../chameleon/host_link_topology.py)
 
 Use `qualify-paused` for a bounded first live check of an authorized pair. It restores both enrolled domains, starts them in the paused state, and runs the normal joint admission checks on their generations, TAP attachments, host link, and output writers. The operation stops both domains and verifies the original baselines before returning `paused-verified`. It journals the check as `verify-paused`, and the role mutation gate refuses resume requests. The report covers paused host observations. Measure fixture execution, service delivery, and denied paths through the separate live qualification controls. [Scope and negative controls](THREAT_MODEL.md#admission-and-negative-controls)

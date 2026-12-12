@@ -1,24 +1,116 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise the read-only paired preflight with scripted native measurements."""
+"""Read-only paired checks against scripted observations or an enrolled idle lab."""
 
+import os
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, call, patch
+from uuid import uuid4
 
 from chameleon import libvirt_control, paired_idle_preflight as preflight, paired_network_smoke_backend as backend
+from chameleon.controller import Budget
 from chameleon.direct_log_provider import DirectLogProviderError
 from chameleon.link_topology import LinkTopologyError
+from chameleon.paired_admission import PairedAdmissionError, _require_host_continuity
 from chameleon.paired_domain_control import PairedAnalysisLab, PairedSimulatorLab
+from chameleon.paired_lab_config import load_paired_lab
 from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
 from chameleon.qemu_executable import QemuExecutableError
 from chameleon.smoke_definition import SmokeDefinitionError
+from chameleon.storage import StorageError
 from chameleon.virtualization import PreflightError
 from test_libvirt_control import POLICY as DISK_POLICY, STORAGE
 import test_paired_admission as fixture
 from test_virtualization import DOMAIN_INFO, DOMAIN_UUID
+
+
+def _repin_role(lab, name, *, baseline=None, **changes):
+    role = getattr(lab, name)
+    xml = role.baseline_xml if baseline is None else baseline
+    pinned = replace(role.binding, domain_xml_sha256=sha256(xml).hexdigest(), **changes)
+    disk = replace(role.storage, lab_binding_sha256=pinned.sha256)
+    return replace(lab, **{name: replace(role, binding=pinned, baseline_xml=xml, storage=disk)})
+
+
+def _idle_controls(case, lab, budget, query):
+    """Bracket incorrect pins and in-memory response faults with full idle checks."""
+    prefix = ("/usr/bin/virsh", "--connect", lab.analysis.log.provider.uri, "--readonly", "--no-pkttyagent", "--quiet")
+    allowed = {("list", "--all", "--uuid")}
+    for role in (lab.analysis, lab.simulator):
+        domain = ("--domain", role.binding.domain_uuid)
+        allowed.update({
+            ("dominfo", *domain), ("dumpxml", *domain, "--inactive"),
+            ("snapshot-current", *domain, "--name"),
+            ("snapshot-dumpxml", *domain, "--snapshotname", role.binding.snapshot_name),
+        })
+
+    def inspect(candidate, *, fault_role=None, response=None):
+        def read(argv, limit, current):
+            case.assertTrue(argv[:6] == prefix and argv[6:] in allowed, "Unexpected paired provider request")
+            raw = query(argv, limit, current)
+            if fault_role is not None and argv[6:] == ("dumpxml", "--domain", fault_role.binding.domain_uuid, "--inactive"):
+                case.assertTrue(raw == fault_role.baseline_xml, "Provider baseline changed before response injection")
+                return response
+            return raw
+
+        return preflight.inspect_idle_paired_lab(candidate, budget, operator_authorized=True, runner=read)
+
+    before = inspect(lab)
+    inodes = {lab.analysis.storage.inode, lab.simulator.storage.inode}
+    wrong_inode = next(n for n in (1, 2, 3) if n not in inodes)
+    for name in ("analysis", "simulator"):
+        target = getattr(lab, name)
+        binding = target.binding
+        other = "other" if binding.snapshot_name != "other" else "unselected"
+        digest = "0" * 64 if binding.snapshot_xml_sha256 != "0" * 64 else "1" * 64
+        bad_disk = replace(target, storage=replace(target.storage, inode=wrong_inode))
+        wrong_current = _repin_role(lab, name, snapshot_name=other)
+        wrong_snapshot = _repin_role(lab, name, snapshot_xml_sha256=digest)
+        wrong_domain = _repin_role(lab, name, baseline=target.baseline_xml + b"\n")
+        for check, candidate, error, message in (
+            ("current", wrong_current, libvirt_control.LibvirtControlError, "bound snapshot as current"),
+            ("snapshot", wrong_snapshot, PreflightError, "snapshot XML differs from the reviewed digest"),
+            ("domain", wrong_domain, PreflightError, "domain XML differs from the reviewed digest"),
+            ("disk", replace(lab, **{name: bad_disk}), StorageError, "Disk identity differs from the enrolled"),
+        ):
+            with case.subTest(role=name, check=check), case.assertRaisesRegex(error, message):
+                inspect(candidate)
+
+        with case.subTest(role=name, fault="unavailable"), case.assertRaisesRegex(PairedAdmissionError, "response was empty"):
+            inspect(lab, fault_role=target, response=b"")
+        for device in (b"<interface type='user'/>", b"<filesystem type='mount'/>"):
+            # Pin the changed bytes too, so the device policy must reject them independently of the digest.
+            altered = target.baseline_xml.replace(b"</devices>", device + b"</devices>", 1)
+            case.assertTrue(altered != target.baseline_xml, "Expected a libvirt device list")
+            candidate = _repin_role(lab, name, baseline=altered)
+            with case.subTest(role=name, device=device), case.assertRaisesRegex(PreflightError, "element outside the Blackout profile"):
+                inspect(candidate, fault_role=target, response=altered)
+
+    after = inspect(lab)
+    case.assertEqual(before.deployment_sha256, after.deployment_sha256)
+    case.assertTrue(before.provider == after.provider, "Paired provider changed")
+    for name in ("analysis", "simulator"):
+        case.assertTrue(getattr(before, name + "_boot") == getattr(after, name + "_boot"), "Enrolled boot files changed")
+        first, last = getattr(before, name + "_storage"), getattr(after, name + "_storage")
+        case.assertTrue(first == replace(last, checked_at_utc=first.checked_at_utc), "Enrolled storage changed")
+    return before.link, after.link
+
+
+@skipUnless(
+    sys.platform == "linux" and os.environ.get("CHAMELEON_NATIVE_PAIRED_PREFLIGHT_LAB"),
+    "set CHAMELEON_NATIVE_PAIRED_PREFLIGHT_LAB for an authorized idle Linux pair",
+)
+class NativePairedIdleControlTests(TestCase):
+    def test_both_roles_refuse_changed_pins_and_injected_responses(self):
+        lab = load_paired_lab(Path(os.environ["CHAMELEON_NATIVE_PAIRED_PREFLIGHT_LAB"]))
+        before, after = _idle_controls(self, lab, Budget(uuid4().hex, monotonic() + 120), libvirt_control._run_virsh)
+        _require_host_continuity(before, after)
 
 
 class PairedIdlePreflightTests(TestCase):
@@ -116,6 +208,17 @@ class PairedIdlePreflightTests(TestCase):
             with self.subTest(authorization=authorization), self.assertRaises(ValueError):
                 self.inspect(authorized=authorization)
         self.assertEqual(self.effects.mock_calls, [])
+
+    def test_paired_idle_controls_use_only_read_queries_and_recheck_both_baselines(self):
+        def disk(binding, policy):
+            receipt = self.storage[binding]
+            if receipt.inode != policy.inode:
+                raise StorageError("Disk identity differs from the enrolled filesystem device, inode, or owner")
+            return receipt
+
+        self.disks.side_effect = disk
+        _idle_controls(self, self.lab, self.budget, self.runner)
+        self.assertEqual(self.link.call_count, 2)
 
     def test_refuses_unowned_serial_directories_before_provider_observation(self):
         analysis, simulator = self.lab.analysis, self.lab.simulator
