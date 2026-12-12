@@ -95,14 +95,41 @@ The report's `filesystem.samples` records the block size, available data bytes a
 
 `filesystem.retained_growth_bytes` and `filesystem.retained_growth_inodes` measure the decrease in available capacity from `baseline` to `recovered`. They include the second run's staged inputs and sealed bundle. They exclude the temporary filler, journals, VM disks and storage elsewhere on the host. These point measurements cannot establish peak memory use.
 
-Preserve the report, original journals and both bundles on durable storage. Verify the copied bundles before retiring the disposable volume. A reboot or unmount can destroy the only copy of a pending capture. Use the independently recorded control pin and the returned `recovered_run_id` and `recovered_manifest_sha256`.
+On failure, keep the VM unavailable for scheduling. Check `chameleon status "$STATE"` and retain the original mount, state, spool and enrollment. Reconcile any identity, evidence or provider mismatch before authorizing further recovery. The qualification command expects a single clean control and cannot be rerun against a partially completed workspace. This test covers publication after cleanup. Capacity exhaustion during collection and total deployment storage require separate measurements.
+
+## Verify an archived Blackout quota trial
+
+After a successful trial, record the SHA-256 of the original version 2 report immediately. Use `sha256sum -- "$REPORT"` and keep the lowercase digest as `REPORT_PIN` in a trusted record separate from the archive. The digest covers the exact stdout bytes including the final newline. Keep the original `CONTROL_PIN` from before the second boot. Computing either digest from an untrusted copy defeats the check.
+
+Choose a new absolute `ARCHIVE` path in a private parent on a **persistent filesystem separate from the temporary volume**. Keep it outside the controller state. Keep the report, enrollment, mount policy and other files outside the archive. With exclusive access, copy the entire evidence directory, including the hidden `.blackout-smoke` spool, `.chameleon-evidence` claim and empty directories. Preserve ownership and permissions, including mode `0700` on the archive root. Flush the copy and verify it before retiring the volume. A reboot or unmount can destroy the only copy of a pending capture.
+
+```sh
+(
+  set -eu
+  umask 077
+  test ! -e "$ARCHIVE"
+  test ! -L "$ARCHIVE"
+  cp -aT -- "$VOLUME/evidence" "$ARCHIVE"
+  sync -f -- "$ARCHIVE"
+)
+```
+
+Run the [archive verifier](../tools/verify_blackout_quota.py) from the matching checkout as the original nonroot Linux operator. Keep the original registered state directory and its settled journals, the registration database beside the enrolled disk, the enrollment and referenced baseline XML, and the saved mount policy. Reserve the deployment exclusively. Adding another run changes the required two-run history. The verifier can read the archive after the tmpfs is gone and makes no provider calls.
+
+```sh
+python3 -B -m tools.verify_blackout_quota --lab "$LAB" --state "$STATE" \
+  --archive "$ARCHIVE" --mount-policy "$POLICY" --report "$REPORT" \
+  --sha256 "$REPORT_PIN" --manifest-sha256 "$CONTROL_PIN"
+```
+
+Require exit zero, `ok: true` and scope `verified-blackout-quota-archive`. The verifier matches both captures to the sealed bundles and registered journals through the publication retry. It checks the five recorded capacity samples against the enrolled limits and the minimum space required by the retained files, using the original block size. Earlier reports lack the required bindings. The result labels the filesystem observations as recorded and leaves both live verification flags false. See the [trust limits](THREAT_MODEL.md#blackout-fault-qualification).
+
+Use the verified `recovered_run_id` and `recovered_manifest_sha256` as `RECOVERED_ID` and `RECOVERED_PIN` for individual bundle checks.
 
 ```sh
 chameleon evidence verify "$ARCHIVE" "$CONTROL_ID" --manifest-sha256 "$CONTROL_PIN"
 chameleon evidence verify "$ARCHIVE" "$RECOVERED_ID" --manifest-sha256 "$RECOVERED_PIN"
 ```
-
-On failure, keep the VM unavailable for scheduling. Check `chameleon status "$STATE"` and retain the original mount, state, spool and enrollment. Reconcile any identity, evidence or provider mismatch before authorizing further recovery. The qualification command expects a single clean control and cannot be rerun against a partially completed workspace. This test covers publication after cleanup. Capacity exhaustion during collection and total deployment storage require separate measurements.
 
 ## Independent evidence storage
 
