@@ -206,9 +206,19 @@ For each paired run, `qemu_resources` contains the [verified QEMU samples](COLLE
 
 Each world's `resource_summary` covers all selected runs, including those with unmet outcomes. It separates analysis and simulator samples and lists every run tied for the highest sampled RSS. `interval_runs` counts runs with enough samples to measure a CPU counter change. A single sample can contribute an RSS observation without a CPU interval. Compare CPU deltas with their individual sample windows. Avoid adding the two roles' RSS values because shared pages can appear in both.
 
-The byte totals cover the raw artifacts and normalized event streams. The resource view does not measure complete deployment usage. Use [sealed storage measurement](COLLECTION.md#measure-sealed-evidence-storage) for filesystem allocation.
+The byte totals cover the raw artifacts and normalized event streams. The resource view does not measure complete deployment usage. Use [sealed storage measurement](COLLECTION.md#measure-sealed-evidence-storage) for filesystem allocation of a single run.
 
 The result covers the selected recordings. Establish timing, loss, external isolation, and recovery by exercising the intended lab and its independent qualification controls. [Repeatability and containment gates](ROADMAP.md#release-gates)
+
+### Measure storage across a repeatability study
+
+On Linux, add `--include-storage` to `chameleon evidence verify-world-repeatability` with the same plan and roots. This selects a version 3 report and includes the version 2 resource checks. Keep the evidence roots and all selected bundles stable for the duration of the command.
+
+Each run's `storage` records its canonical manifest pin, the digest of the original manifest file, the observation time and [allocation by component](COLLECTION.md#measure-sealed-evidence-storage). The verifier checks the measured raw and normalized file lengths against the resource report. It keeps the root and run directories open, then checks the selected paths, directory inventories and file metadata again before returning totals. A changed measurement or unrecognized file prevents a report.
+
+Each world's `storage_summary` and the top-level summary count the selected bundles, including those with unmet protocol outcomes. `logical_bytes` sums file lengths. `allocated_bytes` includes filesystem-reported file allocation plus `directory_allocated_bytes` for the bundle directories. `components` breaks out manifests, run metadata, normalized events, raw artifacts and any retained artifact indexes. Files outside the selected bundles are excluded.
+
+Allocation can change when bundles move or when the filesystem shares extents. These observations describe the inspected copies. Measure spools, logs, journals, VM disks and peak usage separately. If two study plans share control runs, adding their totals counts those controls twice.
 
 ## Verifying a saved report
 

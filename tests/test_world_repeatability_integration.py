@@ -9,6 +9,8 @@ from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
+import shutil
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -57,6 +59,28 @@ _EXPECTED = {
 }
 _WRONG_DNS_ADDRESS = "203.0.113.10"
 _WRONG_A_RECORD = A_RECORD[:-4] + IPv4Address(_WRONG_DNS_ADDRESS).packed
+
+
+def _storage_totals(directories):
+    components = {}
+    for kind, pattern in (
+        ("manifest", "manifest.json"), ("run_metadata", "run.json"), ("normalized_events", "events.jsonl"),
+        ("raw_artifacts", "artifact-*.raw"), ("artifact_indexes", "artifact-*.json"),
+    ):
+        stats = [path.stat() for directory in directories for path in directory.glob(pattern)]
+        components[kind] = {
+            "files": len(stats), "logical_bytes": sum(item.st_size for item in stats),
+            "allocated_bytes": sum(item.st_blocks for item in stats) * 512,
+        }
+    directory_bytes = sum(directory.stat().st_blocks for directory in directories) * 512
+    return {
+        "bundles": len(directories),
+        "files": sum(row["files"] for row in components.values()),
+        "logical_bytes": sum(row["logical_bytes"] for row in components.values()),
+        "allocated_bytes": sum(row["allocated_bytes"] for row in components.values()) + directory_bytes,
+        "directory_allocated_bytes": directory_bytes,
+        "components": components,
+    }
 
 
 def fixture_capture(dns_code, http_code, directory, *, dns_error="socket-error"):
@@ -193,8 +217,8 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         return [arg for name, bundles in self.bundles.items() for bundle in bundles
                 for arg in ("--run", name, bundle.manifest.run.experiment_id)]
 
-    def _verify_prepared(self, roots):
-        return self._cli("verify-world-repeatability", str(self.plan_path), *self._root_args(roots))
+    def _verify_prepared(self, roots, *options):
+        return self._cli("verify-world-repeatability", str(self.plan_path), *self._root_args(roots), *options)
 
     @staticmethod
     def _cli(operation, *args):
@@ -247,6 +271,12 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         report = json.loads(out)
         self.assertEqual((original["schema_version"], report["schema_version"]), (1, 2))
+        for review in (original, report):
+            self.assertNotIn("storage_summary", review)
+            for world in review["worlds"]:
+                self.assertNotIn("storage_summary", world)
+                for run in world["runs"]:
+                    self.assertNotIn("storage", run)
         self.assertEqual(report["plan_sha256"], original["plan_sha256"])
         worlds = {world["name"]: world for world in report["worlds"]}
         for previous in original["worlds"]:
@@ -272,6 +302,101 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 self.assertEqual(row["status_counts"], {"sampled": 2 - missing, "unavailable": missing, "not-selected": 0})
                 self.assertEqual((row["sample_count"], row["interval_runs"]), (count, intervals))
                 self.assertEqual((row["peak_sampled_rss_bytes"], row["peak_rss_runs"]), (rss * 4096, peaks))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux filesystem allocation counters")
+    def test_storage_uses_selected_sealed_files_and_directories_including_unmet_outcomes(self):
+        name = "ghost-internet"
+        # Leave the original passing run on disk, outside the new selection.
+        self.bundles[name] = [self.seal(name, 8, crossed_dns=True)]
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        code, out, err = self._verify_prepared(self.roots, "--include-storage")
+        self.assertEqual((code, err), (1, ""))
+        report = json.loads(out)
+        self.assertEqual(report["schema_version"], 3)
+        self.assertIs(report["recorded_outcomes_met"], False)
+        self.assertEqual(report["plan_sha256"], decode_world_repeatability_plan(self.plan()).sha256)
+        all_directories = []
+        for world in report["worlds"]:
+            name = world["name"]
+            self.assertIn("resource_summary", world)
+            directories = []
+            for run, bundle in zip(world["runs"], self.bundles[name], strict=True):
+                self.assertIn("qemu_resources", run)
+                directory = self.roots[name] / bundle.manifest.run.experiment_id
+                directories.append(directory)
+                storage = run["storage"]
+                self.assertEqual(storage["scope"], "sealed-evidence-filesystem-allocation")
+                self.assertEqual((storage["schema_version"], storage["stat_block_bytes"]), (1, 512))
+                self.assertIn("checked_at_utc", storage)
+                self.assertEqual(storage["experiment_id"], directory.name)
+                self.assertEqual(storage["manifest_sha256"], bundle.manifest.sha256)
+                manifest_digest = sha256((directory / "manifest.json").read_bytes()).hexdigest()
+                self.assertEqual(storage["manifest_file_sha256"], manifest_digest)
+                expected = _storage_totals([directory])
+                self.assertEqual(storage["components"], expected["components"])
+                self.assertEqual(storage["directory_allocated_bytes"], expected["directory_allocated_bytes"])
+                self.assertEqual(storage["total_allocated_bytes"], expected["allocated_bytes"])
+            self.assertEqual(world["storage_summary"], _storage_totals(directories))
+            all_directories.extend(directories)
+        self.assertEqual(len(all_directories), 7)
+        self.assertEqual(report["storage_summary"], _storage_totals(all_directories))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux filesystem allocation counters")
+    def test_storage_refuses_unrecognized_member_without_partial_totals(self):
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        options = ("--include-resources", "--include-storage")
+        code, out, err = self._verify_prepared(self.roots, *options)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["storage_summary"]["bundles"], 7)
+        last = self.bundles["custom"][0].manifest.run.experiment_id
+        (self.roots["custom"] / last / "unexpected").write_bytes(b"untracked")
+        code, out, err = self._verify_prepared(self.roots, *options)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIs(json.loads(err)["ok"], False)
+        self.assertIn("unrecognized", json.loads(err)["error"])
+
+    @unittest.skipIf(sys.platform == "linux", "requires a platform without Linux allocation counters")
+    def test_storage_refuses_an_unsupported_platform_without_returning_a_resource_report(self):
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        code, out, err = self._verify_prepared(self.roots, "--include-storage")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("Linux", json.loads(err)["error"])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux directory descriptors")
+    def test_storage_refuses_an_identical_copy_substituted_after_plan_checks(self):
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        check_budget = repeatability._study_timeout
+        root = self.roots["blackout"]
+        run = root / self.bundles["blackout"][0].manifest.run.experiment_id
+
+        def replace_checked_bundle(cohorts):
+            timeout = check_budget(cohorts)
+            saved = run.rename(self.root / "saved")
+            shutil.copytree(saved, run)
+            return timeout
+
+        with patch.object(repeatability, "_study_timeout", side_effect=replace_checked_bundle):
+            code, out, err = self._verify_prepared(self.roots, "--include-storage")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("changed before allocation", json.loads(err)["error"])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux directory descriptors")
+    def test_storage_rechecks_early_world_files_after_assessing_the_last_world(self):
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        review = repeatability._review_world
+        run = self.bundles[WORLD_NAMES[0]][0].manifest.run.experiment_id
+        manifest = self.roots[WORLD_NAMES[0]] / run / "manifest.json"
+
+        def change_measured_file(cohort, **kwargs):
+            result = review(cohort, **kwargs)
+            if cohort.selection.name == WORLD_NAMES[-1]:
+                manifest.write_bytes(manifest.read_bytes() + b"\n")
+            return result
+
+        with patch.object(repeatability, "_review_world", side_effect=change_measured_file):
+            code, out, err = self._verify_prepared(self.roots, "--include-storage")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("bundle member changed", json.loads(err)["error"])
 
     def test_resealed_rss_disagreement_refuses_the_whole_resource_report(self):
         name = "ghost-internet"
@@ -597,6 +722,8 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         with patch.object(EvidenceBundle, "open", side_effect=AssertionError("Opened evidence before plan validation")) as opened:
             with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
                 repeatability.verify_world_repeatability(typed, self.roots, include_resources="yes")
+            with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
+                repeatability.verify_world_repeatability(typed, self.roots, include_storage=1)
             for forged in (replace(typed, worlds=typed.worlds[:1]), replace(typed, sha256="0" * 64)):
                 with self.subTest(worlds=len(forged.worlds)), self.assertRaises(repeatability.WorldRepeatabilityError):
                     repeatability.verify_world_repeatability(forged, self.roots)
@@ -605,12 +732,22 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
     def test_combined_manifest_budget_precedes_any_raw_or_event_verification(self):
         typed = decode_world_repeatability_plan(self.plan())
         individual = max(bundle.manifest.event_count for bundles in self.bundles.values() for bundle in bundles)
-        with patch.object(repeatability, "MAX_COMPARISON_EVENTS", individual), patch.object(
-            EvidenceBundle, "verify", side_effect=AssertionError("Read evidence before checking the study budget"),
-        ) as verified:
-            with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "combined evidence verification budget"):
-                repeatability.verify_world_repeatability(typed, self.roots)
+        with (
+            patch.object(repeatability, "MAX_COMPARISON_EVENTS", individual),
+            patch.object(
+                EvidenceBundle, "verify", side_effect=AssertionError("Read evidence before checking the study budget"),
+            ) as verified,
+            patch.object(
+                repeatability, "_hold_evidence_allocation", side_effect=AssertionError("Measured before budget check"),
+            ) as measured,
+        ):
+            for options in ({}, {"include_storage": True}):
+                with self.subTest(options=options), self.assertRaisesRegex(
+                    repeatability.WorldRepeatabilityError, "combined evidence verification budget",
+                ):
+                    repeatability.verify_world_repeatability(typed, self.roots, **options)
             verified.assert_not_called()
+            measured.assert_not_called()
 
 
 if __name__ == "__main__":

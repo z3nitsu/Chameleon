@@ -3,6 +3,7 @@
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import islice
@@ -32,6 +33,26 @@ class EvidenceAllocationError(ValueError):
 
 def _identity(info: os.stat_result) -> tuple[int, int, int]:
     return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+@dataclass(frozen=True, slots=True)
+class _AllocationTarget:
+    """Bind the selected directories before opening the study's manifests."""
+
+    selected_root: Path
+    root: Path
+    run_id: str
+    root_identity: tuple[int, int, int]
+    directory_identity: tuple[int, int, int]
+
+    @classmethod
+    def select(cls, root: Path, run_id: str) -> "_AllocationTarget":
+        try:
+            run_id = experiment_id(run_id)
+            resolved = root.resolve(strict=True)
+            return cls(root, resolved, run_id, _identity(resolved.lstat()), _identity((resolved / run_id).lstat()))
+        except (EvidenceError, OSError, RuntimeError) as exc:
+            raise EvidenceAllocationError("Could not identify the selected evidence directory") from exc
 
 
 def _allocation_state(info: os.stat_result) -> tuple[int, ...]:
@@ -79,10 +100,13 @@ def _component(names: tuple[str, ...], observed: dict[str, os.stat_result]) -> d
 
 
 def _measure_bundle(
-    root: Path, run_id: str, manifest_sha256: str, root_fd: int, directory: int, flags: int,
+    target: _AllocationTarget, manifest_sha256: str, root_fd: int, directory: int, flags: int, stack: ExitStack,
 ) -> dict[str, object]:
+    root, run_id = target.root, target.run_id
     root_identity = _identity(os.fstat(root_fd))
     directory_info = os.fstat(directory)
+    if root_identity != target.root_identity or _identity(directory_info) != target.directory_identity:
+        raise EvidenceAllocationError("The selected evidence root or bundle changed before allocation measurement")
     directory_state = _allocation_state(directory_info)
     device = directory_info.st_dev
     if device != root_identity[0]:
@@ -118,15 +142,24 @@ def _measure_bundle(
                 if stream.read(_MAX_ARTIFACT_INDEX_BYTES + 1) != canonical_json(record.to_dict()) + b"\n":
                     raise EvidenceAllocationError("A retained artifact index differs from its sealed manifest record")
 
-    for name, previous in observed.items():
-        if _allocation_state(os.stat(name, dir_fd=directory, follow_symlinks=False)) != _allocation_state(previous):
-            raise EvidenceAllocationError("A measured bundle member changed before allocation verification finished")
-    if (
-        _members(directory, flags) != names or _allocation_state(os.fstat(directory)) != directory_state
-        or _allocation_state(os.stat(run_id, dir_fd=root_fd, follow_symlinks=False)) != directory_state
-        or _identity(root.lstat()) != root_identity
-    ):
-        raise EvidenceAllocationError("The evidence root or sealed bundle changed during measurement")
+    def recheck() -> None:
+        # Keep only directory descriptors across the study. Re-observe the
+        # original names and allocation state before releasing those handles.
+        try:
+            for name, previous in observed.items():
+                current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if _allocation_state(current) != _allocation_state(previous):
+                    raise EvidenceAllocationError("A measured bundle member changed before allocation verification finished")
+            if (
+                _members(directory, flags) != names or _allocation_state(os.fstat(directory)) != directory_state
+                or _allocation_state(os.stat(run_id, dir_fd=root_fd, follow_symlinks=False)) != directory_state
+                or _identity(root.lstat()) != root_identity or _identity(target.selected_root.stat()) != root_identity
+            ):
+                raise EvidenceAllocationError("The evidence root or sealed bundle changed during measurement")
+        except OSError as exc:
+            raise EvidenceAllocationError("Could not recheck the measured evidence inventory") from exc
+
+    stack.callback(recheck)
 
     components = {
         "manifest": _component((_MANIFEST_FILE,), observed),
@@ -145,6 +178,25 @@ def _measure_bundle(
     }
 
 
+def _hold_evidence_allocation(
+    stack: ExitStack, target: _AllocationTarget, *, manifest_sha256: str,
+) -> dict[str, object]:
+    """The measurement is provisional until the caller's stack exits successfully."""
+    if sys.platform != "linux":
+        raise EvidenceAllocationError("Sealed evidence allocation measurement requires Linux")
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        root_fd = os.open(target.root, flags)
+        stack.callback(os.close, root_fd)
+        directory = os.open(target.run_id, flags, dir_fd=root_fd)
+        stack.callback(os.close, directory)
+        return _measure_bundle(target, manifest_sha256, root_fd, directory, flags, stack)
+    except EvidenceError as exc:
+        raise EvidenceAllocationError(str(exc)) from exc
+    except (OSError, RuntimeError) as exc:
+        raise EvidenceAllocationError("Could not safely measure the sealed evidence directory") from exc
+
+
 def measure_evidence_allocation(root: Path, run_id: str, *, manifest_sha256: str) -> dict[str, object]:
     """Verify one bundle on held descriptors and report its current Linux allocation."""
     if sys.platform != "linux":
@@ -152,16 +204,7 @@ def measure_evidence_allocation(root: Path, run_id: str, *, manifest_sha256: str
     if type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None:
         raise EvidenceAllocationError("Supply a lowercase SHA-256 pin for the sealed manifest")
     try:
-        run_id = experiment_id(run_id)
-        root = root.resolve(strict=True)
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         with ExitStack() as stack:
-            root_fd = os.open(root, flags)
-            stack.callback(os.close, root_fd)
-            directory = os.open(run_id, flags, dir_fd=root_fd)
-            stack.callback(os.close, directory)
-            return _measure_bundle(root, run_id, manifest_sha256, root_fd, directory, flags)
-    except EvidenceError as exc:
-        raise EvidenceAllocationError(str(exc)) from exc
-    except (OSError, RuntimeError) as exc:
+            return _hold_evidence_allocation(stack, _AllocationTarget.select(root, run_id), manifest_sha256=manifest_sha256)
+    except OSError as exc:
         raise EvidenceAllocationError("Could not safely measure the sealed evidence directory") from exc

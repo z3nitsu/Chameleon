@@ -2,6 +2,7 @@
 """Check a manifest-pinned network smoke study across the reviewed worlds."""
 
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -9,6 +10,7 @@ from typing import Any, cast
 from .comparison import MAX_COMPARISON_EVENTS, MAX_COMPARISON_LOG_BYTES, MAX_COMPARISON_RAW_BYTES, MAX_REPORT_BYTES
 from .controller import CleanupStatus, Outcome
 from .evidence import EvidenceBundle, EvidenceError
+from .evidence_allocation import EvidenceAllocationError, _AllocationTarget, _hold_evidence_allocation
 from .evidence_manifest import canonical_json
 from .fixture_profile_report import _cohort_identity
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
@@ -30,6 +32,11 @@ _RESOURCE_LIMITATIONS = (
     "CPU deltas span each role's sample window. Sampled RSS can include shared pages and can miss a higher peak.",
     "Retained bytes cover raw artifacts and normalized events. They exclude metadata and filesystem allocation.",
     "The unpaired network fixture has no QEMU resource collector. An empty set of roles supplies no measurement.",
+)
+_STORAGE_LIMITATIONS = (
+    "Storage covers the selected sealed bundles and their directories, including runs with unmet outcomes.",
+    "Filesystem allocation is sampled per bundle. Shared extents can count more than once. "
+    "These values exclude spools, journals, VM disks and provider logs and do not measure peak usage.",
 )
 
 
@@ -251,13 +258,68 @@ def _review_world(cohort: _WorldEvidence, *, include_resources: bool) -> dict[st
     }
 
 
+def _storage_summary(measurements: list[dict[str, Any]]) -> dict[str, object]:
+    components = {
+        name: {
+            field: sum(row["components"][name][field] for row in measurements)
+            for field in ("files", "logical_bytes", "allocated_bytes")
+        }
+        for name in measurements[0]["components"]
+    }
+    return {
+        "bundles": len(measurements),
+        "files": sum(item["files"] for item in components.values()),
+        "logical_bytes": sum(item["logical_bytes"] for item in components.values()),
+        "directory_allocated_bytes": sum(row["directory_allocated_bytes"] for row in measurements),
+        "allocated_bytes": sum(row["total_allocated_bytes"] for row in measurements),
+        "components": components,
+    }
+
+
+def _review_storage(
+    cohorts: tuple[_WorldEvidence, ...], targets: Mapping[str, _AllocationTarget],
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    # The combined study budget has already passed. Hold both directories
+    # per run until every protocol and resource observation has been checked.
+    try:
+        with ExitStack() as stack:
+            measured: dict[str, dict[str, Any]] = {
+                pin.experiment_id: _hold_evidence_allocation(
+                    stack, targets[pin.experiment_id], manifest_sha256=pin.manifest_sha256,
+                )
+                for cohort in cohorts for pin in cohort.selection.runs
+            }
+            results = [_review_world(cohort, include_resources=True) for cohort in cohorts]
+            for result in results:
+                runs = cast(list[dict[str, Any]], result["runs"])
+                for run in runs:
+                    allocation = measured[run["experiment_id"]]
+                    resources = run["qemu_resources"]
+                    if (
+                        allocation["manifest_sha256"] != resources["manifest_sha256"]
+                        or allocation["experiment_id"] != resources["experiment_id"]
+                        or any(
+                            allocation["components"][name]["logical_bytes"] != resources["retained_bytes"][name]
+                            for name in ("raw_artifacts", "normalized_events")
+                        )
+                    ):
+                        raise WorldRepeatabilityError("Storage differs from the verified run and retained byte counts")
+                    run["storage"] = allocation
+                result["storage_summary"] = _storage_summary([run["storage"] for run in runs])
+            return results, _storage_summary(list(measured.values()))
+    except EvidenceAllocationError as exc:
+        raise WorldRepeatabilityError(str(exc)) from exc
+    except OSError as exc:
+        raise WorldRepeatabilityError("Could not safely finish the study storage measurement") from exc
+
+
 def verify_world_repeatability(
-    plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False,
+    plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False, include_storage: bool = False,
 ) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
     _require_study_roots(roots)
-    if type(include_resources) is not bool:
-        raise WorldRepeatabilityError("Resource selection requires a boolean")
+    if type(include_resources) is not bool or type(include_storage) is not bool:
+        raise WorldRepeatabilityError("Resource and storage selection require boolean flags")
     if type(plan) is not WorldRepeatabilityPlan:
         raise WorldRepeatabilityError("Supply a validated version 1 repeatability plan")
     try:
@@ -266,21 +328,39 @@ def verify_world_repeatability(
         raise WorldRepeatabilityError("The repeatability plan has an invalid selection") from exc
     if checked != plan:
         raise WorldRepeatabilityError("The repeatability plan selection or digest differs from its canonical form")
-    cohorts = tuple(
-        _world_evidence(selection, (_open_run(roots[selection.name], selection.name, pin.experiment_id) for pin in selection.runs))
-        for selection in plan.worlds
-    )
+    targets: dict[str, _AllocationTarget] = {}
+
+    def open_selected(name: str, run_id: str) -> EvidenceBundle:
+        root = roots[name]
+        if include_storage:
+            try:
+                targets[run_id] = _AllocationTarget.select(root, run_id)
+            except EvidenceAllocationError as exc:
+                raise WorldRepeatabilityError(str(exc)) from exc
+            root = targets[run_id].root
+        return _open_run(root, name, run_id)
+
+    cohorts = tuple(_world_evidence(
+        selection, (open_selected(selection.name, pin.experiment_id) for pin in selection.runs),
+    ) for selection in plan.worlds)
     timeout = _study_timeout(cohorts)
-    results = [_review_world(cohort, include_resources=include_resources) for cohort in cohorts]
+    storage = None
+    if include_storage:
+        results, storage = _review_storage(cohorts, targets)
+        limitations = _LIMITATIONS + _RESOURCE_LIMITATIONS + _STORAGE_LIMITATIONS
+    else:
+        results = [_review_world(cohort, include_resources=include_resources) for cohort in cohorts]
+        limitations = _LIMITATIONS + (_RESOURCE_LIMITATIONS if include_resources else ())
     report = {
-        "schema_version": 2 if include_resources else 1,
+        "schema_version": 3 if include_storage else 2 if include_resources else 1,
         "scope": "recorded-world-repeatability",
         "plan_sha256": plan.sha256,
         "fixture": {"id": "network-smoke", "sha256": NETWORK_SMOKE_FILES_FIXTURE_SHA256},
         "timeout_seconds": timeout,
         "recorded_outcomes_met": all(result["recorded_outcomes_met"] is True for result in results),
         "worlds": results,
-        "limitations": list(_LIMITATIONS + (_RESOURCE_LIMITATIONS if include_resources else ())),
+        **({"storage_summary": storage} if storage is not None else {}),
+        "limitations": list(limitations),
     }
     if len(canonical_json(report)) > MAX_REPORT_BYTES:
         raise WorldRepeatabilityError("The repeatability review exceeds the report budget")

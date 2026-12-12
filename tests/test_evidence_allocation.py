@@ -204,6 +204,25 @@ class EvidenceAllocationTests(unittest.TestCase):
         self.assertEqual(raw_path.read_bytes(), ARTIFACT)
         EvidenceBundle.open(self.root, RUN_ID).verify()
 
+    def test_cli_refuses_a_retargeted_root_even_when_the_original_directory_is_unchanged(self):
+        manifest = _sealed_bundle(self.root)
+        other = self.root / "replacement"
+        other.mkdir()
+        selected = self.root / "selected"
+        selected.symlink_to(self.root, target_is_directory=True)
+        verify = evidence_allocation._verify_file_content
+
+        def verify_then_retarget(stream, record):
+            verify(stream, record)
+            if record.artifact_id == "source-log":
+                selected.unlink()
+                selected.symlink_to(other, target_is_directory=True)
+
+        with patch.object(evidence_allocation, "_verify_file_content", side_effect=verify_then_retarget):
+            code, out, err = _measure_cli(selected, manifest.sha256)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("changed during measurement", json.loads(err)["error"])
+
 
 class EvidenceAllocationPlatformTests(unittest.TestCase):
     @unittest.skipIf(sys.platform == "linux", "Linux measures the actual allocation")

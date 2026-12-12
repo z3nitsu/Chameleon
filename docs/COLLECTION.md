@@ -274,6 +274,8 @@ The read-only command verifies the direct sealed layout. It covers `manifest.jso
 
 Allocation is a point-in-time measurement calculated from `st_blocks` in 512-byte units. Sparse files, compression, and shared extents can affect these figures. The sum describes what the filesystem reports for the selected inodes. Separate measurements are required for quota charges, peak storage, and the rest of the deployment, including spools, journals, VM disks, and provider logs. Host and cgroup peaks and controller costs also require the dedicated release workload measurements. [Linux inode metadata](https://man7.org/linux/man-pages/man7/inode.7.html#DESCRIPTION) · [Resource budget](ROADMAP.md#resource-budgets)
 
+Use [study storage measurement](COMPARISON.md#measure-storage-across-a-repeatability-study) to include these counters across a portable five-world selection and compare the retained file sizes with the verified resource records.
+
 ### Measure native network packet storage
 
 Use the `manifest_sha256` recorded by the original qualification or a trusted packet verification. It pins the exact `complete.json` bytes. On Linux, run the read-only storage measurement against the completed packet directory.

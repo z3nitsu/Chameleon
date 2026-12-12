@@ -510,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
     repeatability.add_argument("plan", type=Path, help="Versioned JSON plan pinning each world and sealed run")
     repeatability.add_argument("--include-resources", action="store_true",
                                help="Verify per-role QEMU samples and report retained bytes for each world")
+    repeatability.add_argument("--include-storage", action="store_true",
+                               help="Include resource observations and measure sealed Linux storage by run, world and study")
     for operation in (prepare_repeatability, repeatability):
         operation.add_argument(
             "--root", required=True, action="append", nargs=2, metavar=("WORLD", "DIRECTORY"),
@@ -1106,7 +1108,9 @@ def main(argv: list[str] | None = None) -> int:
                 _write_study_plan(_prepare_world_repeatability(args.root, args.run, args.dns_scope))
                 return 0
             elif args.action == "verify-world-repeatability":
-                output = _verify_world_repeatability(args.plan, args.root, include_resources=args.include_resources)
+                output = _verify_world_repeatability(
+                    args.plan, args.root, include_resources=args.include_resources, include_storage=args.include_storage,
+                )
                 met = output["recorded_outcomes_met"] is True
                 print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
                 return 0 if met else 1
@@ -1410,14 +1414,16 @@ def _prepare_world_repeatability(
 
 
 def _verify_world_repeatability(
-    plan_path: Path, world_roots: list[list[str]], *, include_resources: bool,
+    plan_path: Path, world_roots: list[list[str]], *, include_resources: bool, include_storage: bool,
 ) -> dict[str, object]:
     from .world_repeatability import WorldRepeatabilityError, verify_world_repeatability
     from .world_repeatability_plan import load_world_repeatability_plan
 
     roots = _repeatability_roots(world_roots)
     try:
-        return verify_world_repeatability(load_world_repeatability_plan(plan_path), roots, include_resources=include_resources)
+        return verify_world_repeatability(
+            load_world_repeatability_plan(plan_path), roots, include_resources=include_resources, include_storage=include_storage,
+        )
     except WorldRepeatabilityError as exc:
         raise ConfigurationError(str(exc)) from exc
 
