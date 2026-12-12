@@ -202,6 +202,18 @@ def qualification_volume(policy: DirectLogStoragePolicy, state_root: Path) -> It
         yield volume
 
 
+def require_evidence_mount(policy: DirectLogStoragePolicy, evidence: EvidenceStoragePolicy) -> None:
+    """Check the saved relationship without touching the mount or its contents."""
+    if (
+        type(policy) is not DirectLogStoragePolicy or type(evidence) is not EvidenceStoragePolicy
+        or evidence.directory != (Path(policy.directory) / "evidence").as_posix()
+        or evidence.directory_identity.device != policy.directory_identity.device
+        or evidence.directory_identity == policy.directory_identity
+        or evidence.capacity_bytes != policy.capacity_bytes or evidence.inode_capacity != policy.inode_capacity
+    ):
+        raise QualificationVolumeError("The evidence enrollment must match the dedicated tmpfs child and exact limits")
+
+
 @contextmanager
 def enrolled_qualification_volume(
     policy: DirectLogStoragePolicy, state_root: Path, evidence: EvidenceStoragePolicy,
@@ -229,13 +241,8 @@ def _qualification_volume(
     root = Path(policy.directory)
     if state_root.is_relative_to(root) or root.is_relative_to(state_root):
         raise QualificationVolumeError("Quota qualification requires state and evidence paths on separate devices")
-    if evidence is not None and (
-        evidence.directory != (root / "evidence").as_posix()
-        or evidence.directory_identity.device != policy.directory_identity.device
-        or evidence.directory_identity == policy.directory_identity
-        or evidence.capacity_bytes != policy.capacity_bytes or evidence.inode_capacity != policy.inode_capacity
-    ):
-        raise QualificationVolumeError("The evidence enrollment must match the dedicated tmpfs child and exact limits")
+    if evidence is not None:
+        require_evidence_mount(policy, evidence)
     directory_flags, _ = _linux_flags()
     if not hasattr(os, "O_TMPFILE"):
         raise QualificationVolumeError("Quota qualification requires unnamed Linux temporary-file support")
