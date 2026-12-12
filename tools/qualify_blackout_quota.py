@@ -18,13 +18,12 @@ from chameleon.controller import Budget, EvidenceStatus, Outcome, Phase, RunReco
 from chameleon.controller_status import inspect_controller_status
 from chameleon.direct_log_storage import DirectLogStoragePolicy
 from chameleon.evidence_manifest import _SHA256, experiment_id
-from chameleon.qemu_resource_capture import MAX_QEMU_RESOURCE_CAPTURE_BYTES
 from chameleon.run_cancellation import cancellation_signals
 from chameleon.smoke_cli import _record_result, run_blackout_command
 from chameleon.smoke_control import SmokeLab, SmokeLibvirtControl
-from chameleon.smoke_evidence import MAX_SMOKE_CONSOLE_BYTES, _MAX_CAPTURE_HEADER, _MAX_RESERVATION_BYTES
 from chameleon.smoke_journal import SmokeJournal
 from tools.blackout_quota_evidence import QuotaInputs, verify_inputs, verify_inventory
+from tools.blackout_quota_pressure import REQUIRED_INODES, STAGING_FILE_LIMITS, QuotaPressure
 from tools.blackout_recovery_journal import BlackoutQuotaFacts, verify_quota_journals
 from tools.evidence_quota_scenario import _publisher_errno
 from tools.evidence_quota_volume import QuotaExhaustion, QuotaSpace, _QualificationVolume, enrolled_qualification_volume
@@ -41,46 +40,6 @@ class _Observation:
     journals: BlackoutQuotaFacts
     inputs: QuotaInputs
     manifest_sha256: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class _Pressure:
-    allocation: QuotaExhaustion
-    baseline: QuotaSpace
-    staged: QuotaSpace
-    full: QuotaSpace
-    released: QuotaSpace
-
-    def verify_release(self) -> None:
-        # Only the filler accounts for data pages between staging and release.
-        # The failed candidate directory and its empty run.json still use inodes.
-        if (
-            not self.baseline.block_bytes == self.staged.block_bytes == self.full.block_bytes == self.released.block_bytes
-            or not self.baseline.available_bytes > self.staged.available_bytes == self.allocation.bytes_written
-            or self.full.available_bytes != 0 or self.released.available_bytes != self.staged.available_bytes
-            or not (
-                self.baseline.available_inodes > self.staged.available_inodes
-                > self.released.available_inodes > self.full.available_inodes > 0
-            )
-        ):
-            raise QualificationError("The evidence volume did not account for the staged capture and released filler")
-
-    def report(self, recovered: QuotaSpace, policy: DirectLogStoragePolicy) -> dict[str, object]:
-        if (
-            recovered.block_bytes != self.released.block_bytes
-            or recovered.available_bytes >= self.released.available_bytes
-            or recovered.available_inodes >= self.released.available_inodes
-        ):
-            raise QualificationError("The recovered evidence bundle lacks a matching storage measurement")
-        return {
-            "kind": "tmpfs", "inode_capacity": policy.inode_capacity, **asdict(self.allocation),
-            "samples": {
-                "baseline": asdict(self.baseline), "staged": asdict(self.staged), "full": asdict(self.full),
-                "released": asdict(self.released), "recovered": asdict(recovered),
-            },
-            "retained_growth_bytes": self.baseline.available_bytes - recovered.available_bytes,
-            "retained_growth_inodes": self.baseline.available_inodes - recovered.available_inodes,
-        }
 
 
 def _record(job: _Job, run_id: str, *, pending: bool) -> RunRecord:
@@ -122,7 +81,7 @@ class _Session:
         if self.observe(first.record, "baseline") != first:
             raise QualificationError("The previously sealed Blackout control changed during qualification")
 
-    def run(self, first: _Observation) -> tuple[_Observation, _Pressure]:
+    def run(self, first: _Observation) -> tuple[_Observation, QuotaPressure]:
         """Hold pressure beyond the failed write until the journal and both runs have been reread."""
         starting: _Observation | None = None
         allocation: QuotaExhaustion | None = None
@@ -138,12 +97,7 @@ class _Session:
             _check_launch(self.job, lab, spec)
             verify_inventory(root, first.record.run_id)
             self.check_baseline(first)
-            # Allow for both generations of an atomic resource update. The
-            # spool takes four inodes and a complete six-artifact bundle takes sixteen.
-            baseline = self.volume.require_staging_space((
-                _MAX_RESERVATION_BYTES, MAX_SMOKE_CONSOLE_BYTES + _MAX_CAPTURE_HEADER,
-                MAX_QEMU_RESOURCE_CAPTURE_BYTES, MAX_QEMU_RESOURCE_CAPTURE_BYTES,
-            ), inodes=20)
+            baseline = self.volume.require_staging_space(STAGING_FILE_LIMITS, inodes=REQUIRED_INODES)
             return SmokeLibvirtControl(lab, journal)
 
         @contextmanager
@@ -207,7 +161,7 @@ class _Session:
                 raise QualificationError("The original observations changed while storage was exhausted")
             self.check_baseline(first)
             full = self.volume.space()
-        measurement = _Pressure(allocation, baseline, staged, full, self.volume.space())
+        measurement = QuotaPressure(allocation, baseline, staged, full, self.volume.space())
         measurement.verify_release()
         return pending, measurement
 

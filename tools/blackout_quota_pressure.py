@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Account for the five tmpfs observations in a Blackout publication trial."""
+
+from dataclasses import asdict, dataclass
+import errno
+
+from chameleon.direct_log_storage import DirectLogStoragePolicy
+from chameleon.qemu_resource_capture import MAX_QEMU_RESOURCE_CAPTURE_BYTES
+from chameleon.smoke_evidence import MAX_SMOKE_CONSOLE_BYTES, _MAX_CAPTURE_HEADER, _MAX_RESERVATION_BYTES
+from tools.evidence_quota_volume import (
+    MAX_QUALIFICATION_VOLUME_BYTES, QuotaExhaustion, QuotaSpace, _INODES_AFTER_FILL,
+)
+from tools.qualify_blackout_recovery import QualificationError
+
+
+# An atomic resource update may briefly retain both generations.
+STAGING_FILE_LIMITS = (
+    _MAX_RESERVATION_BYTES, MAX_SMOKE_CONSOLE_BYTES + _MAX_CAPTURE_HEADER,
+    MAX_QEMU_RESOURCE_CAPTURE_BYTES, MAX_QEMU_RESOURCE_CAPTURE_BYTES,
+)
+_SPOOL_INODES = 4  # One directory and the three retained inputs.
+_BUNDLE_INODES = 16  # Directory, run, events, manifest and six raw/index pairs.
+REQUIRED_INODES = _SPOOL_INODES + _BUNDLE_INODES
+_STAGES = ("baseline", "staged", "full", "released", "recovered")
+_COUNTERS = {"errno", "bytes_written", "capacity_bytes", "inode_capacity", "retained_growth_bytes", "retained_growth_inodes"}
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaPressure:
+    """Space measurements through the release of the unnamed filler."""
+
+    allocation: QuotaExhaustion
+    baseline: QuotaSpace
+    staged: QuotaSpace
+    full: QuotaSpace
+    released: QuotaSpace
+
+    def verify_release(self) -> None:
+        # Only the filler accounts for data pages between staging and release.
+        # The failed candidate directory and its empty run.json still use inodes.
+        if (
+            not self.baseline.block_bytes == self.staged.block_bytes == self.full.block_bytes == self.released.block_bytes
+            or not self.baseline.available_bytes > self.staged.available_bytes == self.allocation.bytes_written
+            or self.full.available_bytes != 0 or self.released.available_bytes != self.staged.available_bytes
+            or not (
+                self.baseline.available_inodes > self.staged.available_inodes
+                > self.released.available_inodes > self.full.available_inodes > 0
+            )
+        ):
+            raise QualificationError("The evidence volume did not account for the staged capture and released filler")
+
+    def report(self, recovered: QuotaSpace, policy: DirectLogStoragePolicy) -> dict[str, object]:
+        self.verify_release()
+        block = self.baseline.block_bytes
+        samples = (self.baseline, self.staged, self.full, self.released, recovered)
+        if (
+            type(policy) is not DirectLogStoragePolicy or policy.directory_owner_uid == 0
+            or not 0 < policy.capacity_bytes <= MAX_QUALIFICATION_VOLUME_BYTES
+            or self.allocation.capacity_bytes != policy.capacity_bytes or self.allocation.errno != errno.ENOSPC
+            or self.allocation.bytes_written <= 0
+            or not 4096 <= block <= 65536 or block & (block - 1) or policy.capacity_bytes % block
+            or any(
+                not 0 <= sample.available_bytes < policy.capacity_bytes or sample.available_bytes % block
+                or not 0 <= sample.available_inodes < policy.inode_capacity
+                for sample in samples
+            )
+            or self.baseline.available_inodes < REQUIRED_INODES
+            or self.baseline.available_inodes - self.staged.available_inodes < _SPOOL_INODES
+            or self.staged.available_inodes - self.released.available_inodes < 2
+            or self.full.available_inodes < _INODES_AFTER_FILL
+            or self.baseline.available_bytes <= sum((limit + block - 1) // block * block for limit in STAGING_FILE_LIMITS)
+        ):
+            raise QualificationError("The quota measurements differ from the enrolled capacity or staging requirements")
+        if (
+            recovered.block_bytes != self.released.block_bytes
+            or recovered.available_bytes >= self.released.available_bytes
+            or self.staged.available_inodes - recovered.available_inodes < _BUNDLE_INODES
+            or recovered.available_inodes >= self.released.available_inodes
+        ):
+            raise QualificationError("The recovered evidence bundle lacks a matching storage measurement")
+        return {
+            "kind": "tmpfs", "inode_capacity": policy.inode_capacity, **asdict(self.allocation),
+            "samples": {stage: asdict(sample) for stage, sample in zip(_STAGES, samples, strict=True)},
+            "retained_growth_bytes": self.baseline.available_bytes - recovered.available_bytes,
+            "retained_growth_inodes": self.baseline.available_inodes - recovered.available_inodes,
+        }
+
+
+def _sample(value: object) -> QuotaSpace:
+    if (
+        type(value) is not dict or value.keys() != {"block_bytes", "available_bytes", "available_inodes"}
+        or any(type(number) is not int for number in value.values())
+    ):
+        raise QualificationError("Invalid Blackout quota space sample")
+    return QuotaSpace(**value)
+
+
+def verify_pressure_report(value: object, policy: DirectLogStoragePolicy) -> dict[str, object]:
+    """Recompute a saved pressure report without probing the original mount."""
+    if (
+        type(value) is not dict or value.keys() != _COUNTERS | {"kind", "samples"}
+        or type(value["kind"]) is not str or value["kind"] != "tmpfs"
+        or any(type(value[key]) is not int for key in _COUNTERS)
+        or type(value["samples"]) is not dict or value["samples"].keys() != set(_STAGES)
+    ):
+        raise QualificationError("Invalid Blackout quota pressure report")
+    allocation = QuotaExhaustion(value["errno"], value["bytes_written"], value["capacity_bytes"])
+    baseline, staged, full, released, recovered = (_sample(value["samples"][stage]) for stage in _STAGES)
+    expected = QuotaPressure(allocation, baseline, staged, full, released).report(recovered, policy)
+    if value != expected:
+        raise QualificationError("The saved quota report differs from the enrolled limits or measured growth")
+    return expected
