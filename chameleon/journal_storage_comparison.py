@@ -31,17 +31,22 @@ def append_run_id(previous: str, run_id: str) -> str:
 
 def validate_journal_storage(report: dict[str, object]) -> None:
     """Check one observation before publication or after removing the CLI success flag."""
+    version = report.get("schema_version") if type(report) is dict else None
+    if type(version) is not int or version not in (1, 2):
+        raise EvidenceError("Invalid managed journal storage observation")
+    identity = _IDENTITY if version == 1 else (*_IDENTITY, "host_boot_sha256")
     _fields(report, "journal storage report", {
-        "schema_version", "scope", *_IDENTITY, *_TIMES, "stat_block_bytes", "files",
+        "schema_version", "scope", *identity, *_TIMES, "stat_block_bytes", "files",
         "total_logical_bytes", "total_allocated_bytes", *_COUNTS, "run_ids_sha256", "live_containment_verified",
     })
     if (
-        type(report["schema_version"]) is not int or report["schema_version"] != 1
-        or report["scope"] != _SCOPE or report["profile"] not in ("single", "paired")
+        report["scope"] != _SCOPE or report["profile"] not in ("single", "paired")
         or type(report["stat_block_bytes"]) is not int or report["stat_block_bytes"] != _STAT_BLOCK_BYTES
         or report["live_containment_verified"] is not False
     ):
         raise EvidenceError("Invalid managed journal storage observation")
+    if version == 2:
+        _matching(report["host_boot_sha256"], "journal host boot", _SHA256)
     _matching(report["deployment_sha256"], "journal deployment", _SHA256)
     identities = {_matching(report["state_identity_sha256"], "journal state identity", _SHA256)}
     start, end = (report[key] for key in _TIMES)
@@ -110,6 +115,8 @@ def compare_journal_storage(
     for pin in (before_sha256, after_sha256):
         _matching(pin, "journal report SHA-256", _SHA256)
     first, last = _read(before, before_sha256), _read(after, after_sha256)
+    if first["schema_version"] != last["schema_version"] or first.get("host_boot_sha256") != last.get("host_boot_sha256"):
+        raise EvidenceError("Journal observations must use the same format and host boot")
     if any(first[key] != last[key] for key in _IDENTITY):
         raise EvidenceError("Journal comparison requires the same deployment, profile and state directory")
     if datetime.fromisoformat(first["checked_until_utc"]) >= datetime.fromisoformat(last["checked_from_utc"]):
@@ -132,7 +139,8 @@ def compare_journal_storage(
             **{key: _change(0 if left is None else left[key], right[key]) for key in _SIZES},
         }
     return {
-        "schema_version": 1, "scope": "managed-journal-storage-comparison", "source_scope": _SCOPE,
+        "schema_version": first["schema_version"], "scope": "managed-journal-storage-comparison", "source_scope": _SCOPE,
+        **({"host_boot_sha256": first["host_boot_sha256"]} if first["schema_version"] == 2 else {}),
         **{key: first[key] for key in _IDENTITY}, "before_sha256": before_sha256, "after_sha256": after_sha256,
         "live_containment_verified": False, "stat_block_bytes": _STAT_BLOCK_BYTES,
         **{key: {"before": first[key], "after": last[key]} for key in (*_TIMES, "run_ids_sha256")},

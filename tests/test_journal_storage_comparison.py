@@ -60,6 +60,20 @@ class JournalStorageComparisonTests(unittest.TestCase):
             left, right, before_sha256=sha256(first).hexdigest(), after_sha256=sha256(last).hexdigest(),
         )
 
+    def test_boot_bound_observations_cannot_mix_formats_or_boots(self):
+        boot = {"schema_version": 2, "host_boot_sha256": "f" * 64}
+        first, last = _report() | boot, _report(after=True) | boot
+        result = self.compare(first, last)
+        self.assertEqual({key: result[key] for key in boot}, boot)
+        self.assertNotIn("host_boot_sha256", self.compare(_report(), _report(after=True)))
+        for wrong in (
+            _report(), _report() | {"schema_version": 2}, _report() | {"host_boot_sha256": "f" * 64},
+            first | {"host_boot_sha256": "a" * 64}, first | {"host_boot_sha256": "F" * 64},
+            first | {"schema_version": 2.0}, first | {"schema_version": 3},
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(EvidenceError):
+                self.compare(wrong, last)
+
     def test_initial_single_controller_and_new_zero_byte_lease(self):
         first, last = _report(), _report(after=True)
         original = deepcopy(first)

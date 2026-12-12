@@ -398,6 +398,8 @@ Retain each digest independently. Require exit zero and `ok` true. A single-doma
 
 The `managed-journal-storage` report gives file lengths and allocated bytes from Linux block counts in 512-byte units. It also records the controller's run count, lifecycle event count and insertion-order experiment ID digest. A journal is shared by runs, so measure it once per deployment. The values exclude directories, domain registrations, evidence, VM disks and provider logs. They cannot establish peak usage or quota charges.
 
+Version 2 records the SHA-256 digest of the canonical Linux boot UUID as ASCII without a trailing newline. Keep both readings on the same boot. The observer checks the boot before and after inspecting the files. The standalone comparison still accepts two version 1 reports without boot information. It refuses mixed versions.
+
 Compare the original files offline on Linux or Windows.
 
 ```sh

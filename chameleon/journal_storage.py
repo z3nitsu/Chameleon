@@ -14,9 +14,11 @@ from .controller_lease_observation import observe_controller_lease
 from .controller_status import _JOURNAL_LIMIT, _controller_database, _lab, _read_database, _run
 from .evidence_allocation import _STAT_BLOCK_BYTES, _allocation_state
 from .evidence_manifest import EvidenceError, _SHA256, _matching, canonical_json
+from .host_link_identity import HostLinkIdentityError, read_host_boot_id
 from .journal_storage_comparison import _EMPTY_IDS, append_run_id, validate_journal_storage
 from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
 from .smoke_cli import _CONTROLLER_DB, _MUTATION_DB, _SQLITE_SUFFIXES, _entry_if_present, _private_database
+from .smoke_journal import _host_boot_id
 
 
 _LEASE = _CONTROLLER_DB + ".lease"
@@ -123,6 +125,7 @@ def _file_report(entry: os.stat_result) -> dict[str, object]:
 
 def _measure(state: Path, deployment: str) -> dict[str, object]:
     started = datetime.now(UTC).isoformat()
+    boot = _host_boot_id(read_host_boot_id())
     with ExitStack() as stack:
         root = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         stack.callback(os.close, root)
@@ -147,10 +150,13 @@ def _measure(state: Path, deployment: str) -> dict[str, object]:
             or initial != {name: _allocation_state(info) for name, info in final.items()}
         ):
             raise EvidenceError("Controller state or file allocation changed during the measurement")
+    if read_host_boot_id() != boot:
+        raise EvidenceError("Host boot identity changed during the journal measurement")
     measured: dict[str, object] = {role: _file_report(files[name]) for role, name in layout.items()}
     measured["lease"] = _file_report(files[_LEASE]) if _LEASE in files else None
     report: dict[str, object] = {
-        "schema_version": 1, "scope": "managed-journal-storage", "profile": "paired" if layout is _PAIRED else "single",
+        "schema_version": 2, "scope": "managed-journal-storage", "profile": "paired" if layout is _PAIRED else "single",
+        "host_boot_sha256": sha256(boot.encode("ascii")).hexdigest(),
         "deployment_sha256": deployment, "state_identity_sha256": _identity_digest(directory),
         "checked_from_utc": started, "checked_until_utc": datetime.now(UTC).isoformat(),
         "stat_block_bytes": _STAT_BLOCK_BYTES, "files": measured,
@@ -171,5 +177,5 @@ def measure_journal_storage(state: Path, *, deployment_sha256: str) -> dict[str,
         return _measure(state.absolute(), deployment_sha256)
     except EvidenceError:
         raise
-    except (OSError, RuntimeError, sqlite3.Error, ValueError):
+    except (HostLinkIdentityError, OSError, RuntimeError, sqlite3.Error, ValueError):
         raise EvidenceError("Journal storage is unavailable or the protected journal set is invalid") from None

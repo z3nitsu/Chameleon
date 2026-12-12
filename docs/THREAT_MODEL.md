@@ -285,7 +285,7 @@ The [command comparison](COMPARISON.md#check-for-overlap-through-publication) tr
 
 The [journal observer](COLLECTION.md#measure-managed-journal-storage) needs an operator-controlled, quiescent local state root. It checks the configured journal layout, rollback headers, deployment bindings, pending work and sampled lease visibility. Read-only SQLite transactions and repeated directory and file metadata checks bracket the measurement. The observer reads lease metadata only. On Linux, closing an ordinary descriptor can release another thread's POSIX locks on that inode, so header reads use the isolated controller status reader.
 
-An absent writer observation cannot prove inactivity. PID namespaces limit lock visibility. File identities are hashes of filesystem device and inode numbers. Reuse, cloning, changes between observations or simultaneous writes can invalidate attribution. The experiment ID digest covers reservation order alone. It cannot authenticate journal contents. Protect both reports and their independently recorded digests and verify live containment separately.
+An absent writer observation cannot prove inactivity. PID namespaces limit lock visibility. File identities are hashes of filesystem device and inode numbers. Version 2 comparisons require a matching Linux boot digest because the same numbers can appear on unrelated systems. This digest cannot authenticate the host. Version 1 carries no boot identity. Reuse, cloning, changes between observations or simultaneous writes can invalidate attribution. The experiment ID digest covers reservation order alone. It cannot authenticate journal contents. Protect both reports and their independently recorded digests and verify live containment separately.
 
 ### Retained recovery inputs
 

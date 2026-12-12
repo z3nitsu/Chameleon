@@ -73,7 +73,10 @@ class JournalStorageTests(unittest.TestCase):
             report = self._measure()
         self.assertEqual(self._snapshot(), before)
         self.assertNotIn(str(self.state), json.dumps(report))
-        self.assertEqual((report["schema_version"], report["scope"]), (1, "managed-journal-storage"))
+        self.assertEqual((report["schema_version"], report["scope"]), (2, "managed-journal-storage"))
+        boot = Path("/proc/sys/kernel/random/boot_id").read_bytes().strip()
+        self.assertEqual(report["host_boot_sha256"], sha256(boot).hexdigest())
+        self.assertNotIn(boot.decode(), json.dumps(report))
         self.assertEqual((report["profile"], report["deployment_sha256"]), (profile, PIN))
         self.assertRegex(report["state_identity_sha256"], r"^[0-9a-f]{64}$")
         self.assertEqual((report["run_count"], report["event_count"]), (runs, events))
@@ -99,6 +102,15 @@ class JournalStorageTests(unittest.TestCase):
             allocated += info.st_blocks * 512
         self.assertEqual((report["total_logical_bytes"], report["total_allocated_bytes"]), (logical, allocated))
         return report
+
+    def test_missing_invalid_or_changed_host_boot_fails_closed(self):
+        self._single()
+        boot = journal_storage.read_host_boot_id()
+        zero = "00000000-0000-0000-0000-000000000000"
+        for readings in ([OSError()], [zero], ["unknown"], [boot, zero]):
+            with self.subTest(readings=readings), patch.object(journal_storage, "read_host_boot_id", side_effect=readings):
+                with self.assertRaises(EvidenceError):
+                    self._measure()
 
     def test_single_before_first_lease_and_after_publication(self):
         self._single()
