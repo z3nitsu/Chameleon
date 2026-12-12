@@ -7,7 +7,7 @@ from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -141,6 +141,36 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
         row["policy"]["max_file_bytes"] -= 4096
         self._refuse_resealed(2, row)
 
+    def test_provider_socket_cannot_be_the_regular_disk_even_with_five_matching_receipts(self):
+        receipts = []
+        for index, raw in enumerate(self.originals):
+            row = json.loads(raw)
+            policy = row["policy"]
+            row["socket_id"] = f"{policy['filesystem_device']}:{policy['inode']}"
+            self.assertNotEqual(row["socket_id"], _SCOPE[1])
+            receipts.append(self._write(f"collision-{index}", canonical_json(row) + b"\n"))
+        self._refuse(tuple(receipts))
+
+    def test_empty_share_cannot_equal_contain_or_descend_from_the_disk(self):
+        disk = PurePosixPath(controls._BINDING.disk_path)
+        for path in (disk, disk.parent, disk / "empty"):
+            row = json.loads(self.originals[3])
+            previous = row["domain_sha256"]
+            share = controls._SHARE.replace(controls._PATH.encode(), str(path).encode())
+            xml = controls._domain(share)
+            digest = sha256(xml).hexdigest()
+            row["share_path"] = str(path)
+            row["domain_sha256"] = digest
+            del row["blobs"][previous]
+            row["blobs"][digest] = b64encode(xml).decode("ascii")
+            for query in row["queries"]:
+                if query[2] == previous:
+                    query[2] = digest
+            reviewed = replace(controls._BINDING, domain_xml_sha256=digest)
+            row["rejected"][1]["binding_sha256"] = reviewed.sha256
+            with self.subTest(path=path):
+                self._refuse_resealed(3, row)
+
     def test_observation_and_controller_ids_are_distinct_across_the_entire_sequence(self):
         earlier = json.loads(self.originals[1])
         for previous in (earlier["observation_id"], earlier["rejected"][0]["run_id"]):
@@ -176,6 +206,21 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
                         row = json.loads(self.originals[index])
                         row["rejected"][trial][field] = value
                         self._refuse_resealed(index, row)
+
+    def test_rejects_a_repinned_name_change_only_during_a_controller_refusal(self):
+        renamed = controls.DOMAIN_INFO.replace(b"chameleon-analysis", b"chameleon-unexpected")
+        self.assertNotEqual(renamed, controls.DOMAIN_INFO)
+        digest = sha256(renamed).hexdigest()
+        for index in (1, 3):
+            for trial in (0, 1):
+                row = json.loads(self.originals[index])
+                run_id = row["rejected"][trial]["run_id"]
+                query, = [entry for entry in row["queries"] if entry[:2] == [run_id, "dominfo"]]
+                self.assertEqual(query[2], sha256(controls.DOMAIN_INFO).hexdigest())
+                row["blobs"][digest] = b64encode(renamed).decode("ascii")
+                query[2] = digest
+                with self.subTest(case=row["case"], trial=trial):
+                    self._refuse_resealed(index, row)
 
     def test_rejects_reordered_missing_or_misattributed_provider_queries(self):
         for index in (0, 1, 3):

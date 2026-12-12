@@ -173,6 +173,14 @@ def _namespace_ids(value: object) -> dict[str, tuple[int, int]]:
     return identities
 
 
+def require_device_socket_id(value: object) -> str:
+    """Require the canonical decimal device and inode pair of the reviewed socket."""
+    identity = _matching(value, "provider socket identity", _SOCKET)
+    if any(int(n) >= 2**64 for n in identity.split(":")):
+        raise EvidenceError("Invalid provider socket identity")
+    return identity
+
+
 def _decode(raw: bytes) -> _Observation:
     if len(raw) > _MAX_RECEIPT_BYTES:
         raise EvidenceError("Device receipt exceeds the size limit")
@@ -182,9 +190,9 @@ def _decode(raw: bytes) -> _Observation:
             raise EvidenceError("Unsupported device receipt format")
         observation_id = experiment_id(row["observation_id"])
         boot = _matching(row["boot_id"], "device host boot", _UUID)
-        socket_id = _matching(row["socket_id"], "provider socket identity", _SOCKET)
-        if boot == "00000000-0000-0000-0000-000000000000" or any(int(n) >= 2**64 for n in socket_id.split(":")):
-            raise EvidenceError("Invalid boot or provider socket identity")
+        socket_id = require_device_socket_id(row["socket_id"])
+        if boot == "00000000-0000-0000-0000-000000000000":
+            raise EvidenceError("Invalid device host boot")
         namespaces = _namespace_ids(row["namespaces"])
         start = _unsigned(row["start_ns"], "device observation start", 2**63 - 1)
         end = _unsigned(row["end_ns"], "device observation end", 2**63 - 1)
@@ -199,6 +207,8 @@ def _decode(raw: bytes) -> _Observation:
             baseline_xml=blobs.get(binding.domain_xml_sha256, b""), case=row["case"],
             domain_sha256=row["domain_sha256"], share_path=row["share_path"],
         )
+        if socket_id == f"{control.policy.filesystem_device}:{control.policy.inode}":
+            raise EvidenceError("The provider socket cannot be the enrolled disk")
         replay = _Replay(control, blobs, row["queries"], row["readings"])
         rejected_ids = replay.check(observation_id, row["rejected"])
         return _Observation(control, replay.disk, boot, socket_id, namespaces, start, end, observation_id, rejected_ids)

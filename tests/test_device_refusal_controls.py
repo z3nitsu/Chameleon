@@ -301,6 +301,20 @@ class DeviceRefusalControlTests(TestCase):
             with self.subTest(command=command), self.assertRaises((AssertionError, PreflightError)):
                 self.verify("disabled-nic", _domain(_NIC), overrides={command: response})
 
+    def test_each_controller_refusal_requires_the_enrolled_domain_name(self):
+        renamed = DOMAIN_INFO.replace(b"chameleon-analysis", b"chameleon-unexpected")
+        self.assertNotEqual(renamed, DOMAIN_INFO)
+        for expected, device in (("disabled-nic", _NIC), ("read-only-share", _SHARE)):
+            # The two controller queries follow the first surrounding pair of idle checks.
+            for attempt in (3, 4):
+                replies = [DOMAIN_INFO] * 6
+                replies[attempt - 1] = renamed
+                info = Mock(side_effect=replies)
+                with self.subTest(case=expected, attempt=attempt):
+                    with self.assertRaises((AssertionError, PreflightError)):
+                        self.verify(expected, _domain(device), overrides={INFO[6:]: info})
+                    self.assertEqual(info.call_count, attempt)
+
     def test_the_controller_must_refuse_the_exact_device_change_for_the_expected_reason(self):
         domain = _domain(_NIC)
         for fault in (domain + b"\n", PreflightError("Unrelated controller read failure")):

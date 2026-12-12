@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Shared checks for a powered-off single-device control and its retained observations."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
+from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
 
 from .controller import Budget
@@ -34,6 +35,7 @@ class DeviceControl:
     case: str
     domain_sha256: str
     share_path: str | None
+    domain_name: str = field(init=False)
 
     def __post_init__(self) -> None:
         if (
@@ -44,7 +46,12 @@ class DeviceControl:
             or self.share_path is not None and not _canonical_path(self.share_path)
         ):
             raise PreflightError("Invalid device control selection, share or baseline pins")
-        require_paired_baseline_domain(self.endpoint, self.binding, self.baseline_xml)
+        if self.share_path is not None:
+            share, disk = PurePosixPath(self.share_path), PurePosixPath(self.binding.disk_path)
+            if share.is_relative_to(disk) or disk.is_relative_to(share):
+                raise PreflightError("The empty share and the regular disk require separate paths")
+        name = require_paired_baseline_domain(self.endpoint, self.binding, self.baseline_xml)
+        object.__setattr__(self, "domain_name", name)
 
     def commands(self) -> dict[str, tuple[str, ...]]:
         domain = ("--domain", self.binding.domain_uuid)
@@ -61,6 +68,12 @@ class DeviceControl:
         bound = _MAX_XML_BYTES if command in ("dumpxml", "snapshot-dumpxml") else _MAX_INFO_BYTES
         if type(raw) is not bytes or not 0 < len(raw) <= min(limit, bound):
             raise PreflightError("Invalid device control response length")
+        # A refusal may stop at the XML digest or the device allowlist before
+        # the idle adapter can compare the domain name with the definition.
+        if command == "dominfo":
+            name, _ = _check_domain_info(raw, self.binding.domain_uuid, state="shut off")
+            if name != self.domain_name:
+                raise PreflightError("Device observation changed the enrolled domain name")
         if command == "dumpxml" and sha256(raw).hexdigest() != self.domain_sha256:
             raise PreflightError("Unreviewed inactive XML")
         return command
