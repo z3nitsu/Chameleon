@@ -7,15 +7,16 @@ from typing import cast
 from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS
 from .blackout_resource_evidence import BlackoutResourceEvidenceError, read_blackout_resource_events
 from .evidence import EvidenceBundle
-from .evidence_manifest import EvidenceError
-from .events import Collector, Event, EventType, ResourceSample
+from .evidence_manifest import CoverageStatus, EvidenceError, EvidenceManifest
+from .events import ClockBasis, Collector, Event, EventType, ResourceSample
 from .fixture_receipts import FixtureId
 from .network_smoke_resources import read_zero_nic_resource_events
 from .network_smoke_store import PAIRED_RESOURCE_ARTIFACTS, _read_verified_paired_resources, claims_zero_nic_resource_evidence
 from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .qemu_resource_capture import (
-    MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, QemuResourceCaptureError, normalize_qemu_resource_capture,
+    MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_CLOCK_DOMAIN, QEMU_RESOURCE_COLLECTOR,
+    QemuResourceCaptureError, normalize_qemu_resource_capture,
 )
 
 
@@ -27,6 +28,30 @@ _PAIRED_COLLECTOR_IDS = frozenset(collector.id for _, collector in _PAIRED_ROLES
 
 class ResourceQualificationError(ValueError):
     """The manifest pin or selected resource evidence failed verification."""
+
+
+def qemu_sample_windows(manifest: EvidenceManifest) -> dict[str, tuple[int, int]]:
+    """Return inclusive host sample endpoints from managed coverage verified against the raw capture."""
+    windows = {}
+    collectors = dict(manifest.run.collectors)
+    expected = (QEMU_RESOURCE_COLLECTOR,) + PAIRED_RESOURCE_COLLECTORS
+    for scope in manifest.coverage:
+        if scope.event_type is not EventType.RESOURCE_SAMPLE:
+            continue
+        if not any(c.id == scope.collector_id and c.version == collectors.get(c.id) for c in expected):
+            raise ResourceQualificationError("Unexpected resource collector in a managed run")
+        if scope.status is CoverageStatus.UNAVAILABLE:
+            continue
+        first, end = scope.window_start, scope.window_end
+        if (
+            scope.status is not CoverageStatus.PARTIAL or first is None or end is None
+            or first.basis is not ClockBasis.MONOTONIC or end.basis is not ClockBasis.MONOTONIC
+            or first.clock_domain != QEMU_RESOURCE_CLOCK_DOMAIN or end.clock_domain != QEMU_RESOURCE_CLOCK_DOMAIN
+        ):
+            raise ResourceQualificationError("Managed QEMU samples require the host monotonic clock")
+        # The exclusive coverage endpoint is one nanosecond after the final read.
+        windows[scope.collector_id] = (int(first.timestamp), int(end.timestamp) - 1)
+    return windows
 
 
 def _paired_samples(bundle: EvidenceBundle, events: tuple[Event, ...]) -> tuple[tuple[Event, ...] | None, str | None]:

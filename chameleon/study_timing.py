@@ -8,9 +8,9 @@ from datetime import datetime, timedelta
 from itertools import combinations, pairwise
 from typing import Self
 
-from .events import EventType
 from .evidence_manifest import EvidenceManifest
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
+from .resource_qualification import qemu_sample_windows
 
 
 def _microseconds(duration: timedelta) -> int:
@@ -42,18 +42,12 @@ def paired_sample_overlap_ns(manifest: EvidenceManifest, *, generation_verificat
     """Intersect two verified host-monotonic sample spans from the same paired run."""
     if generation_verification != "admission-bound":
         return None
-    scopes = {
-        scope.collector_id: scope for scope in manifest.coverage if scope.event_type is EventType.RESOURCE_SAMPLE
-    }
+    windows = qemu_sample_windows(manifest)
     intervals = []
     for collector in PAIRED_RESOURCE_COLLECTORS:
-        scope = scopes.get(collector.id)
-        if scope is None or scope.window_start is None or scope.window_end is None:
+        if collector.id not in windows:
             return None
-        # Verification reconstructs the half-open coverage from the raw
-        # samples. Its exclusive upper bound is one ns past the last read.
-        first = int(scope.window_start.timestamp)
-        last = int(scope.window_end.timestamp) - 1
+        first, last = windows[collector.id]
         if first >= last:
             return None
         intervals.append((first, last))

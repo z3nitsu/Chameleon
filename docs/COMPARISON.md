@@ -260,7 +260,7 @@ This selects version 7. The portable study plan remains unchanged. Every run's `
 
 The study and each world have a `controller_usage_summary` covering all selected commands, including unmet protocol outcomes. `sum_cpu_delta_ns` adds their CPU usage. `sum_elapsed_ns` adds the measured durations through publication. Concurrent operations can contribute the same wall time more than once. `max_lifetime_peak_rss_bytes` is the largest process high-water mark and `peak_rss_runs` lists all runs tied for it. A high-water mark may predate the measured command. Guest memory, child processes and external providers are outside this scope.
 
-Use `--include-timing` for the separate controller UTC intervals and `--include-resources` for QEMU observations. On Linux, `--include-spool` keeps the selected evidence and recovery files under inspection while the verifier checks the controller reports. The same protocol checks and exit codes apply with any combination.
+The study checks each retained QEMU sample window against its [controller command interval](COLLECTION.md#verify-a-controller-measurement) even when resource totals are omitted. A contradiction prevents publication of the entire study report. Use `--include-timing` for the separate controller UTC intervals and `--include-resources` for QEMU observations. On Linux, `--include-spool` keeps the selected evidence and recovery files under inspection while the verifier checks the controller reports. The same protocol checks and exit codes apply with any combination.
 
 ### Measure storage across a repeatability study
 

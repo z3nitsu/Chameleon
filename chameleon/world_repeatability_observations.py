@@ -24,7 +24,7 @@ from .paired_network_smoke_evidence import (
     read_paired_network_smoke_provenance, verify_paired_network_smoke_readiness,
 )
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
-from .resource_qualification import _resource_report, _retained_bytes
+from .resource_qualification import _resource_report, _retained_bytes, verify_qemu_resource_events
 from .simulation import SIMULATOR_ADDRESS
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, Stream, decode_network_smoke_capture
 from .smoke_trace import TraceStatus
@@ -188,6 +188,10 @@ def assess_world_repeatability_run(
                 }
             else:
                 retained["qemu_resources"] = _resource_report(bundle, events)
+        elif connected:
+            # Controller measurements can use these windows even when the
+            # caller did not request resource totals in the study output.
+            verify_qemu_resource_events(bundle, events)
         verify_ordinary_network_smoke_analysis(bundle, events)
     except WorldRepeatabilityObservationError:
         raise

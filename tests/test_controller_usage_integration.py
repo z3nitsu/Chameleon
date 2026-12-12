@@ -18,6 +18,7 @@ from chameleon import controller, controller_usage, network_smoke_cli, paired_cl
 from chameleon.__main__ import main
 from chameleon.console_capture import LogIdentity
 from chameleon.evidence import EvidenceBundle
+from chameleon.events import EventType
 import test_network_smoke_session as network_fixture
 import test_paired_network_smoke_backend as paired_fixture
 import test_smoke_backend as blackout_fixture
@@ -32,9 +33,11 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
         scenario.setUp()
         return scenario
 
-    def _zero_nic(self):
+    def _zero_nic(self, *, sample=False):
         scenario = self._fixture(network_fixture.NetworkSmokeSessionTests())
         scenario.use_dedicated_provider()
+        if sample:
+            scenario.sample_one_poll()
         scenario.prepare.side_effect = (None, scenario.identity, scenario.identity)
         self.enterContext(patch.object(network_smoke_cli, "load_network_smoke_lab", return_value=scenario.lab))
         world = blackout_fixture.WORLD.read_bytes()
@@ -173,9 +176,43 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
                 "--manifest-sha256", source.sha256, source=source,
             )
 
+    def test_out_of_window_sample_leaves_one_settled_experiment_and_an_unbound_receipt(self):
+        root = self._zero_nic(sample=True)
+        state = root.parent
+        samples = (
+            controller_usage.Sample(80, 12, 1024, 100),
+            controller_usage.Sample(300, 17, 1024, 330),
+        )
+        with (
+            patch.object(controller_usage, "_sample", side_effect=samples),
+            patch("chameleon.smoke_resource_sampling.monotonic_ns", side_effect=(280, 301)),
+        ):
+            code, out, err = self._cli(
+                "network-smoke", "run", "--lab", str(state / "lab.json"), "--state", str(state),
+                "--world", str(blackout_fixture.WORLD), "--operator-authorized", "--measure-controller",
+                "--capture-resources",
+            )
+        self.assertEqual((code, err), (0, ""))
+        result = json.loads(out)
+        self.assertEqual((result["ok"], result["status"]), (True, "completed"))
+        run_id = result["record"]["run_id"]
+        self.assertEqual(self._settled_ids(root), {run_id})
+        usage = result["controller_usage"]
+        self.assertEqual((usage["status"], usage["elapsed_ns"]), ("unbound", 200))
+        self.assertNotIn("manifest_sha256", usage)
+        events = EvidenceBundle.open(root, run_id).verify()
+        self.assertEqual([e.observed_at.timestamp for e in events if e.event_type is EventType.RESOURCE_SAMPLE], [301])
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process counters")
     def test_zero_nic_publication_with_real_controller_counters(self):
-        self._measured(
-            self._zero_nic(), "network-smoke", "run", "--world", str(blackout_fixture.WORLD),
-            "--operator-authorized", real_counters=True,
+        root = self._zero_nic(sample=True)
+        manifest = self._measured(
+            root, "network-smoke", "run", "--world", str(blackout_fixture.WORLD),
+            "--operator-authorized", "--capture-resources", real_counters=True,
         )
+        events = EvidenceBundle.open(root, manifest.run.experiment_id).verify()
+        observed, = [event.observed_at.timestamp for event in events if event.event_type is EventType.RESOURCE_SAMPLE]
+        report = json.loads((self.reports / f"{manifest.run.experiment_id}.json").read_bytes())
+        counters = report["controller_usage"]
+        self.assertLessEqual(counters["start"]["after_ns"], observed)
+        self.assertLessEqual(observed, counters["end"]["before_ns"])

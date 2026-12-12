@@ -9,11 +9,14 @@ import unittest
 from unittest.mock import patch
 
 from chameleon import controller_usage, world_repeatability as repeatability
+from chameleon.config import ConfigurationError
 from chameleon.controller import Outcome
 from chameleon.evidence import EvidenceBundle
+from chameleon.events import Event
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
 from chameleon.smoke_cli import _managed_record_result
 from chameleon.world_repeatability_plan import decode_world_repeatability_plan
+import test_resource_qualification as resources
 import test_world_repeatability_integration as fixture
 
 
@@ -52,6 +55,7 @@ class StudyControllerUsageTests(unittest.TestCase):
             self.measurements[record.run_id] = {**usage, "report_sha256": digest}
             return bundle
 
+        self.measured_publish = measured_publish
         with patch.object(NetworkSmokeEvidenceStore, "publish", new=measured_publish):
             self.study.setUp()
             # Keep one valid, unselected report available for substitution and selection checks.
@@ -149,6 +153,71 @@ class StudyControllerUsageTests(unittest.TestCase):
             code, out, err = self._review(selected, *options)
         self.assertEqual((code, out), (1, ""))
         self.assertIn("spool file changed", json.loads(err)["error"])
+
+    def _measured_pair(self):
+        # The first analysis and last simulator readings tie the command's
+        # inner endpoints. Both roles use the host monotonic clock.
+        with patch.object(NetworkSmokeEvidenceStore, "publish", new=self.measured_publish):
+            bundle = self.study.seal("ghost-internet", 9, retain_dns_scope=True, resource_samples=(
+                ((110, fixture.observation(pid=100, start=200)),),
+                ((710, fixture.observation(pid=101, start=201)), (1010, fixture.observation(pid=101, start=201))),
+            ))
+        self.study.bundles["ghost-internet"] = [bundle]
+        return bundle
+
+    def _verify_pair(self, bundle, path, digest):
+        return controller_usage.verify_controller_usage(
+            self.study.roots["ghost-internet"], bundle.manifest.run.experiment_id,
+            manifest_sha256=bundle.manifest.sha256, report=path, report_sha256=digest,
+        )
+
+    def test_each_role_must_fall_in_the_measured_command_even_without_resource_output(self):
+        bundle = self._measured_pair()
+        run_id = bundle.manifest.run.experiment_id
+        path, pin = self.pins[run_id]
+        self.assertTrue(self._verify_pair(bundle, path, pin)["ok"])
+        self.assertEqual(self._review(self._selected())[0], 0)
+        original = path.read_bytes()
+        for shift in (-1, 1, 1000):
+            with self.subTest(shift=shift):
+                report = json.loads(original)
+                for sample in ("start", "end"):
+                    for field in ("before_ns", "after_ns"):
+                        report["controller_usage"][sample][field] += shift
+                path.write_bytes(json.dumps(report).encode())
+                digest = sha256(path.read_bytes()).hexdigest()
+                self.pins[run_id] = (path, digest)
+                with self.assertRaisesRegex(ConfigurationError, "outside the measured controller interval"):
+                    self._verify_pair(bundle, path, digest)
+                for options in ((), ("--include-resources", "--include-timing")):
+                    code, out, err = self._review(self._selected(), *options)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertIn("outside the measured controller interval", json.loads(err)["error"])
+
+    def test_controller_review_reconstructs_samples_even_without_resource_output(self):
+        bundle = self._measured_pair()
+        run_id = bundle.manifest.run.experiment_id
+        path, _ = self.pins[run_id]
+        events = list(bundle.verify())
+        index = next(i for i, event in enumerate(events) if event.collector.id == "host-qemu-stat-analysis")
+        altered = events[index].to_dict()
+        altered["payload"]["memory_bytes"] += 4096
+        events[index] = Event.from_mapping(altered)
+        other = self.study.root / "other"
+        other.mkdir()
+        rewritten = resources.ResourceQualificationTests()._reseal(bundle, root=other, events=events)
+        self.study.bundles["ghost-internet"] = [rewritten]
+        self.study.roots["ghost-internet"] = other
+        report = json.loads(path.read_bytes())
+        report["controller_usage"]["manifest_sha256"] = rewritten.manifest.sha256
+        path.write_bytes(json.dumps(report).encode())
+        digest = sha256(path.read_bytes()).hexdigest()
+        self.pins[run_id] = (path, digest)
+        with self.assertRaises(ConfigurationError):
+            self._verify_pair(rewritten, path, digest)
+        code, out, err = self._review(self._selected())
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("retained samples", json.loads(err)["error"])
 
     def test_inexact_selection_or_invalid_final_report_never_returns_partial_totals(self):
         rows = self._selected()

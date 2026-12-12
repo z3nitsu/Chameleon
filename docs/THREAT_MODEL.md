@@ -277,7 +277,7 @@ The HTTP relay uses the existing output-only console. The host pins the simulato
 
 The [controller report](COLLECTION.md#measure-the-controller-process) records Linux process counters outside the sealed evidence. A command-local observer retains the manifest already returned by the managed publisher. Only a matching settled record permits attribution. A failed sample after dispatch cannot change the controller outcome or trigger a retry. A report without journal acknowledgement remains unbound even if the destination manifest exists.
 
-Preserve both digests separately. The verifier checks the report against the sealed record and recomputes the counter arithmetic. The lab name is local to the command. The manifest binds the deployment digest. A party that can replace the report and its trusted digest could invent compatible counter values. The verifier cannot recreate historical kernel readings, establish publication timing independently or attest to system-wide usage.
+Preserve both digests separately. The verifier checks the report against the sealed record, recomputes the counter arithmetic and reconstructs the retained QEMU sample windows. A sample outside its own command's inner monotonic interval invalidates the measurement. This check relies on both pollers running inside the measured process. It makes no comparison between unrelated monotonic clocks. The lab name is local to the command. The manifest binds the deployment digest. A party that can replace the report and its trusted digest could invent compatible counter values. The verifier cannot recreate historical kernel readings, establish publication timing independently or attest to system-wide usage.
 
 ### Retained recovery inputs
 

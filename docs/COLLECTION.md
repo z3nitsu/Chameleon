@@ -184,7 +184,7 @@ Read `controller_usage.status` alongside the normal command exit code, `status` 
 | Value | Meaning |
 | --- | --- |
 | `recorded` | The controller acknowledged one matching published manifest. Failed experiments with verified cleanup can also have valid measurements. |
-| `unbound` | Counter readings are available, but the operation lacks a single matching acknowledged publication. This includes pending recovery. |
+| `unbound` | The counters could not be linked to a single acknowledged publication. Check for pending recovery or QEMU observations outside the command interval. |
 | `unavailable` | The final sample was unavailable or inconsistent. The original command result is preserved. |
 
 An unavailable initial reading stops the command before dispatch. A failed command can also return a diagnostic without a run record. Never retry an experiment solely because the measurement is missing. Check [controller status](RESEARCH.md#managed-run-status) first.
@@ -200,6 +200,10 @@ chameleon evidence verify-controller-usage "$EVIDENCE_ROOT" "$RUN_ID" \
 ```
 
 Each sample keeps the two host monotonic timestamps surrounding the reads. `elapsed_ns` runs from the end of the first sample to the start of the second. `cpu_delta_ns` subtracts the two [process CPU clock](https://man7.org/linux/man-pages/man3/clock_gettime.3.html) readings across all controller threads. Its interval includes some sampling overhead. CPU time can exceed elapsed time with concurrent threads.
+
+Both the single-guest and paired pollers timestamp QEMU observations inside the controller command. The first and last observations for each sampled role must fit between `start.after_ns` and `end.before_ns`, inclusive. The stored coverage end is one nanosecond past the final observation. The verifier checks the coverage against the original QEMU capture before accepting the measurement. An unavailable role contributes no interval. Guest clocks and UTC timestamps cannot supply a missing bound.
+
+A contradiction at publication leaves the counters unbound and preserves the original experiment result. An offline check refuses a contradictory report even if the caller supplies a matching digest for the altered bytes.
 
 The [Linux resource usage](https://man7.org/linux/man-pages/man2/getrusage.2.html) readings retain each `RUSAGE_SELF` maximum resident set size in KiB. `lifetime_peak_rss_bytes` converts the last reading to bytes. An earlier allocation can set this high-water mark before dispatch. It excludes child processes and separate VM and provider processes. Keep it separate from [QEMU samples](#host-qemu-resource-observations) and workload cgroup measurements. Adding individual peaks cannot establish a deployment peak.
 

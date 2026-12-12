@@ -19,6 +19,7 @@ from .evidence_manifest import EvidenceManifest, canonical_json, experiment_id
 from .fixture_receipts import FixtureId
 from .managed_evidence import observe_publications
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS
+from .resource_qualification import qemu_sample_windows, verify_qemu_resource_events
 
 
 _MAX_REPORT_BYTES = 32 * 1024
@@ -120,8 +121,13 @@ def _require_result(manifest: EvidenceManifest, output: dict[str, Any]) -> None:
         raise ValueError("Controller result differs from the sealed experiment")
 
 
-def _bind(manifest: EvidenceManifest, output: dict[str, object], counters: dict[str, object]) -> dict[str, object]:
+def _bind(manifest: EvidenceManifest, output: dict[str, object], counters: dict[str, Any]) -> dict[str, object]:
     _require_result(manifest, output)
+    # Both pollers take monotonic readings in this process during dispatch.
+    # Equal endpoints are possible when successive clock reads tie.
+    for first, last in qemu_sample_windows(manifest).values():
+        if not counters["start"]["after_ns"] <= first <= last <= counters["end"]["before_ns"]:
+            raise ConfigurationError("A QEMU sample falls outside the measured controller interval")
     return {
         **counters, "status": "recorded", "experiment_id": manifest.run.experiment_id,
         "manifest_sha256": manifest.sha256,
@@ -204,7 +210,7 @@ def verify_controller_usage(
         if bundle.manifest.sha256 != manifest_sha256:
             raise ConfigurationError("The experiment differs from the supplied manifest digest")
         expected = read_controller_usage(bundle.manifest, pin)
-        bundle.verify()
+        verify_qemu_resource_events(bundle, bundle.verify())
     except ConfigurationError:
         raise
     except (OSError, RecursionError, ValueError, TypeError) as exc:
