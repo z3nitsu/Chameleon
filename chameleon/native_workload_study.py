@@ -62,6 +62,8 @@ def _run_from_packet(packet: _VerifiedUdpProbeBatchPacket | _VerifiedIsolationSt
         raise EvidenceError("Each workload requires a measured packet with exact process membership")
     if "launch_profile" in counters:
         inputs["launch_profile"] = counters["launch_profile"]
+    if "observer_namespaces" in counters:
+        inputs["observer_namespaces"] = counters["observer_namespaces"]
     if "memory_control" in counters:
         inputs["leaf_memory_limit_bytes"] = counters["memory_control"]["limit_bytes"]
 
@@ -124,9 +126,11 @@ def _measured_run(stack: ExitStack, target: _AllocationTarget, pin: str, kind: s
 
 def compare_native_workloads(
     packets: tuple[tuple[Path, str], ...], *, kind: str, include_storage: bool = False,
-    required_leaf_memory_bytes: int | None = None,
+    required_leaf_memory_bytes: int | None = None, require_observer_namespaces: bool = False,
 ) -> dict[str, object]:
     """Verify a series against an optional finite leaf limit and optionally measure its files on Linux."""
+    if type(require_observer_namespaces) is not bool:
+        raise EvidenceError("The workload observer namespace requirement must be a boolean")
     if type(include_storage) is not bool:
         raise EvidenceError("Storage selection must be a boolean")
     if required_leaf_memory_bytes is not None and not _unsigned(
@@ -153,7 +157,10 @@ def compare_native_workloads(
 
     if not include_storage:
         runs = [_read_run(path, pin, kind) for path, pin in packets]
-        return _compare(runs, kind, include_storage=False, required_leaf_memory_bytes=required_leaf_memory_bytes)
+        return _compare(
+            runs, kind, include_storage=False, required_leaf_memory_bytes=required_leaf_memory_bytes,
+            require_observer_namespaces=require_observer_namespaces,
+        )
     if sys.platform != "linux":
         raise EvidenceError("Native workload allocation measurement requires Linux")
     # Bind every directory before reading the first marker. Retain the handles
@@ -162,7 +169,10 @@ def compare_native_workloads(
         targets = [(_AllocationTarget.select(path.absolute().parent, path.name), pin) for path, pin in packets]
         with ExitStack() as stack:
             runs = [_measured_run(stack, target, pin, kind) for target, pin in targets]
-            return _compare(runs, kind, include_storage=True, required_leaf_memory_bytes=required_leaf_memory_bytes)
+            return _compare(
+                runs, kind, include_storage=True, required_leaf_memory_bytes=required_leaf_memory_bytes,
+                require_observer_namespaces=require_observer_namespaces,
+            )
     except EvidenceAllocationError as exc:
         raise EvidenceError(str(exc)) from exc
     except OSError as exc:
@@ -171,7 +181,13 @@ def compare_native_workloads(
 
 def _compare(
     runs: list[_Run], kind: str, *, include_storage: bool, required_leaf_memory_bytes: int | None,
+    require_observer_namespaces: bool,
 ) -> dict[str, object]:
+    namespaces = runs[0].inputs.get("observer_namespaces")
+    if require_observer_namespaces and namespaces is None:
+        raise EvidenceError("The comparison requires recorded PID and time namespace identities")
+    if any(run.inputs.get("observer_namespaces") != namespaces for run in runs):
+        raise EvidenceError("Workloads have different or missing PID or time namespace identities")
     runs.sort(key=lambda run: run.values["window_start_ns"])
     first = runs[0]
     # A recorded null means the kernel returned "max". Older measurements omit the key.
@@ -214,6 +230,10 @@ def _compare(
             raise EvidenceError("Guest start ticks contradict the workload observation order")
     rows = [run.values for run in runs]
     limitations = list(_LIMITATIONS)
+    if namespaces is None:
+        limitations.insert(0, "Legacy measurements lack PID and time namespace identities. Verify both scopes separately.")
+    else:
+        limitations.insert(0, "Matching PID and time namespace identities cannot exclude reuse between runs.")
     if limit is unrecorded:
         limitations.insert(0, "These measurements lack leaf memory.max readings and local memory event counters.")
     else:
@@ -240,8 +260,11 @@ def _compare(
             "Logical packet bytes include the completion marker. Filesystem allocation and temporary storage require separate measurements."
         )
     version = 2 if include_storage else 1
+    if required_leaf_memory_bytes is not None:
+        version = 3
     return {
-        "schema_version": 3 if required_leaf_memory_bytes is not None else version,
+        "schema_version": 4 if require_observer_namespaces else version,
+        **({"observer_namespaces_required": True} if require_observer_namespaces else {}),
         "scope": "native-workload-comparison", "packet_kind": kind,
         **({"required_leaf_memory_bytes": required_leaf_memory_bytes} if required_leaf_memory_bytes is not None else {}),
         "packet_version": first.version, "boot_id": first.boot_id, "run_count": len(rows),

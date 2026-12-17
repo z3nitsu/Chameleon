@@ -326,6 +326,10 @@ def main(argv: list[str] | None = None) -> int:
     workloads.add_argument("--kind", required=True, choices=("udp-batch", "isolation-study"))
     workloads.add_argument("--require-leaf-memory-bytes", action="append", metavar="BYTES",
                            help="Require this exact finite leaf memory.max in every verified workload")
+    workloads.add_argument(
+        "--require-observer-namespaces", action="store_true",
+        help="Require matching recorded PID and time namespaces for every measured packet",
+    )
     workloads.add_argument("--include-storage", action="store_true", help="Also measure current packet allocation on Linux")
     workloads.add_argument("--packet", required=True, nargs=2, action="append", metavar=("DIRECTORY", "MANIFEST_SHA256"),
                            help="A completed packet and its recorded digest, repeated once per run")
@@ -1036,6 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
                     packets = tuple((Path(path), pin) for path, pin in args.packet)
                     output = {"ok": True, **compare_native_workloads(
                         packets, kind=args.kind, include_storage=args.include_storage,
+                        require_observer_namespaces=args.require_observer_namespaces,
                         required_leaf_memory_bytes=_required_leaf_memory(args.require_leaf_memory_bytes),
                     )}
                 except (OSError, ValueError) as exc:

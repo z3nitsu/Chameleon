@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
+from itertools import count
 import json
 from pathlib import Path
 import sys
@@ -20,7 +21,7 @@ from chameleon.qemu_native_firmware import parse_native_qemu_firmware
 from chameleon.qemu_native_launcher import NativeQemuLaunchPolicy
 from chameleon.qemu_udp_peer_batch import NativeUdpProbeBatchResult
 from chameleon.udp_peer_probe_batch_packet import _prepare_batch, verify_udp_probe_batch_packet
-from cgroup_fixtures import with_memory_control
+from cgroup_fixtures import with_memory_control, with_observer_namespaces
 from test_cgroup_workload_evidence import snapshot
 from test_qemu_udp_probe_config import _firmware_document
 from test_udp_peer_probe_batch_packet import BOOT, _json, _pair, _retained
@@ -72,13 +73,69 @@ def compare_cli(kind, packets, *options):
     return code, out.getvalue(), err.getvalue()
 
 
+def check_observer_namespaces(test, kind, measured):
+    """Compare independently sealed runs with identical inputs except for observer identity."""
+    namespaces = {"pid": {"device": 4, "inode": 101}, "time": {"device": 4, "inode": 202}}
+    limit = 1 << 30
+    first = measured(limit, namespaces, repeat=False)
+    second = measured(limit, namespaces, repeat=True)
+    packets = (second, first)
+    baseline = compare_native_workloads(packets, kind=kind)
+    inputs = baseline["workload_inputs"]
+    test.assertEqual(inputs["observer_namespaces"], namespaces)
+    test.assertEqual(baseline["workload_inputs_sha256"], sha256(canonical_json(inputs)).hexdigest())
+    test.assertNotIn("observer_namespaces_required", baseline)
+    strict = compare_native_workloads(packets, kind=kind, require_observer_namespaces=True)
+    test.assertEqual(strict["schema_version"], 4)
+    test.assertIs(strict["observer_namespaces_required"], True)
+    test.assertEqual(strict["workload_inputs_sha256"], baseline["workload_inputs_sha256"])
+    test.assertEqual(strict["runs"], baseline["runs"])
+
+    flag = "--require-observer-namespaces"
+    for storage in (False, True) if sys.platform == "linux" else (False,):
+        with test.subTest(storage=storage):
+            options = ("--include-storage",) if storage else ()
+            code, out, err = compare_cli(kind, packets, flag, "--require-leaf-memory-bytes", str(limit), *options)
+            test.assertEqual((code, err), (0, ""))
+            report = json.loads(out)
+            test.assertEqual(report["schema_version"], 4)
+            test.assertIs(report["observer_namespaces_required"], True)
+            test.assertEqual(report["required_leaf_memory_bytes"], limit)
+            test.assertEqual(report["workload_inputs"], inputs)
+            test.assertEqual(report["workload_inputs_sha256"], baseline["workload_inputs_sha256"])
+            test.assertEqual("storage" in report, storage)
+            code, out, err = compare_cli(kind, packets, flag, "--require-leaf-memory-bytes", str(limit + 1), *options)
+            test.assertEqual((code, out), (1, ""))
+            test.assertIn("memory.max", json.loads(err)["error"])
+
+    legacy = (measured(limit, None, repeat=False), measured(limit, None, repeat=True))
+    prior = compare_native_workloads(legacy, kind=kind)
+    test.assertNotIn("observer_namespaces", prior["workload_inputs"])
+    test.assertNotIn("observer_namespaces_required", prior)
+    with test.assertRaises(EvidenceError):
+        compare_native_workloads(legacy, kind=kind, require_observer_namespaces=True)
+    code, out, err = compare_cli(kind, legacy, flag)
+    test.assertEqual((code, out), (1, ""))
+    test.assertFalse(json.loads(err)["ok"])
+
+    changed_pid = measured(limit, namespaces | {"pid": {"device": 5, "inode": 101}}, repeat=True)
+    changed_time = measured(limit, namespaces | {"time": {"device": 4, "inode": 203}}, repeat=True)
+    for other in (changed_pid, changed_time, legacy[1]):
+        for series in ((first, other), (other, first)):
+            with test.subTest(pins=[pin for _, pin in series]):
+                with test.assertRaises(EvidenceError):
+                    compare_native_workloads(series, kind=kind)
+                with test.assertRaises(EvidenceError):
+                    compare_native_workloads(series, kind=kind, require_observer_namespaces=True)
+
+
 class NativeWorkloadStudyTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.first = self._write(1)
 
     def _write(self, number, *, boot=BOOT, membership="exact", segment="alpha", legacy=(), first_generation=None,
-               profile=None, memory=None):
+               profile=None, memory=None, namespaces=None):
         run_id = f"{number:032x}"
         offset = 1000 * number
         pairs = (_pair("alpha", 1, physical_instance=segment), _pair("beta", 3))
@@ -105,6 +162,8 @@ class NativeWorkloadStudyTests(unittest.TestCase):
         ) if membership else None
         if memory is not None:
             workload = with_memory_control(workload, **memory)
+        if namespaces is not None:
+            workload = with_observer_namespaces(workload, namespaces)
         resumes = tuple((member, t + offset) for member, t in zip(members, (16, 20, 28, 30), strict=True))
         result = NativeUdpProbeBatchResult(run_id, results, resumes, 22 + offset, workload)
         payloads, marker, _ = _prepare_batch(run_id, pairs, result)
@@ -215,6 +274,15 @@ class NativeWorkloadStudyTests(unittest.TestCase):
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("memory.max", json.loads(err)["error"])
 
+    def test_compares_udp_batches_in_matching_observer_namespaces(self):
+        profile = self._profile()
+        numbers = count(2)
+
+        def measured(limit, namespaces, *, repeat):
+            return self._write(next(numbers), profile=profile, memory={"limit": limit}, namespaces=namespaces)
+
+        check_observer_namespaces(self, "udp-batch", measured)
+
     def test_required_leaf_limit_preserves_measurements_and_independent_event_deltas(self):
         limit = 1 << 30
         profile = self._profile()
@@ -256,6 +324,12 @@ class NativeWorkloadStudyTests(unittest.TestCase):
                 code, out, err = compare_cli("udp-batch", packets, "--require-leaf-memory-bytes", str(1 << 30))
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("memory.max", json.loads(err)["error"])
+
+    def test_namespace_requirement_must_be_boolean_before_reading_packets(self):
+        missing = (self.root / ("f" * 32), "f" * 64)
+        for value in (None, 0, 1, "false", []):
+            with self.subTest(value=value), self.assertRaisesRegex(EvidenceError, "namespace requirement"):
+                compare_native_workloads((missing, self.first), kind="udp-batch", require_observer_namespaces=value)
 
     def test_invalid_and_duplicate_limit_requirements_fail_before_reading_packets(self):
         missing = (self.root / ("f" * 32), "f" * 64)

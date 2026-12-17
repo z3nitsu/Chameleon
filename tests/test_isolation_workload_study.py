@@ -12,10 +12,10 @@ import unittest
 from chameleon import isolation_study_packet as packet
 from chameleon.evidence_manifest import EvidenceError
 from chameleon.native_workload_study import compare_native_workloads
-from cgroup_fixtures import with_memory_control
+from cgroup_fixtures import with_memory_control, with_observer_namespaces
 from test_cgroup_workload_evidence import snapshot
 from test_isolation_study_packet import listener_observations, measured_observations
-from test_native_workload_study import compare_cli, extend_console, launch_profile
+from test_native_workload_study import check_observer_namespaces, compare_cli, extend_console, launch_profile
 from test_qemu_batch_journal import BOOT, RUN
 
 
@@ -142,6 +142,20 @@ class IsolationWorkloadStudyTests(unittest.TestCase):
         for series in ((first, changed), (legacy, second)):
             with self.assertRaisesRegex(EvidenceError, r"memory\.max"):
                 compare_native_workloads(series, kind="isolation-study")
+
+    def test_compares_isolation_studies_in_matching_observer_namespaces(self):
+        profile = launch_profile(tuple(entry.guest for group in self.groups for entry in group.guests))
+        original = replace(self.original, workload=replace(self.original.workload, launch_profile=profile))
+        repeated = _repeat(original)
+
+        def measured(limit, namespaces, *, repeat):
+            result = repeated if repeat else original
+            workload = with_memory_control(result.workload, limit=limit)
+            if namespaces is not None:
+                workload = with_observer_namespaces(workload, namespaces)
+            return self._write(self.groups, replace(result, workload=workload))
+
+        check_observer_namespaces(self, "isolation-study", measured)
 
     def test_requires_each_isolation_measurement_to_match_the_independent_leaf_limit(self):
         limit = 2 << 30
