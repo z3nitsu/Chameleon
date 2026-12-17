@@ -713,6 +713,10 @@ def main(argv: list[str] | None = None) -> int:
                                help="Report recorded controller durations, gaps and overlaps across the selected runs")
     repeatability.add_argument("--include-resources", action="store_true",
                                help="Verify per-role QEMU samples and report retained bytes for each world")
+    repeatability.add_argument(
+        "--require-resource-intervals", action="store_true",
+        help="Include resources and require admission-bound QEMU sample intervals for every expected role and run",
+    )
     repeatability.add_argument("--include-storage", action="store_true",
                                help="Include resource observations and measure sealed Linux storage by run, world and study")
     repeatability.add_argument("--include-spool", action="store_true",
@@ -1460,10 +1464,13 @@ def main(argv: list[str] | None = None) -> int:
                     include_timing=args.include_timing,
                     plan_sha256=_study_pin(args.plan_sha256), controller_reports=args.controller_report,
                     require_separated_commands=args.require_separated_commands,
+                    require_resource_intervals=args.require_resource_intervals,
                 )
                 met = output["recorded_outcomes_met"] is True
                 if args.require_separated_commands:
                     met = met and output["command_separation_met"] is True
+                if args.require_resource_intervals:
+                    met = met and output["resource_intervals_met"] is True
                 report = {"ok": met, **output}
                 if args.canonical:
                     _write_canonical_json(report)
@@ -1813,7 +1820,7 @@ def _verify_world_repeatability(
     include_spool: bool = False, idle_storage: list[list[str]] | None = None, journal_storage: list[list[str]] | None = None,
     include_timing: bool = False,
     plan_sha256: str | None = None, controller_reports: list[list[str]] | None = None,
-    require_separated_commands: bool = False,
+    require_separated_commands: bool = False, require_resource_intervals: bool = False,
 ) -> dict[str, object]:
     from .controller_usage import ControllerReportPin
     from .world_repeatability import StorageReportPair, WorldRepeatabilityError, verify_world_repeatability
@@ -1845,7 +1852,7 @@ def _verify_world_repeatability(
             load_world_repeatability_plan(plan_path, expected_sha256=plan_sha256), roots,
             include_resources=include_resources, include_storage=include_storage,
             include_spool=include_spool, include_timing=include_timing, controller_reports=reports,
-            require_separated_commands=require_separated_commands,
+            require_separated_commands=require_separated_commands, require_resource_intervals=require_resource_intervals,
             idle_storage=storage_pairs(idle_storage, "--idle-storage"),
             journal_storage=storage_pairs(journal_storage, "--journal-storage"),
         )

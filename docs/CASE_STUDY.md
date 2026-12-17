@@ -34,7 +34,7 @@ The longest interval between selected runs in the follow-up was over 73 minutes.
 
 These [recorded windows](COMPARISON.md#measure-recorded-study-duration) come from the original manifest timestamps. Each row rounds independently to milliseconds. Neither selection had overlapping or touching windows. The shortest gap in each was 2.186 seconds. The gaps say nothing about host idleness.
 
-Each selection included six paired runs. The two QEMU sample intervals overlapped by 2.257 to 5.425 seconds in the original and 2.257 to 4.501 seconds in the follow-up. These are discrete host observations with independently verified process identities. The three shared Blackout controls had no resource samples. Neither study measures whole-deployment peak memory.
+Each selection included six paired runs. The two QEMU sample intervals overlapped by 2.257 to 5.425 seconds in the original and 2.257 to 4.501 seconds in the follow-up. These are discrete host observations with independently verified process identities. The three shared Blackout controls had no resource samples. With [`--require-resource-intervals`](COMPARISON.md#include-resource-observations-in-a-repeatability-study), both studies report those same three missing analysis roles and exit 1. The 12 paired role intervals in each study pass. The follow-up still reports `recorded_outcomes_met: true`. Neither study measures whole-deployment peak memory.
 
 ## What the evidence can establish
 

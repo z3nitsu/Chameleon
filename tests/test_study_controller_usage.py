@@ -24,6 +24,7 @@ import test_world_repeatability_integration as fixture
 
 class _PublicationStudy(unittest.TestCase):
     real_counters = False
+    command_offset = 0
 
     def setUp(self):
         self.study = fixture.WorldRepeatabilityIntegrationTests()
@@ -43,9 +44,10 @@ class _PublicationStudy(unittest.TestCase):
             bundle = None
             index = int(record.run_id, 16)
             peak = 2048 if index in (1, 3, 7, 8) else 1024 + index
+            shift = self.command_offset
             samples = (
-                controller_usage.Sample(100, 50, 1000, 110),
-                controller_usage.Sample(110 + index * 100, 50 + index * 10, peak, 120 + index * 100),
+                controller_usage.Sample(shift + 100, 50, 1000, shift + 110),
+                controller_usage.Sample(shift + 110 + index * 100, 50 + index * 10, peak, shift + 120 + index * 100),
             )
             counters = nullcontext() if self.real_counters else patch.object(controller_usage, "_sample", side_effect=samples)
             with counters:
@@ -280,6 +282,39 @@ class StudyControllerUsageTests(_PublicationStudy):
         concurrent = review()
         self.assertIs(concurrent["strictly_separated"], False)
         self.assertEqual(concurrent["overlapping_pairs"], [{"experiment_ids": [ids[0], ids[-1]], "overlap_ns": 100}])
+
+    def test_command_gaps_and_per_role_intervals_are_independent_requirements(self):
+        options = ("--require-separated-commands", "--require-resource-intervals", "--canonical")
+        for index, (run_id, _, _) in enumerate(self._selected()):
+            self._set_clock(run_id, shift=index * 10_000)
+        code, out, err = self._review(self._selected(), *options)
+        self.assertEqual((code, err), (1, ""))
+        incomplete = json.loads(out)
+        self.assertIs(incomplete["recorded_outcomes_met"], True)
+        self.assertIs(incomplete["command_separation_met"], True)
+        self.assertIs(incomplete["resource_intervals_met"], False)
+        self.assertIs(incomplete["ok"], False)
+
+        # Give every guest two samples inside its own controller measurement.
+        with patch.object(NetworkSmokeEvidenceStore, "publish", new=self.measured_publish):
+            self.study.bundles = {name: [] for name in fixture.WORLD_NAMES}
+            for index, name in enumerate(("blackout", "blackout", *fixture.WORLD_NAMES), 9):
+                self.command_offset = shift = index * 10_000
+                analysis = tuple((shift + t, fixture.observation(pid=100, start=200)) for t in (110, 210))
+                simulator = tuple((shift + t, fixture.observation(pid=101, start=201)) for t in (120, 220))
+                bundle = self.study.seal(
+                    name, index, retain_host_admission=True,
+                    resource_samples=analysis if name == "blackout" else (analysis, simulator),
+                )
+                self.study.bundles[name].append(bundle)
+                self._set_clock(bundle.manifest.run.experiment_id)
+        code, out, err = self._review(self._selected(), *options)
+        self.assertEqual((code, err), (0, ""))
+        complete = json.loads(out)
+        self.assertIs(complete["ok"], True)
+        self.assertIs(complete["resource_intervals_met"], True)
+        self.assertIs(complete["command_separation_met"], True)
+        self.assertEqual(complete["resource_interval_issues"], [])
 
     def test_paired_admission_checks_the_saved_boot_even_with_a_new_controller_digest(self):
         bundle = self._measured_pair()

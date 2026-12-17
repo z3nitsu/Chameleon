@@ -266,6 +266,34 @@ def _resource_summary(reports: list[dict[str, object]]) -> dict[str, object]:
     }
 
 
+def _resource_interval_issues(worlds: Sequence[dict[str, object]]) -> list[dict[str, str]]:
+    """Check each expected role in the reconstructed runs, including roles with no collector."""
+    issues = []
+    for world in worlds:
+        single = world["name"] == "blackout"
+        roles = ("analysis",) if single else ("analysis", "simulator")
+        binding = "zero_nic_generation_verification" if single else "paired_generation_verification"
+        for run in cast(list[dict[str, Any]], world["runs"]):
+            report = run["qemu_resources"]
+            for role in roles:
+                sample = report["resources"].get(role)
+                if sample is None:
+                    reason = "missing-role"
+                elif sample["status"] != "sampled":
+                    reason = sample["status"]
+                elif report.get(binding) != "admission-bound":
+                    reason = "unbound-generation"
+                elif (
+                    sample["sample_count"] < 2 or sample["sample_interval_ns"] is None
+                    or sample["sample_interval_ns"] <= 0 or sample["cpu_counter_delta_ns"] is None
+                ):
+                    reason = "missing-interval"
+                else:
+                    continue
+                issues.append({"experiment_id": report["experiment_id"], "role": role, "reason": reason})
+    return issues
+
+
 def _review_world(
     cohort: _WorldEvidence, *, include_resources: bool, controller_reports: Mapping[str, ControllerReportPin] | None = None,
 ) -> dict[str, object]:
@@ -562,7 +590,7 @@ def verify_world_repeatability(
     include_spool: bool = False, idle_storage: Mapping[str, StorageReportPair] | None = None,
     journal_storage: Mapping[str, StorageReportPair] | None = None,
     include_timing: bool = False, controller_reports: Mapping[str, ControllerReportPin] | None = None,
-    require_separated_commands: bool = False,
+    require_separated_commands: bool = False, require_resource_intervals: bool = False,
 ) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
     _require_study_roots(roots)
@@ -574,6 +602,9 @@ def verify_world_repeatability(
         raise WorldRepeatabilityError("Command separation requires a boolean flag")
     if require_separated_commands and controller_reports is None:
         raise WorldRepeatabilityError("Command separation requires a pinned controller report for every selected experiment")
+    if type(require_resource_intervals) is not bool:
+        raise WorldRepeatabilityError("Resource interval selection requires a boolean flag")
+    include_resources = include_resources or require_resource_intervals
     include_storage = include_storage or include_spool
     _require_canonical_plan(plan)
     if controller_reports is not None:
@@ -702,6 +733,11 @@ def verify_world_repeatability(
         **({"journal_storage_summary": journal_summary} if journal_summary is not None else {}),
         "limitations": list(limitations),
     }
+    if require_resource_intervals:
+        issues = _resource_interval_issues(results)
+        report["resource_intervals_required"] = True
+        report["resource_intervals_met"] = not issues
+        report["resource_interval_issues"] = issues
     if require_separated_commands:
         # Missing clock evidence leaves the decision unknown, including all-legacy selections.
         report["command_separation_required"] = True

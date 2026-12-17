@@ -131,7 +131,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
     def seal(
         self, name, index, *, baseline=BASELINE, crossed_dns=False, dns_timeout=False,
         dns_timestamps=(123, 246), dns_answers=None, kernel_drops=0, interrupted=False, simulator_archive_sha256=None,
-        retain_dns_scope=False, resource_samples=None, socket_window_ns=None,
+        retain_dns_scope=False, retain_host_admission=False, resource_samples=None, socket_window_ns=None,
         started_at="2026-12-08T00:00:00Z", ended_at="2026-12-08T00:00:02Z",
     ):
         world = self.worlds[name]
@@ -166,11 +166,11 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
             qdisc = paired_world._SLOW_QDISC if name == "slow-internet" else paired_world.BASELINE
             prefix = paired_world._prefix(paired, qdisc=qdisc, capture_http=True)
             admission = None
-            if retain_dns_scope and dns_scope is not None:
+            if retain_host_admission or (retain_dns_scope and dns_scope is not None):
                 startup = startup_fixture.PairedNetworkSmokeStoreTests()
                 startup.world, startup.provenance, startup.prefix = world, paired, prefix
                 admission = replace(startup._host_admission(
-                    run_id=run_id, deployment_sha256=deployment, host_boot_id=dns_scope[0].boot_id,
+                    run_id=run_id, deployment_sha256=deployment, host_boot_id=_SCOPE[0].boot_id,
                     retain_role_identities=resource_samples is not None,
                 ), capture_scope=dns_scope)
             store.stage_simulator_readiness(run_id, prefix, host_admission=admission)
@@ -1022,6 +1022,8 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 repeatability.verify_world_repeatability(typed, self.roots, include_timing=1)
             with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
                 repeatability.verify_world_repeatability(typed, self.roots, require_separated_commands=1)
+            with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
+                repeatability.verify_world_repeatability(typed, self.roots, require_resource_intervals=1)
             with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "controller report"):
                 repeatability.verify_world_repeatability(typed, self.roots, require_separated_commands=True)
             for forged in (replace(typed, worlds=typed.worlds[:1]), replace(typed, sha256="0" * 64)):
