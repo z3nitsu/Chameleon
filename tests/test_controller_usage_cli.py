@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from chameleon import controller_usage
 from chameleon.__main__ import main
 from chameleon.evidence import EvidenceBundle, EvidenceError
+from test_paired_controller_cli import QUALIFICATION, QUALIFICATION_FLAGS
 
 
 _SOURCE = "1" * 32
@@ -21,8 +22,8 @@ _COMMANDS = (
     ("replay", "execute", *_REPLAY),
     ("network-smoke", "run", *_WORLD, "--operator-authorized", "--capture-resources"),
     ("network-smoke", "replay", *_REPLAY, "--operator-authorized"),
-    ("paired", "run", "--capture-dns", "--capture-resources"),
-    ("paired", "replay", *_REPLAY, "--capture-http"),
+    ("paired", "run", *QUALIFICATION_FLAGS, "--capture-dns", "--capture-resources"),
+    ("paired", "replay", *_REPLAY, *QUALIFICATION_FLAGS, "--capture-http"),
 )
 
 
@@ -93,6 +94,8 @@ class ControllerUsageCliTests(unittest.TestCase):
                 self.open_bundle.assert_not_called()
                 dispatch.assert_called_once()
                 arguments = dispatch.call_args
+                if command[0] == "paired":
+                    self.assertEqual(arguments.kwargs["qualification"], QUALIFICATION)
                 code, output, errors = self.invoke(command)
                 self.assertEqual((code, errors), (0, ""))
                 report = json.loads(output)
@@ -107,6 +110,14 @@ class ControllerUsageCliTests(unittest.TestCase):
                 name = "blackout" if command[0] == "replay" else command[0]
                 self.assertEqual([call[0] for call in self.calls.mock_calls], ["sample", name, "sample"])
                 self.open_bundle.assert_not_called()
+
+    def test_incomplete_paired_qualification_cannot_start_measurement(self):
+        for command in (("paired", "run"), ("paired", "replay", *_REPLAY)):
+            with self.subTest(command=command):
+                code, output, errors = self.invoke(command)
+                self.assertEqual((code, output), (2, ""))
+                self.assertIn("--qualification", errors)
+                self.assertEqual(self.calls.mock_calls, [])
 
     def test_recovery_preflight_and_paused_qualification_reject_the_option(self):
         preflight = self.enterContext(patch("chameleon.paired_cli.run_paired_preflight"))

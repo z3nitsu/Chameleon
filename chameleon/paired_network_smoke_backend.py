@@ -38,6 +38,7 @@ from .paired_http_evidence import PairedHttpEvidence, PairedHttpEvidenceError, r
 from .paired_domain_control import (
     PairedAnalysisLab, PairedDomainControl, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab,
 )
+from .paired_launch import VerifiedPairedQualification
 from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole, require_paired_neighbor_mode
 from .paired_paused_links import PAIRED_PAUSED_REPORT_VERSION, link_enrollment_record, link_record
 from .paired_qdisc_console import (
@@ -185,6 +186,7 @@ class PairedNetworkSmokeBackend:
         capture_http: bool = False, capture_resources: bool = False, replay_source_manifest_sha256: str | None = None,
         on_packet_checkpoint: PacketCheckpointObserver | None = None,
         on_tap_sample: TapSampleObserver | None = None,
+        launch: VerifiedPairedQualification | None = None,
     ) -> None:
         if (
             operator_authorized is not True or type(capture_dns) is not bool
@@ -203,6 +205,7 @@ class PairedNetworkSmokeBackend:
             raise ContainmentRejected("A packet checkpoint observer requires an original run with packet capture")
         if on_tap_sample is not None and (not callable(on_tap_sample) or on_packet_checkpoint is None):
             raise ContainmentRejected("Live TAP sampling requires a packet checkpoint observer")
+        self._launch = launch
         self._on_packet_checkpoint = on_packet_checkpoint
         self._on_tap_sample = on_tap_sample
         self.lab = lab
@@ -256,6 +259,32 @@ class PairedNetworkSmokeBackend:
         _require_host_scope(link, self.lab.analysis.topology, self.lab.view, budget, taps_attached=False)
         return link
 
+    def _require_qualified_host(
+        self, provider: NetworkSmokeDirectProvider, link: ConnectedLinkPreCaptureFacts, budget: Budget,
+    ) -> None:
+        """Match prior negative controls to this deployment and the live link under lease."""
+        launch = self._launch
+        if type(launch) is not VerifiedPairedQualification:
+            raise ContainmentRejected("Missing verified paired host controls")
+        if self._journal.before_start(launch.before.run_id) != launch.before:
+            raise ContainmentRejected("The enrolled journal no longer contains the qualified paired startup")
+        if (
+            launch.before.deployment_sha256 != self.lab.sha256 or budget.run_id in launch.run_ids
+            or not launch.before.matches_host(provider, link)
+        ):
+            raise ContainmentRejected("The live paired provider or link differs from the qualified deployment")
+        try:
+            now = HostClockSample.current(self.lab.analysis.topology.namespace.boot_id)
+        except ConfigurationError as exc:
+            raise ContainmentRejected("Cannot verify the qualified paired host clock") from exc
+        if (
+            now.clock != launch.finished.clock
+            or launch.finished.observed_at_ns >= link.tap_channels.before.analysis.observed_at_ns
+            or link.topology.after_ns > now.observed_at_ns
+        ):
+            raise ContainmentRejected("The live paired link must follow the controls on the same host clock")
+        budget.check()
+
     def verify_idle(self, budget: Budget) -> bool:
         self._qualification_cleanup = None
         self._journal.require_settled()
@@ -265,6 +294,8 @@ class PairedNetworkSmokeBackend:
         link = self._link(budget)
         if self._provider(budget) != provider:
             raise ContainmentRejected("The paired provider changed during the idle check")
+        if self._launch is not None:
+            self._require_qualified_host(provider, link, budget)
         self._journal.verify_cleanup_observations(budget.run_id, provider=provider, link=link)
         paused = self._qualification_link
         if paused is not None and paused.run_id == budget.run_id:
@@ -339,7 +370,9 @@ class PairedNetworkSmokeBackend:
         self._startup = None
         provider = self._provider(budget)
         before = self._link(budget)
-        if clock is not None and clock.observed_at_ns > before.tap_channels.before.analysis.observed_at_ns:
+        if clock is None:
+            self._require_qualified_host(provider, before, budget)
+        elif clock.observed_at_ns > before.tap_channels.before.analysis.observed_at_ns:
             raise ContainmentRejected("The pre-start link inspection predates its clock reading")
         if self._dns_scope is not None and self._dns_scope != (before.topology.namespace, before.topology.analysis_ifindex):
             raise ContainmentRejected("The enrolled capture scope differs from the verified pre-start analysis TAP")

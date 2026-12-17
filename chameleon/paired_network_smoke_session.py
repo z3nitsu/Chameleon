@@ -23,6 +23,7 @@ from .network_smoke_store import (
 )
 from .paired_baseline_capture import require_paired_baseline_domain
 from .paired_domain_control import PairedDomainControl
+from .paired_launch import PairedQualification, VerifiedPairedQualification
 from .paired_network_smoke_backend import (
     PacketCheckpointObserver, PairedNetworkSmokeBackend, PairedNetworkSmokeLab, TapSampleObserver,
 )
@@ -31,6 +32,7 @@ from .paired_network_smoke_evidence import (
     verify_paired_network_smoke_readiness,
 )
 from .paired_qdisc_evidence import PAIRED_QDISC_COLLECTOR
+from .paired_qualification import verify_launch_qualification
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .paired_run_journal import PairedRunJournal
 from .paired_state import (
@@ -115,6 +117,7 @@ class PairedNetworkSmokeSession:
     def __init__(
         self, lab: PairedNetworkSmokeLab, state_root: Path, *, operator_authorized: bool, capture_dns: bool = False,
         capture_tcp: bool = False, capture_http: bool = False, capture_resources: bool = False,
+        qualification: PairedQualification | None = None,
     ) -> None:
         if operator_authorized is not True or type(lab) is not PairedNetworkSmokeLab or type(capture_dns) is not bool:
             raise ConfigurationError("Paired network smoke requires an explicitly authorized lab")
@@ -128,6 +131,7 @@ class PairedNetworkSmokeSession:
             raise ConfigurationError("Paired HTTP access collection requires an enabled HTTP simulator")
         _require_linux()
         self._lab = lab
+        self._qualification = qualification
         self._capture_dns = capture_dns
         self._capture_tcp = capture_tcp
         self._capture_http = capture_http
@@ -158,6 +162,7 @@ class PairedNetworkSmokeSession:
     def _controller(
         self, *, allow_new: bool, replay_of: str | None = None, paused_only: bool = False,
         replay_source_manifest_sha256: str | None = None,
+        launch: VerifiedPairedQualification | None = None,
         on_packet_checkpoint: PacketCheckpointObserver | None = None,
         on_tap_sample: TapSampleObserver | None = None,
     ) -> Controller:
@@ -198,7 +203,7 @@ class PairedNetworkSmokeSession:
             initializing = phase == "initializing"
             if initializing:
                 if not allow_new:
-                    raise ConfigurationError("Retry paired run to finish initializing this enrolled state")
+                    raise ConfigurationError("Retry paired paused qualification to finish initializing this enrolled state")
                 if any(name.startswith(f"{_CONTROLLER_DB}.lease") for name in present) or any(
                     any(f"{name}{suffix}" in present for suffix in _SQLITE_SUFFIXES[1:])
                     for name in _PAIR_JOURNALS - present
@@ -240,7 +245,7 @@ class PairedNetworkSmokeSession:
                 else NetworkSmokeEvidenceStore(state / "evidence")
             )
             backend = PairedNetworkSmokeBackend(lab, analysis, simulator, journal, evidence,
-                                                operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns,
+                                                operator_authorized=True, launch=launch, replay_of=replay_of, capture_dns=self._capture_dns,
                                                 capture_tcp=self._capture_tcp, capture_http=self._capture_http,
                                                 capture_resources=self._capture_resources,
                                                 on_packet_checkpoint=on_packet_checkpoint, on_tap_sample=on_tap_sample,
@@ -269,10 +274,11 @@ class PairedNetworkSmokeSession:
         _require_paired_measurement_capture(
             spec.fixture_sha256, capture_dns=self._capture_dns, capture_tcp=self._capture_tcp,
         )
-        if on_packet_checkpoint is not None:
-            controller = self._controller(allow_new=False, on_packet_checkpoint=on_packet_checkpoint, on_tap_sample=on_tap_sample)
-        else:
-            controller = self._controller(allow_new=True)
+        launch = verify_launch_qualification(self._lab, self._state, self._qualification)
+        controller = self._controller(
+            allow_new=on_packet_checkpoint is None, launch=launch,
+            on_packet_checkpoint=on_packet_checkpoint, on_tap_sample=on_tap_sample,
+        )
         return controller.run(spec, cancellation=cancellation)
 
     def qualify_paused(self, *, cancellation: Event | None = None) -> tuple[RunRecord, dict[str, object] | None]:
@@ -352,5 +358,6 @@ class PairedNetworkSmokeSession:
             raise ConfigurationError("The paired evidence directory changed during replay verification")
         controller = self._controller(
             allow_new=False, replay_of=plan.source_experiment_id, replay_source_manifest_sha256=plan.source_manifest_sha256,
+            launch=verify_launch_qualification(self._lab, self._state, self._qualification),
         )
         return controller.run(spec, cancellation=cancellation)

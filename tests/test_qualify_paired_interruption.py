@@ -20,6 +20,7 @@ from chameleon.paired_network_smoke_session import PairedEvidenceLocation
 from tools import qualify_paired_interruption as tool
 from test_libvirt_control import STORAGE
 import test_paired_admission as admission
+from test_paired_controller_cli import QUALIFICATION, QUALIFICATION_FLAGS, incomplete_qualification_flags
 import test_paired_interruption_prefix as packets
 
 
@@ -32,8 +33,9 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.lab, self.prefix = fixture.lab, fixture.sample
         self.reference, self.pin = "b" * 32, "c" * 64
         self.state, self.path = Path("state"), Path("lab.json")
-        self.cli = ["--lab", str(self.path), "--state", str(self.state), "--reference", self.reference,
-                    "--manifest-sha256", self.pin, "--authorize-packet-interruption"]
+        self.base_cli = ["--lab", str(self.path), "--state", str(self.state), "--reference", self.reference,
+                         "--manifest-sha256", self.pin, "--authorize-packet-interruption"]
+        self.cli = [*QUALIFICATION_FLAGS, *self.base_cli]
         self.record = SimpleNamespace(run_id=self.prefix.run_id)
         topology = self.lab.analysis.topology
         feature = ("tx-checksum-ip-generic",)
@@ -74,7 +76,7 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         return self.record
 
     def qualify(self, **changes):
-        options = dict(reference=self.reference, manifest_sha256=self.pin, operator_authorized=True)
+        options = dict(reference=self.reference, manifest_sha256=self.pin, operator_authorized=True, qualification=QUALIFICATION)
         return tool.qualify(self.path, self.state, **(options | changes))
 
     def test_dispatch_once_bracketed_by_reference_and_idle_checks(self):
@@ -86,7 +88,9 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.assertNotIn("tap_features", report)
         self.tap.assert_not_called()
         self.assertEqual(report["reference_manifest_sha256"], self.pin)
-        self.session.assert_called_once_with(self.lab, self.state, operator_authorized=True, capture_dns=True)
+        self.session.assert_called_once_with(
+            self.lab, self.state, operator_authorized=True, capture_dns=True, qualification=QUALIFICATION,
+        )
         self.active.run.assert_called_once()
         self.verify.assert_called_once_with(
             self.state, self.location.root, self.lab, self.record, self.prefix, expected_idle=self.idle,
@@ -105,6 +109,9 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         with redirect_stdout(output):
             self.assertEqual(tool.main(self.cli + ["--observe-tap-features"]), 0)
         report = json.loads(output.getvalue())
+        self.session.assert_called_once_with(
+            self.lab, self.state, operator_authorized=True, capture_dns=True, qualification=QUALIFICATION,
+        )
         self.assertEqual(report["schema_version"], 2)
         taps = report["tap_features"]
         self.assertEqual(taps["scope"], "host-tap-features")
@@ -115,6 +122,16 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.assertNotIn(self.features.namespace.boot_id, output.getvalue())
         self.assertEqual(self.tap.call_count, 2)
         self.active.run.assert_called_once()
+
+    def test_cli_requires_all_qualification_inputs_even_with_authorization(self):
+        for missing, flags in incomplete_qualification_flags():
+            with self.subTest(missing=missing), redirect_stderr(StringIO()) as errors:
+                with self.assertRaises(SystemExit) as refused:
+                    tool.main([*self.base_cli, *flags])
+                self.assertEqual(refused.exception.code, 2)
+                self.assertIn(missing, errors.getvalue())
+        self.load.assert_not_called()
+        self.session.assert_not_called()
 
     def test_unavailable_early_or_late_idle_features_never_retry(self):
         self.tap.side_effect = [OSError("unavailable"), self.features, OSError("unavailable")]

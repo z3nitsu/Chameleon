@@ -13,6 +13,7 @@ from uuid import UUID
 
 import test_controller as controller_fixture
 import test_managed_evidence_publication as publication_fixture
+from test_paired_controller_cli import QUALIFICATION_FLAGS
 import test_paired_network_smoke_backend as paired_fixture
 import test_smoke_backend as blackout_fixture
 from chameleon import controller, managed_evidence, paired_cli, smoke_cli, smoke_control
@@ -237,6 +238,8 @@ class ManagedCapacityCliTests(unittest.TestCase):
             arguments = [command, "run", "--lab", "unused-lab", "--state", "unused-state"]
             if command == "blackout":
                 arguments.extend(("--world", "unused-world"))
+            else:
+                arguments.extend(QUALIFICATION_FLAGS)
             with (
                 self.subTest(command=command),
                 patch.object(smoke_cli, "_require_linux"),
@@ -257,7 +260,9 @@ class ManagedCapacityCliTests(unittest.TestCase):
         candidate = scenario.evidence / ".network-smoke" / managed_evidence.PUBLICATION_DIRECTORY / scenario.run_id
         with patch.object(paired_cli, "load_paired_lab", return_value=scenario.lab):
             with publication_fixture._manifest_capacity_error(candidate):
-                self.assert_pending_capacity(_call_cli("paired", "run", *lab_and_state), run_id=scenario.run_id)
+                self.assert_pending_capacity(
+                    _call_cli("paired", "run", *lab_and_state, *QUALIFICATION_FLAGS), run_id=scenario.run_id,
+                )
                 cleanup_history = tuple(scenario.mutations)
                 self.assert_pending_capacity(_call_cli("paired", "recover", *lab_and_state), run_id=scenario.run_id)
                 self.assertEqual(tuple(scenario.mutations), cleanup_history)

@@ -15,14 +15,16 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
-from chameleon import paired_cli, paired_lab_config
+from chameleon import paired_cli, paired_lab_config, paired_qualification
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
 from chameleon.controller import CleanupStatus, Outcome, Phase
 from chameleon.controller_status import _CONTROLLER_DB
 from chameleon.evidence_manifest import canonical_json
 from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, inspect_link_firewall, render_link_firewall
+from chameleon.paired_launch import PairedQualification
 from chameleon.paired_link_controls import MAX_CONTROL_REPORT_BYTES, enrolled_controls, verify_link_controls
 from chameleon.paired_run_journal import PairedBeforeStart
 from chameleon.paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
@@ -84,6 +86,7 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.ruleset = enrollment.root / "private-listing.json"
         enrollment._write(self.ruleset.name, self.listing)
         self.lab_path = Path(f"{enrollment.prefix}/pair.json")
+        self.scripted_lstat = path_type.lstat
         self.enterContext(patch.object(path_type, "lstat", real_lstat))
         self.enterContext(patch.object(
             paired_cli, "PairedNetworkSmokeSession", side_effect=AssertionError("unexpected provider setup"),
@@ -91,7 +94,7 @@ class PairedPausedJournalTests(unittest.TestCase):
         if sys.platform != "linux":
             self.enterContext(patch.object(paired_lab_config, "_require_linux"))
             self.enterContext(patch.object(paired_lab_config, "_read_operator_file", side_effect=enrollment._read))
-            self.enterContext(patch.object(paired_cli, "_read_operator_file", side_effect=self._read_listing))
+            self.enterContext(patch.object(paired_qualification, "_read_operator_file", side_effect=self._read_listing))
 
     def _read_listing(self, path: Path, *, limit: int, label: str) -> bytes:
         if label == "paired control report":
@@ -234,7 +237,7 @@ class PairedPausedJournalTests(unittest.TestCase):
                 pin = self.replace_report(state, report)
                 self.refused(state, corroborate=False, report_digest=pin)
                 with self.assertRaises(ConfigurationError):
-                    paired_cli.show_paired_paused_report(state, run_id=self.run_id)
+                    paired_qualification.show_paired_paused_report(state, run_id=self.run_id)
 
     def test_original_listing_matches_all_phases_with_or_without_journal_corroboration(self) -> None:
         digest = sha256(self.listing).hexdigest()
@@ -318,6 +321,91 @@ class PairedPausedJournalTests(unittest.TestCase):
 
         return (*save("before.json", before), *save("after.json", after))
 
+    def _launch_inputs(self) -> PairedQualification:
+        controls = self._transfer_files(self._transfer_report(after=False), self._transfer_report(after=True))
+        return PairedQualification(self.run_id, self.report_digest, self.ruleset, controls)
+
+    def test_launch_rechecks_independent_pins_and_journals_before_controller_setup(self):
+        scenario = self.scenario
+        inputs = self._launch_inputs()
+        scenario.qualification.side_effect = paired_qualification.verify_launch_qualification
+        session = scripted_pair.session.PairedNetworkSmokeSession
+        with patch.object(session, "_controller", side_effect=AssertionError("unexpected controller")):
+            for bad in (
+                None, replace(inputs, report_sha256="0" * 64),
+                replace(inputs, link_controls=(*inputs.link_controls[:3], "1" * 64)),
+            ):
+                with self.subTest(inputs=bad), self.assertRaises(ConfigurationError):
+                    session(scenario.lab, scenario.root, operator_authorized=True, qualification=bad).run()
+            with self.assertRaises(ConfigurationError):
+                session(scenario.lab, self.backup(_DATABASES[:-1]), operator_authorized=True, qualification=inputs).run()
+        self.assertEqual(tuple(scenario.mutations), self.mutations)
+
+    def test_clocked_controls_admit_a_fresh_run_and_replay_using_the_original_journals(self):
+        inputs = self._launch_inputs()
+        scenario = self.scenario
+        scenario.qualification.side_effect = paired_qualification.verify_launch_qualification
+        session = scripted_pair.session.PairedNetworkSmokeSession(
+            scenario.lab, scenario.root, operator_authorized=True, qualification=inputs,
+        )
+
+        def current_link(start, stop, *, attached=True):
+            return _with_listing(host_facts(offset + start, offset + stop, attached=attached), self.listing)
+
+        with (
+            patch.object(scripted_pair.fixture, "host_facts", side_effect=current_link),
+            patch.object(session, "_state_identity", side_effect=self._scripted_state_identity),
+        ):
+            offset = 70_000_000_000
+            scenario.next_run()
+            source = session.run()
+            self.assertEqual((source.outcome, source.cleanup), (Outcome.COMPLETED, CleanupStatus.VERIFIED))
+            pin = scenario.bundle().manifest.sha256
+            offset += 10_000_000_000
+            scenario.next_run(run_id="3" * 32)
+            replay = session.replay(source.run_id, manifest_sha256=pin)
+            self.assertEqual((replay.outcome, replay.cleanup), (Outcome.COMPLETED, CleanupStatus.VERIFIED))
+            self.assertEqual(len({self.run_id, source.run_id, replay.run_id}), 3)
+            self.assertTrue(scenario.bundle().verify())
+        self.assertEqual(scenario.qualification.call_count, 2)
+
+    def test_live_host_drift_after_corroboration_refuses_launch_before_restore(self):
+        inputs = self._launch_inputs()
+        scenario = self.scenario
+        scenario.run_id = "9" * 32
+        self.enterContext(patch.object(scripted_pair.controller, "uuid4", return_value=UUID(scenario.run_id)))
+        scenario.qualification.side_effect = paired_qualification.verify_launch_qualification
+        scenario.fixture.before = replace(
+            _with_listing(host_facts(70_000_000_000, 70_000_000_020, attached=False), self.listing),
+            run_id=scenario.run_id, ruleset_generation=scenario.fixture.before.ruleset_generation + 1,
+        )
+        session = scripted_pair.session.PairedNetworkSmokeSession(
+            scenario.lab, scenario.root, operator_authorized=True, qualification=inputs,
+        )
+        # Only the scripted controller account needs the synthetic UID.
+        with patch.object(session, "_state_identity", side_effect=self._scripted_state_identity):
+            record = session.run()
+        self.assertEqual((record.outcome, record.cleanup), (Outcome.REJECTED, CleanupStatus.FAILED))
+        self.assertTrue(record.pending)
+        self.assertEqual(tuple(scenario.mutations), self.mutations)
+        with closing(sqlite3.connect(scenario.root / _CONTROLLER_DB)) as db:
+            self.assertEqual(db.execute(
+                "SELECT phase, error FROM events WHERE run_id = ? AND error IS NOT NULL", (scenario.run_id,),
+            ).fetchall(), [("verify-idle", "ContainmentRejected")])
+
+        recovery = scenario.session()
+        with patch.object(recovery, "_state_identity", side_effect=self._scripted_state_identity):
+            recovered = recovery.recover()
+        self.assertEqual(recovered.run_id, record.run_id)
+        self.assertFalse(recovered.pending)
+        self.assertEqual(recovered.cleanup, CleanupStatus.VERIFIED)
+        scenario.qualification.assert_called_once()
+        self.assertEqual(tuple(scenario.mutations), self.mutations)
+
+    def _scripted_state_identity(self):
+        with patch.object(type(self.scenario.root), "lstat", self.scripted_lstat):
+            return self.scenario.session()._state_identity()
+
     def test_transfer_controls_bind_the_entire_paused_qualification(self) -> None:
         state = self.backup()
         before, after = self._transfer_report(after=False), self._transfer_report(after=True)
@@ -362,7 +450,7 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.refused(state, ruleset=True, link_controls=controls)
         for invalid in ((), list(controls), controls[:2], (str(controls[0]), *controls[1:]), (*controls[:3], None)):
             with self.subTest(selection=invalid), self.assertRaises(ConfigurationError):
-                paired_cli.verify_paired_paused_report(
+                paired_qualification.verify_paired_paused_report(
                     self.lab_path, state, run_id=self.run_id, report_sha256=self.report_digest,
                     corroborate_journals=True, ruleset=self.ruleset, link_controls=invalid,
                 )
@@ -506,7 +594,7 @@ class PairedPausedJournalTests(unittest.TestCase):
     def test_transfer_checks_require_all_inputs_before_opening_state(self) -> None:
         state = self.backup()
         controls = self._transfer_files(self._transfer_report(after=False), self._transfer_report(after=True))
-        with patch.object(paired_cli, "_retained_paired_pause", side_effect=AssertionError("unexpected state read")):
+        with patch.object(paired_qualification, "_retained_paired_pause", side_effect=AssertionError("unexpected state read")):
             for option in ("require_transfer_clock", "require_quiet_link", "require_stable_framing"):
                 with self.subTest(option=option):
                     self.refused(state, ruleset=True, **{option: True})
@@ -514,7 +602,7 @@ class PairedPausedJournalTests(unittest.TestCase):
                     self.refused(state, ruleset=True, link_controls=controls, corroborate=False, **{option: True})
                 for invalid in (None, 0, 1, "false"):
                     with self.subTest(option=option, value=invalid), self.assertRaises(ConfigurationError):
-                        paired_cli.verify_paired_paused_report(
+                        paired_qualification.verify_paired_paused_report(
                             self.lab_path, state, run_id=self.run_id, report_sha256=self.report_digest,
                             corroborate_journals=True, ruleset=self.ruleset, link_controls=controls, **{option: invalid},
                         )

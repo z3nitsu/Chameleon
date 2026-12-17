@@ -34,6 +34,7 @@ from chameleon.paired_admission import PairedAdmissionError, PairedPausedObserva
 from chameleon.paired_direct_logs import PairedDirectLogFacts
 from chameleon.paired_domain_control import PairedAnalysisLab, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab
 from chameleon.paired_host_admission import PairedHostAdmission
+from chameleon.paired_launch import VerifiedPairedQualification
 from chameleon.paired_network_smoke_evidence import (
     PAIRED_STARTUP_ARTIFACT, read_paired_host_admission, read_paired_network_smoke_provenance,
 )
@@ -236,6 +237,18 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.enterContext(patch.object(backend, "inspect_paired_direct_provider", return_value=pair.provider))
         self.reset_link = fixture.host_facts(240, 265, attached=False)
         self.clock = HostClock(self.lab.analysis.topology.namespace.boot_id, 4, 12345)
+        self.historical_start = None
+        read_start = PairedRunJournal.before_start
+
+        def lookup(journal, run_id):
+            if self.historical_start is not None and run_id == self.historical_start.run_id:
+                return self.historical_start
+            return read_start(journal, run_id)
+
+        self.enterContext(patch.object(PairedRunJournal, "before_start", lookup))
+        self.qualification = self.enterContext(patch.object(
+            session, "verify_launch_qualification", side_effect=self.scripted_qualification,
+        ))
         self.clock_read = self.enterContext(patch.object(HostClockSample, "current", side_effect=self.sample_clock))
         self.enterContext(patch.object(backend, "inspect_connected_link_before_capture", side_effect=self.idle_link))
         self.enterContext(patch.object(backend, "observe_paused_pair", side_effect=self.observe_pair))
@@ -280,8 +293,22 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(budget.run_id, self.run_id)
         return self.fixture.inventory
 
+    def scripted_qualification(self, lab, state, _inputs):
+        # This provider fixture models the historical interval separately from
+        # the current controller run. The journal suite checks the original files.
+        ids = tuple(f"{i:032x}" for i in (101, 102, 103))
+        before = backend.PairedBeforeStart.from_observations(
+            ids[1], deployment_sha256=lab.sha256, provider=self.fixture.provider,
+            link=replace(self.fixture.before, run_id=ids[1]),
+            boot=lab.simulator.simulator_boot, peer=lab.simulator.peer_enrollment,
+        )
+        self.historical_start = before
+        return VerifiedPairedQualification(before, HostClockSample(self.clock, 1), ids)
+
     def sample_clock(self, boot_id):
         self.assertEqual(boot_id, self.clock.boot_id)
+        if self.qualification.called:
+            return HostClockSample(self.clock, 100_000_000_000)
         if self.clock_read.call_count == 1:
             return HostClockSample(self.clock, self.fixture.before.tap_channels.before.analysis.observed_at_ns - 1)
         return HostClockSample(self.clock, self.reset_link.topology.after_ns + 1)
@@ -315,6 +342,67 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
 
     def session(self):
         return session.PairedNetworkSmokeSession(self.lab, self.root, operator_authorized=True)
+
+    def next_run(self, *, run_id="2" * 32, reused_definitions=None, reused_generation=None, start_offset=100):
+        # Rebind the scripted provider's console paths and domain definitions. Both
+        # sessions use the original state, enrollment, controller and role journals.
+        scenario = self
+        pair = scenario.fixture
+        previous = scenario.run_id
+        scenario.run_id = run_id
+        self.enterContext(patch.object(controller, "uuid4", return_value=UUID(run_id)))
+        self.enterContext(patch.object(fixture, "_RUN", run_id))
+        pair.before, pair.after = fixture.host_facts(100, 120, attached=False), fixture.host_facts(140, 170)
+        scenario.reset_link = fixture.host_facts(240, 265, attached=False)
+
+        def rebind(xml):
+            return xml.replace(previous.encode(), run_id.encode())
+
+        for role, inactive, active in (
+            (ANALYSIS, fixture.a._INACTIVE, fixture.a._ACTIVE),
+            (SIMULATOR, fixture.s.INACTIVE, fixture.s.ACTIVE),
+        ):
+            paused = scenario.paused[role]
+            output = paused.enrollment.output_identity
+            definition = (reused_definitions or {}).get(role, rebind(inactive))
+            enrolled = replace(
+                paused.enrollment, run_id=run_id, inactive_sha256=sha256(definition).hexdigest(),
+                output_path=paused.enrollment.output_path.replace(previous, run_id),
+                output_identity=replace(output, inode=output.inode + 100),
+            )
+            projection = replace(
+                paused.active, domain_xml_sha256=sha256(rebind(active)).hexdigest(),
+                domain_without_interface=rebind(paused.active.domain_without_interface),
+            )
+            process = paused.qemu
+            arguments = replace(process.link.arguments, domain_xml_sha256=projection.domain_xml_sha256)
+            # A reused simulator still requires an earlier or simultaneous analysis start.
+            simultaneous = reused_generation is SIMULATOR and role is ANALYSIS
+            tick_delta = start_offset if role is ANALYSIS else 100
+            if role is reused_generation or simultaneous:
+                tick_delta = 0
+            pid_delta = 1000 if tick_delta == 0 and role is not reused_generation else 0
+            runtime = replace(
+                process, pid=process.pid + pid_delta, start_ticks=process.start_ticks + tick_delta,
+                link=replace(process.link, arguments=arguments),
+                threads=tuple(replace(thread, tid=thread.tid + pid_delta, start_ticks=thread.start_ticks + tick_delta)
+                              for thread in process.threads),
+            )
+            serial, diagnostics = scenario.writers[role]
+            serial = replace(serial, run_id=run_id, runtime=runtime, output=enrolled.output_identity)
+            diagnostics = replace(diagnostics, run_id=run_id, runtime=runtime)
+            paused = replace(paused, enrollment=enrolled, active=projection)
+            if role is ANALYSIS:
+                serial = replace(serial, active_xml_sha256=projection.domain_xml_sha256)
+                paused = replace(paused, attachment=replace(paused.attachment, run_id=run_id, runtime=runtime))
+                pair.analysis, pair.a_paused = enrolled, paused
+            else:
+                paused = replace(paused, qemu=runtime)
+                pair.simulator, pair.s_paused = enrolled, paused
+            scenario.writers[role] = serial, diagnostics
+            scenario.paused[role] = paused
+        analysis, simulator = scenario.writers[ANALYSIS], scenario.writers[SIMULATOR]
+        scenario.logs = PairedDirectLogFacts(pair.provider, analysis[0], simulator[0], analysis[1], simulator[1])
 
     def repin_hotplug_baseline(self, role):
         selected = getattr(self.lab, role.value)
@@ -456,6 +544,43 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(selected["dns_scope"], (lab.analysis.topology.namespace, lab.analysis.topology.analysis_ifindex))
         self.assertIs(selected["include_tcp"], False)
         self.assertIs(selected["capture_resources"], True)
+
+    def test_qualified_host_requires_original_journal_clock_order_and_fresh_run(self):
+        launch = self.scripted_qualification(self.lab, self.root, None)
+        probe, _, _, budget = self.prepare_paused_qualification()
+        provider, link = self.fixture.provider, self.fixture.before
+        probe._launch = launch
+        self.clock_read.side_effect = None
+        self.clock_read.return_value = HostClockSample(self.clock, link.topology.after_ns)
+        probe._require_qualified_host(provider, link, budget)
+        for changed in (
+            replace(launch, run_ids=(self.run_id, *launch.run_ids[1:])),
+            replace(launch, finished=HostClockSample(self.clock, link.tap_channels.before.analysis.observed_at_ns)),
+            replace(launch, finished=HostClockSample(replace(self.clock, time_namespace_inode=23456), 1)),
+            replace(launch, before=replace(launch.before, provider_sha256="0" * 64)),
+            None,
+        ):
+            probe._launch = changed
+            with self.subTest(launch=changed), self.assertRaises(ContainmentRejected):
+                probe._require_qualified_host(provider, link, budget)
+        probe._launch = launch
+        self.clock_read.return_value = HostClockSample(self.clock, link.topology.after_ns - 1)
+        with self.assertRaisesRegex(ContainmentRejected, "same host clock"):
+            probe._require_qualified_host(provider, link, budget)
+        self.clock_read.side_effect = ConfigurationError("clock unavailable")
+        with self.assertRaisesRegex(ContainmentRejected, "Cannot verify"):
+            probe._require_qualified_host(provider, link, budget)
+
+    def test_host_policy_changed_just_before_start_refuses_both_guests_and_resets(self):
+        original = self.fixture.before
+        changed = replace(original, ruleset_generation=original.ruleset_generation + 1)
+        with patch.object(backend, "inspect_connected_link_before_capture", side_effect=[
+            original, original, changed, self.reset_link,
+        ]):
+            record = self.session().run()
+        self.assertEqual((record.outcome, record.cleanup), (Outcome.REJECTED, CleanupStatus.VERIFIED))
+        self.assertFalse(any(op in (Mutation.START_PAUSED, Mutation.RESUME) for _, op in self.mutations))
+        self.assertEqual([role for role, op in self.mutations if op == Mutation.RESET], [ANALYSIS, SIMULATOR])
 
     def test_qualification_returns_path_free_host_facts_without_resuming_or_collecting(self):
         controller_backend, journal, evidence, budget = self.prepare_paused_qualification()

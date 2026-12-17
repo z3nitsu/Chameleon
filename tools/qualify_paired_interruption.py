@@ -23,6 +23,7 @@ from chameleon.paired_interruption_evidence import (
 from chameleon.paired_interruption_prefix import require_interruption_profile, verify_interrupted_exchange
 from chameleon.paired_interruption_taps import tap_report as _tap_report
 from chameleon.paired_lab_config import load_paired_lab
+from chameleon.paired_launch import PairedQualification, add_qualification_arguments, qualification_from_args
 from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
 from chameleon.paired_network_smoke_session import PairedNetworkSmokeSession
 from chameleon.paired_run_journal import _host_policy_sha256
@@ -96,7 +97,7 @@ def _idle_features(lab: PairedNetworkSmokeLab) -> PairedTapFeatures:
 
 def qualify(
     lab_path: Path, state: Path, *, reference: str, manifest_sha256: str, operator_authorized: bool,
-    observe_tap_features: bool = False,
+    observe_tap_features: bool = False, qualification: PairedQualification | None = None,
 ) -> dict[str, object]:
     """Run at most one new experiment. Never retry or recover automatically."""
     if operator_authorized is not True or sys.platform != "linux":
@@ -109,7 +110,7 @@ def qualify(
     validate_replay_source_manifest(reference, manifest_sha256)
     lab = load_paired_lab(lab_path)
     require_interruption_profile(lab)
-    session = PairedNetworkSmokeSession(lab, state, operator_authorized=True, capture_dns=True)
+    session = PairedNetworkSmokeSession(lab, state, operator_authorized=True, capture_dns=True, qualification=qualification)
     location = session.existing_evidence()
     _require_settled(state)
     _verify_reference(state, location.root, lab, reference, manifest_sha256)
@@ -158,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--reference", required=True)
     parser.add_argument("--manifest-sha256", required=True)
+    add_qualification_arguments(parser)
     parser.add_argument("--authorize-packet-interruption", action="store_true", required=True)
     parser.add_argument("--observe-tap-features", action="store_true", help="Read host TAP features before, during and after execution")
     args = parser.parse_args(argv)
@@ -165,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         report = qualify(
             args.lab, args.state, reference=args.reference, manifest_sha256=args.manifest_sha256,
             operator_authorized=args.authorize_packet_interruption,
-            observe_tap_features=args.observe_tap_features,
+            observe_tap_features=args.observe_tap_features, qualification=qualification_from_args(args),
         )
     except _ReadbackFailure as exc:
         report = {"ok": False, "run_id": exc.run_id, "error": exc.cause, "stage": "readback"}

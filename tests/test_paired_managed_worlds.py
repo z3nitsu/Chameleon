@@ -161,8 +161,10 @@ class PairedManagedWorldTests(unittest.TestCase):
             patch.object(Controller, "run", return_value=original) as dispatch,
         ):
             self.assertIs(session.replay(original.run_id), original)
+        self.assertEqual(self.scenario.qualification.call_count, 2)
         prepare.assert_called_once_with(
             allow_new=False, replay_of=original.run_id, replay_source_manifest_sha256=self.scenario.bundle().manifest.sha256,
+            launch=self.scenario.scripted_qualification(self.scenario.lab, self.scenario.root, None),
         )
         dispatch.assert_called_once_with(original.spec, cancellation=None)
 

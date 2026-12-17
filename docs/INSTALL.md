@@ -646,6 +646,8 @@ To retain the firewall rules for [later verification](#check-the-saved-firewall-
 )
 ```
 
+For a deployment that will execute fixtures, first [exercise the idle link](#exercise-an-idle-paired-link) and save its report as `BEFORE`. Repeat that authorized maintenance check after paused qualification and verified cleanup, saving a distinct `AFTER` file. Record each file digest independently. Use the same deployment throughout. The controller never sends maintenance traffic automatically.
+
 Use `qualify-paused` for a bounded first live check of an authorized pair. It restores both enrolled domains, starts them in the paused state, and runs the normal joint admission checks on their generations, TAP attachments, host link, and output writers. The operation stops both domains and verifies the original baselines before returning `paused-verified`. It journals the check as `verify-paused`, and the role mutation gate refuses resume requests. The report covers host observations across startup and cleanup. Measure fixture execution, service delivery, and denied paths through the separate live qualification controls. [Scope and negative controls](THREAT_MODEL.md#admission-and-negative-controls)
 
 ```sh
@@ -752,6 +754,10 @@ This read-only check never opens a provider session. A missing host admission, i
 
 ##### Run, recover, and replay
 
+Run and replay require the [clock-bound qualification](#match-host-controls-to-paused-admission) for this enrollment. Set `PAUSED_RUN_ID` to the qualifying run ID, separate from any replay source or interruption reference. Use its independently retained `REPORT_SHA256`, the original firewall listing and both control files with their original digests. The controller checks the four journals and requires clock evidence even if you previously used the historical reader with less strict options.
+
+Under the lease, the controller matches the original journal entry, live provider, host policy and clock before restoring the domains. Each new link inspection must follow the final control series. An idle refusal can leave a pending run without a VM mutation. Inspect its status, resolve any drift and recover using the original enrollment. Recovery and paused qualification take no prior qualification arguments. Repeat qualification after a deployment change.
+
 Use `chameleon status "$STATE" --run "$RUN_ID" --history` to see earlier refusal identifiers even after cleanup. The simulator observer distinguishes failure to verify an empty paused console (`PausedSimulatorConsoleRejected`), disagreement across paused samples (`PausedSimulatorSampleChanged`) and disagreement limited to QEMU threads (`PausedSimulatorSampleThreadsChanged`). After resume, `SimulatorStartupConsoleRejected` identifies an unreadable or inconsistent prefix and `SimulatorStartupRecordsRejected` identifies rejected startup records. `SimulatorLoggerChanged`, `SimulatorTapChanged` and `SimulatorGenerationChanged` identify different logging, attachment and process checks. Earlier journals can contain only the broader `PreflightError` identifier for these checks. [Managed run status](RESEARCH.md#managed-run-status)
 
 If startup fails after the simulator resumes, check the controller phase and error class alongside both mutation journals. The following identifiers locate the failed check without recording provider output.
@@ -771,10 +777,14 @@ Each domain also checks its own pause before coordinator authorization. A `Local
 Earlier records with only `PreflightError`, `ContainmentRejected` or `PairedAdmissionError` cannot distinguish these cases. The journal separately identifies changes to the provider, simulator writers, readiness prefix, host policy or packet socket scope. Verify cleanup and current enrollment before another run. [Startup checks](../chameleon/paired_startup.py)
 
 ```sh
-chameleon paired run --lab LAB.json --state STATE_DIRECTORY
-chameleon paired recover --lab LAB.json --state STATE_DIRECTORY
-chameleon paired replay "$SOURCE_ID" --lab LAB.json --state STATE_DIRECTORY \
-  --manifest-sha256 "$SOURCE_MANIFEST_SHA256"
+chameleon paired run --lab "$LAB" --state "$STATE" \
+  --qualification "$PAUSED_RUN_ID" "$REPORT_SHA256" --ruleset "$RULESET" \
+  --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256"
+chameleon paired recover --lab "$LAB" --state "$STATE"
+chameleon paired replay "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
+  --manifest-sha256 "$SOURCE_MANIFEST_SHA256" \
+  --qualification "$PAUSED_RUN_ID" "$REPORT_SHA256" --ruleset "$RULESET" \
+  --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256"
 ```
 
 #### Qualify interrupted packet collection
@@ -784,7 +794,9 @@ Use a dedicated Linux deployment with exclusive operator control. This checkout 
 If there is no eligible reference, obtain separate authorization for a normal paired run. Use an enrolled world with a responding simulated DNS service and include DNS capture from the start. The default run omits packet collection.
 
 ```sh
-chameleon paired run --lab "$LAB" --state "$STATE" --capture-dns
+chameleon paired run --lab "$LAB" --state "$STATE" --capture-dns \
+  --qualification "$PAUSED_RUN_ID" "$REPORT_SHA256" --ruleset "$RULESET" \
+  --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256"
 ```
 
 Confirm successful execution and verified cleanup. Save the experiment ID as `REFERENCE_ID` and the independently recorded manifest digest as `REFERENCE_SHA256`.
@@ -807,6 +819,8 @@ Set `RECEIPT` to a new file in a private directory outside the evidence store. D
   set -C
   python -B -m tools.qualify_paired_interruption \
     --lab "$LAB" --state "$STATE" --reference "$REFERENCE_ID" \
+    --qualification "$PAUSED_RUN_ID" "$REPORT_SHA256" --ruleset "$RULESET" \
+    --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256" \
     --manifest-sha256 "$REFERENCE_SHA256" --authorize-packet-interruption > "$RECEIPT"
 ) && sha256sum -- "$RECEIPT"
 ```

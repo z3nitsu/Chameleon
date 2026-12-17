@@ -11,7 +11,6 @@ from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import patch
-from uuid import UUID
 
 from chameleon import paired_network_smoke_session as session, paired_tap_features as features
 from chameleon.config import ConfigurationError, decode_json_object
@@ -33,6 +32,7 @@ from test_libvirt_control import STORAGE
 from test_controller_status import append_validation_refusal, place_validation_refusal
 from test_network_smoke_files_evidence import _transcript
 import test_paired_admission as admission
+from test_paired_controller_cli import QUALIFICATION
 from test_paired_dns_measurement import udp_checksum_frame
 import test_paired_network_smoke_backend as provider
 import test_paired_packet_prefix_session as fixture
@@ -129,66 +129,8 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                 self.scenario.root, self.scenario.evidence, self.scenario.lab, reference, "0" * 64,
             )
 
-    def _next_run(self, *, reused_definitions=None, reused_generation=None, start_offset=100):
-        # Rebind the scripted provider's console paths and domain definitions. Both
-        # sessions use the original state, enrollment, controller and role journals.
-        scenario = self.scenario
-        pair = scenario.fixture
-        previous = scenario.run_id
-        run_id = scenario.run_id = "2" * 32
-        self.enterContext(patch.object(provider.controller, "uuid4", return_value=UUID(run_id)))
-        self.enterContext(patch.object(admission, "_RUN", run_id))
-        pair.before, pair.after = admission.host_facts(100, 120, attached=False), admission.host_facts(140, 170)
-        scenario.reset_link = admission.host_facts(240, 265, attached=False)
-
-        def rebind(xml):
-            return xml.replace(previous.encode(), run_id.encode())
-
-        for role, inactive, active in (
-            (fixture.ANALYSIS, admission.a._INACTIVE, admission.a._ACTIVE),
-            (fixture.SIMULATOR, admission.s.INACTIVE, admission.s.ACTIVE),
-        ):
-            paused = scenario.paused[role]
-            output = paused.enrollment.output_identity
-            definition = (reused_definitions or {}).get(role, rebind(inactive))
-            enrolled = replace(
-                paused.enrollment, run_id=run_id, inactive_sha256=sha256(definition).hexdigest(),
-                output_path=paused.enrollment.output_path.replace(previous, run_id),
-                output_identity=replace(output, inode=output.inode + 100),
-            )
-            projection = replace(
-                paused.active, domain_xml_sha256=sha256(rebind(active)).hexdigest(),
-                domain_without_interface=rebind(paused.active.domain_without_interface),
-            )
-            process = paused.qemu
-            arguments = replace(process.link.arguments, domain_xml_sha256=projection.domain_xml_sha256)
-            # A reused simulator still requires an earlier or simultaneous analysis start.
-            simultaneous = reused_generation is fixture.SIMULATOR and role is fixture.ANALYSIS
-            tick_delta = start_offset if role is fixture.ANALYSIS else 100
-            if role is reused_generation or simultaneous:
-                tick_delta = 0
-            pid_delta = 1000 if tick_delta == 0 and role is not reused_generation else 0
-            runtime = replace(
-                process, pid=process.pid + pid_delta, start_ticks=process.start_ticks + tick_delta,
-                link=replace(process.link, arguments=arguments),
-                threads=tuple(replace(thread, tid=thread.tid + pid_delta, start_ticks=thread.start_ticks + tick_delta)
-                              for thread in process.threads),
-            )
-            serial, diagnostics = scenario.writers[role]
-            serial = replace(serial, run_id=run_id, runtime=runtime, output=enrolled.output_identity)
-            diagnostics = replace(diagnostics, run_id=run_id, runtime=runtime)
-            paused = replace(paused, enrollment=enrolled, active=projection)
-            if role is fixture.ANALYSIS:
-                serial = replace(serial, active_xml_sha256=projection.domain_xml_sha256)
-                paused = replace(paused, attachment=replace(paused.attachment, run_id=run_id, runtime=runtime))
-                pair.analysis, pair.a_paused = enrolled, paused
-            else:
-                paused = replace(paused, qemu=runtime)
-                pair.simulator, pair.s_paused = enrolled, paused
-            scenario.writers[role] = serial, diagnostics
-            scenario.paused[role] = paused
-        analysis, simulator = scenario.writers[fixture.ANALYSIS], scenario.writers[fixture.SIMULATOR]
-        scenario.logs = provider.PairedDirectLogFacts(pair.provider, analysis[0], simulator[0], analysis[1], simulator[1])
+    def _next_run(self, **options):
+        self.scenario.next_run(**options)
         self.dns.configure_capture()
 
     def test_interruption_retains_the_triggering_exchange_and_both_reset_acknowledgments(self):
@@ -391,7 +333,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         self._next_run()
         lab, state = self.scenario.lab, self.scenario.root
         active = session.PairedNetworkSmokeSession(
-            lab, state, operator_authorized=True, capture_dns=True, capture_resources=True,
+            lab, state, operator_authorized=True, capture_dns=True, capture_resources=True, qualification=QUALIFICATION,
         )
         with (
             patch.object(self.dns, "session", return_value=active),

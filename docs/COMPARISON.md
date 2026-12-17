@@ -93,6 +93,8 @@ Use a dedicated and independently qualified zero-NIC lab and a dedicated paired 
 chameleon network-smoke run --lab "$BLACKOUT_LAB" --state "$BLACKOUT_STATE" \
   --world examples/blackout.v1.json --operator-authorized
 chameleon paired run --lab "$GHOST_LAB" --state "$GHOST_STATE" \
+  --qualification "$PAUSED_RUN_ID" "$REPORT_SHA256" --ruleset "$RULESET" \
+  --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256" \
   --capture-dns --capture-http --capture-resources
 ```
 
@@ -464,10 +466,12 @@ Before opening controller state, the zero-NIC replay command reconstructs the an
 
 ### Execute a paired replay
 
-Use the original paired enrollment and state directory on the authorized lab. Pass the same optional collector flags used for the source run.
+Use the original paired enrollment and state directory on the authorized lab. Supply its [paused qualification and control pins](INSTALL.md#run-recover-and-replay) and the same optional collector flags used for the source run.
 
 ```sh
 python3 -m chameleon paired replay "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
+  --qualification "$PAUSED_RUN_ID" "$REPORT_SHA256" --ruleset "$RULESET" \
+  --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256" \
   --manifest-sha256 "$SOURCE_MANIFEST_SHA256"
 ```
 

@@ -26,6 +26,7 @@ from chameleon.replay import ReplayError
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.smoke_journal import Mutation
 from test_http_log import LINE, line
+from test_paired_controller_cli import QUALIFICATION_FLAGS
 import test_paired_network_smoke_backend as fixture
 
 
@@ -182,7 +183,7 @@ class PairedNetworkSmokeHttpSessionTests(unittest.TestCase):
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 code = main([
                     "paired", "replay", run.run_id, "--lab", "fixture-lab.json", "--state", str(self.scenario.root),
-                    "--capture-http", "--manifest-sha256", pin,
+                    "--capture-http", "--manifest-sha256", pin, *QUALIFICATION_FLAGS,
                 ])
             return code, stdout.getvalue(), stderr.getvalue()
 

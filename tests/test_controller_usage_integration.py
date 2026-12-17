@@ -21,6 +21,7 @@ from chameleon.console_capture import LogIdentity
 from chameleon.evidence import EvidenceBundle
 from chameleon.events import EventType
 import test_network_smoke_session as network_fixture
+from test_paired_controller_cli import QUALIFICATION_FLAGS
 import test_paired_network_smoke_backend as paired_fixture
 import test_smoke_backend as blackout_fixture
 
@@ -144,7 +145,7 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
     def test_paired_replay_retains_measurements_for_a_sealed_rejection(self):
         scenario = self._fixture(paired_fixture.PairedNetworkSmokeBackendTests())
         with patch.object(paired_cli, "load_paired_lab", return_value=scenario.lab):
-            source = self._measured(scenario.evidence, "paired", "run")
+            source = self._measured(scenario.evidence, "paired", "run", *QUALIFICATION_FLAGS)
             # The replay has its own idle link observations and fails before either role boots.
             scenario.run_id = "e" * 32
             scenario.fixture.before = replace(scenario.fixture.before, run_id=scenario.run_id)
@@ -156,7 +157,7 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
             ):
                 self._measured(
                     scenario.evidence, "paired", "replay", source.run.experiment_id,
-                    "--manifest-sha256", source.sha256, source=source, rejected=True,
+                    "--manifest-sha256", source.sha256, *QUALIFICATION_FLAGS, source=source, rejected=True,
                 )
             start.assert_called_once()
 

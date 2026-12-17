@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Never
 
 from .config import ConfigurationError, read_json_object
+from .paired_launch import add_qualification_arguments, qualification_from_args
 from .worlds import DEFAULT_TIMEOUT_SECONDS, load_world
 
 if TYPE_CHECKING:
@@ -465,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         ("replay", "Replay a sealed paired run in its original deployment"),
         ("qualify-paused", "Check both enrolled guests while paused, then restore their baselines"),
     ):
-        operation = paired_actions.add_parser(action, help=description)
+        operation = paired_actions.add_parser(action, help=description, allow_abbrev=False)
         operation.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
         operation.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
         if action == "replay":
@@ -475,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority to start and restore both enrolled guests")
         if action in ("run", "replay"):
             _controller_option(operation)
+            add_qualification_arguments(operation)
             operation.add_argument("--capture-dns", action="store_true", help="Collect scoped IPv4 UDP DNS packets")
             operation.add_argument("--capture-tcp", action="store_true", help="Include TCP control evidence with DNS capture")
             operation.add_argument("--capture-http", action="store_true", help="Collect enrolled simulator HTTP access rows")
@@ -1190,8 +1192,8 @@ def main(argv: list[str] | None = None) -> int:
             from .paired_cli import (
                 prepare_paired_link, prepare_paired_provider, prepare_paired_role_baseline, render_paired_link,
                 render_paired_role_baseline, run_paired_command, run_paired_link_check, run_paired_preflight,
-                show_paired_paused_report, verify_paired_paused_report,
             )
+            from .paired_qualification import show_paired_paused_report, verify_paired_paused_report
 
             if args.action == "preflight":
                 output = run_paired_preflight(args.lab, include_storage=args.include_storage)
@@ -1299,13 +1301,14 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 manifest_sha256 = getattr(args, "manifest_sha256", None)
                 pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}
+                qualification = {"qualification": qualification_from_args(args)} if args.action in ("run", "replay") else {}
                 exit_code, output = _managed_call(
                     args, run_paired_command, args.action, lab_path=args.lab, state_path=args.state,
                     source_experiment_id=getattr(args, "experiment_id", None),
                     capture_dns=getattr(args, "capture_dns", False), capture_tcp=getattr(args, "capture_tcp", False),
                     capture_http=getattr(args, "capture_http", False),
                     capture_resources=getattr(args, "capture_resources", False),
-                    operator_authorized=getattr(args, "operator_authorized", False), **pin,
+                    operator_authorized=getattr(args, "operator_authorized", False), **pin, **qualification,
                 )
                 print(json.dumps(output, indent=2, sort_keys=True))
                 return exit_code

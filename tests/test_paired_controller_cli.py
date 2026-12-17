@@ -18,7 +18,7 @@ from unittest.mock import patch, sentinel
 import test_connected_link_observation as scripted_link
 import test_paired_lab_config as scripted_enrollment
 import test_paired_network_smoke_backend as scripted_pair
-from chameleon import paired_cli, paired_lab_config
+from chameleon import paired_cli, paired_lab_config, paired_qualification
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
 from chameleon.controller import CleanupStatus, ContainmentRejected, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
@@ -28,6 +28,7 @@ from chameleon.events import EventType
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
 from chameleon.link_firewall import render_link_firewall
+from chameleon.paired_launch import PairedQualification
 from chameleon.paired_paused_links import verify_idle_link_observation
 from chameleon.paused_report import encode_paused_report
 from chameleon.simulator_link import LinkRole
@@ -36,6 +37,17 @@ from chameleon.smoke_journal import Mutation
 
 LAB = Path.cwd() / "private-paired-enrollment.json"
 STATE = Path.cwd() / "private-paired-state"
+QUALIFICATION = PairedQualification(
+    run_id="a44e941935d54ee5ae4696edb407e040", report_sha256="9" * 64,
+    ruleset=STATE / "ruleset.json", link_controls=(STATE / "before.json", "6" * 64, STATE / "after.json", "8" * 64),
+)
+_QUALIFICATION_GROUPS = (
+    ("--qualification", QUALIFICATION.run_id, QUALIFICATION.report_sha256),
+    ("--ruleset", str(QUALIFICATION.ruleset)),
+    ("--link-controls", *map(str, QUALIFICATION.link_controls)),
+)
+QUALIFICATION_FLAGS = tuple(value for group in _QUALIFICATION_GROUPS for value in group)
+
 SOURCE_ID = "6dba08609a2f468aa7381d71e74bbf59"
 RECORD = RunRecord(
     "22467bd78ad849088b539c76178d31ff", "reviewed-pair", "a" * 64,
@@ -43,6 +55,11 @@ RECORD = RunRecord(
     "2026-12-09T14:00:00Z", "2026-12-09T14:00:01Z", Outcome.COMPLETED, 1,
     EvidenceStatus.COMPLETE, CleanupStatus.VERIFIED, False,
 )
+
+
+def incomplete_qualification_flags():
+    for missing in _QUALIFICATION_GROUPS:
+        yield missing[0], tuple(value for group in _QUALIFICATION_GROUPS if group != missing for value in group)
 
 
 class PairedControllerCliTests(unittest.TestCase):
@@ -68,11 +85,11 @@ class PairedControllerCliTests(unittest.TestCase):
                 code = exc.code
         return code, output.getvalue(), errors.getvalue()
 
-    def assert_session(self, *, dns=False, tcp=False, http=False, resources=False):
+    def assert_session(self, *, dns=False, tcp=False, http=False, resources=False, qualified=False):
         self.load.assert_called_once_with(LAB)
         self.session_type.assert_called_once_with(
             sentinel.lab, STATE, operator_authorized=True, capture_dns=dns, capture_tcp=tcp, capture_http=http,
-            capture_resources=resources,
+            capture_resources=resources, **({"qualification": QUALIFICATION} if qualified else {}),
         )
 
     def assert_cancellable(self, operation, *args, **options):
@@ -85,14 +102,16 @@ class PairedControllerCliTests(unittest.TestCase):
         self.assertFalse(event.is_set())
 
     def test_run_forwards_capture_selection_and_preserves_a_nonzero_fixture_exit(self):
-        code, output, errors = self.invoke("run", "--capture-dns", "--capture-tcp", "--capture-http", "--capture-resources")
+        code, output, errors = self.invoke(
+            "run", *QUALIFICATION_FLAGS, "--capture-dns", "--capture-tcp", "--capture-http", "--capture-resources",
+        )
         self.assertEqual((code, errors), (0, ""))
         report = json.loads(output)
         self.assertIs(report["ok"], True)
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["record"]["exit_code"], 1)
         self.assertEqual(report["record"]["outcome"], "completed")
-        self.assert_session(dns=True, tcp=True, http=True, resources=True)
+        self.assert_session(dns=True, tcp=True, http=True, resources=True, qualified=True)
         self.assert_cancellable(self.session.run)
         self.session.recover.assert_not_called()
         self.session.replay.assert_not_called()
@@ -100,11 +119,11 @@ class PairedControllerCliTests(unittest.TestCase):
     def test_replay_forwards_exact_source_and_independent_capture_flags(self):
         digest = "3" * 64
         code, output, errors = self.invoke(
-            "replay", "--capture-http", "--capture-resources", "--manifest-sha256", digest, source=SOURCE_ID,
+            "replay", *QUALIFICATION_FLAGS, "--capture-http", "--capture-resources", "--manifest-sha256", digest, source=SOURCE_ID,
         )
         self.assertEqual((code, errors), (0, ""))
         self.assertEqual(json.loads(output)["replay_of"], SOURCE_ID)
-        self.assert_session(http=True, resources=True)
+        self.assert_session(http=True, resources=True, qualified=True)
         self.assert_cancellable(self.session.replay, SOURCE_ID, manifest_sha256=digest)
         self.session.run.assert_not_called()
         self.session.recover.assert_not_called()
@@ -131,7 +150,7 @@ class PairedControllerCliTests(unittest.TestCase):
 
     def test_pending_busy_and_quarantine_do_not_report_success(self):
         self.session.run.return_value = replace(RECORD, cleanup=CleanupStatus.FAILED, pending=True)
-        code, output, errors = self.invoke("run")
+        code, output, errors = self.invoke("run", *QUALIFICATION_FLAGS)
         self.assertEqual((code, errors), (1, ""))
         report = json.loads(output)
         self.assertEqual((report["ok"], report["status"], report["record"]["cleanup"]), (False, "pending", "failed"))
@@ -149,14 +168,26 @@ class PairedControllerCliTests(unittest.TestCase):
                 self.assertIn(str(error), report["error"])
         self.session.replay.assert_not_called()
 
+    def test_run_and_replay_require_all_qualification_inputs_before_loading_the_lab(self):
+        for operation, source in (("run", None), ("replay", SOURCE_ID)):
+            for missing, flags in incomplete_qualification_flags():
+                with self.subTest(operation=operation, missing=missing):
+                    code, output, errors = self.invoke(operation, *flags, source=source)
+                    self.assertEqual((code, output), (2, ""))
+                    self.assertIn(missing, errors)
+        self.load.assert_not_called()
+        self.session_type.assert_not_called()
+
     def test_invalid_options_and_replay_ids_do_not_open_the_lab_or_state(self):
         for operation, flags, source in (
             ("run", ("--capture-tcp",), None),
             ("recover", ("--capture-dns",), None),
             ("recover", ("--capture-http",), None),
             ("recover", ("--capture-resources",), None),
+            ("recover", QUALIFICATION_FLAGS, None),
             ("qualify-paused", (), None),
             ("qualify-paused", ("--operator-authorized", "--capture-dns"), None),
+            ("qualify-paused", ("--operator-authorized", *QUALIFICATION_FLAGS), None),
             ("run", ("--world", "other-world.json"), None),
             ("replay", ("--capture-tcp",), SOURCE_ID),
             ("replay", (), None),
@@ -164,7 +195,8 @@ class PairedControllerCliTests(unittest.TestCase):
             ("replay", (), SOURCE_ID.upper()),
         ):
             with self.subTest(operation=operation, flags=flags, source=source):
-                code, output, errors = self.invoke(operation, *flags, source=source)
+                pins = QUALIFICATION_FLAGS if operation in ("run", "replay") else ()
+                code, output, errors = self.invoke(operation, *pins, *flags, source=source)
                 self.assertIn(code, (1, 2))
                 self.assertEqual(output, "")
                 self.assertTrue(errors)
@@ -173,9 +205,22 @@ class PairedControllerCliTests(unittest.TestCase):
 
     def test_rejected_enrollment_does_not_create_a_session(self):
         self.load.side_effect = ConfigurationError("Unsafe enrollment path")
-        code, output, errors = self.invoke("run")
+        code, output, errors = self.invoke("run", *QUALIFICATION_FLAGS)
         self.assertEqual((code, output), (1, ""))
         self.assertEqual(json.loads(errors), {"ok": False, "error": "Unsafe enrollment path"})
+        self.session_type.assert_not_called()
+
+    def test_programmatic_dispatch_only_accepts_qualification_for_execution(self):
+        for operation, options in (
+            ("run", {}), ("run", {"qualification": sentinel.untyped}),
+            ("replay", {"source_experiment_id": SOURCE_ID}),
+            ("replay", {"source_experiment_id": SOURCE_ID, "qualification": sentinel.untyped}),
+            ("recover", {"qualification": QUALIFICATION}),
+            ("qualify-paused", {"operator_authorized": True, "qualification": QUALIFICATION}),
+        ):
+            with self.subTest(operation=operation, options=options), self.assertRaisesRegex(ConfigurationError, "qualification"):
+                paired_cli.run_paired_command(operation, lab_path=LAB, state_path=STATE, **options)
+        self.load.assert_not_called()
         self.session_type.assert_not_called()
 
     def test_programmatic_recovery_cannot_override_the_staged_collector_profile(self):
@@ -204,7 +249,7 @@ class PairedControllerCliTests(unittest.TestCase):
         retained = RetainedPausedReport(RECORD, {"scope": "other"}, "c" * 64)
         output, errors = io.StringIO(), io.StringIO()
         with (
-            patch.object(paired_cli, "inspect_paused_report", return_value=retained) as inspect,
+            patch.object(paired_qualification, "inspect_paused_report", return_value=retained) as inspect,
             redirect_stdout(output), redirect_stderr(errors),
         ):
             code = main(["paired", "show-paused", "--state", str(STATE), "--run", SOURCE_ID])
@@ -318,7 +363,7 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
         self.addCleanup(scenario.doCleanups)
         scenario.setUp()
         with patch.object(paired_cli, "load_paired_lab", return_value=scenario.lab) as load:
-            report = self.invoke("run", scenario.root)
+            report = self.invoke("run", scenario.root, *QUALIFICATION_FLAGS)
             record = report["record"]
             self.assertEqual((report["ok"], report["status"]), (True, "completed"))
             self.assertEqual(
@@ -366,7 +411,7 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
                       if key not in ("clock_before", "link_enrollment", "before_start_link", "paused_link", "cleanup")}
             legacy["schema_version"] = 2
             with patch.object(path_type, "lstat", real_lstat):
-                retained = paired_cli.inspect_paused_report(scenario.root, run_id=record["run_id"])
+                retained = paired_qualification.inspect_paused_report(scenario.root, run_id=record["run_id"])
             with patch.object(paired_cli.PairedNetworkSmokeSession, "qualify_paused", return_value=(retained.record, legacy)):
                 refused = self.invoke("qualify-paused", scenario.root, "--operator-authorized", expected_code=1)
                 self.assertFalse(refused["ok"])
@@ -389,7 +434,7 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
 
         with (
             patch.object(path_type, "lstat", real_lstat),
-            patch.object(paired_cli, "load_paired_lab", side_effect=AssertionError("unexpected enrollment read")),
+            patch.object(paired_qualification, "load_paired_lab", side_effect=AssertionError("unexpected enrollment read")),
             patch.object(paired_cli, "PairedNetworkSmokeSession", side_effect=AssertionError("unexpected provider setup")),
         ):
             self.assertEqual(self.invoke("show-paused", scenario.root), report)
