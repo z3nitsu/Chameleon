@@ -28,6 +28,39 @@ _ORIGINAL = "1" * 32
 _REPLAY = "2" * 32
 
 
+def reseal_raw_collector(case: unittest.TestCase, bundle, collector, artifact, *, coverage_only=False):
+    root = Path(case.enterContext(TemporaryDirectory())).resolve()
+    manifest = bundle.manifest
+    writer = EvidenceWriter(root, manifest.run.to_dict())
+    for record in manifest.artifacts:
+        with bundle.open_artifact(record.artifact_id) as stream:
+            writer.add_artifact(record.artifact_id, record.collector_id, BytesIO(stream.read()))
+    events = bundle.verify()
+    for event in events:
+        writer.add_event(event.to_dict())
+    coverage = [scope.to_dict() for scope in manifest.coverage]
+    if coverage_only:
+        coverage.append({
+            "collector_id": collector.id, "event_type": EventType.PROCESS_START.value, "status": "unavailable",
+            "window_start": None, "window_end": None, "artifact_id": None,
+        })
+    else:
+        start = next(event for event in events if event.event_type is EventType.PROCESS_START)
+        writer.add_event(start.to_dict() | {
+            "collector": collector.to_dict(), "source_sequence": 1, "event_id": "unattributed-start",
+            "raw_ref": {"artifact_id": artifact, "offset": 0, "length": 1},
+        })
+    writer.seal(
+        ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
+        cleanup=manifest.cleanup.value, coverage=coverage, limitations=list(manifest.limitations),
+    )
+    changed = EvidenceBundle.open(root, manifest.run.experiment_id)
+    changed.verify()
+    case.assertEqual(changed.manifest.artifacts, manifest.artifacts)
+    case.assertNotEqual(changed.manifest.sha256, manifest.sha256)
+    return root, changed
+
+
 class PairedRawCollectorTests(unittest.TestCase):
     def setUp(self):
         self.lab = paired.PairedNetworkSmokeStoreTests()
@@ -51,38 +84,6 @@ class PairedRawCollectorTests(unittest.TestCase):
         lab.store.stage_capture(run_id, result(transcript(0)[0]))
         return lab.store.publish(lab.terminal(run_id=run_id))
 
-    def reseal(self, bundle, collector, artifact, *, coverage_only=False):
-        root = Path(self.enterContext(TemporaryDirectory())).resolve()
-        manifest = bundle.manifest
-        writer = EvidenceWriter(root, manifest.run.to_dict())
-        for record in manifest.artifacts:
-            with bundle.open_artifact(record.artifact_id) as stream:
-                writer.add_artifact(record.artifact_id, record.collector_id, BytesIO(stream.read()))
-        events = bundle.verify()
-        for event in events:
-            writer.add_event(event.to_dict())
-        coverage = [scope.to_dict() for scope in manifest.coverage]
-        if coverage_only:
-            coverage.append({
-                "collector_id": collector.id, "event_type": EventType.PROCESS_START.value, "status": "unavailable",
-                "window_start": None, "window_end": None, "artifact_id": None,
-            })
-        else:
-            start = next(event for event in events if event.event_type is EventType.PROCESS_START)
-            writer.add_event(start.to_dict() | {
-                "collector": collector.to_dict(), "source_sequence": 1, "event_id": "unattributed-start",
-                "raw_ref": {"artifact_id": artifact, "offset": 0, "length": 1},
-            })
-        writer.seal(
-            ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
-            cleanup=manifest.cleanup.value, coverage=coverage, limitations=list(manifest.limitations),
-        )
-        changed = EvidenceBundle.open(root, manifest.run.experiment_id)
-        changed.verify()
-        self.assertEqual(changed.manifest.artifacts, manifest.artifacts)
-        self.assertNotEqual(changed.manifest.sha256, manifest.sha256)
-        return root, changed
-
     def check_cli(self, root, bundle, *, accepted):
         with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
             code = main(["evidence", "verify", str(root), bundle.manifest.run.experiment_id,
@@ -102,7 +103,7 @@ class PairedRawCollectorTests(unittest.TestCase):
             (PAIRED_ENROLLMENT_COLLECTOR, PAIRED_ENROLLMENT_ARTIFACT),
             (PAIRED_QDISC_COLLECTOR, PAIRED_QDISC_CONSOLE),
         ):
-            root, changed = self.reseal(replay, collector, artifact)
+            root, changed = reseal_raw_collector(self, replay, collector, artifact)
             pin = changed.manifest.sha256
             with self.subTest(collector=collector.id, action="verify"):
                 self.check_cli(root, changed, accepted=False)
@@ -121,7 +122,7 @@ class PairedRawCollectorTests(unittest.TestCase):
         bundle = self.publish(_ORIGINAL, interrupted=True)
         self.check_cli(self.lab.root, bundle, accepted=True)
         self.assertEqual(ResearchAPI(self.lab.root).events(_ORIGINAL, manifest_sha256=bundle.manifest.sha256).events, ())
-        root, changed = self.reseal(bundle, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_ENROLLMENT_ARTIFACT, coverage_only=True)
+        root, changed = reseal_raw_collector(self, bundle, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_ENROLLMENT_ARTIFACT, coverage_only=True)
         self.assertEqual(changed.verify(), ())
         with self.subTest(action="verify"):
             self.check_cli(root, changed, accepted=False)

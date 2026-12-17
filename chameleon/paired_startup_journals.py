@@ -15,13 +15,12 @@ from .controller_status import (
 )
 from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceManifest, experiment_id
+from .network_smoke_store import verify_paired_raw_collectors
 from .paired_host_admission import PairedHostAdmission
 from .paired_idle_preflight import PairedIdlePreflight
 from .paired_launch import PairedQualification
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
-from .paired_network_smoke_evidence import (
-    PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX, _read_paired_simulator_startup,
-)
+from .paired_network_smoke_evidence import PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX
 from .paired_qualification import verify_launch_qualification
 from .paired_run_journal import (
     PairedSimulatorReady, _facts_sha256, _require_role_identities, read_retained_before_start, read_retained_role_journal,
@@ -148,10 +147,13 @@ def _corroborate(
     manifest = bundle.manifest
     record, history = _require_controller(status, lab, manifest)
     run_id = record.run_id
-    startup = _read_paired_simulator_startup(bundle, lab.provenance)
-    admission = startup.host_admission
-    if admission is None:
+    retained = verify_paired_raw_collectors(bundle, bundle.events())
+    if retained is None or retained[0] != lab.provenance:
+        raise ConfigurationError("The sealed simulator startup differs from the expected paired provenance")
+    _, startup = retained
+    if startup is None or startup.host_admission is None:
         raise ConfigurationError("Startup verification requires the sealed host admission record")
+    admission = startup.host_admission
     topology, logs = lab.analysis.topology, lab.analysis.log
     if admission.capture_scope is not None and admission.capture_scope != (topology.namespace, topology.analysis_ifindex):
         raise ConfigurationError("The recorded capture scope differs from the enrolled analysis TAP")
@@ -271,14 +273,26 @@ def verify_paired_startup_journals(
         initial = root.lstat()
         if not stat.S_ISDIR(initial.st_mode) or not _operator_path(initial) or root.resolve(strict=True) != root:
             raise ConfigurationError("Paired startup requires a protected evidence directory")
+        directory = root / run_id
+        selected = directory.lstat()
+        if not stat.S_ISDIR(selected.st_mode) or not _operator_path(selected):
+            raise ConfigurationError("Paired startup requires a protected run directory")
         bundle = EvidenceBundle.open(root, run_id)
         if bundle.manifest.sha256 != pin:
             raise ConfigurationError("The sealed startup manifest differs from the supplied digest")
         result = _corroborate(state, lab, bundle, status, expected_idle, qualification)
-        if _identity(root.lstat()) != _identity(initial) or root.resolve(strict=True) != root:
-            raise ConfigurationError("The paired evidence root changed during verification")
         if inspect_controller_status(state, run_id=run_id, include_history=True) != status:
             raise ConfigurationError("The controller record changed during startup verification")
+        if _identity(root.lstat()) != _identity(initial) or root.resolve(strict=True) != root:
+            raise ConfigurationError("The paired evidence root changed during verification")
+        # Recheck the selected revision after the independent SQLite reads. Hash every
+        # artifact here so a late change to a non-startup file also invalidates readback.
+        final = EvidenceBundle.open(root, run_id)
+        if final.manifest.sha256 != pin:
+            raise ConfigurationError("The selected manifest changed during startup verification")
+        final.verify()
+        if _identity(directory.lstat()) != _identity(selected):
+            raise ConfigurationError("The selected evidence changed during startup verification")
         return result
     except ConfigurationError:
         raise

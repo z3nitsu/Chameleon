@@ -19,12 +19,16 @@ from chameleon.controller import Outcome
 from chameleon.controller_status import _CONTROLLER_DB
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import EvidenceError, canonical_json
-from chameleon.paired_network_smoke_evidence import PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX
+from chameleon.paired_network_smoke_evidence import (
+    PAIRED_ENROLLMENT_ARTIFACT, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_COLLECTOR,
+    PAIRED_STARTUP_INDEX,
+)
 from chameleon.paired_startup_journals import verify_paired_startup_journals
 from chameleon.paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
 from chameleon.pcap import PCAP_COLLECTOR
 import test_paired_lab_config as scripted_enrollment
 import test_paired_network_smoke_backend as scripted_pair
+from test_paired_raw_collectors import reseal_raw_collector
 
 
 class PairedStartupCliTests(unittest.TestCase):
@@ -138,3 +142,47 @@ class PairedStartupCaptureScopeTests(unittest.TestCase):
             )
         self.assertIsInstance(caught.exception.__cause__, EvidenceError)
         self.assertRegex(str(caught.exception.__cause__), "Paired capture scope requires the packet collector")
+
+
+class PairedStartupEventIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        self.scenario = scripted_pair.PairedStartupJournalTests()
+        self.addCleanup(self.scenario.doCleanups)
+        self.scenario.setUp()
+        self.assertIs(self.scenario.run_pair().outcome, Outcome.COMPLETED)
+        self.source = self.scenario.pair.bundle()
+        self.assertIs(self.scenario.verify()["ok"], True)
+
+    def test_resealed_events_or_coverage_cannot_use_raw_only_collectors(self):
+        for collector, artifact in (
+            (PAIRED_STARTUP_COLLECTOR, PAIRED_STARTUP_ARTIFACT),
+            (PAIRED_ENROLLMENT_COLLECTOR, PAIRED_ENROLLMENT_ARTIFACT),
+        ):
+            for coverage_only in (False, True):
+                with self.subTest(collector=collector.id, coverage_only=coverage_only):
+                    root, changed = reseal_raw_collector(
+                        self, self.source, collector, artifact, coverage_only=coverage_only,
+                    )
+                    with self.assertRaises(ConfigurationError) as caught:
+                        self.scenario.verify(evidence_root=root, manifest_sha256=changed.manifest.sha256)
+                    self.assertIsInstance(caught.exception.__cause__, EvidenceError)
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires Linux directory modes")
+    def test_operator_owned_root_cannot_admit_a_group_writable_run_directory(self):
+        directory = self.scenario.pair.evidence / self.scenario.run_id
+        directory.chmod(0o770)
+        with self.assertRaisesRegex(ConfigurationError, "protected run directory"):
+            self.scenario.verify()
+
+    def test_corrupted_event_bytes_cannot_pass_with_the_original_manifest_pin(self):
+        root, run_id = self.scenario.pair.evidence, self.scenario.run_id
+        events_path = root / run_id / "events.jsonl"
+        raw = events_path.read_bytes()
+        changed = raw.replace(b'"source_sequence":1', b'"source_sequence":2', 1)
+        self.assertNotEqual(changed, raw)
+        self.assertEqual(len(changed), len(raw))
+        events_path.write_bytes(changed)
+        self.assertEqual(EvidenceBundle.open(root, run_id).manifest.sha256, self.scenario.digest)
+        with self.assertRaises(ConfigurationError) as caught:
+            self.scenario.verify()
+        self.assertIsInstance(caught.exception.__cause__, EvidenceError)

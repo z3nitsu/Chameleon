@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from shutil import copytree
 import sqlite3
 import stat
 import sys
@@ -19,6 +20,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 from chameleon import controller, paired_network_smoke_backend as backend, paired_network_smoke_session as session
+from chameleon import paired_startup_journals as startup_journals
 from chameleon.config import ConfigurationError, decode_json_object
 from chameleon.console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
 from chameleon.controller import Budget, CleanupStatus, ContainmentRejected, EvidenceStatus, Outcome
@@ -1361,6 +1363,34 @@ class PairedStartupJournalTests(unittest.TestCase):
         for change in ({"manifest_sha256": "0" * 64}, {"run_id": "f" * 32}, {"lab": replace(self.lab, lab_id="other")}):
             with self.subTest(field=next(iter(change))), self.assertRaises(ConfigurationError):
                 self.verify(**change)
+
+    def test_startup_refuses_evidence_replacement_during_journal_checks(self):
+        self.run_pair()
+        read_before = startup_journals.read_retained_before_start
+        for change in ("manifest", "event log", "directory"):
+            root = Path(self.enterContext(TemporaryDirectory())).resolve()
+            directory = copytree(self.pair.evidence / self.run_id, root / self.run_id)
+
+            def change_evidence(*args, **kwargs):
+                result = read_before(*args, **kwargs)
+                if change == "manifest":
+                    manifest = directory / "manifest.json"
+                    altered = decode_json_object(manifest.read_bytes()) | {"limitations": ["changed during readback"]}
+                    manifest.write_bytes(canonical_json(altered) + b"\n")
+                elif change == "event log":
+                    events = directory / "events.jsonl"
+                    events.write_bytes(events.read_bytes() + b"\n")
+                else:
+                    directory.rename(root / "previous")
+                    copytree(root / "previous", directory)
+                return result
+
+            with self.subTest(change=change), patch.object(
+                startup_journals, "read_retained_before_start", side_effect=change_evidence,
+            ) as reader:
+                with self.assertRaises(ConfigurationError):
+                    self.verify(evidence_root=root)
+                reader.assert_called_once()
 
     def test_largest_supported_readiness_prefix_exceeds_the_controller_row_limit(self):
         extra = MAX_SIMULATOR_STARTUP_BYTES - len(self.pair.prefix)
