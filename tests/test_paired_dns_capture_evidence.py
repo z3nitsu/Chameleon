@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from chameleon.config import decode_json_object
 from chameleon.evidence_manifest import canonical_json
-from chameleon.events import Event, EventType, RawReference
+from chameleon.events import MAX_COUNTER, Event, EventType, RawReference
 from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.network_smoke_enrollment import AnalysisPeerEnrollment
 from chameleon.packet_capture_pcap import (
@@ -78,6 +78,13 @@ class PairedDnsCaptureEvidenceTests(unittest.TestCase):
         self.reply = frame(dns(flags=0x8400, answers=(A_RECORD,)), response=True)
         self.evidence = envelope(capture(self.query, self.reply), kernel_packets=4, kernel_drops=1)
         self.metadata = self.evidence.metadata_bytes
+
+    def test_execution_bound_uses_first_read_and_saturates_at_the_counter_limit(self):
+        self.assertEqual(self.evidence.latest_execution_end_ns(1), BEFORE.before_ns + 1_000_000_000)
+        self.assertEqual(self.evidence.latest_execution_end_ns(MAX_COUNTER), MAX_COUNTER)
+        for value in (False, True, 0, -1, 1.0, "1", None):
+            with self.subTest(value=value), self.assertRaises(PairedDnsCaptureEvidenceError):
+                self.evidence.latest_execution_end_ns(value)
 
     def decode(self, metadata=None, pcap=None, *, run=RUN):
         return decode_paired_dns_capture_evidence(

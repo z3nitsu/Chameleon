@@ -398,7 +398,25 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
         self.assertEqual(self.scenario.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
         self.assertIsNone(read_paired_qdisc_evidence(self.scenario.bundle()))
 
+    def _close_after_execution_window(self):
+        end = self.result.before.before_ns + self.scenario.lab.run_spec.timeout_seconds * 1_000_000_000
+        self.result = replace(self.result, closed=replace(self.result.closed, before_ns=end, after_ns=end + 1))
+        self.dns_evidence = PairedDnsCaptureEvidence.from_capture(self.result)
+
+    def test_replay_rejects_completed_capture_closed_beyond_the_execution_window(self):
+        self._close_after_execution_window()
+        source = self.session().run()
+        self.assertEqual(source.outcome, Outcome.COMPLETED)
+        with patch.object(Controller, "run", return_value=sentinel.replayed) as dispatch:
+            with self.assertRaisesRegex(ReplayError, "execution"):
+                self.session().replay(source.run_id)
+            dispatch.assert_not_called()
+        bundle = self.scenario.bundle()
+        with bundle.open_artifact(DNS_PCAP_ARTIFACT) as stream:
+            self.assertEqual(stream.read(), self.result.pcap)
+
     def test_cancellation_after_analysis_resume_finishes_capture_after_both_stops(self):
+        self._close_after_execution_window()
         self.scenario.cancel_analysis_after_ack = True
         cancellation = Event()
         record = self.session().run(cancellation=cancellation)

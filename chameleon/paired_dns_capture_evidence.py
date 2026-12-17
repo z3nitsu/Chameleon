@@ -176,6 +176,12 @@ class _PairedPacketSample:
     packet_auxdata: tuple[bytes, ...] | None = field(repr=False)
     pcap_sha256: str = field(init=False)
 
+    def latest_execution_end_ns(self, timeout_seconds: int) -> int:
+        """Bound execution from the first socket check, which follows the actual budget start."""
+        if type(timeout_seconds) is not int or timeout_seconds <= 0:
+            raise PairedDnsCaptureEvidenceError("Expected a positive integer execution timeout")
+        return min(MAX_COUNTER, self.before.before_ns + timeout_seconds * 1_000_000_000)
+
     def _validate_sample(self, closed: PacketSocketAbsence | None) -> None:
         _require_run_id(self.run_id)
         if type(self.include_tcp) is not bool:

@@ -131,7 +131,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
     def seal(
         self, name, index, *, baseline=BASELINE, crossed_dns=False, dns_timeout=False,
         dns_timestamps=(123, 246), dns_answers=None, kernel_drops=0, interrupted=False, simulator_archive_sha256=None,
-        retain_dns_scope=False, resource_samples=None,
+        retain_dns_scope=False, resource_samples=None, socket_window_ns=None,
         started_at="2026-12-08T00:00:00Z", ended_at="2026-12-08T00:00:02Z",
     ):
         world = self.worlds[name]
@@ -183,9 +183,13 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 pcap = PacketCapturePcap()
                 for frame, timestamp in zip(frames[:len(dns_timestamps)], dns_timestamps, strict=True):
                     pcap.append(frame, seconds=100, nanoseconds=timestamp)
-                store.stage_dns_capture(run_id, envelope(
+                sample = envelope(
                     pcap, run_id=run_id, kernel_packets=pcap.record_count + kernel_drops, kernel_drops=kernel_drops,
-                ))
+                )
+                if socket_window_ns is not None:
+                    end = sample.before.before_ns + socket_window_ns
+                    sample = replace(sample, closed=replace(sample.closed, before_ns=end - 1, after_ns=end))
+                store.stage_dns_capture(run_id, sample)
             assert http_code is not None
             console = prefix + encode_http_console_row(line(status=str(http_code)), offset=0)
             store.stage_http_capture(run_id, PairedHttpEvidence.from_capture(
@@ -846,6 +850,20 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         self.assertEqual(ghost["protocols"]["dns"]["counts"]["not-met"], 1)
         self.assertEqual(ghost["protocols"]["http"]["counts"]["corroborated"], 1)
         self.assertEqual(ghost["dns_tap"]["timestamp_pairs"], 0)
+
+    def test_completed_packet_window_must_fit_the_selected_world_even_with_matching_dns(self):
+        name = "ghost-internet"
+
+        limit = self.worlds[name].timeout_seconds * 1_000_000_000
+        self.bundles[name].append(self.seal(name, 8, socket_window_ns=limit))
+        code, stdout, stderr = self.invoke(self.plan())
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIs(json.loads(stdout)["recorded_outcomes_met"], True)
+
+        self.bundles[name].append(self.seal(name, 9, socket_window_ns=limit + 1))
+        code, stdout, stderr = self.invoke(self.plan())
+        self.assertEqual((code, bool(stdout)), (1, False))
+        self.assertIn("DNS evidence failed verification", json.loads(stderr)["error"])
 
     def test_address_world_requires_exactly_one_enrolled_a_answer_from_retained_pcap(self):
         name = "ghost-internet"

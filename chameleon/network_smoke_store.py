@@ -838,6 +838,13 @@ def _read_verified_packet_sample(
         raise NetworkSmokeStoreError("The paired capture boot identity differs from the recorded host admission")
     if prefix != isinstance(evidence, PairedPacketPrefix):
         raise NetworkSmokeStoreError("The packet receipt type differs from its retained artifact names")
+    # A cancelled run can close its socket under a separate cleanup budget.
+    # Completed runs finish collection before leaving the execution stage.
+    if (
+        manifest.outcome is Outcome.COMPLETED and isinstance(evidence, PairedDnsCaptureEvidence)
+        and evidence.closed.after_ns > evidence.latest_execution_end_ns(provenance.simulator_boot.world.timeout_seconds)
+    ):
+        raise NetworkSmokeStoreError("The paired packet capture exceeds the enrolled execution window")
     events = () if isinstance(evidence, PairedPacketPrefix) else _packet_events(evidence)
     if (
         tuple(event for event in verified_events if event.collector.id == collector.id) != events
