@@ -126,7 +126,7 @@ def prepare_bundle_replay(
         except EvidenceError as exc:
             raise ReplayError("Replay source zero-NIC or paired analysis evidence failed verification") from exc
     try:
-        verify_recorded_collectors(bundle, events)
+        verify_recorded_collectors(bundle, events, for_replay=True)
     except BlackoutObservationEvidenceError as exc:
         raise ReplayError("Replay source Blackout observations failed verification") from exc
     except EvidenceError as exc:

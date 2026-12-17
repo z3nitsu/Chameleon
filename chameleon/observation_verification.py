@@ -20,9 +20,11 @@ class VerifiedTimeline:
     observed_absence: tuple[CoverageRecord, ...]
 
 
-def verify_recorded_collectors(bundle: EvidenceBundle, events: tuple[Event, ...]) -> tuple[CoverageRecord, ...]:
+def verify_recorded_collectors(
+    bundle: EvidenceBundle, events: tuple[Event, ...], *, for_replay: bool = False,
+) -> tuple[CoverageRecord, ...]:
     """Rebuild claimed observations from verified files, including unavailable capture states."""
-    verify_paired_raw_collectors(bundle, events)
+    verify_paired_raw_collectors(bundle, events, for_replay=for_replay)
     verify_paired_packet_events(bundle, verified_events=events)
     verify_paired_http_events(bundle, verified_events=events)
     if claims_managed_blackout_observations(bundle.manifest.run):

@@ -131,6 +131,7 @@ TRANSPORT_METADATA_ARTIFACT = "paired-transport-metadata"
 PACKET_PREFIX_PCAP_ARTIFACT = "paired-packet-prefix-pcap"
 PACKET_PREFIX_METADATA_ARTIFACT = "paired-packet-prefix-metadata"
 _PREFIX_ARTIFACTS = {PACKET_PREFIX_PCAP_ARTIFACT, PACKET_PREFIX_METADATA_ARTIFACT}
+_MISSING_STARTUP = "No complete paired simulator startup prefix was committed for this experiment."
 _MISSING_DNS_CAPTURE = "Managed DNS capture was selected and no capture was committed."
 _MISSING_TRANSPORT_CAPTURE = "Managed packet capture was selected and no capture was committed."
 _PREFIX_LIMITATION = (
@@ -749,7 +750,7 @@ def _assessment(
                 (PAIRED_QDISC_INDEX, PAIRED_QDISC_COLLECTOR.id, qdisc_capture.index_bytes),
             )
     if startup is None:
-        limitations += ("No complete paired simulator startup prefix was committed for this experiment.",)
+        limitations += (_MISSING_STARTUP,)
     else:
         artifacts += (
             (PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_COLLECTOR.id, startup.prefix),
@@ -920,8 +921,31 @@ def claims_zero_nic_resource_evidence(bundle: EvidenceBundle) -> bool:
     )
 
 
-def verify_paired_raw_collectors(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
-    """Enrollment, startup and queue records cannot supply normalized events or scopes."""
+def read_paired_startup_evidence(
+    bundle: EvidenceBundle,
+) -> tuple[PairedNetworkSmokeProvenance, _StagedSimulatorStartup | None]:
+    """Reparse a managed pair's startup or confirm explicitly unavailable evidence."""
+    manifest = bundle.manifest
+    enrollment, console = PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR
+    records = {row.artifact_id for row in manifest.artifacts if row.collector_id == enrollment.id}
+    if records != {PAIRED_ENROLLMENT_ARTIFACT} or dict(manifest.run.collectors).get(console.id) != console.version:
+        raise NetworkSmokeStoreError("Expected paired enrollment and simulator startup collectors")
+    provenance = read_paired_network_smoke_provenance(bundle)
+    if _MISSING_STARTUP in manifest.limitations:
+        if (
+            manifest.outcome is Outcome.COMPLETED or manifest.evidence_status is EvidenceStatus.COMPLETE
+            or any(row.collector_id == console.id or row.artifact_id in (PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX)
+                   for row in manifest.artifacts)
+        ):
+            raise NetworkSmokeStoreError("The missing simulator startup contradicts the recorded experiment")
+        return provenance, None
+    return provenance, _read_paired_simulator_startup(bundle, provenance)
+
+
+def verify_paired_raw_collectors(
+    bundle: EvidenceBundle, events: tuple[Event, ...], *, for_replay: bool = False,
+) -> None:
+    """Verify managed startup even if no optional packet, HTTP or resource collector ran."""
     raw_sources = {PAIRED_ENROLLMENT_COLLECTOR.id, PAIRED_STARTUP_COLLECTOR.id, PAIRED_QDISC_COLLECTOR.id}
     manifest = bundle.manifest
     if (
@@ -930,6 +954,15 @@ def verify_paired_raw_collectors(bundle: EvidenceBundle, events: tuple[Event, ..
         or any(source in raw_sources for source, _ in manifest.run.required_coverage)
     ):
         raise NetworkSmokeStoreError("Raw-only paired collectors cannot report events or coverage")
+    # Standalone analysis imports can name the paired profile without retaining
+    # any host artifacts. They remain inspectable but cannot establish replay inputs.
+    names = {item.artifact_id for item in manifest.artifacts}
+    if (
+        has_paired_provenance(names) or _MISSING_STARTUP in manifest.limitations
+        or any(item.collector_id in raw_sources for item in manifest.artifacts)
+        or (for_replay and _claims_paired_run(dict(manifest.run.collectors), names))
+    ):
+        read_paired_startup_evidence(bundle)
 
 
 def _require_paired_packet_sources(coverage: tuple[CoverageRecord, ...], events: tuple[Event, ...]) -> None:
