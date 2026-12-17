@@ -551,7 +551,16 @@ def _decode_resources(raw: bytes, *, run_id: str, deployment_sha256: str) -> Pai
 
 
 def _verify_admitted_resource_generations(capture: PairedResourceCapture, admission: PairedHostAdmission | None) -> bool:
-    expected = None if admission is None else admission.resource_generations
+    if admission is None:
+        return False
+    expected = admission.resource_generations
+    launch = admission.before_start.qualification
+    if launch is not None:
+        if expected is None:
+            raise NetworkSmokeStoreError("Qualified paired QEMU samples without admitted process generations")
+        for samples in (capture.analysis_samples, capture.simulator_samples):
+            if any(timestamp < launch.link_started_ns for timestamp, _ in samples):
+                raise NetworkSmokeStoreError("A paired QEMU sample predates the qualified link inspection")
     if expected is None:
         return False
     if (capture.analysis_generation, capture.simulator_generation) != expected:
@@ -1097,10 +1106,6 @@ def _read_verified_paired_resources(
             raise NetworkSmokeStoreError("A sealed paired QEMU resource artifact differs from its declared role")
         captures.append(role)
     capture = captures[0] if captures else None
-    admission_bound = False
-    if capture is not None:
-        admission = read_paired_host_admission(bundle, provenance)
-        admission_bound = _verify_admitted_resource_generations(capture, admission)
     if len(captures) == 2:
         analysis, simulator = captures
         if (analysis.analysis_generation, analysis.simulator_generation) != (
@@ -1111,6 +1116,10 @@ def _read_verified_paired_resources(
             capture = replace(analysis, simulator_samples=simulator.simulator_samples)
         except PairedResourceEvidenceError as exc:
             raise NetworkSmokeStoreError("The sealed paired QEMU resource roles disagree about their host sample scope") from exc
+    admission_bound = False
+    if capture is not None:
+        admission = read_paired_host_admission(bundle, provenance)
+        admission_bound = _verify_admitted_resource_generations(capture, admission)
     expected = _resource_assessment(capture)
     events = bundle.verify() if verified_events is None else verified_events
     if (

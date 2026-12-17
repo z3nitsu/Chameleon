@@ -265,6 +265,11 @@ def verify_controller_boot(
     admission = _host_admission(bundle)
     if admission is not None and admission.before_start.host_boot_id != clock.boot_id:
         raise ConfigurationError("The controller clock differs from the admitted host boot")
+    if admission is not None and (launch := admission.before_start.qualification) is not None:
+        if clock != launch.finished.clock:
+            raise ConfigurationError("The controller clock differs from the qualified link clock")
+        if not usage["start"]["after_ns"] <= launch.link_started_ns <= usage["end"]["before_ns"]:
+            raise ConfigurationError("The qualified link inspection falls outside the measured controller interval")
     for scope in (dns_scope, admission.capture_scope if admission is not None else None):
         if scope is None:
             continue

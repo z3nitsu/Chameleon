@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import test_paired_network_smoke_backend as fixture
 import test_paired_network_smoke_dns_session as dns_fixture
+from chameleon import network_smoke_store as storage
 from chameleon import paired_network_smoke_backend as backend, paired_network_smoke_session as session
 from chameleon.comparison import compare_bundles
 from chameleon.controller import CleanupStatus, Controller, EvidenceStatus, Outcome
@@ -79,6 +80,49 @@ class PairedNetworkSmokeResourceTests(unittest.TestCase):
         return session.PairedNetworkSmokeSession(
             self.scenario.lab, self.scenario.root, operator_authorized=True, capture_resources=resources,
         )
+
+    def test_early_sample_cannot_enter_the_private_spool(self):
+        stage = NetworkSmokeEvidenceStore.stage_resources
+        instant = self.scenario.fixture.before.tap_channels.before.analysis.observed_at_ns
+        rejected = []
+
+        def check(store, run_id, capture):
+            if not rejected:
+                sample = capture.analysis_samples[0][1]
+                early = replace(capture, analysis_samples=((instant - 1, sample),))
+                with self.assertRaisesRegex(storage.NetworkSmokeStoreError, "predates the qualified link"):
+                    stage(store, run_id, early)
+                self.assertFalse(self.stage_path.exists())
+                rejected.append(run_id)
+            stage(store, run_id, capture)
+
+        with patch.object(NetworkSmokeEvidenceStore, "stage_resources", new=check):
+            run = self.operator_session().run()
+        self.assertEqual(rejected, [run.run_id])
+        self.assert_resource_bundle(self.scenario.bundle())
+
+    def test_each_sealed_role_requires_samples_after_qualified_link_inspection(self):
+        self.operator_session().run()
+        bundle = self.scenario.bundle()
+        proof = read_paired_host_admission(bundle, self.scenario.lab.provenance)
+        instant = proof.before_start.qualification.link_started_ns
+        decode = storage._decode_resources
+
+        def shift_first(raw, **kwargs):
+            capture = decode(raw, **kwargs)
+            samples = getattr(capture, field)
+            if not samples:
+                return capture
+            return replace(capture, **{field: ((instant - 1, samples[0][1]), *samples[1:])})
+
+        for field in ("analysis_samples", "simulator_samples"):
+            with self.subTest(field=field), patch.object(storage, "_decode_resources", side_effect=shift_first):
+                with self.assertRaisesRegex(storage.NetworkSmokeStoreError, "predates the qualified link"):
+                    read_paired_resource_evidence(bundle)
+
+        with patch.object(storage, "read_paired_host_admission", return_value=replace(proof, role_identities=None)):
+            with self.assertRaisesRegex(storage.NetworkSmokeStoreError, "without admitted process generations"):
+                read_paired_resource_evidence(bundle)
 
     def assert_resource_bundle(self, bundle):
         retained = read_paired_resource_evidence(bundle)

@@ -142,6 +142,42 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
             "--operator-authorized", source=source,
         )
 
+    def test_qualified_startup_requires_a_matching_controller_clock_and_interval(self):
+        scenario = self._fixture(paired_fixture.PairedNetworkSmokeBackendTests())
+        root = scenario.evidence
+        with patch.object(paired_cli, "load_paired_lab", return_value=scenario.lab):
+            manifest = self._measured(root, "paired", "run", *QUALIFICATION_FLAGS)
+        path = self.reports / f"{scenario.run_id}.json"
+        original = json.loads(path.read_bytes())
+        instant = scenario.fixture.before.tap_channels.before.analysis.observed_at_ns
+
+        def check(first, last, clock, pid):
+            counters = controller_usage._counters(
+                controller_usage.Sample(first - 1, 10, 20, first, clock, pid),
+                controller_usage.Sample(last, 20, 30, last + 1, clock, pid),
+            )
+            report = original | {"controller_usage": original["controller_usage"] | counters}
+            raw = json.dumps(report).encode()
+            path.write_bytes(raw)
+            return self._cli(
+                "evidence", "verify-controller-usage", str(root), scenario.run_id,
+                "--manifest-sha256", manifest.sha256, "--report", str(path), "--report-sha256", sha256(raw).hexdigest(),
+            )
+
+        clock = scenario.clock
+        for pid in (None, controller_usage.PidNamespace(4, 99999)):
+            with self.subTest(pid=pid):
+                code, _, err = check(instant, instant, clock, pid)
+                self.assertEqual((code, err), (0, ""))
+                for first, last, identity in (
+                    (instant - 2, instant - 1, clock), (instant + 1, instant + 2, clock),
+                    (instant - 1, instant + 1, replace(clock, time_namespace_inode=12346)),
+                ):
+                    code, out, err = check(first, last, identity, pid)
+                    self.assertEqual(code, 1)
+                    self.assertFalse(out)
+                    self.assertIn("qualified", json.loads(err)["error"])
+
     def test_paired_replay_retains_measurements_for_a_sealed_rejection(self):
         scenario = self._fixture(paired_fixture.PairedNetworkSmokeBackendTests())
         with patch.object(paired_cli, "load_paired_lab", return_value=scenario.lab):
