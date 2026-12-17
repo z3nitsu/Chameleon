@@ -141,7 +141,7 @@ def show_paired_paused_report(state: Path, *, run_id: str | None = None) -> tupl
 
 def _verify_paused_link_controls(
     controls: tuple[Path, str, Path, str], *, lab: PairedNetworkSmokeLab, observation: dict,
-    firewall: LinkFirewallFacts, host_policy_sha256: str, require_quiet_link: bool,
+    firewall: LinkFirewallFacts, host_policy_sha256: str, require_quiet_link: bool, require_transfer_clock: bool,
 ) -> dict[str, object]:
     """Bind two complete host transfer series to the same paused policy and clock."""
     if type(controls) is not tuple or len(controls) != 4:
@@ -181,6 +181,8 @@ def _verify_paused_link_controls(
         clock = None
         start = observation["before_start_link"]["tap_channels"]["before"]["analysis"]["observed_at_ns"]
         finish = observation["cleanup"]["link"]["topology"]["after_ns"]
+    if (require_transfer_clock or require_quiet_link) and clock is None:
+        raise ConfigurationError("The three paired reports must include host clock readings")
     if first.get("clock") != clock or last.get("clock") != clock:
         raise ConfigurationError("The three paired observations require matching host clock evidence")
     if cast(int, first["finished_ns"]) >= start or cast(int, last["started_ns"]) <= finish:
@@ -192,8 +194,6 @@ def _verify_paused_link_controls(
     if any(value < 0 for counters in deltas.values() for value in counters.values()):
         raise ConfigurationError("A bridge or TAP counter decreased between the paired transfer controls")
     unchanged = not any(any(counters.values()) for counters in deltas.values())
-    if require_quiet_link and clock is None:
-        raise ConfigurationError("Quiet link verification requires clock readings in all three reports")
     if require_quiet_link and not unchanged:
         raise ConfigurationError("A bridge or TAP counter increased between the paired transfer controls")
     return {
@@ -207,7 +207,7 @@ def _verify_paused_link_controls(
 def verify_paired_paused_report(
     lab_path: Path, state: Path, *, run_id: str, report_sha256: str, corroborate_journals: bool = False,
     ruleset: Path | None = None, link_controls: tuple[Path, str, Path, str] | None = None,
-    require_quiet_link: bool = False,
+    require_quiet_link: bool = False, require_transfer_clock: bool = False,
 ) -> dict[str, object]:
     """Match a historical paused qualification to the selected lab and independent observation pin."""
     if type(run_id) is not str:
@@ -216,8 +216,10 @@ def verify_paired_paused_report(
         raise ConfigurationError("Paired journal corroboration requires an explicit boolean selection")
     if type(require_quiet_link) is not bool:
         raise ConfigurationError("Quiet link verification requires an explicit boolean selection")
-    if require_quiet_link and (link_controls is None or not corroborate_journals or ruleset is None):
-        raise ConfigurationError("Quiet link verification requires --link-controls, --ruleset and --corroborate-journals")
+    if type(require_transfer_clock) is not bool:
+        raise ConfigurationError("The transfer clock requirement must be a boolean")
+    if (require_transfer_clock or require_quiet_link) and (link_controls is None or not corroborate_journals or ruleset is None):
+        raise ConfigurationError("Clock verification requires --link-controls, --ruleset and --corroborate-journals")
     if type(report_sha256) is not str or not _DIGEST.fullmatch(report_sha256):
         raise ConfigurationError("Paired paused verification requires a lowercase report SHA-256 digest")
     retained = _retained_paired_pause(state, run_id)
@@ -270,7 +272,7 @@ def verify_paired_paused_report(
             raise ConfigurationError("Paired link controls require journal corroboration and the original nftables listing")
         result["link_controls"] = _verify_paused_link_controls(
             link_controls, lab=lab, observation=observation, firewall=firewall, host_policy_sha256=before.host_policy_sha256,
-            require_quiet_link=require_quiet_link,
+            require_quiet_link=require_quiet_link, require_transfer_clock=require_transfer_clock,
         )
     result["enrollment_verified"] = True
     if firewall is not None:

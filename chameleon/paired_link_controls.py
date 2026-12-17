@@ -175,9 +175,11 @@ def read_control_report(report_path: Path, report_sha256: str) -> dict:
 
 
 def verify_control_files(
-    enrollment: Path, *, ruleset: Path, report: Path, report_sha256: str,
+    enrollment: Path, *, ruleset: Path, report: Path, report_sha256: str, require_transfer_clock: bool = False,
 ) -> dict[str, object]:
     """Check a retained control series off-host without accessing the live link."""
+    if type(require_transfer_clock) is not bool:
+        raise ConfigurationError("The transfer clock requirement must be a boolean")
     document = read_control_report(report, report_sha256)
     policy, view = parse_paired_link_enrollment(decode_json_object(_read_file(enrollment, MAX_CONFIG_BYTES, "link enrollment")))
     raw = _read_file(ruleset, MAX_FIREWALL_JSON_BYTES, "paired firewall listing")
@@ -186,4 +188,6 @@ def verify_control_files(
     except LinkFirewallError as exc:
         raise ConfigurationError("The supplied listing differs from the dedicated nftables policy") from exc
     result = verify_link_controls(document, policy, view, firewall=firewall)
+    if require_transfer_clock and "clock" not in result:
+        raise ConfigurationError("The paired transfer report lacks verified host clock readings")
     return {**result, "report_sha256": report_sha256}

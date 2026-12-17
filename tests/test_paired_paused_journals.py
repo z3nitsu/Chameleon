@@ -115,6 +115,7 @@ class PairedPausedJournalTests(unittest.TestCase):
     def invoke(
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
         link_controls: tuple[Path, str, Path, str] | None = None, require_quiet_link: bool = False,
+        require_transfer_clock: bool = False,
     ) -> tuple[int, str, str]:
         arguments = [
             "paired", "verify-paused", "--lab", str(self.lab_path), "--state", str(state),
@@ -127,6 +128,8 @@ class PairedPausedJournalTests(unittest.TestCase):
             arguments.extend(("--ruleset", str(self.ruleset)))
         if link_controls is not None:
             arguments.extend(("--link-controls", *map(str, link_controls)))
+        if require_transfer_clock:
+            arguments.append("--require-transfer-clock")
         if require_quiet_link:
             arguments.append("--require-quiet-link")
         stdout, stderr = StringIO(), StringIO()
@@ -140,10 +143,12 @@ class PairedPausedJournalTests(unittest.TestCase):
     def verified(
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
         link_controls: tuple[Path, str, Path, str] | None = None, require_quiet_link: bool = False,
+        require_transfer_clock: bool = False,
     ) -> dict:
         before = self.files(state)
         code, output, error = self.invoke(
-            state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset, link_controls=link_controls, require_quiet_link=require_quiet_link,
+            state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset,
+            link_controls=link_controls, require_quiet_link=require_quiet_link, require_transfer_clock=require_transfer_clock,
         )
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(self.files(state), before)
@@ -153,10 +158,12 @@ class PairedPausedJournalTests(unittest.TestCase):
     def refused(
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
         link_controls: tuple[Path, str, Path, str] | None = None, require_quiet_link: bool = False,
+        require_transfer_clock: bool = False,
     ) -> None:
         before = self.files(state)
         code, output, error = self.invoke(
-            state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset, link_controls=link_controls, require_quiet_link=require_quiet_link,
+            state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset,
+            link_controls=link_controls, require_quiet_link=require_quiet_link, require_transfer_clock=require_transfer_clock,
         )
         self.assertEqual((code, output), (1, ""))
         result = json.loads(error)
@@ -439,6 +446,10 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.assertIs(report["journal_corroboration"]["role_identities_pinned"], True)
         bracket = report["link_controls"]
         self.assertNotIn("clock", bracket)
+        self.refused(
+            state, report_digest=pin, ruleset=True, link_controls=self._transfer_files(before, after),
+            require_transfer_clock=True,
+        )
         self.assertIs(bracket["counters_unchanged"], True)
         self.refused(
             state, report_digest=pin, ruleset=True, link_controls=self._transfer_files(before, after), require_quiet_link=True,
@@ -463,19 +474,21 @@ class PairedPausedJournalTests(unittest.TestCase):
         ):
             self.refused(state, report_digest=self.replace_report(state, changed))
 
-    def test_quiet_check_requires_all_inputs_before_opening_state(self) -> None:
+    def test_clock_and_quiet_checks_require_all_inputs_before_opening_state(self) -> None:
         state = self.backup()
         controls = self._transfer_files(self._transfer_report(after=False), self._transfer_report(after=True))
         with patch.object(paired_cli, "_retained_paired_pause", side_effect=AssertionError("unexpected state read")):
-            self.refused(state, ruleset=True, require_quiet_link=True)
-            self.refused(state, link_controls=controls, require_quiet_link=True)
-            self.refused(state, ruleset=True, link_controls=controls, corroborate=False, require_quiet_link=True)
-            for invalid in (None, 0, 1, "false"):
-                with self.subTest(value=invalid), self.assertRaises(ConfigurationError):
-                    paired_cli.verify_paired_paused_report(
-                        self.lab_path, state, run_id=self.run_id, report_sha256=self.report_digest,
-                        corroborate_journals=True, ruleset=self.ruleset, link_controls=controls, require_quiet_link=invalid,
-                    )
+            for option in ("require_transfer_clock", "require_quiet_link"):
+                with self.subTest(option=option):
+                    self.refused(state, ruleset=True, **{option: True})
+                    self.refused(state, link_controls=controls, **{option: True})
+                    self.refused(state, ruleset=True, link_controls=controls, corroborate=False, **{option: True})
+                for invalid in (None, 0, 1, "false"):
+                    with self.subTest(option=option, value=invalid), self.assertRaises(ConfigurationError):
+                        paired_cli.verify_paired_paused_report(
+                            self.lab_path, state, run_id=self.run_id, report_sha256=self.report_digest,
+                            corroborate_journals=True, ruleset=self.ruleset, link_controls=controls, **{option: invalid},
+                        )
 
     def test_link_deltas_keep_exact_totals_across_all_devices_and_counters(self) -> None:
         state = self.backup()
@@ -487,6 +500,9 @@ class PairedPausedJournalTests(unittest.TestCase):
         self._offset_transfer_counters(after, increments)
         controls = self._transfer_files(before, after)
         result = self.verified(state, ruleset=True, link_controls=controls)["link_controls"]
+        clocked = self.verified(state, ruleset=True, link_controls=controls, require_transfer_clock=True)
+        self.assertEqual(clocked["link_controls"], result)
+        self.refused(state, ruleset=True, link_controls=controls, require_transfer_clock=True, require_quiet_link=True)
         self.assertEqual(result["counter_deltas"], increments)
         self.assertIs(result["counters_unchanged"], False)
         self.assertIs(result["quiet_required"], False)

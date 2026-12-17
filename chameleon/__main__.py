@@ -393,6 +393,9 @@ def main(argv: list[str] | None = None) -> int:
     controls.add_argument("--ruleset", required=True, type=Path, help="Original native nftables listing")
     controls.add_argument("--report", required=True, type=Path, help="Retained paired link control report")
     controls.add_argument("--report-sha256", required=True, help="Independently retained report SHA-256")
+    controls.add_argument(
+        "--require-transfer-clock", action="store_true", help="Require matching boot and time namespace readings",
+    )
     paired_link = paired_actions.add_parser("check-link", help="Inspect the enrolled host network without libvirt")
     paired_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
     paired_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
@@ -416,6 +419,10 @@ def main(argv: list[str] | None = None) -> int:
     paired_verify_paused.add_argument(
         "--link-controls", nargs=4, metavar=("BEFORE", "BEFORE_SHA256", "AFTER", "AFTER_SHA256"),
         help="Verify pinned transfer reports around paused admission with --ruleset and --corroborate-journals",
+    )
+    paired_verify_paused.add_argument(
+        "--require-transfer-clock", action="store_true",
+        help="Require both --link-controls reports and paused admission to share a verified host clock",
     )
     paired_verify_paused.add_argument(
         "--require-quiet-link", action="store_true",
@@ -1213,6 +1220,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 output = verify_control_files(
                     args.enrollment, ruleset=args.ruleset, report=args.report, report_sha256=args.report_sha256,
+                    require_transfer_clock=args.require_transfer_clock,
                 )
             elif args.action == "check-link":
                 output = run_paired_link_check(
@@ -1227,7 +1235,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = verify_paired_paused_report(
                     args.lab, args.state, run_id=args.run, report_sha256=args.report_sha256,
                     corroborate_journals=args.corroborate_journals, ruleset=args.ruleset,
-                    require_quiet_link=args.require_quiet_link,
+                    require_quiet_link=args.require_quiet_link, require_transfer_clock=args.require_transfer_clock,
                     link_controls=(
                         Path(args.link_controls[0]), args.link_controls[1], Path(args.link_controls[2]), args.link_controls[3],
                     ) if args.link_controls else None,

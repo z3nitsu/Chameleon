@@ -11,8 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.__main__ import main
+from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
-from chameleon.paired_link_controls import MAX_CONTROL_REPORT_BYTES
+from chameleon.paired_link_controls import MAX_CONTROL_REPORT_BYTES, verify_control_files
 from test_paired_link_controls import control_report
 
 
@@ -27,17 +28,19 @@ class PairedLinkControlFileTests(unittest.TestCase):
         self.listing.write_bytes(self.original)
         self.raw = json.dumps(self.document, indent=2, sort_keys=True).encode() + b"\n"
         self.report.write_bytes(self.raw)
+        self.enterContext(patch(
+            "chameleon.paired_cli.inspect_connected_link_before_capture", side_effect=AssertionError("offline")
+        ))
 
-    def invoke(self, digest=None, *, success=False):
+    def invoke(self, digest=None, *, success=False, strict=False):
         stdout, stderr = StringIO(), StringIO()
         if digest is None:
             digest = sha256(self.report.read_bytes()).hexdigest()
-        with redirect_stdout(stdout), redirect_stderr(stderr), patch(
-            "chameleon.paired_cli.inspect_connected_link_before_capture", side_effect=AssertionError("offline")
-        ):
+        with redirect_stdout(stdout), redirect_stderr(stderr):
             status = main([
                 "paired", "verify-link-controls", "--enrollment", str(self.enrollment), "--ruleset", str(self.listing),
                 "--report", str(self.report), "--report-sha256", digest,
+                *(["--require-transfer-clock"] if strict else []),
             ])
         self.assertEqual(status, 0 if success else 1, stderr.getvalue())
         if success:
@@ -45,6 +48,62 @@ class PairedLinkControlFileTests(unittest.TestCase):
             return json.loads(stdout.getvalue())
         self.assertEqual(stdout.getvalue(), "")
         self.assertFalse(json.loads(stderr.getvalue())["ok"])
+
+    def verify(self, digest, **options):
+        return verify_control_files(
+            self.enrollment, ruleset=self.listing, report=self.report, report_sha256=digest, **options,
+        )
+
+    def retain(self, document):
+        raw = canonical_json(document)
+        self.report.write_bytes(raw)
+        return sha256(raw).hexdigest()
+
+    def test_historical_controls_remain_readable_but_cannot_supply_a_transfer_clock(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                document, *_ = control_report(version=version)
+                if version == 1:
+                    document.pop("idle_counters")
+                digest = self.retain(document)
+                summary = self.invoke(digest, success=True)
+                self.assertEqual(summary, self.verify(digest))
+                self.assertEqual(set(summary), {
+                    "ok", "schema_version", "scope", "run_id", "link_policy_sha256", "host_policy_sha256",
+                    "ruleset_sha256", "ruleset_generation", "host_macs", "started_ns", "finished_ns", "delivered",
+                    "not_delivered", "idle_counters_verified", "live_containment_verified", "report_sha256",
+                })
+                self.assertIs(summary["idle_counters_verified"], version == 2)
+                self.invoke(digest, strict=True)
+                with self.assertRaises(ConfigurationError):
+                    self.verify(digest, require_transfer_clock=True)
+
+    def test_required_transfer_clock_preserves_the_verified_summary_and_checks_both_samples(self):
+        document, *_ = control_report(version=3)
+        digest = self.retain(document)
+        summary = self.invoke(digest, success=True)
+        self.assertEqual(self.invoke(digest, success=True, strict=True), summary)
+        self.assertEqual(self.verify(digest, require_transfer_clock=True), summary)
+        self.assertEqual(summary["clock"], document["clock_before"]["clock"])
+        self.assertEqual(summary["started_ns"], document["clock_before"]["observed_at_ns"])
+        self.assertEqual(summary["finished_ns"], document["clock_after"]["observed_at_ns"])
+        self.assertEqual(summary["report_sha256"], digest)
+        self.assertIs(summary["live_containment_verified"], False)
+        self.invoke(sha256(self.raw).hexdigest(), strict=True)
+
+        document["clock_after"]["clock"]["time_namespace_inode"] += 1
+        changed = self.retain(document)
+        self.invoke(changed, strict=True)
+        with self.assertRaises(ConfigurationError):
+            self.verify(changed, require_transfer_clock=True)
+
+    def test_transfer_clock_requirement_must_be_an_explicit_boolean(self):
+        document, *_ = control_report(version=3)
+        digest = self.retain(document)
+        self.assertEqual(self.verify(digest, require_transfer_clock=False), self.verify(digest))
+        for invalid in (0, 1, None, "false", []):
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                self.verify(digest, require_transfer_clock=invalid)
 
     def test_offline_reconstruction_uses_the_original_file_bytes(self):
         result = self.invoke(success=True)

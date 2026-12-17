@@ -340,8 +340,11 @@ For one host transfer series, keep the original report bytes and their SHA-256 d
 
 ```sh
 chameleon paired verify-link-controls --enrollment "$LINK_ENROLLMENT" \
-  --ruleset "$RULESET" --report "$CONTROLS" --report-sha256 "$CONTROLS_SHA256"
+  --ruleset "$RULESET" --report "$CONTROLS" --report-sha256 "$CONTROLS_SHA256" \
+  --require-transfer-clock
 ```
+
+Use `--require-transfer-clock` for qualification. It requires the original version 3 transfer report with both host clock readings. Omit the flag to inspect historical reports without these readings. A successful standalone check covers one series. Use [paused verification](#match-host-controls-to-paused-admission) to compare the clock to the other observations.
 
 The [reader](../chameleon/paired_link_controls.py) checks four observations in host monotonic order. Each TAP has zero attached queues before the series, one on both sides of the frame tests and zero after cleanup. The observations must describe one namespace, sysfs view, firewall generation, queue configuration and hook inventory. The series has a 60-second limit and a 128 KiB report limit. Version 2 adds packet, byte, error and drop counters for all three interfaces at idle. They must match the start and end of the transfer series exactly. The reader reports `idle_counters_verified: false` for version 1, which omits these checks.
 
@@ -708,18 +711,19 @@ For a version 4 paused qualification, keep a separately pinned [version 3 contro
 ```sh
 chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
   --report-sha256 "$REPORT_SHA256" --corroborate-journals --ruleset "$RULESET" \
-  --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256"
+  --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256" \
+  --require-transfer-clock
 ```
 
 The command checks the original four journals, the saved firewall listing and both complete transfer series. Check `link_controls.clock` for the common boot ID and time namespace device and inode. The six clock readings must agree on that identity. A positive gap must separate each transfer series from the paused inspection, including their outer clock readings. Touching intervals fail verification.
 
-A historical version 3 paused report can still be verified with two version 2 transfer reports under the original operator clock assumption. Its result omits `link_controls.clock`. Mixing reports with and without clock readings fails verification.
+Omit `--require-transfer-clock` for historical inspection. A version 3 paused report can still be verified with two version 2 transfer reports under the original operator clock assumption. Its result omits `link_controls.clock`. Mixing reports with and without clock readings fails verification.
 
 For either combination, the three observation windows must be strictly ordered, with distinct identifiers and identical host policy digests. The two control reports must agree on host Ethernet addresses and show no counter rollback between series. The `link_controls` result preserves both control summaries and their report digests. A match supplies historical evidence only. [Trust assumptions](THREAT_MODEL.md#managed-paired-connected-worlds)
 
 Inspect `link_controls.counter_deltas` for the change from the first series' final idle reading to the second series' initial idle reading. The result keeps packet, byte, error and drop totals separate by direction for `analysis`, `simulator` and `bridge`. By default, increases leave the report readable with `counters_unchanged: false`. Investigate any unexpected changes before using the result.
 
-For a dedicated link expected to stay idle, append `--require-quiet-link` to the command above. This requires the version 4 paused report and both version 3 transfer reports. The verifier fails on any change, including a single dropped frame. Success records `quiet_required: true` and `counters_unchanged: true`. Equal readings alone cannot prove isolation or identify senders.
+For a dedicated link expected to stay idle, append `--require-quiet-link` to the command above. It implies `--require-transfer-clock` and rejects any counter increase, including a single dropped frame. Success records `quiet_required: true` and `counters_unchanged: true`. Equal readings alone cannot prove isolation or identify senders.
 
 On success, `ruleset_verification` has scope `paired-paused-ruleset`, `exclusive: true` and `live_containment_verified: false`. The reported generation comes from the three host observations. The listing itself supplies no generation or time. Without `--ruleset`, the verifier checks the retained report as before and omits this field. Earlier reports lack the necessary observations. [Verification limits](THREAT_MODEL.md#managed-paired-connected-worlds)
 
