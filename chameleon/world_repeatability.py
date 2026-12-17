@@ -21,6 +21,8 @@ from .journal_storage_comparison import append_run_id, compare_journal_storage
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
+from .host_clock import HostClock, PidNamespace
+from .resource_qualification import GuestGenerations
 from .study_timing import RunWindow, paired_sample_overlap_ns, summarize_controller_windows, summarize_windows
 from .world_repeatability_observations import assess_world_repeatability_run
 from .world_repeatability_plan import (
@@ -294,8 +296,49 @@ def _resource_interval_issues(worlds: Sequence[dict[str, object]]) -> list[dict[
     return issues
 
 
+def _guest_generation_summary(
+    worlds: Sequence[dict[str, object]], generations: GuestGenerations,
+) -> dict[str, object]:
+    """Compare only admission-bound samples in the same Linux process and clock view."""
+    scopes: dict[tuple[HostClock, PidNamespace], list[str]] = {}
+    members: dict[tuple[HostClock, PidNamespace, int, int], list[dict[str, str]]] = {}
+    missing_scope = []
+    missing_roles = []
+    for world in worlds:
+        roles = ("analysis",) if world["name"] == "blackout" else ("analysis", "simulator")
+        for run in cast(list[dict[str, Any]], world["runs"]):
+            usage = run["controller_usage"]
+            run_id = usage["experiment_id"]
+            scope = None
+            if usage["schema_version"] == 3:
+                start = usage["start"]
+                scope = HostClock.decode(start["clock"]), PidNamespace.decode(start["pid_namespace"])
+                scopes.setdefault(scope, []).append(run_id)
+            else:
+                missing_scope.append(run_id)
+            for role in roles:
+                member = {"experiment_id": run_id, "role": role}
+                generation = generations.get((run_id, role))
+                if generation is None:
+                    missing_roles.append(member)
+                elif scope is not None:
+                    members.setdefault((*scope, *generation), []).append(member)
+
+    reused = [group for group in members.values() if len(group) > 1]
+    complete = len(scopes) == 1 and not missing_scope and not missing_roles
+    return {
+        "guest_generations_required": True,
+        "guest_generations_met": False if reused else True if complete else None,
+        "guest_generation_summary": {
+            "scope_groups": list(scopes.values()), "missing_scope_ids": missing_scope,
+            "unverified_roles": missing_roles, "reused_generations": reused,
+        },
+    }
+
+
 def _review_world(
     cohort: _WorldEvidence, *, include_resources: bool, controller_reports: Mapping[str, ControllerReportPin] | None = None,
+    generations: GuestGenerations | None = None,
 ) -> dict[str, object]:
     name = cohort.selection.name
     reports = []
@@ -303,7 +346,7 @@ def _review_world(
         try:
             report = assess_world_repeatability_run(
                 bundle, world=cohort.world, manifest_sha256=pin.manifest_sha256, dns_scope=pin.dns_scope,
-                include_resources=include_resources,
+                include_resources=include_resources, generations=generations,
             )
         except ValueError as exc:
             raise WorldRepeatabilityError(f"{name} run {pin.experiment_id} could not be verified: {exc}") from exc
@@ -406,7 +449,7 @@ def _storage_summary(measurements: list[dict[str, Any]]) -> dict[str, object]:
 
 def _review_storage(
     cohorts: tuple[_WorldEvidence, ...], targets: Mapping[str, _AllocationTarget],
-    controller_reports: Mapping[str, ControllerReportPin] | None,
+    controller_reports: Mapping[str, ControllerReportPin] | None, generations: GuestGenerations | None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     # Keep each selected bundle and optional spool open until every protocol
     # and resource observation has been checked against the combined budget.
@@ -419,7 +462,8 @@ def _review_storage(
                 for cohort in cohorts for pin in cohort.selection.runs
             }
             results = [
-                _review_world(cohort, include_resources=True, controller_reports=controller_reports) for cohort in cohorts
+                _review_world(cohort, include_resources=True, controller_reports=controller_reports, generations=generations)
+                for cohort in cohorts
             ]
             for result in results:
                 runs = cast(list[dict[str, Any]], result["runs"])
@@ -593,6 +637,7 @@ def study_requirements_met(
         report["recorded_outcomes_met"] is True
         and (not require_resource_intervals or report.get("resource_intervals_met") is True)
         and (not require_separated_commands or report.get("command_separation_met") is True)
+        and (not (require_resource_intervals and require_separated_commands) or report.get("guest_generations_met") is True)
     )
 
 
@@ -659,13 +704,16 @@ def verify_world_repeatability(
         cohort.selection.name: _review_journal_storage(cohort, journal_storage[cohort.selection.name]) for cohort in cohorts
     }
     storage = None
+    generations: GuestGenerations | None = {} if require_resource_intervals and require_separated_commands else None
     if include_storage:
-        results, storage = _review_storage(cohorts, targets, controller_reports)
+        results, storage = _review_storage(cohorts, targets, controller_reports, generations)
         limits = _SPOOL_LIMITATIONS if include_spool else _STORAGE_LIMITATIONS
         limitations = _LIMITATIONS + _resource_limitations(cohorts) + limits
     else:
         results = [
-            _review_world(cohort, include_resources=include_resources, controller_reports=controller_reports)
+            _review_world(
+                cohort, include_resources=include_resources, controller_reports=controller_reports, generations=generations,
+            )
             for cohort in cohorts
         ]
         limitations = _LIMITATIONS + (_resource_limitations(cohorts) if include_resources else ())
@@ -730,6 +778,12 @@ def verify_world_repeatability(
             "count more than once. Changes cannot establish peak use or exclude other writes.",
         )
         version = 9
+    if generations is not None:
+        version = 10
+        limitations += (
+            "Guest identity compares admitted PID and start ticks within one recorded boot, PID and time namespace. "
+            "Namespace reuse, restored clones and multiple starts within one tick can confound this check.",
+        )
     report = {
         "schema_version": version,
         "scope": "recorded-world-repeatability",
@@ -753,6 +807,8 @@ def verify_world_repeatability(
         # Missing clock evidence leaves the decision unknown, including all-legacy selections.
         report["command_separation_required"] = True
         report["command_separation_met"] = separation_met
+    if generations is not None:
+        report.update(_guest_generation_summary(results, generations))
     if len(canonical_json(report)) > MAX_REPORT_BYTES:
         raise WorldRepeatabilityError("The repeatability review exceeds the report budget")
     return report

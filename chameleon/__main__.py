@@ -715,7 +715,8 @@ def main(argv: list[str] | None = None) -> int:
                                help="Verify per-role QEMU samples and report retained bytes for each world")
     repeatability.add_argument(
         "--require-resource-intervals", action="store_true",
-        help="Include resources and require admission-bound QEMU sample intervals for every expected role and run",
+        help="Require admission-bound QEMU sample intervals for every role and run. With --require-separated-commands, "
+             "also require distinct guest generations in a common PID and time namespace.",
     )
     repeatability.add_argument("--include-storage", action="store_true",
                                help="Include resource observations and measure sealed Linux storage by run, world and study")

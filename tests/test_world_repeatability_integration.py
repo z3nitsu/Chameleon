@@ -132,6 +132,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         self, name, index, *, baseline=BASELINE, crossed_dns=False, dns_timeout=False,
         dns_timestamps=(123, 246), dns_answers=None, kernel_drops=0, interrupted=False, simulator_archive_sha256=None,
         retain_dns_scope=False, retain_host_admission=False, resource_samples=None, socket_window_ns=None,
+        generations=startup_fixture.DEFAULT_GENERATIONS,
         started_at="2026-12-08T00:00:00Z", ended_at="2026-12-08T00:00:02Z",
     ):
         world = self.worlds[name]
@@ -171,11 +172,11 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 startup.world, startup.provenance, startup.prefix = world, paired, prefix
                 admission = replace(startup._host_admission(
                     run_id=run_id, deployment_sha256=deployment, host_boot_id=_SCOPE[0].boot_id,
-                    retain_role_identities=resource_samples is not None,
+                    retain_role_identities=resource_samples is not None, generations=generations,
                 ), capture_scope=dns_scope)
             store.stage_simulator_readiness(run_id, prefix, host_admission=admission)
             if resource_samples is not None:
-                capture = PairedResourceCapture(run_id, deployment, (100, 200), (101, 201), *resource_samples)
+                capture = PairedResourceCapture(run_id, deployment, *generations, *resource_samples)
                 store.stage_resources(run_id, capture)
                 store.verify_resource_generations(run_id, generations=(capture.analysis_generation, capture.simulator_generation))
             if dns_code is not None:
@@ -196,7 +197,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 run_id=run_id, provenance=paired, startup_prefix=prefix, capture=result(console),
             ))
         elif resource_samples is not None:
-            store.stage_zero_nic_admission(run_id, ProcessGeneration(1, 100, 200))
+            store.stage_zero_nic_admission(run_id, ProcessGeneration(1, *generations[0]))
             if resource_samples:
                 store.stage_zero_nic_resources(run_id, encode_qemu_resource_capture(resource_samples, experiment_id=run_id))
 

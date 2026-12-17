@@ -2,7 +2,7 @@
 """Verify managed QEMU resource observations against their original sample records."""
 
 import re
-from typing import cast
+from typing import NamedTuple, cast
 
 from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS
 from .blackout_resource_evidence import BlackoutResourceEvidenceError, read_blackout_resource_events
@@ -10,7 +10,7 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import CoverageStatus, EvidenceError, EvidenceManifest
 from .events import ClockBasis, Collector, Event, EventType, ResourceSample
 from .fixture_receipts import FixtureId
-from .network_smoke_resources import read_zero_nic_resource_events
+from .network_smoke_resources import read_zero_nic_resources
 from .network_smoke_store import PAIRED_RESOURCE_ARTIFACTS, _read_verified_paired_resources, claims_zero_nic_resource_evidence
 from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
@@ -54,7 +54,18 @@ def qemu_sample_windows(manifest: EvidenceManifest) -> dict[str, tuple[int, int]
     return windows
 
 
-def _paired_samples(bundle: EvidenceBundle, events: tuple[Event, ...]) -> tuple[tuple[Event, ...] | None, str | None]:
+# Keep host process identifiers private to the verification pass.
+GuestGenerations = dict[tuple[str, str], tuple[int, int]]
+
+
+class _VerifiedSamples(NamedTuple):
+    roles: tuple[tuple[str, Collector], ...]
+    samples: tuple[Event, ...] | None
+    verification: str | None = None
+    generations: tuple[tuple[int, int], ...] = ()
+
+
+def _paired_samples(bundle: EvidenceBundle, events: tuple[Event, ...]) -> _VerifiedSamples:
     manifest = bundle.manifest
     collectors = dict(manifest.run.collectors)
     if (
@@ -69,30 +80,32 @@ def _paired_samples(bundle: EvidenceBundle, events: tuple[Event, ...]) -> tuple[
     if _PAIRED_COLLECTOR_IDS.intersection(collectors):
         capture, samples, admission_bound = _read_verified_paired_resources(bundle, verified_events=events)
         if capture is None:
-            return samples, None
-        verification = "admission-bound" if admission_bound else "legacy-unbound"
-        return samples, verification
+            return _VerifiedSamples(_PAIRED_ROLES, samples)
+        if not admission_bound:
+            return _VerifiedSamples(_PAIRED_ROLES, samples, "legacy-unbound")
+        return _VerifiedSamples(
+            _PAIRED_ROLES, samples, "admission-bound", (capture.analysis_generation, capture.simulator_generation),
+        )
     read_paired_network_smoke_provenance(bundle)
     if any(artifact.artifact_id in PAIRED_RESOURCE_ARTIFACTS for artifact in manifest.artifacts):
         raise ResourceQualificationError("The paired bundle retains unselected QEMU resource artifacts")
-    return None, None
+    return _VerifiedSamples(_PAIRED_ROLES, None)
 
 
-def _read_samples(
-    bundle: EvidenceBundle, events: tuple[Event, ...],
-) -> tuple[tuple[tuple[str, Collector], ...], tuple[Event, ...] | None, str | None]:
+def _read_samples(bundle: EvidenceBundle, events: tuple[Event, ...]) -> _VerifiedSamples:
     try:
         run = bundle.manifest.run
         if run.fixture_id in BLACKOUT_FIXTURE_DIGESTS:
-            return _SINGLE_ROLES, read_blackout_resource_events(bundle, verified_events=events), None
+            return _VerifiedSamples(_SINGLE_ROLES, read_blackout_resource_events(bundle, verified_events=events))
         if run.fixture_id == FixtureId.NETWORK:
             if cast(dict[str, object], run.to_dict()["world"])["name"] == "blackout":
-                samples = read_zero_nic_resource_events(bundle, verified_events=events)
+                samples, process = read_zero_nic_resources(bundle, verified_events=events)
                 if samples is None:
                     raise ResourceQualificationError("The zero-NIC network fixture did not enroll QEMU resource collection")
-                return _SINGLE_ROLES, samples, "admission-bound" if samples else None
-            samples, generation_verification = _paired_samples(bundle, events)
-            return _PAIRED_ROLES, samples, generation_verification
+                if samples and process is not None:
+                    return _VerifiedSamples(_SINGLE_ROLES, samples, "admission-bound", ((process.pid, process.start_ticks),))
+                return _VerifiedSamples(_SINGLE_ROLES, samples)
+            return _paired_samples(bundle, events)
     except (BlackoutResourceEvidenceError, EvidenceError) as exc:
         raise ResourceQualificationError(str(exc)) from exc
     raise ResourceQualificationError("The bundle does not use a reviewed managed QEMU resource profile")
@@ -197,10 +210,12 @@ def _retained_bytes(bundle: EvidenceBundle) -> dict[str, int]:
     }
 
 
-def _resource_report(bundle: EvidenceBundle, events: tuple[Event, ...]) -> dict[str, object]:
+def _resource_report(
+    bundle: EvidenceBundle, events: tuple[Event, ...], *, generations: GuestGenerations | None = None,
+) -> dict[str, object]:
     """Reconstruct the role samples from a previously verified bundle and its events."""
     manifest = bundle.manifest
-    roles, samples, generation_verification = _read_samples(bundle, events)
+    roles, samples, generation_verification, admitted = _read_samples(bundle, events)
 
     resources = {
         role: _summarize(collector.id, None if samples is None else tuple(
@@ -214,6 +229,10 @@ def _resource_report(bundle: EvidenceBundle, events: tuple[Event, ...]) -> dict[
         "resources": resources,
         "retained_bytes": _retained_bytes(bundle),
     }
+    if generations is not None and admitted:
+        for (role, _), generation in zip(roles, admitted, strict=True):
+            if resources[role]["status"] == "sampled":
+                generations[manifest.run.experiment_id, role] = generation
     if generation_verification is not None:
         field = "zero_nic_generation_verification" if roles == _SINGLE_ROLES else "paired_generation_verification"
         report[field] = generation_verification

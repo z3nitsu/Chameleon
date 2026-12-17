@@ -99,6 +99,13 @@ def read_zero_nic_resource_events(
     bundle: EvidenceBundle, *, verified_events: tuple[Event, ...],
 ) -> tuple[Event, ...] | None:
     """Rebuild optional samples from verified files. None means the collector was not selected."""
+    return read_zero_nic_resources(bundle, verified_events=verified_events)[0]
+
+
+def read_zero_nic_resources(
+    bundle: EvidenceBundle, *, verified_events: tuple[Event, ...],
+) -> tuple[tuple[Event, ...] | None, ProcessGeneration | None]:
+    """Return the reconstructed samples and the admission used to validate them."""
     manifest = bundle.manifest
     run = manifest.run
     metadata = run.to_dict()
@@ -131,6 +138,7 @@ def read_zero_nic_resource_events(
                 raise EvidenceError("A zero-NIC resource artifact changed during inspection")
 
     expected = ()
+    process = None
     if selected:
         lab = metadata["lab"]
         scope = ZeroNicResourceScope(run.experiment_id, lab["binding_sha256"], lab["vm_uuid"])
@@ -149,4 +157,4 @@ def read_zero_nic_resource_events(
     expected_coverage = (_sample_coverage(expected),) if selected else ()
     if coverage != expected_coverage or events != expected:
         raise EvidenceError("Zero-NIC resource events or coverage differ from the retained samples")
-    return expected if selected else None
+    return (expected if selected else None), process

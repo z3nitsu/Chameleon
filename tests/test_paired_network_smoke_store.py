@@ -47,6 +47,9 @@ from test_simulator_paired_console import link_frame, ready_frame
 from test_simulator_paired_definition import BOOT, BOOT_POLICY, IMAGE, PEER, bind
 
 
+DEFAULT_GENERATIONS = ((100, 200), (101, 201))
+
+
 def _read_artifact(bundle, artifact_id):
     artifact = next(item for item in bundle.manifest.artifacts if item.artifact_id == artifact_id)
     return bundle.inspect(RawReference(artifact_id, 0, artifact.size_bytes))
@@ -88,7 +91,9 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         record = self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
         return self.store.publish(record), ready
 
-    def _host_admission(self, *, retain_role_identities=False, observed_size_bytes=None, **changes):
+    def _host_admission(
+        self, *, retain_role_identities=False, observed_size_bytes=None, generations=DEFAULT_GENERATIONS, **changes,
+    ):
         boot, peer = self.provenance.simulator_boot, self.provenance.simulator_peer
         before = PairedBeforeStart(**({
             "run_id": RUN, "deployment_sha256": DEPLOYMENT,
@@ -98,8 +103,9 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
             "simulator_peer_sha256": peer.sha256,
         } | changes))
         parsed = find_paired_simulator_readiness(self.prefix, boot=boot, peer=peer)
-        analysis = SmokeRunIdentity(LogIdentity(8, 1), LogIdentity(8, 2), "a" * 64, ProcessGeneration(7, 100, 200))
-        simulator = SmokeRunIdentity(LogIdentity(9, 1), LogIdentity(9, 2), "b" * 64, ProcessGeneration(8, 101, 201))
+        analysis_generation, simulator_generation = generations
+        analysis = SmokeRunIdentity(LogIdentity(8, 1), LogIdentity(8, 2), "a" * 64, ProcessGeneration(7, *analysis_generation))
+        simulator = SmokeRunIdentity(LogIdentity(9, 1), LogIdentity(9, 2), "b" * 64, ProcessGeneration(8, *simulator_generation))
         ready = PairedSimulatorReady(
             run_id=before.run_id, before_start_sha256=before.sha256, analysis=analysis, simulator=simulator,
             prefix=self.prefix, observed_size_bytes=len(self.prefix) if observed_size_bytes is None else observed_size_bytes,

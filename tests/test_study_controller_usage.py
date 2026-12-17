@@ -310,26 +310,71 @@ class StudyControllerUsageTests(_PublicationStudy):
         self.assertIs(incomplete["resource_intervals_met"], False)
         self.assertIs(incomplete["ok"], False)
 
+        self.assertIsNone(incomplete["guest_generations_met"])
+        self.assertTrue(incomplete["guest_generation_summary"]["unverified_roles"])
+
+    def _measured_study(self, *, reuse=False):
         # Give every guest two samples inside its own controller measurement.
         with patch.object(NetworkSmokeEvidenceStore, "publish", new=self.measured_publish):
             self.study.bundles = {name: [] for name in fixture.WORLD_NAMES}
             for index, name in enumerate(("blackout", "blackout", *fixture.WORLD_NAMES), 9):
                 self.command_offset = shift = index * 10_000
-                analysis = tuple((shift + t, fixture.observation(pid=100, start=200)) for t in (110, 210))
-                simulator = tuple((shift + t, fixture.observation(pid=101, start=201)) for t in (120, 220))
+                # A PID can be reused after a previous guest has retired.
+                first = (102 if reuse and index == 15 else 100, index * 2)
+                second = (100, 18) if reuse and index == 15 else (101, index * 2 + 1)
+                analysis = tuple((shift + t, fixture.observation(pid=first[0], start=first[1])) for t in (110, 210))
+                simulator = tuple((shift + t, fixture.observation(pid=second[0], start=second[1])) for t in (120, 220))
                 bundle = self.study.seal(
-                    name, index, retain_host_admission=True,
+                    name, index, retain_host_admission=True, generations=(first, second),
                     resource_samples=analysis if name == "blackout" else (analysis, simulator),
                 )
                 self.study.bundles[name].append(bundle)
-                self._set_clock(bundle.manifest.run.experiment_id)
-        code, out, err = self._review(self._selected(), *options)
-        self.assertEqual((code, err), (0, ""))
-        complete = json.loads(out)
-        self.assertIs(complete["ok"], True)
-        self.assertIs(complete["resource_intervals_met"], True)
-        self.assertIs(complete["command_separation_met"], True)
-        self.assertEqual(complete["resource_interval_issues"], [])
+                self._set_clock(bundle.manifest.run.experiment_id, pid_inode=54321)
+
+    def _generation_review(self, expected, *options):
+        code, out, err = self._review(
+            reversed(self._selected()), "--require-separated-commands", "--require-resource-intervals", "--canonical",
+            *options,
+        )
+        self.assertEqual((code, err), (0 if expected else 1, ""))
+        report = json.loads(out)
+        self.assertEqual(report["schema_version"], 10)
+        self.assertIs(report["ok"], expected is True)
+        self.assertIs(report["resource_intervals_met"], True)
+        self.assertIs(report["command_separation_met"], True)
+        self.assertEqual(report["resource_interval_issues"], [])
+        self.assertIs(report["guest_generations_required"], True)
+        self.assertIs(report["guest_generations_met"], expected)
+        return report["guest_generation_summary"]
+
+    def test_sequential_measurements_require_a_shared_process_view(self):
+        self._measured_study()
+        ids = [run_id for run_id, _, _ in self._selected()]
+        accepted = self._generation_review(True)
+        self.assertEqual(accepted, {
+            "scope_groups": [ids], "missing_scope_ids": [], "unverified_roles": [], "reused_generations": [],
+        })
+        self._set_clock(ids[-1], pid_inode=54322)
+        self.assertEqual(self._generation_review(None)["scope_groups"], [ids[:-1], ids[-1:]])
+        self._set_clock(ids[-1])
+        self.assertEqual(self._generation_review(None)["missing_scope_ids"], ids[-1:])
+        for flag in ("--require-separated-commands", "--require-resource-intervals"):
+            code, out, err = self._review(self._selected(), flag)
+            self.assertEqual((code, err), (0, ""))
+            self.assertNotIn("guest_generations_met", json.loads(out))
+
+    def test_same_process_cannot_supply_blackout_and_paired_intervals(self):
+        self._measured_study(reuse=True)
+        ids = [run_id for run_id, _, _ in self._selected()]
+        self.assertEqual(self._generation_review(False)["reused_generations"], [[
+            {"experiment_id": ids[0], "role": "analysis"},
+            {"experiment_id": ids[-1], "role": "simulator"},
+        ]])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux storage accounting")
+    def test_generation_check_also_applies_to_storage_reviews(self):
+        self._measured_study(reuse=True)
+        self.assertTrue(self._generation_review(False, "--include-storage")["reused_generations"])
 
     def test_legacy_dns_scope_rejects_an_unrelated_shared_controller_boot(self):
         for index, (run_id, *_) in enumerate(self._selected()):

@@ -24,7 +24,7 @@ from .paired_network_smoke_evidence import (
     read_paired_network_smoke_provenance, verify_paired_network_smoke_readiness,
 )
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
-from .resource_qualification import _resource_report, _retained_bytes
+from .resource_qualification import GuestGenerations, _resource_report, _retained_bytes
 from .simulation import SIMULATOR_ADDRESS
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, Stream, decode_network_smoke_capture
 from .smoke_trace import TraceStatus
@@ -144,6 +144,7 @@ def _paired_observations(bundle: EvidenceBundle) -> tuple[str | None, dict[str, 
 def assess_world_repeatability_run(
     bundle: EvidenceBundle, *, world: WorldPlan, manifest_sha256: str,
     dns_scope: tuple[NetworkNamespaceIdentity, int] | None, include_resources: bool = False,
+    generations: GuestGenerations | None = None,
 ) -> dict[str, object]:
     """Check retained run observations without inferring delivery or measured shaping."""
     if (
@@ -187,7 +188,7 @@ def assess_world_repeatability_run(
                 "resources": {}, "retained_bytes": _retained_bytes(bundle),
             }
         else:
-            resources = _resource_report(bundle, events)
+            resources = _resource_report(bundle, events, generations=generations)
         if include_resources:
             retained["qemu_resources"] = resources
         verify_ordinary_network_smoke_analysis(bundle, events)
