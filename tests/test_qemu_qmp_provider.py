@@ -553,7 +553,9 @@ class QmpEthernetProviderTests(unittest.TestCase):
             patch.object(self, "_launch", guarded_launch),
             self._factory(native_guard_required=True, defer_native_dispatch=True) as provider,
         ):
-            manager = self._manager(provider)
+            manager = ManagedQemuEthernetBatch(
+                self.journal, provider, self.managed.environments, native_guard_required=True,
+            )
             with self.assertRaises(QemuPausedStartFailure) as failure:
                 self._serve(manager)
             self.assertIs(failure.exception.stage, QemuPausedStartStage.QMP_ADMISSION)
@@ -564,7 +566,8 @@ class QmpEthernetProviderTests(unittest.TestCase):
             self.assertIs(states[failed].pending.operation, BatchOperation.START_PAUSED)
             absence.assert_not_called()
 
-            manager.stop(budget=cleanup_budget)
+            with patch.object(manager, "_verify_retired_environment", return_value=self.managed.group.namespace.identity):
+                manager.stop(budget=cleanup_budget)
             self.assertEqual(self.managed._effects(BatchOperation.STOP), [first])
             self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None
                                 for state in self.managed._states().values()))

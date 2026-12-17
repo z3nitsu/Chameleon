@@ -1421,9 +1421,21 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.spawn.assert_called_once()
         self.assert_unreleased_guard_reaped()
 
+    def test_lost_namespace_reservation_refuses_dispatch_before_spawning_the_guard(self):
+        self.script_native_launch()
+        guest = self.open_guest()
+        with closing(sqlite3.connect(self.journal_path)) as db, db:
+            db.execute("DELETE FROM batch_native_network_namespaces WHERE run_id = ?", (RUN,))
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"), guest:
+            self.fail("A missing network reservation authorized a guest start")
+        self.spawn.assert_called_once()
+        self.assertNotIn("spawn", self.trace)
+        self.pidfd_open.assert_not_called()
+        self.assertIsNone(self.journal.native_guard_dispatch(self.owner))
+
     def test_generic_claim_cannot_start_a_native_guard(self):
         self.script_native_launch()
-        with self.assertRaisesRegex(RecoveryRequired, "claim is absent or already consumed"), self.open_guest(native_guard_required=False):
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"), self.open_guest(native_guard_required=False):
             self.fail("An unguarded dispatch claim launched the native shim")
         self.assertNotIn("spawn", self.trace)
         self.pidfd_open.assert_not_called()

@@ -832,6 +832,18 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "already consumed"):
             reopened.claim_start_dispatch(intent, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
 
+    def test_missing_network_reservation_cannot_authorize_a_scoped_start_or_consume_its_claim(self):
+        journal = self.open()
+        owner = journal.reserve(RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)[0]
+        intent = journal.begin(owner, START)
+        self.set_reserved_namespace(None)
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+            journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        self.assertIsNone(journal.native_guard_dispatch(owner))
+        self.set_reserved_namespace(NATIVE_NAMESPACE)
+        journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        self.assertIsNotNone(journal.native_guard_dispatch(owner))
+
     def test_legacy_native_namespace_remains_absent_after_same_boot_recovery(self):
         journal = self.open()
         journal.reserve(RUN, BOOT, native_guard_required=True)

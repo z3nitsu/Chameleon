@@ -550,11 +550,12 @@ class QemuBatchJournal:
     @classmethod
     def _require_native_namespace(
         cls, db: sqlite3.Connection, run_id: str, boot_id: str, observed: NetworkNamespaceIdentity | None,
+        *, allow_unscoped_cleanup: bool = False,
     ) -> None:
         if observed is not None and observed.boot_id != boot_id:
             raise RecoveryRequired("Native QEMU requires the original host boot")
         reserved = cls._native_namespace(db, run_id, boot_id)
-        if reserved is not None and reserved != observed:
+        if reserved != observed and not (allow_unscoped_cleanup and reserved is None):
             raise RecoveryRequired("Native QEMU requires the original reserved network namespace")
 
     def _states(self, db: sqlite3.Connection, run_id: str) -> tuple[bool, tuple[BatchMemberState, ...]]:
@@ -1389,7 +1390,10 @@ class QemuBatchJournal:
             finished, states = self._states(db, run_id)
             if any(state.phase is not BatchPhase.RETIRED or state.pending is not None for state in states):
                 raise RecoveryRequired("QEMU batch cannot finish until every member is retired and settled")
-            self._require_native_namespace(db, run_id, states[0].owner.boot_id, native_namespace)
+            # Old journals can retire without a network record. This exception never authorizes a start or report.
+            self._require_native_namespace(
+                db, run_id, states[0].owner.boot_id, native_namespace, allow_unscoped_cleanup=paused_report is None,
+            )
             if paused_report is not None:
                 marker = self._paused_marker(db, run_id)
                 if marker is None or any(state.generation is None for state in states):
