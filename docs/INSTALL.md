@@ -442,7 +442,7 @@ Set `CASE` and run the [installed check](../chameleon/device_refusal_capture.py)
 4. Select `read-only-share` with one extra [filesystem](https://libvirt.org/formatdomain.html#filesystems) of type `mount`, access mode `squash`, target `chameleon-test` and an explicit `readonly` element. Create a new empty directory owned by the test operator with mode `0700` under a trusted parent. Set `SHARE_DIR` to its canonical absolute path. The check holds the directory open without following symlinks and verifies its identity, metadata and emptiness around every provider query.
 5. Restore the blank definition and repeat `clean`.
 
-Use the same Linux boot, time namespace, mount namespace and private root-owned mode `0600` socket throughout. Supply canonical absolute paths for every file and directory. For each observation choose a fresh `RECEIPT` filename in an existing, exclusive, operator-owned mode `0700` directory outside the share. Keep the receipts private. They include provider replies, disk paths, file metadata, the share path and controller IDs.
+Use the same Linux boot, time namespace, mount namespace and private root-owned mode `0600` socket throughout. The share must never be an ancestor or descendant of the disk or socket path. The disk and socket must have distinct device and inode pairs from each other and from the two namespaces. Supply canonical absolute paths for every file and directory. For each observation choose a fresh `RECEIPT` filename in an existing, exclusive, operator-owned mode `0700` directory outside the share. Keep the receipts private. They include provider replies, disk paths, file metadata, the share path and controller IDs.
 
 ```sh
 (

@@ -138,6 +138,26 @@ class DeviceRefusalControlTests(TestCase):
             result = _observe(control, query, boot_id=boot, socket_id=socket, namespaces=namespaces)
         return result, seen, inspect.call_args_list
 
+    def test_conflicting_host_identities_block_the_first_provider_query(self):
+        boot = "10000000-0000-4000-8000-000000000001"
+        disk = (_POLICY.filesystem_device, _POLICY.inode)
+        query = Mock(side_effect=AssertionError("Unexpected provider query"))
+        for mount, clock in ((disk, (4, 200)), ((4, 100), (12, 34)), ((4, 100), (4, 100))):
+            with self.subTest(mount=mount, clock=clock), self.assertRaisesRegex(PreflightError, "distinct identities"):
+                self.verify(
+                    "clean", ANALYSIS_BLANK, overrides={_LIST: query},
+                    receipt_scope=(boot, "12:34", {"mnt": mount, "time": clock}),
+                )
+        query.assert_not_called()
+
+    def test_disk_must_not_descend_from_the_provider_socket(self):
+        binding = replace(_BINDING, disk_path="/run/libvirt/libvirt-sock-ro/disk.qcow2")
+        with self.assertRaisesRegex(PreflightError, "separate paths"):
+            DeviceControl(
+                endpoint=ANALYSIS, binding=binding, policy=replace(_POLICY, lab_binding_sha256=binding.sha256),
+                baseline_xml=ANALYSIS_BLANK, case="clean", domain_sha256=binding.domain_xml_sha256, share_path=None,
+            )
+
     @skipUnless(QEMU_IMG, "requires Linux and installed qemu-img")
     def test_replay_after_retiring_the_temporary_qcow2_and_share(self):
         with TemporaryDirectory() as private:

@@ -151,9 +151,24 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
             receipts.append(self._write(f"collision-{index}", canonical_json(row) + b"\n"))
         self._refuse(tuple(receipts))
 
-    def test_empty_share_cannot_equal_contain_or_descend_from_the_disk(self):
+    def test_namespace_cannot_be_disk_or_socket_even_when_all_observations_agree(self):
+        policy = controls._POLICY
+        disk = [policy.filesystem_device, policy.inode]
+        socket = [int(n) for n in _SCOPE[1].split(":")]
+        for namespace in ("time", "mnt"):
+            for identity in (disk, socket):
+                with self.subTest(namespace=namespace, identity=identity):
+                    receipts = []
+                    for index, raw in enumerate(self.originals):
+                        row = json.loads(raw)
+                        row["namespaces"][namespace] = identity
+                        receipts.append(self._write(index, canonical_json(row) + b"\n"))
+                    self._refuse(tuple(receipts))
+
+    def test_empty_share_cannot_equal_contain_or_descend_from_the_disk_or_socket(self):
         disk = PurePosixPath(controls._BINDING.disk_path)
-        for path in (disk, disk.parent, disk / "empty"):
+        socket = PurePosixPath("/run/libvirt/libvirt-sock-ro")
+        for path in (disk, disk.parent, disk / "empty", socket, socket.parent, socket / "empty"):
             row = json.loads(self.originals[3])
             previous = row["domain_sha256"]
             share = controls._SHARE.replace(controls._PATH.encode(), str(path).encode())

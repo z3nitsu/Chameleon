@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import sqlite3
 import stat
 import subprocess
@@ -18,7 +18,7 @@ from uuid import uuid4
 from . import boot_artifacts, libvirt_control
 from .config import ConfigurationError
 from .controller import Budget, Controller, ExperimentBackend, RecoveryRequired, RunSpec
-from .device_refusal import DEVICE_SEQUENCE, REFUSAL_REASONS, DeviceControl
+from .device_refusal import DEVICE_SEQUENCE, DEVICE_SOCKET, REFUSAL_REASONS, DeviceControl
 from .device_refusal_evidence import encode_device_control, require_device_socket_id
 from .direct_log_provider import _private_monolithic_socket
 from .host_link_identity import _boot_id, _calling_proc_thread, _open_directory, _open_proc_namespace, _require_procfs
@@ -34,8 +34,7 @@ from .virtualization import LabBinding, PreflightError, _DIGEST, _MAX_XML_BYTES,
 from .worlds import validate_world
 
 
-_SOCKET = PurePosixPath("/run/libvirt/libvirt-sock-ro")
-_URI = f"qemu+unix:///system?mode=legacy&socket={_SOCKET.as_posix()}"
+_URI = f"qemu+unix:///system?mode=legacy&socket={DEVICE_SOCKET.as_posix()}"
 type _Namespaces = dict[str, tuple[int, int]]
 
 
@@ -133,11 +132,11 @@ def _pin_private_share(path: str, stack: ExitStack) -> Callable[[], None]:
 
 def _pin_provider(stack: ExitStack, socket_id: str) -> Callable[[], None]:
     flags, _ = boot_artifacts._linux_flags()
-    chain = boot_artifacts._directory_chain(str(_SOCKET.parent), 0, flags, stack)
+    chain = boot_artifacts._directory_chain(str(DEVICE_SOCKET.parent), 0, flags, stack)
 
     def check_socket() -> None:
         boot_artifacts._check_chain(chain)
-        entry = _private_monolithic_socket(chain[-1].fd, _SOCKET.name)
+        entry = _private_monolithic_socket(chain[-1].fd, DEVICE_SOCKET.name)
         if f"{entry.device}:{entry.inode}" != socket_id:
             raise PreflightError("The private provider socket changed")
 
@@ -148,6 +147,7 @@ def _pin_provider(stack: ExitStack, socket_id: str) -> Callable[[], None]:
 def _observe(
     control: DeviceControl, query: CommandRunner, *, boot_id: str, socket_id: str, namespaces: _Namespaces,
 ) -> bytes:
+    control.require_distinct_identities(socket_id, namespaces)
     provider = _read_only_provider(_URI, query)
     commands = control.commands()
     budget = Budget(uuid4().hex, monotonic() + 60)

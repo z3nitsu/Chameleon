@@ -168,8 +168,6 @@ def _namespace_ids(value: object) -> dict[str, tuple[int, int]]:
         if type(pair) is not list or len(pair) != 2 or any(type(n) is not int or not 0 < n < 2**64 for n in pair):
             raise EvidenceError("Invalid observer namespace identity")
         identities[name] = (pair[0], pair[1])
-    if identities["time"] == identities["mnt"]:
-        raise EvidenceError("The observer namespace identities must differ")
     return identities
 
 
@@ -207,8 +205,7 @@ def _decode(raw: bytes) -> _Observation:
             baseline_xml=blobs.get(binding.domain_xml_sha256, b""), case=row["case"],
             domain_sha256=row["domain_sha256"], share_path=row["share_path"],
         )
-        if socket_id == f"{control.policy.filesystem_device}:{control.policy.inode}":
-            raise EvidenceError("The provider socket cannot be the enrolled disk")
+        control.require_distinct_identities(socket_id, namespaces)
         replay = _Replay(control, blobs, row["queries"], row["readings"])
         rejected_ids = replay.check(observation_id, row["rejected"])
         return _Observation(control, replay.disk, boot, socket_id, namespaces, start, end, observation_id, rejected_ids)

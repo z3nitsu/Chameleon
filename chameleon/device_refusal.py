@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass, field
 from hashlib import sha256
+from itertools import combinations
 from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
 
@@ -18,6 +19,7 @@ from .virtualization import (
 )
 
 
+DEVICE_SOCKET = PurePosixPath("/run/libvirt/libvirt-sock-ro")
 DEVICE_SEQUENCE = ("clean", "disabled-nic", "clean", "read-only-share", "clean")
 REFUSAL_REASONS = (
     "The domain XML differs from the reviewed digest.",
@@ -46,12 +48,20 @@ class DeviceControl:
             or self.share_path is not None and not _canonical_path(self.share_path)
         ):
             raise PreflightError("Invalid device control selection, share or baseline pins")
+        paths = [DEVICE_SOCKET, PurePosixPath(self.binding.disk_path)]
         if self.share_path is not None:
-            share, disk = PurePosixPath(self.share_path), PurePosixPath(self.binding.disk_path)
-            if share.is_relative_to(disk) or disk.is_relative_to(share):
-                raise PreflightError("The empty share and the regular disk require separate paths")
+            paths.append(PurePosixPath(self.share_path))
+        if any(a.is_relative_to(b) or b.is_relative_to(a) for a, b in combinations(paths, 2)):
+            raise PreflightError("The provider socket, disk and empty share require separate paths")
         name = require_paired_baseline_domain(self.endpoint, self.binding, self.baseline_xml)
         object.__setattr__(self, "domain_name", name)
+
+    def require_distinct_identities(self, socket_id: str, namespaces: dict[str, tuple[int, int]]) -> None:
+        """Compare the observed device and inode pairs of the four simultaneous host objects."""
+        disk = (self.policy.filesystem_device, self.policy.inode)
+        socket = tuple(map(int, socket_id.split(":")))
+        if len({disk, socket, namespaces["mnt"], namespaces["time"]}) != 4:
+            raise PreflightError("The provider socket, disk and observer namespaces require distinct identities")
 
     def commands(self) -> dict[str, tuple[str, ...]]:
         domain = ("--domain", self.binding.domain_uuid)
