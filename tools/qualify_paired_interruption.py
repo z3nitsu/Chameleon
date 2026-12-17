@@ -17,7 +17,7 @@ from chameleon.evidence_manifest import experiment_id, validate_replay_source_ma
 from chameleon.paired_dns_capture_evidence import PairedPacketPrefix
 from chameleon.paired_idle_preflight import PairedIdlePreflight, inspect_idle_paired_lab
 from chameleon.paired_interruption_evidence import (
-    interruption_report, verify_interruption_reference as _verify_reference, verify_interruption_role_order,
+    interruption_report, verify_interruption_reference as _verify_reference, verify_interruption_order,
     verify_interruption_run as _verify_run,
 )
 from chameleon.paired_interruption_prefix import require_interruption_profile, verify_interrupted_exchange
@@ -134,7 +134,7 @@ def qualify(
         if observer.prefix is None or cancellation.is_set() or record.run_id == reference:
             raise ConfigurationError("The run did not reach an independent interruption point")
         report = _verify_run(state, location.root, lab, record, observer.prefix, expected_idle=before)
-        verify_interruption_role_order(state, reference, record.run_id)
+        verify_interruption_order(state, reference, record.run_id)
         if idle_features is not None:
             report["tap_features"] = _tap_report(lab, observer.prefix, idle_features, samples, _idle_features(lab))
         if session.existing_evidence() != location:

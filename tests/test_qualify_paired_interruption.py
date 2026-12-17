@@ -61,7 +61,7 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.probe = self.enterContext(patch.object(tool, "inspect_idle_paired_lab", return_value=self.idle))
         self.tap = self.enterContext(patch.object(tool, "inspect_paired_tap_features", return_value=self.features))
         self.read = self.enterContext(patch.object(tool, "_verify_reference"))
-        self.order = self.enterContext(patch.object(tool, "verify_interruption_role_order"))
+        self.order = self.enterContext(patch.object(tool, "verify_interruption_order"))
         self.verify = self.enterContext(patch.object(tool, "_verify_run", return_value={"run_id": self.record.run_id}))
 
     def dispatch(self, *, cancellation, on_packet_checkpoint, on_tap_sample=None):

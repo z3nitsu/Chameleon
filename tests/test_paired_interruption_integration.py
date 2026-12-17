@@ -448,6 +448,8 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         )
         with self.assertRaises(ConfigurationError):
             self._verify_history(*receipt)
+        with self.assertRaisesRegex(ConfigurationError, "controller journal"):
+            qualification.verify_interruption_order(self.scenario.root, report["reference"], report["run_id"])
 
     def test_unrelated_controller_events_between_runs_but_not_during_publication(self):
         report = self._qualify()

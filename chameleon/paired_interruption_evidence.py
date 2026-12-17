@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .config import ConfigurationError
 from .controller import CleanupStatus, EvidenceStatus, Outcome, Phase, RunRecord
-from .controller_status import _controller_database, _read_database, inspect_controller_status
+from .controller_status import ControllerStatus, _controller_database, _read_database, inspect_controller_status
 from .evidence import EvidenceBundle
 from .evidence_manifest import CoverageStatus
 from .events import EventType
@@ -39,8 +39,19 @@ _PHASES = (
 )
 
 
-def verify_interruption_role_order(state: Path, reference: str, run_id: str) -> None:
-    """Compare two verified operation histories within each role's own sequence space."""
+def verify_interruption_order(
+    state: Path, reference: str, run_id: str,
+) -> tuple[ControllerStatus, ControllerStatus]:
+    """Compare the two runs independently in the controller and both role journals."""
+    baseline = inspect_controller_status(state, run_id=reference, include_history=True)
+    current = inspect_controller_status(state, run_id=run_id, include_history=True)
+    if (
+        not baseline.history or not current.history or baseline.record is None or current.record is None
+        or baseline.record.pending or current.record.pending
+        or baseline.record.publication_pending or current.record.publication_pending
+        or baseline.history[-1].sequence >= current.history[0].sequence
+    ):
+        raise ConfigurationError("The settled reference must precede the interruption in the controller journal")
     for name in (_ANALYSIS_DB, _SIMULATOR_DB):
         with (
             _controller_database(state.absolute(), name=name, max_file_bytes=None) as path,
@@ -55,6 +66,7 @@ def verify_interruption_role_order(state: Path, reference: str, run_id: str) -> 
             ).fetchone()
             if type(last) is not int or type(first) is not int or not 0 < last < first:
                 raise ConfigurationError("The reference must precede the interruption in both role journals")
+    return baseline, current
 
 
 def _require_natural_analysis_shutdown(startup: dict[str, object]) -> None:

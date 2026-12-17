@@ -15,7 +15,7 @@ from .evidence import EvidenceBundle, _read_regular
 from .evidence_manifest import experiment_id
 from .network_smoke_store import read_paired_packet_prefix
 from .paired_interruption_evidence import (
-    interruption_report, verify_interruption_reference, verify_interruption_role_order, verify_interruption_run,
+    interruption_report, verify_interruption_reference, verify_interruption_order, verify_interruption_run,
 )
 from .paired_interruption_prefix import require_interruption_profile
 from .paired_interruption_taps import verify_tap_report
@@ -94,27 +94,18 @@ def _corroborate(
     reference, run_id = report["reference"], report["run_id"]
     ref_pin, pin = report["reference_manifest_sha256"], report["manifest_sha256"]
 
-    def histories():
-        return tuple(inspect_controller_status(state, run_id=key, include_history=True) for key in (reference, run_id))
-
-    baseline, current = histories()
-    if (
-        not baseline.history or not current.history or baseline.record is None or current.record is None
-        or baseline.record.pending or current.record.pending
-        or baseline.history[-1].sequence >= current.history[0].sequence
-    ):
-        raise ConfigurationError("The settled reference must precede the interruption in the controller journal")
+    baseline, current = verify_interruption_order(state, reference, run_id)
     verify_interruption_reference(state, root, lab, reference, ref_pin)
     bundle = _pinned_bundle(root, run_id, pin)
     topology = lab.analysis.topology
     prefix = read_paired_packet_prefix(bundle, expected_scope=(topology.namespace, topology.analysis_ifindex))
     facts = verify_interruption_run(state, root, lab, current.record, prefix)
-    verify_interruption_role_order(state, reference, run_id)
     if "tap_features" in report:
         facts["tap_features"] = verify_tap_report(report["tap_features"], lab, prefix)
     if _frame(interruption_report(lab, reference, ref_pin, facts)) != raw:
         raise ConfigurationError("The interruption receipt differs from the corroborated observations")
-    if histories() != (baseline, current):
+    histories = tuple(inspect_controller_status(state, run_id=key, include_history=True) for key in (reference, run_id))
+    if histories != (baseline, current):
         raise ConfigurationError("The controller records changed during interruption verification")
     for key, digest in ((reference, ref_pin), (run_id, pin)):
         _pinned_bundle(root, key, digest).verify()
