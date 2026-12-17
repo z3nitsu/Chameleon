@@ -313,6 +313,8 @@ Open a UDP batch packet in the browser workspace's UDP probes view to follow the
 
 Choose two to eight completed measurements of the same workload. Record the manifest SHA-256 separately at each publication. Use a fresh dedicated leaf with a unique cgroup path for each run on the same host boot and in the same time and PID namespaces. Keep the command output with the private evidence.
 
+Before repeating a UDP batch, verify its sealed packet, confirm retirement of every guest and check that the journal has no pending run. Keep the original lab file and console logs with that run. The [batch enrollment](WORLDS.md#qualify-concurrent-native-udp-environments) binds each console file by identity. Reusing a populated console fails admission. Under exclusive control, archive the retired files, prepare a fresh empty private console for every member and enroll again using the same journal, guest UUIDs, images and workload settings. Keep the new lab file separately. Run `check-udp-probe-batch` before starting the next measurement. Never truncate a pending run's consoles.
+
 ```sh
 chameleon network compare-workloads --kind udp-batch \
   --packet "$FIRST_DIRECTORY" "$FIRST_MANIFEST_SHA256" \
