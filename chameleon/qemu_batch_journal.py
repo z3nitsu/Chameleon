@@ -186,6 +186,18 @@ class BatchGeneration:
         _require_format(self.argv_sha256, _SHA256, "argv digest")
 
 
+def common_native_scope(identities: Iterable[QemuGuardIdentity], network: NetworkNamespaceIdentity | None = None) -> bool:
+    """Guest PIDs and start ticks must share a single, unambiguous namespace pair."""
+    scopes = set()
+    for identity in identities:
+        pid = identity.pid_namespace_device, identity.pid_namespace_inode
+        time = identity.time_namespace_device, identity.time_namespace_inode
+        if pid == time or (network is not None and (network.device, network.inode) in (pid, time)):
+            return False
+        scopes.add((pid, time))
+    return len(scopes) == 1
+
+
 def native_starts_in_order(launches: Iterable[tuple[BatchMember, BatchGeneration]]) -> bool:
     """Paused starts follow reservation order. Several processes may start in one kernel tick."""
     previous = 0
@@ -763,9 +775,50 @@ class QemuBatchJournal:
                 )
                 if any(member.pending is not None or member.phase not in phases for member in states):
                     raise RecoveryRequired("QEMU batch launch requires every member settled in its eligible phase")
+            if operation is BatchOperation.RESUME:
+                self._require_native_roster(db, states)
             intent = BatchIntent(state.owner, operation, state.generation)
             self._store_state(db, replace(state, pending=intent))
             return intent
+
+    def require_native_admission(
+        self, run_id: str, launches: tuple[tuple[BatchOwner, BatchGeneration], ...],
+    ) -> None:
+        """Match every paused port to the guarded reservation before opening its broker."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        with self._database() as db:
+            finished, states = self._states(db, run_id)
+            if (
+                finished or self._active_run(db) != run_id or len(launches) != len(states)
+                or any(state.phase is not BatchPhase.PAUSED or state.pending is not None for state in states)
+                or set(launches) != {(state.owner, state.generation) for state in states}
+            ):
+                raise RecoveryRequired("Native admission requires the exact settled paused roster")
+            if not self._native_reservation(db, run_id):
+                raise RecoveryRequired("Native admission requires the original guarded reservation")
+            self._require_native_roster(db, states)
+
+    def _require_native_roster(
+        self, db: sqlite3.Connection, states: tuple[BatchMemberState, ...],
+    ) -> None:
+        """Recheck positive claims without making cleanup depend on a successful launch."""
+        if self._verify_native_guards(db, states):
+            self._verified_generations(states, "Native QEMU admission")
+
+    def _verify_native_guards(self, db: sqlite3.Connection, states: tuple[BatchMemberState, ...]) -> bool:
+        owner = states[0].owner
+        network = self._native_namespace(db, owner.run_id, owner.boot_id)
+        marked = self._native_reservation(db, owner.run_id)
+        # Guarded dispatch also exists in journals that predate native reservation markers.
+        guards = tuple(self._native_guard_dispatch(db, state) for state in states)
+        if not marked and not any(guards):
+            return False
+        identities = [guard.identity for guard in guards if guard is not None and guard.identity is not None]
+        if len(identities) != len(states):
+            raise RecoveryRequired("Native QEMU requires every original native guard receipt")
+        if not common_native_scope(identities, network):
+            raise RecoveryRequired("Native QEMU requires common PID and time namespaces distinct from the network namespace")
+        return True
 
     def claim_start_dispatch(
         self, intent: BatchIntent, *, native_guard_required: bool = False,
@@ -838,7 +891,9 @@ class QemuBatchJournal:
         ).fetchone() is None:
             return None
         rows = db.execute(
-            "SELECT guard.protocol, guard.run_id, claim.run_id AS claim_run, claim.claimed, guard.identity, guard.argv_sha256 "
+            "SELECT guard.protocol, guard.run_id, claim.run_id AS claim_run, claim.claimed, "
+            "CASE WHEN length(CAST(guard.identity AS BLOB)) > 1024 THEN X'' ELSE guard.identity END AS identity, "
+            "CASE WHEN length(CAST(guard.argv_sha256 AS BLOB)) > 64 THEN '' ELSE guard.argv_sha256 END AS argv_sha256 "
             "FROM batch_native_guard_dispatch AS guard LEFT JOIN batch_start_dispatch AS claim USING (launch_id) "
             "WHERE guard.launch_id = ? LIMIT 2",
             (state.owner.launch_id,),
@@ -1007,7 +1062,7 @@ class QemuBatchJournal:
         """Verify a retained report from a finished paused-only run, if present."""
         _require_format(run_id, _HEX_ID, "run ID")
         with self._database() as db:
-            finished, _ = self._states(db, run_id)
+            finished, states = self._states(db, run_id)
             if not finished:
                 raise RecoveryRequired("The QEMU paused qualification report requires the original finished run")
             marker = self._paused_marker(db, run_id)
@@ -1016,6 +1071,7 @@ class QemuBatchJournal:
                 raise RecoveryRequired("A QEMU paused enrollment lacks its original paused-only reservation")
             if marker is None or not marker["has_report"]:
                 return None
+            self._require_native_roster(db, states)
             payload, digest = self._stored_paused_report(db, run_id)
             report = self._verify_paused_report(run_id, payload, digest, enrollment_sha256=enrollment_sha256)
             return report, digest
@@ -1048,23 +1104,24 @@ class QemuBatchJournal:
             raise RecoveryRequired(f"{kind} packet publication requires the original finished run without a paused-only reservation")
         if kind == "UDP probe" and len(states) != 2:
             raise RecoveryRequired("UDP probe packet publication requires exactly two retired guests")
+        self._verify_native_guards(db, states)
         return states
 
     @staticmethod
-    def _packet_publication_generations(
-        states: tuple[BatchMemberState, ...], kind: _PacketKind,
+    def _verified_generations(
+        states: tuple[BatchMemberState, ...], purpose: str,
     ) -> tuple[tuple[BatchOwner, BatchGeneration], ...]:
         generations = []
         pids = set()
         for state in states:
             if state.generation is None or state.generation.pid in pids:
-                raise RecoveryRequired(f"{kind} packet publication requires distinct original guest generations")
+                raise RecoveryRequired(f"{purpose} requires distinct original guest generations")
             pids.add(state.generation.pid)
             generations.append((state.owner, state.generation))
         if not distinct_native_arguments(generation for _, generation in generations):
-            raise RecoveryRequired(f"{kind} packet publication requires distinct guest argument digests")
+            raise RecoveryRequired(f"{purpose} requires distinct guest argument digests")
         if not native_starts_in_order((owner.member, generation) for owner, generation in generations):
-            raise RecoveryRequired(f"{kind} packet publication has start ticks inconsistent with launch order")
+            raise RecoveryRequired(f"{purpose} has start ticks inconsistent with launch order")
         return tuple(generations)
 
     @staticmethod
@@ -1180,7 +1237,7 @@ class QemuBatchJournal:
         protocol = 2 if kind == "DNS" else 1
         with self._database(write=True) as db:
             states = self._require_packet_publication_run(db, run_id, kind)
-            expected = self._packet_publication_generations(states, kind)
+            expected = self._verified_generations(states, f"{kind} packet publication")
             if set(generations) != set(expected):
                 raise RecoveryRequired(f"The {kind} packet guest generations differ from the original finished run")
             if kind == "DNS" and self._has_dns_packet_publication(db, run_id, _LEGACY_DNS_PACKET_PUBLICATIONS, protocol=1):
@@ -1231,7 +1288,7 @@ class QemuBatchJournal:
             if stored is None:
                 raise RecoveryRequired("The DNS packet publication receipt disappeared during readback")
             manifest, device, inode, roster_digest = stored
-            expected = self._packet_publication_generations(states, "DNS")
+            expected = self._verified_generations(states, "DNS packet publication")
             if roster_digest != self._packet_publication_generation_digest(expected, digest_enrollment, kind="DNS"):
                 identity = "original guest generations" if legacy else "original guest generations or enrollment"
                 raise RecoveryRequired(f"The stored DNS packet publication differs from its {identity}")
@@ -1267,7 +1324,7 @@ class QemuBatchJournal:
             if stored is None:
                 return None
             manifest, device, inode, roster_digest = stored
-            expected = self._packet_publication_generations(states, kind)
+            expected = self._verified_generations(states, f"{kind} packet publication")
             if roster_digest != self._packet_publication_generation_digest(expected, enrollment_sha256, kind=kind):
                 raise RecoveryRequired(f"The stored {kind} packet publication differs from its original guest generations or enrollment")
             return manifest, device, inode
@@ -1292,6 +1349,7 @@ class QemuBatchJournal:
                 if marker is None or any(state.generation is None for state in states):
                     raise RecoveryRequired("A QEMU paused qualification report requires every original paused generation")
                 enrollment_sha256 = self._paused_enrollment(db, run_id)
+                self._require_native_roster(db, states)
                 self._verify_paused_report(run_id, *paused_report, enrollment_sha256=enrollment_sha256)
                 if finished:
                     if not marker["has_report"] or self._stored_paused_report(db, run_id) != paused_report:

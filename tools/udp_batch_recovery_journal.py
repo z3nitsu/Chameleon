@@ -10,7 +10,7 @@ from chameleon.evidence_manifest import _SHA256, _fields, canonical_json
 from chameleon.network_environment import MAX_MACHINES
 from chameleon.qemu_batch_journal import (
     BatchGeneration, BatchIntent, BatchMember, BatchMemberState, BatchOperation, BatchOwner, BatchPhase,
-    NativeGuardDispatch, QemuBatchJournal,
+    NativeGuardDispatch, QemuBatchJournal, common_native_scope, distinct_native_arguments, native_starts_in_order,
 )
 from chameleon.qemu_guard_identity import QemuGuardIdentity
 
@@ -65,6 +65,9 @@ class UdpBatchResumeCut:
             or len({member.domain_uuid for member in roster}) != len(roster)
             or len({entry.owner.launch_id for entry in self.members}) != len(roster)
             or len({entry.generation.pid for entry in self.members}) != len(roster)
+            or not common_native_scope(entry.guard for entry in self.members)
+            or not distinct_native_arguments(entry.generation for entry in self.members)
+            or not native_starts_in_order((entry.owner.member, entry.generation) for entry in self.members)
         ):
             raise RecoveryRequired("The UDP resume cut differs from the native batch run, boot or roster")
 

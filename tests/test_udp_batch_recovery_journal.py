@@ -40,8 +40,9 @@ class UdpBatchRecoveryJournalTests(unittest.TestCase):
 
     def pause(self, *, native=True, paused_only=False):
         owners = self.journal.reserve(RUN, BOOT, native_guard_required=native, paused_only=paused_only)
-        for index, owner in enumerate(owners, 101):
-            generation = BatchGeneration(index, 2**64 - index, f"{index:064x}")
+        for ordinal, owner in enumerate(owners):
+            index = 101 + ordinal
+            generation = BatchGeneration(index, 2**64 - len(owners) + ordinal, f"{index:064x}")
             intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
             self.journal.claim_start_dispatch(intent, native_guard_required=native)
             if native:
@@ -120,6 +121,25 @@ class UdpBatchRecoveryJournalTests(unittest.TestCase):
             with self.subTest(serialized=serialized[:40]), self.assertRaisesRegex(RecoveryRequired, "schema or roster"):
                 decode_resume_cut(serialized, expected_sha256=sha256(serialized).hexdigest())
 
+    def test_new_digest_cannot_repair_contradictory_native_guards(self):
+        self.pending_resume()
+        cut = self.observe()
+        for issue in ("reversed", "digest", "namespace", "collision"):
+            document = cut.to_dict()
+            first, *_, last = document["members"]
+            if issue == "reversed":
+                last["generation"]["start_ticks"] = last["guard"]["start_ticks"] = 1
+            elif issue == "digest":
+                last["generation"]["argv_sha256"] = first["generation"]["argv_sha256"]
+            elif issue == "namespace":
+                last["guard"]["time_namespace_inode"] += 1
+            else:
+                for row in document["members"]:
+                    row["guard"]["time_namespace_inode"] = row["guard"]["pid_namespace_inode"]
+            raw = canonical_json(document)
+            with self.subTest(issue=issue), self.assertRaises(RecoveryRequired):
+                decode_resume_cut(raw, expected_sha256=sha256(raw).hexdigest())
+
     def test_rejects_other_run_boot_or_first_receiver_and_additional_pending_stop(self):
         owners, _ = self.pending_resume()
         for overrides in ({"run_id": OTHER_RUN}, {"boot_id": OTHER_BOOT}, {"first_receiver": MEMBERS[1]}):
@@ -141,7 +161,7 @@ class UdpBatchRecoveryJournalTests(unittest.TestCase):
             _, intent = self.pending_resume()
         pending = self.observe()
         self.assertIs(pending.acknowledged, False)
-        self.assertEqual(pending.sha256, "6f15d689926f16742855a0a4adf3e08ee5d0801f91777736fb806c2af0f3c795")
+        self.assertEqual(pending.sha256, "4df8cf2c75477f0e4139d5bae34561b875015739a3471db11fc98b41a29e8524")
         with self.assertRaisesRegex(RecoveryRequired, "first receiver phase"):
             self.observe(acknowledged=True)
 

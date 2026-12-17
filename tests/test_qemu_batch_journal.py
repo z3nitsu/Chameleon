@@ -205,6 +205,116 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "start ticks"):
             journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64)
 
+    def guarded_roster(self, *, paused_only=False, repeated=False, reverse=False, other_namespace=None, network=None, marked=True):
+        journal = self.open()
+        owners = journal.reserve(RUN, BOOT, native_guard_required=marked, paused_only=paused_only, native_namespace=network)
+        roster = []
+        for index, owner in enumerate(owners):
+            intent = journal.begin(owner, START)
+            journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=network)
+            guard = replace(_GUARD, pid=9000 + index, process_inode=900 + index, pidfd_inode=700 + index,
+                            start_ticks=500 - index if reverse else 500)
+            if other_namespace and index == len(owners) - 1:
+                guard = replace(guard, **{other_namespace: 999})
+            digest = _GUARD_ARGV if repeated else owner.launch_id * 2
+            journal.record_native_guard(intent, identity=guard, argv_sha256=digest)
+            generation = BatchGeneration(guard.pid, guard.start_ticks, digest)
+            journal.acknowledge(intent, generation=generation)
+            roster.append((owner, generation))
+        return tuple(roster)
+
+    def remove_guard(self, owner):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM batch_native_guard_dispatch WHERE launch_id = ?", (owner.launch_id,))
+
+    def test_native_resume_rechecks_every_guard_before_storing_intent(self):
+        roster = self.guarded_roster()
+        journal = self.open(existing_only=True)
+        journal.require_native_admission(RUN, tuple(reversed(roster)))
+        with self.assertRaisesRegex(RecoveryRequired, "settled paused roster"):
+            journal.require_native_admission(RUN, roster[:-1])
+        journal.acknowledge(journal.begin(roster[0][0], RESUME))
+        self.remove_guard(roster[-1][0])
+        with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
+            journal.begin(roster[1][0], RESUME)
+        self.assertTrue(all(state.pending is None for state in journal.states(RUN)))
+
+    def test_native_resume_requires_one_pid_and_time_namespace(self):
+        for field in ("pid_namespace_device", "pid_namespace_inode", "time_namespace_device", "time_namespace_inode"):
+            with self.subTest(field=field):
+                self.path = self.path.with_name(field + ".sqlite3")
+                roster = self.guarded_roster(other_namespace=field)
+                with self.assertRaisesRegex(RecoveryRequired, "PID and time namespaces"):
+                    self.open(existing_only=True).begin(roster[0][0], RESUME)
+
+    def test_resume_rejects_the_network_namespace_as_a_process_clock(self):
+        network = NetworkNamespaceIdentity(boot_id=BOOT, device=_GUARD.time_namespace_device,
+                                           inode=_GUARD.time_namespace_inode)
+        roster = self.guarded_roster(network=network)
+        with self.assertRaisesRegex(RecoveryRequired, "distinct from the network namespace"):
+            self.open(existing_only=True).begin(roster[0][0], RESUME)
+
+    def test_unmarked_guarded_launch_still_requires_a_complete_roster(self):
+        roster = self.guarded_roster(marked=False)
+        journal = self.open(existing_only=True)
+        with self.assertRaisesRegex(RecoveryRequired, "guarded reservation"):
+            journal.require_native_admission(RUN, roster)
+        journal.acknowledge(journal.begin(roster[0][0], RESUME))
+        self.remove_guard(roster[1][0])
+        with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
+            journal.begin(roster[-1][0], RESUME)
+
+    def test_native_resume_rejects_repeated_arguments_but_permits_stop(self):
+        roster = self.guarded_roster(repeated=True)
+        journal = self.open(existing_only=True)
+        with self.assertRaisesRegex(RecoveryRequired, "argument digest"):
+            journal.begin(roster[0][0], RESUME)
+        for owner, _ in roster:
+            journal.acknowledge(journal.begin(owner, STOP))
+        journal.finish(RUN)
+        self.assertIsNone(journal.active_run_id())
+
+    def test_native_report_refuses_reversed_ticks_but_allows_report_free_finish(self):
+        roster = self.guarded_roster(paused_only=True, reverse=True)
+        journal = self.open(existing_only=True)
+        for owner, _ in roster:
+            journal.acknowledge(journal.begin(owner, STOP))
+        with self.assertRaisesRegex(RecoveryRequired, "start ticks"):
+            journal.finish(RUN, paused_report=encode_paused_report(self.paused_report()))
+        self.assertEqual(journal.active_run_id(), RUN)
+        journal.finish(RUN)
+        self.assertIsNone(journal.paused_report(RUN))
+
+    def test_native_report_readback_rechecks_guard_receipts(self):
+        roster = self.guarded_roster(paused_only=True)
+        journal = self.open(existing_only=True)
+        for owner, _ in roster:
+            journal.acknowledge(journal.begin(owner, STOP))
+        encoded = encode_paused_report(self.paused_report())
+        journal.finish(RUN, paused_report=encoded)
+        self.assertEqual(journal.paused_report(RUN), (self.paused_report(), encoded[1]))
+        self.remove_guard(roster[-1][0])
+        with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
+            journal.paused_report(RUN)
+
+    def test_native_publication_rechecks_guards_on_write_and_readback(self):
+        roster = self.guarded_roster()
+        journal = self.open(existing_only=True)
+        for owner, _ in roster:
+            journal.acknowledge(journal.begin(owner, RESUME))
+        for owner, _ in roster:
+            journal.acknowledge(journal.begin(owner, STOP))
+        journal.finish(RUN)
+        options = dict(manifest_sha256="f" * 64, directory_device=0, directory_inode=22,
+                       generations=roster, enrollment_sha256=ENROLLMENT)
+        journal.record_dns_packet_publication(RUN, **options)
+        self.assertIsNotNone(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
+        self.remove_guard(roster[-1][0])
+        with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+        with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
+            journal.record_dns_packet_publication(RUN, **options)
+
     def test_dns_publication_refuses_a_finished_paused_only_run(self):
         owners = self.retire_paused()
         journal = self.open(existing_only=True)

@@ -293,6 +293,8 @@ class ManagedQemuEthernetBatch:
                         role = owner.member.instance_id, owner.member.machine_id
                         if startup_ports[role] != candidate.enrollment.port:
                             raise ContainmentRejected("Ethernet startup port differs from the acknowledged paused guest")
+                if self._native_guard_required:
+                    self._journal.require_native_admission(budget.run_id, tuple(ports.values()))
                 groups = tuple(
                     (environment, tuple(candidates[environment.instance_id, entry.machine_id] for entry in environment.attachments))
                     for environment in self._environments

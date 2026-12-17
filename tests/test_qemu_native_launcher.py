@@ -513,8 +513,9 @@ class NativeQemuLauncherTests(unittest.TestCase):
             state = next(state for state in self.journal.states(RUN) if state.owner == intent.owner)
             self.assertEqual(state.pending, intent)
             order.append("start")
-            item = candidates[intent.owner.member.domain_uuid]
-            generation = BatchGeneration(item.pid, item.start_ticks, EXECUTABLE.sha256)
+            item = replace(candidates[intent.owner.member.domain_uuid], start_ticks=100 + order.count("start"))
+            digest = sha256(intent.owner.launch_id.encode("ascii")).hexdigest()
+            generation = BatchGeneration(item.pid, item.start_ticks, digest)
             with self.assertRaisesRegex(RecoveryRequired, "requires a guarded dispatch"):
                 self.journal.claim_start_dispatch(intent)
             self.journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=self.namespace.identity)

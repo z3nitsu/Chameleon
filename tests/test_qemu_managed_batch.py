@@ -19,6 +19,7 @@ from chameleon import qemu_managed_batch
 import test_qemu_ethernet_groups as group_fixture
 from test_network_dns_port import frame_with_length, udp_query
 from test_network_policy import DNS_FRONTEND, GHOST, machine_settings
+from test_qemu_batch_journal import _GUARD
 
 
 _RUN = "e" * 32
@@ -237,6 +238,47 @@ class ManagedQemuBatchTests(unittest.TestCase):
         self._assert_no_traffic()
         for candidate in self.candidates.values():
             candidate.broker.close.assert_called_once_with()
+
+    def test_native_paused_qualification_retires_reversed_starts_before_admission(self):
+        journal = self._journal()
+        namespace = self.group.namespace
+        managed = ManagedQemuEthernetBatch(journal, self.provider, self.environments, native_guard_required=True)
+
+        def guarded_start(intent, budget):
+            journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=namespace.identity)
+            member = intent.owner.member
+            # Every individual launch matches its guard. Only the final start contradicts the roster.
+            ticks = 99 if member == journal.members[-1] else 100
+            generation = replace(self.generations[member], start_ticks=ticks)
+            self.generations[member] = generation
+            candidate = self.candidates[member]
+            self.candidates[member] = replace(candidate, start_ticks=ticks)
+            self.group.receipts[candidate.broker] = replace(self.group.receipts[candidate.broker], start_ticks=ticks)
+            guard = replace(_GUARD, boot_id=self.boot, pid=generation.pid, start_ticks=ticks,
+                            process_inode=1000 + generation.pid, pidfd_inode=2000 + generation.pid)
+            journal.record_native_guard(intent, identity=guard, argv_sha256=generation.argv_sha256)
+            return self._start_paused(intent, budget)
+
+        self.provider.start_paused.side_effect = guarded_start
+        self.provider.stop_verified.side_effect = self._stop_while_brokers_open
+        with (
+            patch.object(managed, "_verify_retired_environment", return_value=namespace.identity),
+            patch.object(qemu_managed_batch, "open_enrolled_qemu_ethernet_environments",
+                         wraps=qemu_managed_batch.open_enrolled_qemu_ethernet_environments) as admission,
+            self.assertRaisesRegex(RecoveryRequired, "start ticks"),
+        ):
+            managed.qualify_paused(namespace, budget=self._budget(), cleanup_seconds=5, operator_authorized=True,
+                                   enrollment_sha256="e" * 64)
+        admission.assert_not_called()
+        self.provider.verify_paused.assert_not_called()
+        self.provider.resume.assert_not_called()
+        self._assert_no_traffic()
+        self.assertEqual(self._effects(BatchOperation.START_PAUSED), list(journal.members))
+        self.assertEqual(self._effects(BatchOperation.STOP), list(reversed(journal.members)))
+        witness = self._journal(existing_only=True)
+        self.assertIsNone(witness.active_run_id())
+        self.assertIsNone(witness.paused_report(_RUN))
+        self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None for state in witness.states(_RUN)))
 
     def test_udp_scope_refuses_shaping_before_provider_checks_or_reservation(self):
         environment, *rest = self.environments
