@@ -126,6 +126,19 @@ class BridgeLinkStateTests(unittest.TestCase):
             with self.subTest(queues=queues):
                 self.assert_tap_refused(queues=queues)
 
+    def test_refuses_non_ethernet_and_loopback_headers_before_reading_vlans(self) -> None:
+        for device in range(3):
+            for offset, fmt, value in ((2, "=H", 772), (8, "=I", 9)):
+                rows = [bridge(), ANALYSIS, SIMULATOR]
+                altered = bytearray(rows[device])
+                struct.pack_into(fmt, altered, offset, value)
+                rows[device] = bytes(altered)
+                self.read.return_value = rows[0]
+                self.members.return_value = tuple(rows[1:])
+                with self.subTest(device=device, offset=offset), self.assertRaisesRegex(RouteNetlinkError, "Ethernet"):
+                    read_bridge_link_state(TOPOLOGY)
+        self.vlans.assert_not_called()
+
     def test_refuses_missing_or_attached_xdp_on_each_enrolled_interface(self) -> None:
         for state in (b"", XDP_ATTACHED):
             cases = (

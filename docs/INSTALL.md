@@ -315,6 +315,8 @@ The full report includes the channels under `link_observation.tap_channels`. It 
 
 In `tap_channels` version 1, `before` and `after` each contain an `analysis` and a `simulator` reading. Each reading includes the enrolled interface index, the host monotonic read completion time in nanoseconds, `max_combined`, `combined_count` and the 36-byte `ETHTOOL_GCHANNELS` reply as lowercase `reply_hex`. At idle, the expected maximum is one and the active count is zero. `before_ns` and `after_ns` mark the completion of each topology snapshot, after its two reads. [Channel reader](../chameleon/tap_channels.py)
 
+A failed direct query of an enrolled port invalidates the entire observation. Check the explicit TAP owner, absence of a group, single-queue settings, virtio framing and XDP state on the host. Before querying TCX, the reader requires an active bridge without an upper master and two active ports attached to that bridge.
+
 A successful `paired-host-link` report records the link policy and observation digests at inspection time. After building the images and enrolling the provider and domains, run `paired preflight` with the full lab enrollment. The controller's paused qualification checks the live QEMU and TAP ownership and verifies cleanup. [Host link checks](../chameleon/connected_link_observation.py) · [Paired preflight](#qualify-and-run-the-pair)
 
 ##### Exercise an idle paired link

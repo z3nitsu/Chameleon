@@ -263,6 +263,7 @@ class CounterSampleTests(unittest.TestCase):
     def test_sample_binds_addresses_to_both_taps_and_bridge(self):
         macs, taps, bridge = self.sample()
         self.assertEqual(macs, self.hosts)
+        self.assertTrue(all(item.kwargs.get("paired") is True for item in self.read.call_args_list))
         self.assertEqual((bridge["rx_packets"], taps["analysis"]["rx_packets"], taps["simulator"]["rx_packets"]), (0, 1, 2))
         self.inventory.assert_called_once_with(tuple(record[0] for record in self.records), deadline=100.0)
         self.sockets.assert_called_once_with(self.pinned, expected=self.policy.namespace)

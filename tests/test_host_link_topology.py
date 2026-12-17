@@ -54,6 +54,7 @@ class HostLinkTopologyTests(unittest.TestCase):
         self.assertEqual(self.network.call_count, 2)
         self.assertEqual(self.uppers.call_count, 2)
         self.assertEqual(self.controls.call_count, 6)
+        self.assertTrue(all(item.kwargs.get("paired") is True for item in self.controls.call_args_list))
         self.assertEqual(self.inventory.call_args_list, [call((BRIDGE, ANALYSIS, SIMULATOR), deadline=None)] * 2)
         self.assertEqual(value.namespace, NAMESPACE)
         self.assertLess(value.before_ns, value.after_ns)

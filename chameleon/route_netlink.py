@@ -497,6 +497,17 @@ def _is_ethernet(payload: bytes) -> bool:
     return hardware_type == _ARPHRD_ETHER and not flags & _IFF_LOOPBACK
 
 
+def _paired_ethernet_identity(
+    payload: bytes, ifindex: int | None = None, expected_name: str | None = None,
+) -> LinkIdentity:
+    # Owner, group and framing are absent from LinkIdentity. Check them on the
+    # original reply so an otherwise identical later read cannot hide a change.
+    identity = _link_identity(payload, ifindex, expected_name, paired=True)
+    if not _is_ethernet(payload) or identity.xdp_attached is not False:
+        raise RouteNetlinkError("Each paired link requires Ethernet framing and explicit XDP detach.")
+    return identity
+
+
 def require_paired_link_inventory(links: tuple[LinkIdentity, ...], *, deadline: float | None = None) -> None:
     """Require the current namespace to contain only loopback and the exact observed pair link."""
     if type(links) is not tuple or len(links) != 3 or any(type(link) is not LinkIdentity for link in links):
@@ -539,24 +550,27 @@ def require_loopback_only(*, deadline: float | None = None) -> None:
         raise RouteNetlinkError("The sole Linux link does not match the expected loopback identity and XDP state.")
 
 
-def _enrolled_link_reply(ifindex: int, expected_name: str) -> tuple[LinkIdentity, bytes]:
+def _enrolled_link_reply(ifindex: int, expected_name: str, *, paired: bool = False) -> tuple[LinkIdentity, bytes]:
     _require_ifindex(ifindex)
+    if type(paired) is not bool:
+        raise RouteNetlinkError("The paired link profile requires a boolean selection.")
     if (
         type(expected_name) is not str or not 1 <= len(expected_name) <= 15
         or not expected_name.isascii() or _IFNAME.fullmatch(expected_name.encode("ascii")) is None
     ):
         raise RouteNetlinkError("An enrolled canonical Linux interface name is required.")
     payload = _read_link(ifindex)
-    return _link_identity(payload, ifindex, expected_name), payload
+    read_identity = _paired_ethernet_identity if paired else _link_identity
+    return read_identity(payload, ifindex, expected_name), payload
 
 
-def inspect_link(ifindex: int, *, expected_name: str) -> LinkIdentity:
+def inspect_link(ifindex: int, *, expected_name: str, paired: bool = False) -> LinkIdentity:
     """Query an enrolled ifindex and confirm its exact name using the local kernel.
 
-    This is a single observation. Namespace enrollment, link generation, bridge
-    policy, and TAP ownership require independent checks.
+    Paired reads enforce TAP ownership and framing before returning the
+    identity. Namespace enrollment, generation and topology need separate checks.
     """
-    identity, _ = _enrolled_link_reply(ifindex, expected_name)
+    identity, _ = _enrolled_link_reply(ifindex, expected_name, paired=paired)
     return identity
 
 
@@ -579,13 +593,15 @@ def inspect_link_counters(ifindex: int, *, expected_name: str) -> tuple[LinkIden
     return identity, _link_counters(attributes.get(_IFLA_STATS64))
 
 
-def inspect_ethernet_counters(ifindex: int, *, expected_name: str) -> tuple[LinkIdentity, str, LinkCounters]:
+def inspect_ethernet_counters(
+    ifindex: int, *, expected_name: str, paired: bool = False,
+) -> tuple[LinkIdentity, str, LinkCounters]:
     """Read the enrolled host interface, its current MAC and counters in one reply.
 
     The caller pins the namespace and excludes link changes. A TAP's host MAC
     and its guest endpoint MAC are separate identities.
     """
-    identity, payload = _enrolled_link_reply(ifindex, expected_name)
+    identity, payload = _enrolled_link_reply(ifindex, expected_name, paired=paired)
     if not _is_ethernet(payload) or identity.tun_mode == "tun":
         raise RouteNetlinkError("The enrolled link must be a non-loopback Ethernet interface.")
     attributes = _attributes(memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_ADDRESS, _IFLA_STATS64))

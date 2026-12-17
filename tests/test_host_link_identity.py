@@ -41,7 +41,8 @@ class HostLinkIdentityTests(unittest.TestCase):
                 patch.object(identity, "inspect_link", return_value=LINK) as query,
                 patch.object(identity, "_read_controls", return_value=settings) as controls,
             ):
-                result = identity.inspect_link_sysctls(self.pinned, 9, expected_name="cham-tap")
+                result = identity.inspect_link_sysctls(self.pinned, 9, expected_name="cham-tap", paired=True)
+            self.assertTrue(all(item.kwargs.get("paired") is True for item in query.call_args_list))
             self.assertEqual((result.namespace, result.link), (NAMESPACE, LINK))
             self.assertEqual((result.ipv6_disabled, result.proxy_arp, result.proxy_arp_pvlan, result.proxy_ndp), expected)
             self.assertEqual((check.call_count, query.call_count, controls.call_count), (2, 2, 2))

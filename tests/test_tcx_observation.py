@@ -29,8 +29,7 @@ LINKS = (
     LinkIdentity(21, "fixture_tap0", True, 20, "tun", "tap", True, False),
     LinkIdentity(22, "fixture_tap1", True, 20, "tun", "tap", True, False),
 )
-LINK_CALLS = [call(20, expected_name="fixture_br"), call(21, expected_name="fixture_tap0"),
-              call(22, expected_name="fixture_tap1")]
+LINK_CALLS = [call(link.ifindex, expected_name=link.name, paired=True) for link in LINKS]
 
 
 class TCXObservationTests(unittest.TestCase):
@@ -133,6 +132,18 @@ class TCXObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(TCXObservationError, "bridge and TAP"):
             self._read()
         self.libc.assert_not_called()
+
+    def test_consistently_miswired_links_cannot_authorize_tcx_queries(self) -> None:
+        for position, changes in (
+            (0, {"master_ifindex": 23}), (1, {"master_ifindex": None}), (2, {"master_ifindex": 23}),
+            (0, {"admin_up": False}), (1, {"admin_up": False}), (2, {"admin_up": False}),
+        ):
+            links = list(LINKS)
+            links[position] = replace(links[position], **changes)
+            self.identity.side_effect = [*links, *links]
+            with self.subTest(position=position, changes=changes), self.assertRaises(TCXObservationError):
+                self._read()
+        self.syscall.assert_not_called()
 
     def test_each_system_denial_fails_closed_without_retry(self) -> None:
         for code, explanation in (

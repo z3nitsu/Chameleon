@@ -42,7 +42,7 @@ def _snapshot(
     uppers = inspect_link_uppers(pinned, policy, view)
     interfaces: dict[int, InterfaceObservation] = {}
     for link in links:
-        controls = inspect_link_sysctls(pinned, link.ifindex, expected_name=link.name)
+        controls = inspect_link_sysctls(pinned, link.ifindex, expected_name=link.name, paired=True)
         if controls.link != link or controls.namespace != pinned.identity or link.kind is None:
             raise LinkTopologyError("An enrolled interface changed during topology collection")
         values = network[link.ifindex]

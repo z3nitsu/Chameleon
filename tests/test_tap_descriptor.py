@@ -77,7 +77,7 @@ class TapDescriptorTests(unittest.TestCase):
         self.assertEqual(self.inspect(), TapDescriptorFacts(NAMESPACE, LINK, 0x5802))
         self.os.dup.assert_called_once_with(TAP_FD)
         self.assertEqual(self.pin.recheck.call_count, 2)
-        self.assertEqual(self.link_reader.call_args_list, [call(7, expected_name="chana0")] * 2)
+        self.assertEqual(self.link_reader.call_args_list, [call(7, expected_name="chana0", paired=True)] * 2)
         self.assertEqual(self.os.close.call_args_list, [call(0), call(0), call(DUPLICATE)])
         self.assertEqual([entry.args[1] for entry in self.fcntl.ioctl.call_args_list], [
             0x800454D2, 0x54E3, 0xB703, 0x800454D2, 0x54E3, 0xB703,

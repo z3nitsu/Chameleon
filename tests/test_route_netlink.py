@@ -205,6 +205,37 @@ class SyntheticLinkTests(unittest.TestCase):
         )
         self.client.recvmsg.assert_called_once_with(MAX_REPLY)
 
+    def test_direct_paired_reads_validate_settings_before_projecting_identity(self) -> None:
+        from test_link_bridge_state import TAP_FIELDS, XDP_ATTACHED, XDP_DETACHED
+
+        def reply(fields=TAP_FIELDS, xdp=XDP_DETACHED, **header):
+            attrs = NAME_ATTRIBUTE + attribute(18, TUN_KIND + attribute(2, fields)) + xdp
+            attrs += attribute(10, pack("=I", BRIDGE_INDEX)) + attribute(31, pack("=I", 1))
+            attrs += attribute(1, bytes.fromhex("02abcdef0001")) + attribute(23, pack("=26Q", *range(26)))
+            self.reply(packet(attrs, **header))
+
+        reply()
+        expected = paired_namespace_rows()[0][1]
+        self.assertEqual(inspect_link(INDEX, expected_name=NAME, paired=True), expected)
+        self.assertEqual(inspect_ethernet_counters(INDEX, expected_name=NAME, paired=True),
+                         (expected, "02:ab:cd:ef:00:01", LinkCounters(*range(8))))
+        owner = attribute(1, bytes(4))
+        for change in (
+            {"fields": TAP_FIELDS.replace(owner, b"")},
+            {"fields": TAP_FIELDS.replace(owner, attribute(1, pack("=I", 1000)))},
+            {"fields": TAP_FIELDS + attribute(2, bytes(4))},
+            {"fields": TAP_FIELDS.replace(attribute(7, b"\0"), attribute(7, b"\1"))},
+            {"fields": TAP_FIELDS.replace(attribute(5, b"\1"), attribute(5, b"\0"))},
+            {"xdp": b""}, {"xdp": XDP_ATTACHED}, {"hardware_type": 772}, {"link_flags": 9},
+        ):
+            reply(**change)
+            for query in (inspect_link, inspect_ethernet_counters):
+                with self.subTest(query=query, change=change), self.assertRaises(RouteNetlinkError):
+                    query(INDEX, expected_name=NAME, paired=True)
+        for query in (inspect_link, inspect_ethernet_counters):
+            with self.assertRaisesRegex(RouteNetlinkError, "boolean"):
+                query(INDEX, expected_name=NAME, paired=0)
+
     def test_ethernet_counters_require_one_current_unicast_mac(self) -> None:
         mac = bytes.fromhex("001122334455")
         attrs = NAME_ATTRIBUTE + attribute(23, bytes(25 * 8))
@@ -710,6 +741,14 @@ class NativeLinuxLinkTests(unittest.TestCase):
     def test_ethernet_counter_reader_rejects_loopback(self) -> None:
         with self.assertRaisesRegex(RouteNetlinkError, "non-loopback Ethernet"):
             inspect_ethernet_counters(socket.if_nametoindex("lo"), expected_name="lo")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE")
+    def test_direct_paired_queries_refuse_the_real_loopback_link(self) -> None:
+        index = socket.if_nametoindex("lo")
+        self.assertEqual(inspect_link(index, expected_name="lo").name, "lo")
+        for query in (inspect_link, inspect_ethernet_counters):
+            with self.subTest(query=query), self.assertRaisesRegex(RouteNetlinkError, "Ethernet"):
+                query(index, expected_name="lo", paired=True)
 
     @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE and sysfs")
     def test_loopback_counters_fall_between_independent_sysfs_reads(self) -> None:

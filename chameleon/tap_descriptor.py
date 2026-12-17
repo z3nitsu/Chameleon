@@ -170,7 +170,7 @@ def inspect_tap_descriptor(
             if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) != os.O_RDWR:
                 raise TapDescriptorError("The provider TAP descriptor must allow read-write access")
 
-            before = inspect_link(ifindex, expected_name=expected_name)
+            before = inspect_link(ifindex, expected_name=expected_name, paired=True)
             if (
                 before.kind != "tun" or before.tun_mode != "tap" or before.persistent is not True
                 or before.num_tx_queues != 1 or before.tun_packet_info is not False
@@ -179,7 +179,7 @@ def inspect_tap_descriptor(
 
             _descriptor_flags(fd, expected_name, pinned.identity)
             flags = _descriptor_flags(fd, expected_name, pinned.identity)
-            after = inspect_link(ifindex, expected_name=expected_name)
+            after = inspect_link(ifindex, expected_name=expected_name, paired=True)
             if before != after:
                 raise TapDescriptorError("The enrolled TAP identity changed during inspection")
             pinned.recheck()

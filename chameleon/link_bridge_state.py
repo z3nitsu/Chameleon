@@ -9,7 +9,7 @@ from sys import byteorder
 
 from .link_topology import LinkTopologyPolicy
 from .route_netlink import (
-    LinkIdentity, RouteNetlinkError, _attributes, _bridge_member_payloads, _dump, _link_identity, _read_link,
+    LinkIdentity, RouteNetlinkError, _attributes, _bridge_member_payloads, _dump, _paired_ethernet_identity, _read_link,
 )
 
 
@@ -81,8 +81,6 @@ def _port(link: LinkIdentity, payload: bytes, bridge: int) -> BridgePortState:
     if (link.kind != "tun" or link.tun_mode != "tap" or link.persistent is not True
         or link.master_ifindex != bridge):
         raise RouteNetlinkError("An enrolled bridge member is not the expected persistent TAP")
-    if link.xdp_attached is not False:
-        raise RouteNetlinkError("Linux did not explicitly establish XDP detach on an enrolled TAP")
     info = _linkinfo(payload)
     slave = info.get(_IFLA_INFO_SLAVE_DATA)
     if info.get(_IFLA_INFO_SLAVE_KIND) != b"bridge\x00" or slave is None:
@@ -117,11 +115,9 @@ def read_bridge_link_state(policy: LinkTopologyPolicy) -> BridgeLinkState:
         raise RouteNetlinkError("An enrolled bridge and TAP pair are required")
     enrolled = policy.link.bridge
     raw_bridge = _read_link(enrolled.ifindex)
-    bridge = _link_identity(raw_bridge, ifindex=enrolled.ifindex, expected_name=enrolled.name)
+    bridge = _paired_ethernet_identity(raw_bridge, ifindex=enrolled.ifindex, expected_name=enrolled.name)
     if bridge.kind != "bridge" or bridge.master_ifindex is not None:
         raise RouteNetlinkError("The enrolled Linux bridge is absent or has an upper master")
-    if bridge.xdp_attached is not False:
-        raise RouteNetlinkError("Linux did not explicitly establish XDP detach on the enrolled bridge")
 
     data = _linkinfo(raw_bridge).get(_IFLA_INFO_DATA)
     if data is None:
@@ -134,7 +130,7 @@ def read_bridge_link_state(policy: LinkTopologyPolicy) -> BridgeLinkState:
                 policy.simulator_ifindex: policy.link.simulator.tap_name}
     ports: dict[int, BridgePortState] = {}
     for row in _bridge_member_payloads(enrolled.ifindex):
-        link = _link_identity(row, paired=True)
+        link = _paired_ethernet_identity(row)
         if expected.get(link.ifindex) != link.name or link.ifindex in ports:
             raise RouteNetlinkError("Linux bridge membership differs from the enrolled TAP pair")
         ports[link.ifindex] = _port(link, row, enrolled.ifindex)

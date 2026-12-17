@@ -106,9 +106,9 @@ def _query_slot(syscall, ifindex: int, attach_type: int) -> tuple[int, int]:
 
 
 def _inspect_enrolled_links(policy: LinkTopologyPolicy) -> tuple[LinkIdentity, LinkIdentity, LinkIdentity]:
-    bridge = inspect_link(policy.link.bridge.ifindex, expected_name=policy.link.bridge.name)
-    analysis = inspect_link(policy.analysis_ifindex, expected_name=policy.link.analysis.tap_name)
-    simulator = inspect_link(policy.simulator_ifindex, expected_name=policy.link.simulator.tap_name)
+    bridge = inspect_link(policy.link.bridge.ifindex, expected_name=policy.link.bridge.name, paired=True)
+    analysis = inspect_link(policy.analysis_ifindex, expected_name=policy.link.analysis.tap_name, paired=True)
+    simulator = inspect_link(policy.simulator_ifindex, expected_name=policy.link.simulator.tap_name, paired=True)
     if bridge.kind != "bridge" or any(link.kind != "tun" or link.tun_mode != "tap" for link in (analysis, simulator)):
         raise TCXObservationError("The enrolled Linux bridge and TAP identities could not be established")
     return bridge, analysis, simulator
@@ -142,6 +142,13 @@ def read_tcx_observation(
     try:
         namespace.recheck()
         before = _inspect_enrolled_links(policy)
+        bridge, analysis, simulator = before
+        if (
+            any(link.admin_up is not True for link in before)
+            or bridge.master_ifindex is not None
+            or any(port.master_ifindex != policy.link.bridge.ifindex for port in (analysis, simulator))
+        ):
+            raise TCXObservationError("TCX inspection requires both active TAPs on the dedicated bridge")
         syscall = _load_syscall()
         for link in before:
             for direction, attach_type in _DIRECTIONS:

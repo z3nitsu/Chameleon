@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 from chameleon import link_qdisc_reader as reader
 from chameleon.host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
+from test_link_bridge_state import TAP_FIELDS, XDP_ATTACHED, XDP_DETACHED
 from test_link_hook_inventory import LINK, NAMESPACE, POLICY
 from test_route_netlink import HEADER, IFINFO, MSG_CTRUNC, MSG_TRUNC, MULTI, PORT, attribute, done, message, packet
 
@@ -17,17 +18,19 @@ STATS = attribute(7, attribute(1, bytes(16)) + attribute(6, b"") + attribute(3, 
 LEGACY_STATS = attribute(3, bytes(40))
 
 
-def link_packet(index: int, *, count: int | None = 1, link_flags: int = 1) -> bytes:
+def link_packet(
+    index: int, *, count: int | None = 1, link_flags: int = 1, fields: bytes = TAP_FIELDS, xdp: bytes = XDP_DETACHED,
+) -> bytes:
     if index == 20:
         name = "fixture_br"
         attributes = attribute(18, attribute(1, b"bridge\0"))
     else:
         name = "fixture_tap0" if index == 21 else "fixture_tap1"
-        tun = attribute(1, b"tun\0") + attribute(2, attribute(3, b"\x02") + attribute(6, b"\x01"))
+        tun = attribute(1, b"tun\0") + attribute(2, fields)
         attributes = attribute(18, tun) + attribute(10, pack("=I", 20))
     if count is not None:
         attributes += attribute(31, pack("=I", count))
-    return packet(attribute(3, name.encode("ascii") + b"\0") + attributes, index=index, link_flags=link_flags)
+    return packet(attribute(3, name.encode("ascii") + b"\0") + attributes + xdp, index=index, link_flags=link_flags)
 
 
 def qdisc_packet(
@@ -118,6 +121,22 @@ class LinkQdiscReaderTests(unittest.TestCase):
                 self.replies((), before=(kernel(link_packet(20, count=count)),))
                 self.inspect()
             self.assertEqual(self.client.sendto.call_count, 1)
+
+    def test_conflicting_direct_link_reads_reject_the_whole_qdisc_observation(self):
+        complete_dump = (kernel(b"".join(self.roots) + done()),)
+        for side in ("before", "after"):
+            for index in (21, 22):
+                for change in (
+                    {"fields": TAP_FIELDS.replace(attribute(1, bytes(4)), attribute(1, pack("=I", 1000)))},
+                    {"fields": TAP_FIELDS.replace(attribute(5, b"\1"), attribute(5, b"\0"))},
+                    {"fields": TAP_FIELDS + attribute(2, bytes(4))},
+                    {"xdp": b""}, {"xdp": XDP_ATTACHED},
+                ):
+                    links = list(self.links)
+                    links[index - 20] = kernel(link_packet(index, **change))
+                    self.replies(complete_dump, **{side: links})
+                    with self.subTest(index=index, side=side, change=change), self.assertRaises(reader.LinkQdiscReaderError):
+                        self.inspect()
 
     def test_refuses_link_or_namespace_drift(self):
         after = (*self.links[:2], kernel(link_packet(22, link_flags=0)))

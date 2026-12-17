@@ -93,7 +93,7 @@ def _sample_interfaces(devices: tuple[tuple[int, str], ...], deadline: float) ->
     sampled = []
     for ifindex, name in devices:
         _remaining(deadline)
-        link = inspect_link(ifindex, expected_name=name)
+        link = inspect_link(ifindex, expected_name=name, paired=True)
         if link.num_tx_queues != 1:
             raise LinkQdiscReaderError("Each enrolled interface requires one explicitly observed TX queue")
         sampled.append(link)
