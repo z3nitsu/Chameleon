@@ -244,7 +244,12 @@ Choose **Open packet sequence** to follow the selected run into **Evidence → P
 
 The process view links observed starts and exits within the loaded page and one collector. A source sequence gap clears the tracked process lifetimes. A reported parent PID can remain visible when the page cannot establish the corresponding parent observation.
 
-To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. Set `CHAMELEON_CLI` to the absolute installed executable to serve from a fresh directory using the wheel. The test seals synthetic evidence and launches a temporary loopback service. It checks that a replaced managed isolation packet invalidates earlier inspection links. On Linux, the test also generates the fixed local broker isolation study through the selected CLI over private Unix sockets, verifies the exact bytes offline, and checks the same packet and original broker rows in the browser. Other platforms exercise local broker packet inspection with a synthetic fixture.
+To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. To test an installed workspace wheel from a fresh directory, choose one entry point.
+
+- Set `CHAMELEON_CLI` to the absolute installed console executable for launcher checks.
+- Set `CHAMELEON_INSTALLED_PYTHON` to the absolute Python executable of a virtual environment containing the wheel for a separate module check. The suite checks the import location and invokes `-I -B -m chameleon` for the service and CLI commands. This leaves launcher qualification open.
+
+The checkout supplies the test fixture generators in both modes. The test seals synthetic evidence and launches a temporary loopback service. It checks that a replaced managed isolation packet invalidates earlier inspection links. On Linux, the test also generates the fixed local broker isolation study through the selected CLI over private Unix sockets, verifies the exact bytes offline, and checks the same packet and original broker rows in the browser. Other platforms exercise local broker packet inspection with a synthetic fixture.
 
 ### World study
 

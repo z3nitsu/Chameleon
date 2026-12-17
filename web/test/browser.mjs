@@ -24,8 +24,13 @@ const pythonOptions = {
 };
 const installedCli = process.env.CHAMELEON_CLI;
 assert.ok(installedCli === undefined || isAbsolute(installedCli), 'CHAMELEON_CLI must be an absolute executable path.');
-const cliProgram = installedCli ?? python;
-const cliPrefix = installedCli === undefined ? ['-B', '-m', 'chameleon'] : [];
+const installedPython = process.env.CHAMELEON_INSTALLED_PYTHON;
+assert.ok(installedPython === undefined || isAbsolute(installedPython),
+  'CHAMELEON_INSTALLED_PYTHON must be an absolute virtual environment interpreter path.');
+assert.ok(installedCli === undefined || installedPython === undefined, 'Select only one installed entry point.');
+const cliProgram = installedCli ?? installedPython ?? python;
+const cliPrefix = installedCli !== undefined ? [] :
+  installedPython !== undefined ? ['-I', '-B', '-m', 'chameleon'] : ['-B', '-m', 'chameleon'];
 const tempRoot = await realpath(tmpdir());
 const temporary = await mkdtemp(join(tempRoot, 'chameleon-browser-'));
 const primaryRoot = join(temporary, 'primary');
@@ -717,15 +722,30 @@ try {
   const { isolation_studies: isolationStudies } = readExactStudyJson(seeded.stdout);
 
   let serverOptions = pythonOptions;
-  if (installedCli !== undefined) {
+  if (installedCli !== undefined || installedPython !== undefined) {
     const cwd = join(temporary, 'working');
     await mkdir(cwd, { mode: 0o700 });
     serverOptions = {
       ...pythonOptions, cwd,
       env: { ...pythonOptions.env, PYTHONSAFEPATH: '1' },
     };
+    if (installedPython !== undefined) {
+      // Isolated imports must resolve to the selected environment, even with system site packages enabled.
+      const origin = spawnSync(installedPython, ['-I', '-B', '-c', `
+from importlib.util import find_spec
+from pathlib import Path
+import sys, sysconfig
+expected = Path(sysconfig.get_path('purelib')) / 'chameleon' / '__init__.py'
+spec = find_spec('chameleon')
+if (sys.prefix == sys.base_prefix or not spec or not spec.origin
+    or not expected.resolve(strict=True).is_relative_to(Path(sys.prefix).resolve(strict=True))
+    or Path(spec.origin).resolve(strict=True) != expected):
+    raise SystemExit('Chameleon must be installed in the selected virtual environment')
+`], { ...serverOptions, encoding: 'utf8', timeout: 10000 });
+      assert.equal(origin.status, 0, origin.error?.message ?? origin.stderr);
+    }
     for (const [root, id] of [[primaryRoot, 'a'.repeat(32)], [candidateRoot, 'd'.repeat(32)]]) {
-      const verified = spawnSync(installedCli, ['evidence', 'verify', root, id], {
+      const verified = spawnSync(cliProgram, [...cliPrefix, 'evidence', 'verify', root, id], {
         ...serverOptions, encoding: 'utf8', timeout: 10000,
       });
       assert.equal(verified.status, 0, verified.error?.message ?? verified.stderr);
@@ -734,7 +754,7 @@ try {
       assert.equal(evidence.manifest.run.experiment_id, id);
       assert.ok(evidence.manifest.events.size_bytes > 0);
     }
-    const dnsVerified = spawnSync(installedCli, ['network', 'verify-dns-frontend-study', join(dnsStudyRoot, dnsStudy.run_id)], {
+    const dnsVerified = spawnSync(cliProgram, [...cliPrefix, 'network', 'verify-dns-frontend-study', join(dnsStudyRoot, dnsStudy.run_id)], {
       ...serverOptions, encoding: 'utf8', timeout: 10000,
     });
     assert.equal(dnsVerified.status, 0, dnsVerified.error?.message ?? dnsVerified.stderr);
@@ -1961,7 +1981,7 @@ try {
     await inspector.locator('pre.run-preview').filter({ hasText: originalLine }).waitFor();
 
     const inspect = ['evidence', 'inspect', primaryRoot, findingRun.experiment_id, eventId];
-    const cli = spawnSync(installedCli ?? python, installedCli === undefined ? ['-B', '-m', 'chameleon', ...inspect] : inspect, {
+    const cli = spawnSync(cliProgram, [...cliPrefix, ...inspect], {
       ...serverOptions, encoding: 'utf8', timeout: 10000,
     });
     assert.equal(cli.status, 0, cli.error?.message ?? cli.stderr);
@@ -2536,8 +2556,7 @@ try {
   }).count(), 0);
   const archiveArgs = ['compare', primaryRoot, '--candidate-root', candidateRoot,
     '--baseline', 'a'.repeat(32), '--candidate', archivedRunId];
-  const archivedComparison = spawnSync(installedCli ?? python, installedCli === undefined
-    ? ['-B', '-m', 'chameleon', ...archiveArgs] : archiveArgs, { ...serverOptions, timeout: 10000 });
+  const archivedComparison = spawnSync(cliProgram, [...cliPrefix, ...archiveArgs], { ...serverOptions, timeout: 10000 });
   assert.equal(archivedComparison.status, 0, archivedComparison.error?.message ?? archivedComparison.stderr.toString('utf8'));
   const archivedBytes = archivedComparison.stdout;
   const archivedReport = await verifiedSavedReport(await submitSavedReport('archived-strict.json', archivedBytes, 'candidate'),
@@ -2656,7 +2675,7 @@ try {
   const grantPort = page.getByRole('region', { name: 'Directional allow rules', exact: true }).getByLabel('Port', { exact: true });
   const validateTopologyFile = path => {
     const command = ['network', 'validate', path];
-    const result = spawnSync(installedCli ?? python, installedCli === undefined ? ['-B', '-m', 'chameleon', ...command] : command, {
+    const result = spawnSync(cliProgram, [...cliPrefix, ...command], {
       ...serverOptions, encoding: 'utf8', timeout: 10000,
     });
     assert.equal(result.status, 0, result.error?.message ?? result.stderr);
@@ -2976,7 +2995,7 @@ try {
   const replayTopologyBytes = await readFile(await replayTopology.path());
   assert.equal(createHash('sha256').update(replayTopologyBytes).digest('hex'), recordedEnvironment.plan_sha256);
   const exportedTopology = spawnSync(cliProgram, [...cliPrefix, 'replay', 'export-topology', primaryRoot, brokerSourceRun,
-    recordedEnvironment.instance_id, '--manifest-sha256', sourcePin], { ...pythonOptions, timeout: 10000 });
+    recordedEnvironment.instance_id, '--manifest-sha256', sourcePin], { ...serverOptions, timeout: 10000 });
   assert.equal(exportedTopology.status, 0, exportedTopology.error?.message ?? exportedTopology.stderr.toString());
   assert.deepEqual(exportedTopology.stdout, replayTopologyBytes);
   await page.setViewportSize({ width: 390, height: 850 });
@@ -3070,7 +3089,7 @@ try {
   await demoNotice.waitFor();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   assert.deepEqual(errors, []);
-  const source = installedCli === undefined ? 'checkout' : 'installed console';
+  const source = installedCli !== undefined ? 'installed console' : installedPython !== undefined ? 'installed module' : 'checkout';
   console.log(`Browser checks passed through the ${source} for synthetic comparison inspection, authentication, scoped evidence, process lineage and file activity, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, five-world studies, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
