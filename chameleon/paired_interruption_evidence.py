@@ -11,12 +11,13 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import CoverageStatus
 from .events import EventType
 from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
-from .network_smoke_evidence import _CONSOLE_ID, _INTERRUPTED_LIMITATION
+from .network_smoke_evidence import _CONSOLE_ID, _INTERRUPTED_LIMITATION, network_smoke_collection_profile
 from .network_smoke_store import read_paired_packet_prefix, read_paired_packet_sample
 from .paired_dns_capture_evidence import PairedPacketPrefix
 from .paired_idle_preflight import PairedIdlePreflight
 from .paired_interruption_prefix import verify_interrupted_exchange, verify_reference_exchange
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
+from .paired_network_smoke_evidence import PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR
 from .paired_startup_journals import verify_paired_startup_journals
 from .paired_state import _ANALYSIS_DB, _SIMULATOR_DB
 from .pcap import PCAP_COLLECTOR
@@ -81,6 +82,14 @@ def verify_interruption_run(
         raise ConfigurationError("Interruption requires the original execution and a single settled cleanup")
     bundle = EvidenceBundle.open(root, record.run_id)
     manifest = bundle.manifest
+    # The interrupted command enables only DNS in addition to the paired fixture.
+    # A selected collector can be absent from events when its first read failed.
+    expected = (
+        *network_smoke_collection_profile(record.spec.fixture_sha256).collectors,
+        PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, PCAP_COLLECTOR,
+    )
+    if set(manifest.run.collectors) != {(collector.id, collector.version) for collector in expected}:
+        raise ConfigurationError("Interruption requires the original DNS-only paired collector selection")
     startup = verify_paired_startup_journals(
         state, lab, run_id=record.run_id, manifest_sha256=manifest.sha256, evidence_root=root,
         expected_idle=expected_idle,

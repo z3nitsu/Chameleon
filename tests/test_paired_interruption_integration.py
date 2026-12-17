@@ -26,6 +26,7 @@ from chameleon.paired_dns_capture import PairedDnsCaptureCheckpoint
 from chameleon.paired_dns_capture_evidence import PairedPacketPrefix
 from chameleon.paired_idle_preflight import PairedIdlePreflight
 from chameleon.paired_interruption_receipt import verify_paired_interruption
+from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from chameleon.paired_startup_journals import verify_paired_startup_journals
 from tools import qualify_paired_interruption as qualification
 from test_libvirt_control import STORAGE
@@ -283,11 +284,14 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         result = self._verify(record, prefix)
         if observe_taps:
             result["tap_features"] = taps
+        self._reset_provider_mocks()
+        return qualification.interruption_report(lab, reference, digest, result)
+
+    def _reset_provider_mocks(self):
         self.scenario.registration.reset_mock()
         self.scenario.bootstrap.reset_mock()
         provider.backend.inspect_paired_direct_provider.reset_mock()
         provider.backend.inspect_connected_link_before_capture.reset_mock()
-        return qualification.interruption_report(lab, reference, digest, result)
 
     def _receipt(self, report):
         path = Path(self.enterContext(TemporaryDirectory())).resolve() / "receipt.json"
@@ -350,6 +354,56 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         report["tap_features"]["live"][-1]["drained_records"] = report["packet_records"]
         with self.assertRaises(ConfigurationError):
             self._verify_history(*self._receipt(report))
+
+    def test_historical_readback_rejects_a_prefix_claiming_no_capture_was_committed(self):
+        report = self._qualify(observe_taps=True)
+        self.assertEqual(self._verify_history(*self._receipt(report))["packet_records"], 2)
+        path = self.scenario.evidence / report["run_id"] / "manifest.json"
+        original = path.read_bytes()
+        for limitation in (
+            "Managed DNS capture was selected and no capture was committed.",
+            "Managed packet capture was selected and no capture was committed.",
+        ):
+            with self.subTest(limitation=limitation):
+                manifest = decode_json_object(original)
+                manifest["limitations"].append(limitation)
+                path.write_bytes(canonical_json(manifest) + b"\n")
+                changed = report | {"manifest_sha256": self.scenario.bundle().manifest.sha256}
+                receipt = self._receipt(changed)
+                with self.assertRaises(ConfigurationError):
+                    self._verify_history(*receipt)
+
+    def test_historical_readback_rejects_extra_resource_collectors_even_without_samples(self):
+        reference, digest = self._complete_reference()
+        self._next_run()
+        lab, state = self.scenario.lab, self.scenario.root
+        active = session.PairedNetworkSmokeSession(
+            lab, state, operator_authorized=True, capture_dns=True, capture_resources=True,
+        )
+        with (
+            patch.object(self.dns, "session", return_value=active),
+            patch.object(provider.backend, "inspect_qemu_resources", side_effect=provider.backend.QemuResourceError),
+        ):
+            record, prefix = self._interrupt()
+        bundle = self.scenario.bundle()
+        events = bundle.verify()
+        self.assertEqual(read_paired_packet_prefix(bundle), prefix)
+        self.assertFalse(any(event.event_type is EventType.RESOURCE_SAMPLE for event in events))
+        resources = [scope for scope in bundle.manifest.coverage if scope.event_type is EventType.RESOURCE_SAMPLE]
+        self.assertEqual({scope.collector_id for scope in resources}, {source.id for source in PAIRED_RESOURCE_COLLECTORS})
+        self.assertEqual({scope.status for scope in resources}, {"unavailable"})
+        pin = bundle.manifest.sha256
+        verify_paired_startup_journals(state, lab, run_id=record.run_id, manifest_sha256=pin)
+        report = qualification.interruption_report(lab, reference, digest, {
+            "run_id": record.run_id, "manifest_sha256": pin, "packet_records": prefix.packet_records,
+            "pcap_sha256": prefix.pcap_sha256, "metadata_sha256": sha256(prefix.metadata_bytes).hexdigest(),
+            "packet_coverage": "unavailable", "packet_events": 0, "replay_refused": True,
+            "guest_events": len(events), "cleanup": record.cleanup, "outcome": record.outcome, "evidence": record.evidence,
+        })
+        receipt = self._receipt(report)
+        self._reset_provider_mocks()
+        with self.assertRaises(ConfigurationError):
+            self._verify_history(*receipt)
 
     def test_historical_readback_rejects_changed_evidence_or_lost_resets_in_either_run(self):
         report = self._qualify()

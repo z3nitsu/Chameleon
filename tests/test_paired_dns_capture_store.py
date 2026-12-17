@@ -278,7 +278,7 @@ class PairedDnsCaptureStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "sealed DNS records or coverage differ"):
             storage.read_paired_dns_capture_evidence(changed, expected_scope=_SCOPE)
 
-    def _reseal(self, bundle, *, change=None, kind=EventType.DNS_QUERY, artifact_replacements=None):
+    def _reseal(self, bundle, *, change=None, kind=EventType.DNS_QUERY, artifact_replacements=None, extra_limitations=()):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         manifest = bundle.manifest
         metadata = manifest.run.to_dict()
@@ -325,11 +325,26 @@ class PairedDnsCaptureStoreTests(unittest.TestCase):
             coverage.append(item.to_dict())
         writer.seal(
             ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
-            cleanup=manifest.cleanup.value, coverage=coverage, limitations=list(manifest.limitations),
+            cleanup=manifest.cleanup.value, coverage=coverage, limitations=[*manifest.limitations, *extra_limitations],
         )
         changed = EvidenceBundle.open(root, manifest.run.experiment_id)
         changed.verify()
         return changed
+
+    def test_completed_managed_capture_cannot_also_claim_no_capture(self):
+        for include_tcp, baseline_id, candidate_id in _PROFILE_RUNS:
+            baseline = self._publish_packet_run(baseline_id, include_tcp=include_tcp)
+            candidate = self._publish_packet_run(candidate_id, include_tcp=include_tcp)
+            for marker in (
+                "Managed DNS capture was selected and no capture was committed.",
+                "Managed packet capture was selected and no capture was committed.",
+            ):
+                with self.subTest(include_tcp=include_tcp, marker=marker):
+                    changed = self._reseal(candidate, extra_limitations=(marker,))
+                    with self.assertRaises(storage.NetworkSmokeStoreError):
+                        storage.read_paired_packet_sample(changed, expected_scope=_SCOPE)
+                    with self.assertRaises(ComparisonError):
+                        compare_bundles((baseline,), (changed,))
 
     def test_strict_comparison_replays_dns_and_combined_transport_events(self):
         for include_tcp, baseline_id, candidate_id in _PROFILE_RUNS:

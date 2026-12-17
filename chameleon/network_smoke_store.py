@@ -131,6 +131,8 @@ TRANSPORT_METADATA_ARTIFACT = "paired-transport-metadata"
 PACKET_PREFIX_PCAP_ARTIFACT = "paired-packet-prefix-pcap"
 PACKET_PREFIX_METADATA_ARTIFACT = "paired-packet-prefix-metadata"
 _PREFIX_ARTIFACTS = {PACKET_PREFIX_PCAP_ARTIFACT, PACKET_PREFIX_METADATA_ARTIFACT}
+_MISSING_DNS_CAPTURE = "Managed DNS capture was selected and no capture was committed."
+_MISSING_TRANSPORT_CAPTURE = "Managed packet capture was selected and no capture was committed."
 _PREFIX_LIMITATION = (
     "Packet collection was interrupted. Only the last checked prefix is retained for diagnosis. "
     "Final socket statistics, closure verification and packet coverage are unavailable."
@@ -661,8 +663,7 @@ def _assessment(
                 "TCP records cover only observed payload-free setup at the analysis TAP. An incomplete handshake leaves the outcome unknown.",
             )
         if dns_capture is None:
-            limitations += (("Managed packet capture was selected and no capture was committed."
-                             if reservation.include_tcp else "Managed DNS capture was selected and no capture was committed."),)
+            limitations += (_MISSING_TRANSPORT_CAPTURE if reservation.include_tcp else _MISSING_DNS_CAPTURE,)
         else:
             if startup is None:
                 raise NetworkSmokeStoreError("Paired DNS capture lacks its earlier simulator startup evidence")
@@ -819,6 +820,8 @@ def _read_verified_packet_sample(
         pcap_artifact, metadata_artifact = _pcap_artifacts(include_tcp)
     if artifacts != {pcap_artifact, metadata_artifact} or names & _PACKET_ARTIFACTS != artifacts:
         raise NetworkSmokeStoreError("The bundle lacks the two reviewed paired DNS capture artifacts")
+    if _MISSING_DNS_CAPTURE in manifest.limitations or _MISSING_TRANSPORT_CAPTURE in manifest.limitations:
+        raise NetworkSmokeStoreError("Retained packets contradict the recorded no-capture limitation")
     provenance = read_paired_network_smoke_provenance(bundle)
     admission = read_paired_host_admission(bundle, provenance)
     retained_scope = admission.capture_scope if admission is not None else None
