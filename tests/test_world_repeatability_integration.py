@@ -1020,6 +1020,10 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 repeatability.verify_world_repeatability(typed, self.roots, include_spool=1)
             with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
                 repeatability.verify_world_repeatability(typed, self.roots, include_timing=1)
+            with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
+                repeatability.verify_world_repeatability(typed, self.roots, require_separated_commands=1)
+            with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "controller report"):
+                repeatability.verify_world_repeatability(typed, self.roots, require_separated_commands=True)
             for forged in (replace(typed, worlds=typed.worlds[:1]), replace(typed, sha256="0" * 64)):
                 with self.subTest(worlds=len(forged.worlds)), self.assertRaises(repeatability.WorldRepeatabilityError):
                     repeatability.verify_world_repeatability(forged, self.roots)

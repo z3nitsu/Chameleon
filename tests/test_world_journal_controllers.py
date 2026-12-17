@@ -52,7 +52,9 @@ class WorldJournalControllerTests(unittest.TestCase):
         # Different worlds need no common UTC order. Only Blackout has repeats.
         for index, key in enumerate(self.controls + others):
             self.case._set_clock(key, shift=index * 10_000)
-        result = self.review("--include-timing")
+        result = self.review("--include-timing", "--require-separated-commands")
+        self.assertIs(result["command_separation_required"], True)
+        self.assertIs(result["command_separation_met"], True)
         windows = result["controller_usage_summary"]["command_windows"]
         self.assertIs(windows["strictly_separated"], True)
         self.assertEqual(windows["clock_groups"][0]["chronological_experiment_ids"], self.controls + others)
@@ -65,6 +67,24 @@ class WorldJournalControllerTests(unittest.TestCase):
                 self.assertEqual(usage["report_sha256"], self.case.pins[run["experiment_id"]][1])
                 boot = usage["start"]["clock"]["boot_id"]
                 self.assertEqual(sha256(boot.encode()).hexdigest(), world["journal_storage"]["host_boot_sha256"])
+
+    def test_separation_requires_an_observable_gap_even_when_journal_order_is_clear(self):
+        others = [key for key, _, _ in self.case._selected() if key not in self.controls]
+        first, second, _ = self.controls
+        samples = self.case.measurements
+        gap = samples[first]["end"]["after_ns"] - samples[second]["start"]["before_ns"]
+        for index, key in enumerate(self.controls + others):
+            self.case._set_clock(key, shift=gap if key == second else index * 10_000)
+        code, out, err = self.case._review(self.case._selected(), *self.options, "--require-separated-commands", "--canonical")
+        self.assertEqual((code, err), (1, ""))
+        result = json.loads(out)
+        self.assertIs(result["ok"], False)
+        self.assertIs(result["recorded_outcomes_met"], True)
+        self.assertIsNone(result["command_separation_met"])
+        self.assertEqual(result["journal_storage_summary"]["run_count"]["delta"], 7)
+        windows = result["controller_usage_summary"]["command_windows"]
+        self.assertEqual(windows["inconclusive_pairs"], [{"experiment_ids": [first, second], "reason": "touching"}])
+        self.assertEqual(len(windows["separated_pairs"]), 20)
 
     def test_rejects_repinned_controller_from_another_boot(self):
         self.case._set_clock(self.controls[1], boot="abcdefff-2222-4333-8444-555555555555")

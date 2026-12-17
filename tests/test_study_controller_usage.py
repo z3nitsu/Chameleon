@@ -13,6 +13,7 @@ from chameleon import controller_usage, world_repeatability as repeatability
 from chameleon.config import ConfigurationError
 from chameleon.controller import Outcome
 from chameleon.evidence import EvidenceBundle
+from chameleon.evidence_manifest import canonical_json
 from chameleon.events import Event
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
 from chameleon.smoke_cli import _managed_record_result
@@ -81,10 +82,12 @@ class LinuxControllerStudyTests(_PublicationStudy):
 
     def test_sequential_publications_share_the_host_clock_and_have_positive_gaps(self):
         rows = self._selected()
-        code, out, err = self._review(reversed(rows))
+        code, out, err = self._review(reversed(rows), "--require-separated-commands")
         self.assertEqual((code, err), (0, ""))
         report = json.loads(out)
         self.assertEqual(report["schema_version"], 8)
+        for field in ("ok", "recorded_outcomes_met", "command_separation_required", "command_separation_met"):
+            self.assertIs(report[field], True)
         summary = report["controller_usage_summary"]["command_windows"]
         self.assertIs(summary["strictly_separated"], True)
         group, = summary["clock_groups"]
@@ -197,15 +200,63 @@ class StudyControllerUsageTests(_PublicationStudy):
         self.pins[run_id] = (path, sha256(raw).hexdigest())
         return self.pins[run_id]
 
+    def _check_separation_requirement(self, expected_ok, *options):
+        selected = self._selected()
+        code, out, err = self._review(selected, *options)
+        self.assertEqual(err, "")
+        original = json.loads(out)
+        self.assertNotIn("command_separation_required", original)
+        self.assertNotIn("command_separation_met", original)
+        self.assertIs(original["ok"], original["recorded_outcomes_met"])
+        self.assertEqual(code, 0 if original["ok"] else 1)
+        code, out, err = self._review(reversed(selected), *options, "--require-separated-commands", "--canonical")
+        self.assertEqual((code, err), (0 if expected_ok else 1, ""))
+        windows = original["controller_usage_summary"].get("command_windows")
+        expected = {
+            **original, "ok": expected_ok, "command_separation_required": True,
+            "command_separation_met": windows["strictly_separated"] if windows is not None else None,
+        }
+        self.assertEqual(out.encode(), canonical_json(expected) + b"\n")
+        return original
+
+    def test_command_requirement_needs_reports_and_distinguishes_missing_clocks_from_bad_inputs(self):
+        code, out, err = self._review([], "--require-separated-commands")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIs(json.loads(err)["ok"], False)
+        self.assertIn("controller report", json.loads(err)["error"])
+        legacy = self._check_separation_requirement(False)
+        self.assertTrue(legacy["recorded_outcomes_met"])
+        self.assertNotIn("command_windows", legacy["controller_usage_summary"])
+
+    def test_command_requirement_needs_a_positive_outer_gap_and_cannot_override_failed_outcomes(self):
+        ids = [run_id for run_id, _, _ in self._selected()]
+        for index, run_id in enumerate(ids[:-1]):
+            self._set_clock(run_id, shift=index * 10_000)
+        # The last command starts exactly at the end of the first command's final counter read.
+        shift = self.measurements[ids[0]]["end"]["after_ns"] - self.measurements[ids[-1]]["start"]["before_ns"]
+        self._set_clock(ids[-1], shift=shift)
+        touching = self._check_separation_requirement(False)
+        windows = touching["controller_usage_summary"]["command_windows"]
+        self.assertIsNone(windows["strictly_separated"])
+        self.assertEqual(windows["inconclusive_pairs"], [{"experiment_ids": [ids[0], ids[-1]], "reason": "touching"}])
+        self._set_clock(ids[-1], shift=1)
+        separated = self._check_separation_requirement(True, "--include-timing")
+        self.assertIs(separated["timing_summary"]["strictly_separated"], False)
+        self.assertIs(separated["controller_usage_summary"]["command_windows"]["strictly_separated"], True)
+        self.study.bundles["ghost-internet"] = [self.crossed]
+        self._set_clock(self.crossed.manifest.run.experiment_id, shift=80_000)
+        failed = self._check_separation_requirement(False)
+        self.assertIs(failed["recorded_outcomes_met"], False)
+        self.assertIs(failed["controller_usage_summary"]["command_windows"]["strictly_separated"], True)
+
     def test_study_compares_only_commands_with_matching_clocks_independently_of_manifest_time(self):
         ids = [run_id for run_id, _, _ in self._selected()]
         for index, run_id in enumerate(ids[:-1]):
             self._set_clock(run_id, shift=index * 10_000)
 
-        def review():
-            code, out, err = self._review(self._selected(), "--include-timing")
-            self.assertEqual((code, err), (0, ""))
-            result = json.loads(out)
+        def review(*, separated=False):
+            result = self._check_separation_requirement(separated, "--include-timing")
+            self.assertIs(result["recorded_outcomes_met"], True)
             self.assertEqual(result["schema_version"], 8)
             self.assertIs(result["timing_summary"]["strictly_separated"], False)
             return result["controller_usage_summary"]["command_windows"]
@@ -220,7 +271,7 @@ class StudyControllerUsageTests(_PublicationStudy):
         self.assertEqual(distinct["missing_clock_ids"], [])
         self.assertEqual(distinct["incomparable_pair_count"], 6)
         self._set_clock(ids[-1])
-        sequential = review()
+        sequential = review(separated=True)
         self.assertIs(sequential["strictly_separated"], True)
         self.assertEqual(len(sequential["separated_pairs"]), 21)
         self.assertEqual(sequential["clock_groups"][0]["chronological_experiment_ids"], ids)

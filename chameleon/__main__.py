@@ -703,6 +703,10 @@ def main(argv: list[str] | None = None) -> int:
         "--controller-report", action="append", nargs=3, metavar=("RUN_ID", "PATH", "SHA256"),
         help="Verify saved controller measurements. Repeat once for each selected experiment.",
     )
+    repeatability.add_argument(
+        "--require-separated-commands", action="store_true",
+        help="Require positive gaps between all selected commands through publication, using pinned controller reports",
+    )
     repeatability.add_argument("--canonical", action="store_true",
                                help="Write compact, sorted report JSON with a single trailing line feed")
     repeatability.add_argument("--include-timing", action="store_true",
@@ -1455,8 +1459,11 @@ def main(argv: list[str] | None = None) -> int:
                     include_spool=args.include_spool, idle_storage=args.idle_storage, journal_storage=args.journal_storage,
                     include_timing=args.include_timing,
                     plan_sha256=_study_pin(args.plan_sha256), controller_reports=args.controller_report,
+                    require_separated_commands=args.require_separated_commands,
                 )
                 met = output["recorded_outcomes_met"] is True
+                if args.require_separated_commands:
+                    met = met and output["command_separation_met"] is True
                 report = {"ok": met, **output}
                 if args.canonical:
                     _write_canonical_json(report)
@@ -1806,6 +1813,7 @@ def _verify_world_repeatability(
     include_spool: bool = False, idle_storage: list[list[str]] | None = None, journal_storage: list[list[str]] | None = None,
     include_timing: bool = False,
     plan_sha256: str | None = None, controller_reports: list[list[str]] | None = None,
+    require_separated_commands: bool = False,
 ) -> dict[str, object]:
     from .controller_usage import ControllerReportPin
     from .world_repeatability import StorageReportPair, WorldRepeatabilityError, verify_world_repeatability
@@ -1837,6 +1845,7 @@ def _verify_world_repeatability(
             load_world_repeatability_plan(plan_path, expected_sha256=plan_sha256), roots,
             include_resources=include_resources, include_storage=include_storage,
             include_spool=include_spool, include_timing=include_timing, controller_reports=reports,
+            require_separated_commands=require_separated_commands,
             idle_storage=storage_pairs(idle_storage, "--idle-storage"),
             journal_storage=storage_pairs(journal_storage, "--journal-storage"),
         )

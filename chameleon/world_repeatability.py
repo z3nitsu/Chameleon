@@ -562,6 +562,7 @@ def verify_world_repeatability(
     include_spool: bool = False, idle_storage: Mapping[str, StorageReportPair] | None = None,
     journal_storage: Mapping[str, StorageReportPair] | None = None,
     include_timing: bool = False, controller_reports: Mapping[str, ControllerReportPin] | None = None,
+    require_separated_commands: bool = False,
 ) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
     _require_study_roots(roots)
@@ -569,6 +570,10 @@ def verify_world_repeatability(
         raise WorldRepeatabilityError("Resource, storage and spool selection require boolean flags")
     if type(include_timing) is not bool:
         raise WorldRepeatabilityError("Timing selection requires a boolean flag")
+    if type(require_separated_commands) is not bool:
+        raise WorldRepeatabilityError("Command separation requires a boolean flag")
+    if require_separated_commands and controller_reports is None:
+        raise WorldRepeatabilityError("Command separation requires a pinned controller report for every selected experiment")
     include_storage = include_storage or include_spool
     _require_canonical_plan(plan)
     if controller_reports is not None:
@@ -648,6 +653,7 @@ def verify_world_repeatability(
             )
         version = 6
     controller_summary = None
+    separation_met = None
     if controller_reports is not None:
         measurements = []
         for result in results:
@@ -666,6 +672,7 @@ def verify_world_repeatability(
             if journals:
                 _check_journal_command_order(cohorts, windows_summary)
             controller_summary["command_windows"] = windows_summary
+            separation_met = windows_summary["strictly_separated"]
             limitations += (
                 "Command separation concerns only the selected reports. Different boots, time namespaces and "
                 "legacy reports cannot establish a common monotonic timeline.",
@@ -695,6 +702,10 @@ def verify_world_repeatability(
         **({"journal_storage_summary": journal_summary} if journal_summary is not None else {}),
         "limitations": list(limitations),
     }
+    if require_separated_commands:
+        # Missing clock evidence leaves the decision unknown, including all-legacy selections.
+        report["command_separation_required"] = True
+        report["command_separation_met"] = separation_met
     if len(canonical_json(report)) > MAX_REPORT_BYTES:
         raise WorldRepeatabilityError("The repeatability review exceeds the report budget")
     return report
