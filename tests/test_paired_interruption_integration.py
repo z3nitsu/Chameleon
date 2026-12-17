@@ -209,7 +209,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
 
         with (
             patch.object(role, "wait_for_shutdown", polls),
-            patch.object(features, "monotonic_ns", side_effect=[309, 310, 328, 329]),
+            patch.object(features, "monotonic_ns", side_effect=[self.dns.before.before_ns + t for t in (9, 10, 28, 29)]),
             patch.object(features, "inspect_paired_tap_features", return_value=reading) as read,
             patch.object(features, "inspect_network_smoke_paired_qemu_runtime", return_value=roster[fixture.ANALYSIS].qemu),
             patch.object(features, "inspect_paired_simulator_qemu_runtime", return_value=roster[fixture.SIMULATOR].qemu),
@@ -226,9 +226,21 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         record, prefix, _ = self._interrupt_with_tap_samples()
         self.assertEqual(self._verify(record, prefix)["packet_coverage"], "unavailable")
 
-    def _qualify(self, *, observe_taps=False, reused_definitions=None, reused_generation=None, start_offset=100):
+    def _qualify(self, *, observe_taps=False, reused_definitions=None, reused_generation=None, start_offset=100,
+                 link_start=400, changed_clock=False):
         reference, digest = self._complete_reference()
+        # Give the second provider session its own interval after the reference socket closes.
+        facts = admission.host_facts
+        self.enterContext(patch.object(admission, "host_facts", side_effect=lambda start, stop, **kw:
+                                       facts(start + 300, stop + 300, **kw)))
         self._next_run(reused_definitions=reused_definitions, reused_generation=reused_generation, start_offset=start_offset)
+        self.scenario.fixture.before = facts(link_start, 420, attached=False)
+        result = self.dns.result
+        self.dns.before = replace(result.before, before_ns=600, after_ns=601)
+        self.dns.result = replace(result, before=self.dns.before, after=replace(result.after, before_ns=650, after_ns=651),
+                                  closed=replace(result.closed, before_ns=660, after_ns=661))
+        if changed_clock:
+            self.scenario.clock = replace(self.scenario.clock, time_namespace_inode=98765)
         if observe_taps:
             record, prefix, taps = self._interrupt_with_tap_samples()
         else:
@@ -274,6 +286,21 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
             scenario.bootstrap.assert_not_called()
             provider.backend.inspect_paired_direct_provider.assert_not_called()
             provider.backend.inspect_connected_link_before_capture.assert_not_called()
+
+    def test_interruption_requires_a_later_link_inspection_than_the_reference(self):
+        path, digest = self._receipt(self._qualify(link_start=100))
+        with self.assertRaisesRegex(ConfigurationError, "reference link inspection"):
+            self._verify_history(path, digest)
+
+    def test_interruption_cannot_begin_during_reference_capture(self):
+        path, digest = self._receipt(self._qualify(link_start=350))
+        with self.assertRaisesRegex(ConfigurationError, "reference capture closed"):
+            self._verify_history(path, digest)
+
+    def test_interruption_cannot_compare_link_times_from_distinct_namespaces(self):
+        path, digest = self._receipt(self._qualify(changed_clock=True))
+        with self.assertRaisesRegex(ConfigurationError, "reference link clock"):
+            self._verify_history(path, digest)
 
     def test_historical_readback_preserves_both_runs_and_checks_the_exact_receipt(self):
         report = self._qualify()

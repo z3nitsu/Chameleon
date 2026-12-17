@@ -92,6 +92,8 @@ Version 2 of the startup index also seals the controller's before-start provider
 
 Version 4 of the host admission records the paused run and both transfer run IDs, their report digests, the ruleset digest, the final transfer clock sample and the first prestart link observation. The link observation must follow the transfer on the same clock. The controller commits the record with the prestart checks before starting either guest. Recovery uses that record and the original collector reservation, including packet scope and resource identities when enabled. A replay records its own checks. The startup index retains its 4 KiB limit. Earlier admissions remain readable without a qualification record.
 
+For a qualified launch, the initial socket inspection must occur at or after the first link observation on the admitted analysis TAP. The check applies to both closed captures and interrupted prefixes during staging, publication and sealed verification.
+
 For a newly admitted packet capture, the nested host receipt also records the boot ID, namespace device and inode, and analysis TAP ifindex from the verified host topology. This scope is recorded during admission, separately from the packet socket receipt. Strict comparison and corroboration check agreement when both records are available. Corroboration requires an independently supplied scope for earlier captures without the sealed scope. [Strict comparison](COMPARISON.md) · [Corroboration](COMPARISON.md#corroborate-one-network-smoke-run)
 
 The raw simulator console records describe simulator-local checks. The analysis console uses the network smoke trace and wait receipts to establish process coverage and the observed fixture exit.

@@ -95,11 +95,11 @@ def _corroborate(
     ref_pin, pin = report["reference_manifest_sha256"], report["manifest_sha256"]
 
     baseline, current = verify_interruption_order(state, reference, run_id)
-    verify_interruption_reference(state, root, lab, reference, ref_pin)
+    reference_startup = verify_interruption_reference(state, root, lab, reference, ref_pin)
     bundle = _pinned_bundle(root, run_id, pin)
     topology = lab.analysis.topology
     prefix = read_paired_packet_prefix(bundle, expected_scope=(topology.namespace, topology.analysis_ifindex))
-    facts = verify_interruption_run(state, root, lab, current.record, prefix)
+    facts = verify_interruption_run(state, root, lab, current.record, prefix, reference_startup=reference_startup)
     if "tap_features" in report:
         facts["tap_features"] = verify_tap_report(report["tap_features"], lab, prefix)
     if _frame(interruption_report(lab, reference, ref_pin, facts)) != raw:

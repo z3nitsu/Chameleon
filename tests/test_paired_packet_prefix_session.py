@@ -39,7 +39,8 @@ class PairedPacketPrefixSessionTests(unittest.TestCase):
         result = self.dns.result
         last = tuple(iter_managed_pcap(result.pcap))[-1]
         return PairedDnsCaptureCheckpoint(
-            run_id=result.run_id, before=result.before, after=replace(result.after, before_ns=320, after_ns=321),
+            run_id=result.run_id, before=result.before,
+            after=replace(result.after, before_ns=result.before.before_ns + 20, after_ns=result.before.before_ns + 21),
             pcap=result.pcap[:last.offset], packet_records=result.packet_records - 1, limit=None,
             packet_auxdata=result.packet_auxdata[:-1],
         )
@@ -102,6 +103,28 @@ class PairedPacketPrefixSessionTests(unittest.TestCase):
             return False
 
         self.enterContext(patch.object(self.dns, "drain", side_effect=drain))
+
+    def test_socket_sample_cannot_precede_qualified_link_admission(self):
+        stage = storage.NetworkSmokeEvidenceStore._stage_packet_sample
+        rejected = []
+
+        def check(store, run_id, evidence):
+            early = replace(evidence, before=replace(evidence.before, before_ns=80, after_ns=81))
+            with self.assertRaisesRegex(storage.NetworkSmokeStoreError, "predates the qualified link"):
+                stage(store, run_id, early)
+            rejected.append(run_id)
+            stage(store, run_id, evidence)
+
+        with patch.object(storage.NetworkSmokeEvidenceStore, "_stage_packet_sample", new=check):
+            run = self.dns.session().run()
+        self.assertEqual(rejected, [run.run_id])
+        self.assertEqual(run.outcome, Outcome.COMPLETED)
+        bundle = self.scenario.bundle()
+        sample = storage.read_paired_packet_sample(bundle, expected_scope=self.dns.scope)
+        early = replace(sample, before=replace(sample.before, before_ns=80, after_ns=81))
+        with patch.object(storage, "_decode_dns", return_value=early):
+            with self.assertRaisesRegex(storage.NetworkSmokeStoreError, "predates the qualified link"):
+                storage.read_paired_packet_sample(bundle, expected_scope=self.dns.scope)
 
     def test_checkpoint_cancellation_preserves_exact_prefix_before_statistics(self):
         registered = self.dns.session()

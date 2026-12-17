@@ -94,6 +94,7 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.active.run.assert_called_once()
         self.verify.assert_called_once_with(
             self.state, self.location.root, self.lab, self.record, self.prefix, expected_idle=self.idle,
+            reference_startup=self.read.return_value,
         )
         self.order.assert_called_once_with(self.state, self.reference, self.record.run_id)
         self.assertEqual(self.read.call_count, 2)

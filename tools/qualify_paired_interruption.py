@@ -131,10 +131,12 @@ def qualify(
         _check_restored(before, _idle(lab), lab)
         if session.existing_evidence() != location:
             raise ConfigurationError("The paired evidence enrollment changed after dispatch")
-        _verify_reference(state, location.root, lab, reference, manifest_sha256)
+        reference_startup = _verify_reference(state, location.root, lab, reference, manifest_sha256)
         if observer.prefix is None or cancellation.is_set() or record.run_id == reference:
             raise ConfigurationError("The run did not reach an independent interruption point")
-        report = _verify_run(state, location.root, lab, record, observer.prefix, expected_idle=before)
+        report = _verify_run(
+            state, location.root, lab, record, observer.prefix, expected_idle=before, reference_startup=reference_startup,
+        )
         verify_interruption_order(state, reference, record.run_id)
         if idle_features is not None:
             report["tap_features"] = _tap_report(lab, observer.prefix, idle_features, samples, _idle_features(lab))

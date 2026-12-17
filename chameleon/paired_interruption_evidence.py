@@ -110,7 +110,7 @@ def _require_natural_analysis_shutdown(startup: dict[str, object]) -> None:
 
 def verify_interruption_run(
     state: Path, root: Path, lab: PairedNetworkSmokeLab, record: RunRecord, checkpoint: PairedPacketPrefix,
-    *, expected_idle: PairedIdlePreflight | None = None,
+    *, expected_idle: PairedIdlePreflight | None = None, reference_startup: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Compare the sealed bytes to the exact triggering batch and both role journals."""
     if (
@@ -139,6 +139,17 @@ def verify_interruption_run(
         expected_idle=expected_idle,
     )
     _require_natural_analysis_shutdown(startup)
+    if reference_startup is not None and "qualification" in reference_startup:
+        if "qualification" not in startup:
+            raise ConfigurationError("An interruption after a qualified reference requires a qualified startup")
+        baseline = reference_startup["qualification"]["record"]
+        current = startup["qualification"]["record"]
+        if baseline["finished"]["clock"] != current["finished"]["clock"]:
+            raise ConfigurationError("The interruption differs from the reference link clock")
+        if baseline["link_started_ns"] >= current["link_started_ns"]:
+            raise ConfigurationError("The interruption must follow the reference link inspection")
+        if reference_startup["interruption_reference"]["closed_after_ns"] > current["link_started_ns"]:
+            raise ConfigurationError("The interruption began before the reference capture closed")
     if (
         manifest.run.to_dict()["replay_of"] is not None
         or [(row["phase"], row["error"]) for row in startup["diagnostics"]] != [(Phase.EXECUTE, "RunCancelled")]
@@ -220,7 +231,7 @@ def _reference_exchange(root: Path, lab: PairedNetworkSmokeLab, run_id: str, pin
     return {
         "dns": "corroborated", "include_tcp": capture.include_tcp, "pcap_sha256": capture.pcap_sha256,
         "packet_records": capture.packet_records, "kernel_packets": capture.kernel_packets,
-        "kernel_drops": capture.kernel_drops,
+        "kernel_drops": capture.kernel_drops, "closed_after_ns": capture.closed.after_ns,
     }
 
 

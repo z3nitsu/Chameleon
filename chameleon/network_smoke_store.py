@@ -431,6 +431,21 @@ def _decode_dns(
     return evidence
 
 
+def _verify_packet_admission(
+    evidence: PairedDnsCaptureEvidence | PairedPacketPrefix, admission: PairedHostAdmission | None,
+) -> None:
+    if admission is None:
+        return
+    if evidence.before.namespace.boot_id != admission.before_start.host_boot_id:
+        raise NetworkSmokeStoreError("The paired capture boot identity differs from the recorded host admission")
+    launch = admission.before_start.qualification
+    if launch is not None:
+        if admission.capture_scope != (evidence.before.namespace, evidence.before.identity.ifindex):
+            raise NetworkSmokeStoreError("Qualified packet capture requires the admitted analysis TAP")
+        if evidence.before.before_ns < launch.link_started_ns:
+            raise NetworkSmokeStoreError("The paired socket observation predates the qualified link inspection")
+
+
 def _require_prefix_admission(startup: _StagedSimulatorStartup, reservation: _Reservation) -> None:
     admission = startup.host_admission
     if admission is None or admission.capture_scope is None or admission.capture_scope != reservation.dns_scope:
@@ -681,6 +696,7 @@ def _assessment(
         else:
             if startup is None:
                 raise NetworkSmokeStoreError("Paired DNS capture lacks its earlier simulator startup evidence")
+            _verify_packet_admission(dns_capture, startup.host_admission)
             if isinstance(dns_capture, PairedPacketPrefix):
                 _require_prefix_admission(startup, reservation)
                 limitations += (_PREFIX_LIMITATION,)
@@ -851,8 +867,7 @@ def _read_verified_packet_sample(
         _retained_bytes(bundle, pcap_artifact, MAX_MANAGED_PCAP_BYTES), manifest.run.experiment_id,
         scope, provenance, include_tcp=include_tcp,
     )
-    if admission is not None and evidence.before.namespace.boot_id != admission.before_start.host_boot_id:
-        raise NetworkSmokeStoreError("The paired capture boot identity differs from the recorded host admission")
+    _verify_packet_admission(evidence, admission)
     if prefix != isinstance(evidence, PairedPacketPrefix):
         raise NetworkSmokeStoreError("The packet receipt type differs from its retained artifact names")
     # A cancelled run can close its socket under a separate cleanup budget.
@@ -1265,6 +1280,7 @@ class NetworkSmokeEvidenceStore:
         verified = _decode_dns(metadata, pcap, run_id, reservation.dns_scope, reservation.paired, include_tcp=reservation.include_tcp)
         if verified != evidence:
             raise NetworkSmokeStoreError("The supplied packet sample differs from its encoded evidence")
+        _verify_packet_admission(verified, startup.host_admission)
         if isinstance(verified, PairedPacketPrefix):
             _require_prefix_admission(startup, reservation)
         else:
