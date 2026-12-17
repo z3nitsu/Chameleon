@@ -20,6 +20,7 @@ import re
 import socket
 import stat
 import struct
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
@@ -422,6 +423,111 @@ def _check_peer(policy: DirectLogProviderPolicy, budget: Budget, *, socket_path:
     budget.check()
 
 
+@dataclass(frozen=True, slots=True)
+class _PinnedDaemonEndpoint:
+    """Process and listener checks valid for the lifetime of the caller's descriptor stack."""
+
+    root: LogIdentity
+    root_mount: int
+    executable: LogIdentity
+    require_listener: Callable[[], tuple[int, tuple[tuple[LogIdentity, int], ...], tuple[int, int]]]
+    recheck: Callable[[], None]
+
+
+def _pin_daemon_endpoint(
+    stack: ExitStack, policy: DirectLogProviderPolicy, *, host_boot_id: str, namespace: LogIdentity,
+    budget: Budget, expected_network_namespace: NetworkNamespaceIdentity | None = None,
+) -> _PinnedDaemonEndpoint:
+    monolithic = policy if type(policy) is MonolithicDirectLogProviderPolicy else None
+    proc = _open_directory(stack, "/proc")
+    _require_procfs(proc)
+    _require_caller_pid_namespace(proc)
+    process_name = str(policy.pid)
+    process = _open_directory(stack, process_name, parent=proc)
+    initial_process = _identity(os.fstat(process))
+    thread = _descend(stack, proc, str(os.getpid()), "task", str(get_native_id()))
+    fdinfo = _open_directory(stack, "fdinfo", parent=thread)
+    caller_ns = _open_directory(stack, "ns", parent=thread)
+    provider_ns = _open_directory(stack, "ns", parent=process)
+    daemon_fd = _open_directory(stack, "fd", parent=process)
+    daemon_net = _open_directory(stack, "net", parent=process)
+    proc_mount = _mount_id(fdinfo, proc, os.fstat(proc).st_ino)
+    proc_dirs = (process, thread, fdinfo, caller_ns, provider_ns, daemon_fd, daemon_net)
+    descriptors = None
+    if expected_network_namespace is not None:
+        descriptors = _open_directory(stack, "fd", parent=thread)
+        proc_dirs += (descriptors,)
+    for fd in proc_dirs:
+        if _mount_id(fdinfo, fd, os.fstat(fd).st_ino) != proc_mount:
+            raise DirectLogProviderError("The delegated daemon proc paths cross the pinned proc mount")
+    _pin_mount_namespace(stack, caller_ns, namespace)
+    _pin_mount_namespace(stack, provider_ns, namespace)
+
+    path = PurePosixPath(policy.socket_path)
+    flags, _ = _linux_flags()
+    chain = _directory_chain(str(path.parent), 0, flags, stack)
+    caller_root, socket_parent = chain[0].fd, chain[-1].fd
+    root = LogIdentity(*_identity(os.fstat(caller_root)))
+    root_mount = _mount_id(fdinfo, caller_root, root.inode)
+
+    def require_current_daemon(holder: ExitStack) -> None:
+        budget.check()
+        if (
+            _boot_id(proc) != host_boot_id
+            or _identity(os.stat("/proc", follow_symlinks=False)) != _identity(os.fstat(proc))
+            or _identity(_entry_stat(process_name, proc)) != initial_process
+        ):
+            raise DirectLogProviderError("The host boot, proc mount or daemon process entry changed")
+        _require_caller_pid_namespace(proc)
+        _require_generation(process, policy)
+        _pin_mount_namespace(holder, caller_ns, namespace)
+        _pin_mount_namespace(holder, provider_ns, namespace)
+        if expected_network_namespace is not None and descriptors is not None:
+            try:
+                _, identity = _open_namespace_entry(
+                    holder, provider_ns, "net", fdinfo=fdinfo, descriptors=descriptors,
+                )
+            except (HostLinkIdentityError, OSError) as exc:
+                raise DirectLogProviderError("Could not establish the paired daemon network namespace") from exc
+            if identity != (expected_network_namespace.device, expected_network_namespace.inode):
+                raise DirectLogProviderError("The paired daemon network namespace differs from the enrolled link")
+        _require_root(process, fdinfo, root, root_mount)
+
+    def require_listener() -> tuple[int, tuple[tuple[LogIdentity, int], ...], tuple[int, int]]:
+        with ExitStack() as sample:
+            require_current_daemon(sample)
+            _check_chain(chain)
+            socket_info = _socket_at(socket_parent, path.name, policy.socket_identity)
+            if monolithic is not None and _private_monolithic_socket(socket_parent, path.name) != policy.socket_identity:
+                raise DirectLogProviderError("The monolithic read-write socket changed during inspection")
+            table = _read_entry(daemon_net, "unix", _MAX_UNIX_TABLE)
+            current = _listener_inode(table, policy.socket_path)
+            slot = _find_listener_fd(daemon_fd, current, budget)
+            _require_owned_listener(process, policy, slot, current, budget)
+            companions = []
+            if monolithic is not None:
+                for sibling in _MONOLITHIC_COMPANIONS:
+                    identity = _private_monolithic_socket(socket_parent, PurePosixPath(sibling).name)
+                    inode = _listener_inode(table, sibling)
+                    slot = _find_listener_fd(daemon_fd, inode, budget)
+                    _require_owned_listener(process, policy, slot, inode, budget, socket_path=sibling)
+                    companions.append((identity, inode))
+            return current, tuple(companions), _socket_access(socket_info)
+
+    # Hold the original network namespace while bracketing the sampled
+    # daemon, so a departing namespace cannot recycle the identity.
+    require_current_daemon(stack)
+    executable = _measure_executable(stack, process, policy, budget)
+
+    def recheck() -> None:
+        with ExitStack() as sample:
+            require_current_daemon(sample)
+        _executable_at(process, executable, policy.executable_path)
+        budget.check()
+
+    return _PinnedDaemonEndpoint(root, root_mount, LogIdentity(*_identity(executable)), require_listener, recheck)
+
+
 def inspect_direct_log_provider(
     policy: DirectLogProviderPolicy, *, serial_storage: DirectLogStoragePolicy, diagnostics_storage: DirectLogStoragePolicy,
     budget: Budget, peer_serial_storage: DirectLogStoragePolicy | None = None,
@@ -457,85 +563,10 @@ def inspect_direct_log_provider(
         storage = tuple(inspect_direct_log_storage(item, budget) for item in storage_policies)
         namespace = serial_storage.mount_namespace_identity
         with ExitStack() as stack:
-            proc = _open_directory(stack, "/proc")
-            _require_procfs(proc)
-            _require_caller_pid_namespace(proc)
-            process_name = str(policy.pid)
-            process = _open_directory(stack, process_name, parent=proc)
-            initial_process = _identity(os.fstat(process))
-            thread = _descend(stack, proc, str(os.getpid()), "task", str(get_native_id()))
-            fdinfo = _open_directory(stack, "fdinfo", parent=thread)
-            caller_ns = _open_directory(stack, "ns", parent=thread)
-            provider_ns = _open_directory(stack, "ns", parent=process)
-            daemon_fd = _open_directory(stack, "fd", parent=process)
-            daemon_net = _open_directory(stack, "net", parent=process)
-            proc_mount = _mount_id(fdinfo, proc, os.fstat(proc).st_ino)
-            proc_dirs = (process, thread, fdinfo, caller_ns, provider_ns, daemon_fd, daemon_net)
-            descriptors = None
-            if expected_network_namespace is not None:
-                descriptors = _open_directory(stack, "fd", parent=thread)
-                proc_dirs += (descriptors,)
-            for fd in proc_dirs:
-                if _mount_id(fdinfo, fd, os.fstat(fd).st_ino) != proc_mount:
-                    raise DirectLogProviderError("The delegated daemon proc paths cross the pinned proc mount")
-            _pin_mount_namespace(stack, caller_ns, namespace)
-            _pin_mount_namespace(stack, provider_ns, namespace)
-
-            path = PurePosixPath(policy.socket_path)
-            flags, _ = _linux_flags()
-            chain = _directory_chain(str(path.parent), 0, flags, stack)
-            caller_root, socket_parent = chain[0].fd, chain[-1].fd
-            root = LogIdentity(*_identity(os.fstat(caller_root)))
-            root_mount = _mount_id(fdinfo, caller_root, root.inode)
-
-            def require_current_daemon(holder: ExitStack) -> None:
-                budget.check()
-                if (
-                    _boot_id(proc) != serial_storage.host_boot_id
-                    or _identity(os.stat("/proc", follow_symlinks=False)) != _identity(os.fstat(proc))
-                    or _identity(_entry_stat(process_name, proc)) != initial_process
-                ):
-                    raise DirectLogProviderError("The host boot, proc mount or daemon process entry changed")
-                _require_caller_pid_namespace(proc)
-                _require_generation(process, policy)
-                _pin_mount_namespace(holder, caller_ns, namespace)
-                _pin_mount_namespace(holder, provider_ns, namespace)
-                if expected_network_namespace is not None and descriptors is not None:
-                    try:
-                        _, identity = _open_namespace_entry(
-                            holder, provider_ns, "net", fdinfo=fdinfo, descriptors=descriptors,
-                        )
-                    except (HostLinkIdentityError, OSError) as exc:
-                        raise DirectLogProviderError("Could not establish the paired daemon network namespace") from exc
-                    if identity != (expected_network_namespace.device, expected_network_namespace.inode):
-                        raise DirectLogProviderError("The paired daemon network namespace differs from the enrolled link")
-                _require_root(process, fdinfo, root, root_mount)
-
-            def require_listener() -> tuple[int, tuple[tuple[LogIdentity, int], ...], tuple[int, int]]:
-                with ExitStack() as sample:
-                    require_current_daemon(sample)
-                    _check_chain(chain)
-                    socket_info = _socket_at(socket_parent, path.name, policy.socket_identity)
-                    if monolithic is not None and _private_monolithic_socket(socket_parent, path.name) != policy.socket_identity:
-                        raise DirectLogProviderError("The monolithic read-write socket changed during inspection")
-                    table = _read_entry(daemon_net, "unix", _MAX_UNIX_TABLE)
-                    current = _listener_inode(table, policy.socket_path)
-                    slot = _find_listener_fd(daemon_fd, current, budget)
-                    _require_owned_listener(process, policy, slot, current, budget)
-                    companions = []
-                    if monolithic is not None:
-                        for sibling in _MONOLITHIC_COMPANIONS:
-                            identity = _private_monolithic_socket(socket_parent, PurePosixPath(sibling).name)
-                            inode = _listener_inode(table, sibling)
-                            slot = _find_listener_fd(daemon_fd, inode, budget)
-                            _require_owned_listener(process, policy, slot, inode, budget, socket_path=sibling)
-                            companions.append((identity, inode))
-                    return current, tuple(companions), _socket_access(socket_info)
-
-            # Hold the original network namespace while bracketing the sampled
-            # daemon, so a departing namespace cannot recycle the identity.
-            require_current_daemon(stack)
-            executable = _measure_executable(stack, process, policy, budget)
+            endpoint = _pin_daemon_endpoint(
+                stack, policy, host_boot_id=serial_storage.host_boot_id, namespace=namespace, budget=budget,
+                expected_network_namespace=expected_network_namespace,
+            )
             daemon_config = None
             if monolithic is not None:
                 config_inputs = {
@@ -543,32 +574,29 @@ def inspect_direct_log_provider(
                     "config_sha256": monolithic.daemon_config_sha256, "budget": budget, "operator_authorized": True,
                 }
                 daemon_config = inspect_monolithic_daemon_config(**config_inputs)
-            listener_inode, companions, access = require_listener()
+            listener_inode, companions, access = endpoint.require_listener()
             _check_peer(policy, budget)
             if monolithic is not None:
                 for sibling in _MONOLITHIC_COMPANIONS:
                     _check_peer(policy, budget, socket_path=sibling)
                 if inspect_monolithic_daemon_config(**config_inputs) != daemon_config:
                     raise DirectLogProviderError("The monolithic daemon configuration changed across endpoint verification")
-            latest, latest_companions, latest_access = require_listener()
+            latest, latest_companions, latest_access = endpoint.require_listener()
             if latest_access != access:
                 raise DirectLogProviderError("The provider socket group or mode changed across endpoint verification")
             if (latest, latest_companions) != (listener_inode, companions):
                 raise DirectLogProviderError("The dedicated listener changed across endpoint verification")
             if tuple(inspect_direct_log_storage(item, budget) for item in storage_policies) != storage:
                 raise DirectLogProviderError("The enrolled log storage caps changed across endpoint verification")
-            with ExitStack() as sample:
-                require_current_daemon(sample)
-            _executable_at(process, executable, policy.executable_path)
-            budget.check()
+            endpoint.recheck()
     except (DirectLogProviderError, TimeoutError):
         raise
     except (AttributeError, OSError, ValueError) as exc:
         raise DirectLogProviderError("Could not establish the enrolled direct-log provider and its exact endpoint") from exc
 
     facts = (
-        policy.uri, policy.pid, policy.start_ticks, root, root_mount,
-        namespace, LogIdentity(*_identity(executable)), policy.socket_identity, listener_inode, *storage,
+        policy.uri, policy.pid, policy.start_ticks, endpoint.root, endpoint.root_mount,
+        namespace, endpoint.executable, policy.socket_identity, listener_inode, *storage,
     )
     if monolithic is not None:
         if daemon_config is None or len(companions) != 2 or len({listener_inode, *(item[1] for item in companions)}) != 3:
