@@ -1,6 +1,25 @@
 # Install Chameleon
 
-Chameleon uses Python 3.12 or later with the standard-library `sqlite3` module. Start with world validation from the reviewed checkout or install the `chameleon-research` development wheel for the `chameleon` command. World configuration, evidence inspection, comparison, replay preparation, and the local research API require no lab. [Quick start](../README.md#start-without-a-vm)
+Chameleon uses Python 3.12 or later with the standard-library `sqlite3` module. Start with world validation from the reviewed checkout or install the `chameleon-research` wheel for the `chameleon` command. World configuration, evidence inspection, comparison, replay preparation, and the local research API require no lab. [Quick start](../README.md#start-without-a-vm)
+
+## Prepare a source archive
+
+A Git checkout already has the index used by the builder and installation verifier. For a Chameleon source tarball, start in the directory containing the archive. Obtain its SHA-256 independently and set `EXPECTED_SOURCE_SHA256` to the 64 lowercase hex digits. The adjacent checksum list helps detect copying errors but cannot establish provenance on its own.
+
+On Linux, verify the archive before extracting it into a fresh private directory. Create an index there for the package inputs only. No commit or remote is needed.
+
+```sh
+set -eu
+archive=chameleon-0.1.0rc1.tar.gz
+test "$(sha256sum "$archive" | cut -d ' ' -f 1)" = "${EXPECTED_SOURCE_SHA256:?missing trusted source digest}"
+source_dir=$(mktemp -d)
+tar -xzf "$archive" -C "$source_dir"
+cd "$source_dir/chameleon-0.1.0rc1"
+git init --quiet
+git add --force -- pyproject.toml README.md LICENSE chameleon
+```
+
+Use this procedure only on a fresh extraction. Adding files from an existing development tree could include local modules. Continue with the build below, or verify a matching core wheel directly. For a supplied workspace wheel, build the browser assets before verification. Keep the extracted directory while running the checks.
 
 ## Build a local wheel
 
