@@ -128,7 +128,8 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
         self.processes = Mock(side_effect=(self.before, self.after))
         self.entries["cgroup.procs"] = Mock(read=self.processes)
         self.group = _CurrentCgroup(
-            proc=0, proc_mount=0, task=0, fdinfo=0, descriptors=0, namespace_dir=0, namespaces={}, pid=27, tid=27,
+            proc=0, proc_mount=0, task=0, fdinfo=0, descriptors=0, namespace_dir=0, pid=27, tid=27,
+            namespaces={"pid": (30, (4, 1)), "time": (31, (4, 2))},
             boot_id="12345678-abcd-4321-9876-567890abcdef", mount=0, membership=Mock(), parts=("fixture",),
             chain=(), entries=self.entries, scope_sha256="d" * 64,
         )
@@ -139,7 +140,7 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
     def test_retains_the_original_membership_bytes_even_when_kernel_order_changes(self):
         report = self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
         self.assertEqual((report["schema_version"], report["scope"], report["process_count"]),
-                         (3, "current-cgroup-v2-counters", len(self.pids)))
+                         (4, "current-cgroup-v2-counters", len(self.pids)))
         self.assertEqual(report["membership"], {"before": self.before.decode("ascii"), "after": self.after.decode("ascii")})
         self.assertNotIn("cgroup.procs", report["raw"])
         self.assertEqual(self.processes.call_args_list, [call(self.budget), call(self.budget)])
@@ -179,10 +180,10 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
     def test_first_workload_sample_requires_exact_version_and_valid_memory_controls(self):
         snapshot = self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
         old_raw = {name: snapshot["raw"][name] for name in ("memory.current", "memory.peak", "cpu.stat", "cgroup.stat")}
-        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id))
+        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id, device=4, inode=3))
         for label, change in (
             ("older sample", {"schema_version": 2, "raw": old_raw}),
-            ("floating point version", {"schema_version": 3.0}),
+            ("floating point version", {"schema_version": 4.0}),
             ("missing controls", {"raw": old_raw}),
             ("inconsistent bounds", {"raw": snapshot["raw"] | {"memory.max.before": "max\n"}}),
             ("different process", {"membership": snapshot["membership"] | {"after": "27\n19\n3\n"}}),
@@ -197,8 +198,23 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
             ):
                 observe_workload_cgroup(self.group, namespace, self.budget, self.pids)
 
+    def test_workload_refuses_changed_namespaces_and_network_aliases(self):
+        sample = self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
+        for name, pair in sample["observer_namespaces"].items():
+            for network_id in (pair["inode"], 3):
+                network = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id, device=4, inode=network_id))
+                changed = dict(sample)
+                if network_id == 3:
+                    changed["observer_namespaces"] = sample["observer_namespaces"] | {name: pair | {"device": 5}}
+                with (
+                    self.subTest(namespace=name, network=network_id),
+                    patch.object(_CurrentCgroup, "observe", return_value=changed),
+                    self.assertRaisesRegex(ContainmentRejected, "namespace"),
+                ):
+                    observe_workload_cgroup(self.group, network, self.budget, self.pids)
+
     def test_following_sample_refuses_limit_and_local_event_drift(self):
-        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id))
+        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id, device=4, inode=3))
         previous = observe_workload_cgroup(self.group, namespace, self.budget, self.pids)
         events = self.entries["memory.events.local"].read.return_value
         for limit, counters in (
@@ -213,7 +229,7 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
                 observe_workload_cgroup(self.group, namespace, self.budget, self.pids, previous=previous)
 
     def test_paused_sample_refuses_cumulative_rollbacks_and_overlapping_windows(self):
-        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id))
+        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id, device=4, inode=3))
         self.processes.side_effect = b"27\n", b"27\n"
         # Leave a microsecond of rounding so usage can drop independently of its components.
         self.entries["cpu.stat"].read.return_value = b"usage_usec 6\nuser_usec 3\nsystem_usec 2\n"
@@ -239,7 +255,7 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
                 observe_workload_cgroup(self.group, namespace, self.budget, self.pids, previous=previous)
 
     def test_retirement_accepts_lower_current_memory_with_unchanged_cumulative_counters(self):
-        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id))
+        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id, device=4, inode=3))
         self.processes.side_effect = self.before, self.after, b"27\n", b"27\n"
         with patch("chameleon.cgroup_resources.monotonic_ns", side_effect=(10, 20, 20, 30)):
             admitted = observe_workload_cgroup(self.group, namespace, self.budget, self.pids)
@@ -302,7 +318,7 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
 
 class CgroupNamespaceRecheckTests(unittest.TestCase):
     def test_refuses_drift_in_either_current_or_held_namespace_before_reading_counters(self):
-        namespace_ids = {"mnt": (5, 301), "cgroup": (5, 302)}
+        namespace_ids = {"mnt": (5, 301), "cgroup": (5, 302), "time": (5, 303), "pid": (5, 304)}
         boot_id = "12345678-abcd-4321-9876-567890abcdef"
         proc = SimpleNamespace(st_dev=3, st_ino=110)
         ns_directory = SimpleNamespace(st_dev=3, st_ino=120)
@@ -315,7 +331,7 @@ class CgroupNamespaceRecheckTests(unittest.TestCase):
             fstat=lambda fd: {10: proc, 14: ns_directory}[fd],
         )
         membership = Mock()
-        namespaces = {"mnt": (30, namespace_ids["mnt"]), "cgroup": (31, namespace_ids["cgroup"])}
+        namespaces = {key: (fd, pair) for fd, (key, pair) in enumerate(namespace_ids.items(), 30)}
         group = _CurrentCgroup(
             proc=10, proc_mount=20, task=11, fdinfo=12, descriptors=13, namespace_dir=14,
             namespaces=namespaces, pid=27, tid=41, boot_id=boot_id, mount=21, membership=membership,
@@ -343,7 +359,7 @@ class CgroupNamespaceRecheckTests(unittest.TestCase):
                             "chameleon.cgroup_resources._namespace_fd_identity_at",
                             side_effect=lambda _fdinfo, _fds, _fd, kind: held[kind],
                         ),
-                        self.assertRaisesRegex(CgroupResourceError, "The observer's cgroup or mount namespace changed"),
+                        self.assertRaisesRegex(CgroupResourceError, "The observer's pinned namespace changed"),
                     ):
                         group.observe(budget)
                     membership.read.assert_not_called()
@@ -457,7 +473,12 @@ class CgroupResourceCliTests(unittest.TestCase):
                 retained = group.observe(budget, expected_pids=processes_after, retain_membership=True)
                 events_after = _kernel_stats(_read_bounded(directory / "memory.events.local").decode("ascii"))
                 self.assertEqual(_read_bounded(directory / "memory.max").decode("ascii"), limit)
-                self.assertEqual(retained["schema_version"], 3)
+                self.assertEqual(retained["schema_version"], 4)
+                self.assertEqual(set(retained["observer_namespaces"]), {"time", "pid"})
+                for name, identity in retained["observer_namespaces"].items():
+                    self.assertEqual(str(Path(f"/proc/thread-self/ns/{name}").readlink()), f"{name}:[{identity['inode']}]")
+                    self.assertGreater(identity["device"], 0)
+                self.assertNotEqual(retained["observer_namespaces"]["time"], retained["observer_namespaces"]["pid"])
                 for boundary in ("before", "after"):
                     observed = parse_cgroup_processes(retained["membership"][boundary].encode("ascii"))
                     self.assertTrue(observed == processes_after, "The retained kernel roster differs from the independent read")

@@ -18,7 +18,7 @@ from .cgroup_counters import (
     CgroupResourceError, _MAX_COUNTER, _MAX_PID, parse_cgroup_counter, parse_cgroup_membership, parse_cgroup_processes,
     parse_cgroup_stats, parse_memory_control,
 )
-from .cgroup_workload_evidence import verify_workload_sample
+from .cgroup_workload_evidence import WORKLOAD_SAMPLE_VERSION, verify_workload_sample
 from .controller import Budget, ContainmentRejected
 from .direct_log_storage import _read_mountinfo
 from .evidence_manifest import EvidenceError, canonical_json
@@ -33,6 +33,7 @@ from .network_environment import MAX_MACHINES
 _MOUNT = "/sys/fs/cgroup"
 _CGROUP2_SUPER_MAGIC = 0x63677270
 _NAMESPACES = ("mnt", "cgroup")
+_WORKLOAD_NAMESPACES = ("pid", "time")
 _CPU_FIELDS = ("usage_usec", "user_usec", "system_usec")
 _TREE_FIELDS = ("nr_descendants", "nr_dying_descendants")
 _COUNTER_LIMITS = {
@@ -129,6 +130,16 @@ class _CurrentCgroup:
     entries: dict[str, _Entry]
     scope_sha256: str
 
+    @property
+    def observer_namespaces(self) -> dict[str, dict[str, int]]:
+        if not all(name in self.namespaces for name in _WORKLOAD_NAMESPACES):
+            raise CgroupResourceError("Workload measurement requires pinned PID and time namespaces")
+        result = {}
+        for name in _WORKLOAD_NAMESPACES:
+            _, (device, inode) = self.namespaces[name]
+            result[name] = {"device": device, "inode": inode}
+        return result
+
     def _recheck(self, budget: Budget) -> None:
         budget.check()
         if (
@@ -150,7 +161,7 @@ class _CurrentCgroup:
                     current_namespaces, self.namespace_dir, name, fdinfo=self.fdinfo, descriptors=self.descriptors,
                 )
                 if current != expected or _namespace_fd_identity_at(self.fdinfo, self.descriptors, fd, name) != expected:
-                    raise CgroupResourceError("The observer's cgroup or mount namespace changed")
+                    raise CgroupResourceError("The observer's pinned namespace changed")
         root = os.fstat(self.chain[0])
         if (
             _identity(os.stat(_MOUNT, follow_symlinks=False)) != _identity(root)
@@ -222,7 +233,8 @@ class _CurrentCgroup:
         if end <= start:
             raise CgroupResourceError("The cgroup observation clock did not advance")
         report: dict[str, object] = {
-            "schema_version": 3 if retain_membership else 1, "scope": "current-cgroup-v2-counters", "scope_sha256": self.scope_sha256,
+            "schema_version": WORKLOAD_SAMPLE_VERSION if retain_membership else 1,
+            "scope": "current-cgroup-v2-counters", "scope_sha256": self.scope_sha256,
             "window_start_ns": start, "window_end_ns": end, "process_count": len(processes),
             "descendants": tree["nr_descendants"], "dying_descendants": tree["nr_dying_descendants"],
             "memory_current_bytes": current_bytes, "lifetime_memory_peak_bytes": peak_bytes,
@@ -231,6 +243,7 @@ class _CurrentCgroup:
                     "cpu.stat": cpu.decode("ascii"), "cgroup.stat": tree_raw.decode("ascii"), **controls},
         }
         if retain_membership:
+            report["observer_namespaces"] = self.observer_namespaces
             report["membership"] = {"before": process_text.decode("ascii"), "after": final_process_text.decode("ascii")}
         return report
 
@@ -259,8 +272,10 @@ def open_current_cgroup(*, budget: Budget, workload_controls: bool = False) -> I
                 raise CgroupResourceError("The observer's proc directories crossed their mount boundary")
             namespaces = {
                 name: _open_namespace_entry(stack, namespace_dir, name, fdinfo=fdinfo, descriptors=descriptors)
-                for name in _NAMESPACES
+                for name in (_NAMESPACES + _WORKLOAD_NAMESPACES if workload_controls else _NAMESPACES)
             }
+            if len({identity for _, identity in namespaces.values()}) != len(namespaces):
+                raise CgroupResourceError("Observer namespace identities must be distinct")
             boot_id = _boot_id(proc)
             membership = _open_entry(stack, task, "cgroup", MAX_CGROUP_MEMBERSHIP_BYTES, fdinfo, proc_mount)
             parts = parse_cgroup_membership(membership.read(budget))
@@ -318,7 +333,7 @@ def observe_workload_cgroup(
         raise ContainmentRejected("The UDP workload cgroup belongs to a different host boot")
     snapshot = group.observe(budget, expected_pids=expected_pids, retain_membership=True)
     version = snapshot.get("schema_version")
-    if type(version) is not int or version != 3 or type(snapshot.get("membership")) is not dict:
+    if type(version) is not int or version != WORKLOAD_SAMPLE_VERSION or type(snapshot.get("membership")) is not dict:
         raise ContainmentRejected("The UDP workload requires retained cgroup membership and memory controls at each sample")
     if snapshot.get("scope_sha256") != group.scope_sha256:
         raise ContainmentRejected("The UDP workload cgroup scope changed")
@@ -328,6 +343,12 @@ def observe_workload_cgroup(
         current = verify_workload_sample(snapshot, expected_pids, previous=previous)
     except EvidenceError as exc:
         raise ContainmentRejected(str(exc)) from exc
+    identities = group.observer_namespaces
+    if snapshot["observer_namespaces"] != identities or any(
+        (item["device"], item["inode"]) == (namespace.identity.device, namespace.identity.inode)
+        for item in identities.values()
+    ):
+        raise ContainmentRejected("The workload PID or time namespace differs from its pin or aliases the network namespace")
     if required_leaf_memory_bytes is not None and current.limit_bytes != required_leaf_memory_bytes:
         raise ContainmentRejected("The observed leaf memory.max differs from the required byte limit")
     budget.check()

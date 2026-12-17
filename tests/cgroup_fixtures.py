@@ -1,7 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Synthetic kernel records for profiled native workload tests."""
 
+from copy import deepcopy
 from dataclasses import replace
+
+
+def namespace_sample(sample, namespaces=None):
+    """Add the observer's two distinct nsfs identities to a memory sample."""
+    if namespaces is None:
+        namespaces = {"pid": {"device": 4, "inode": 1}, "time": {"device": 4, "inode": 2}}
+    return {**sample, "schema_version": 4, "observer_namespaces": deepcopy(namespaces)}
+
+
+def with_observer_namespaces(workload, namespaces=None):
+    return replace(workload, **{
+        phase: namespace_sample(getattr(workload, phase), namespaces)
+        for phase in ("before", "admitted", "retired")
+    })
 
 
 def memory_sample(sample, *, limit=1048576, events=(0, 0, 0, 0, 0)):

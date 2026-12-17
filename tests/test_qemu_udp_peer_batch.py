@@ -55,7 +55,7 @@ from chameleon.udp_peer_probe_evidence import UdpPeerProbeEvidenceError
 from chameleon.udp_peer_probe_packet import open_udp_probe_packet_output
 from chameleon.unix_stream_diag import UnixSocketIdentity
 from chameleon.unix_stream_peer import UnixStreamPair
-from cgroup_fixtures import memory_sample
+from cgroup_fixtures import memory_sample, namespace_sample
 from native_journal_fixture import start_scripted_roster
 from test_boot_artifacts import UID, policy as boot_policy
 from test_network_dns_port import frame_with_length, recv_exact
@@ -254,7 +254,8 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
     def scripted_workload_cgroup(self, *, fail_at=None, boot_id=NAMESPACE.boot_id, legacy_at=None, missing_at=None,
                                  change_limit_at=None, rollback_at=None):
         self.policy = replace(self.policy, firmware=parse_native_qemu_firmware(_firmware_document()))
-        group = Mock(boot_id=boot_id, pid=_CONTROLLER_PID, scope_sha256=_CGROUP_SCOPE)
+        group = Mock(observer_namespaces=namespace_sample({})["observer_namespaces"],
+                     boot_id=boot_id, pid=_CONTROLLER_PID, scope_sha256=_CGROUP_SCOPE)
         phase_names = iter(("before", "admitted", "retired"))
         counter = iter(range(100, 1_000, 10))
 
@@ -305,8 +306,8 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
                 }
             if phase == legacy_at:
                 return snapshot
-            return memory_sample(snapshot, limit=None if phase == change_limit_at else 1048576,
-                                 events=(0, int(phase == "retired"), 0, 0, 0))
+            return namespace_sample(memory_sample(snapshot, limit=None if phase == change_limit_at else 1048576,
+                                 events=(0, int(phase == "retired"), 0, 0, 0)))
 
         @contextmanager
         def open_group(*, budget, workload_controls):
@@ -549,7 +550,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         guests = tuple(entry.generation for entry in self.exits)
         self.assertEqual(workload.guests, guests)
         self.assertEqual(group.observe.call_count, 3)
-        self.assertTrue(all(row["schema_version"] == 3 for row in (workload.before, workload.admitted, workload.retired)))
+        self.assertTrue(all(row["schema_version"] == 4 for row in (workload.before, workload.admitted, workload.retired)))
         self.assertEqual(workload.before["membership"], {"before": "500\n", "after": "500\n"})
         self.assertEqual(workload.retired["membership"], workload.before["membership"])
         self.assertNotEqual(workload.admitted["membership"]["before"], workload.admitted["membership"]["after"])

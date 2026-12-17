@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
 import unittest
@@ -20,6 +21,10 @@ from chameleon.qemu_batch_journal import BatchGeneration
 from chameleon.qemu_udp_probe_config import _configuration
 from cgroup_fixtures import memory_sample
 from test_qemu_udp_probe_config import _document, _firmware_document
+
+
+_PHASES = ("before", "admitted", "retired")
+_NAMESPACES = {"pid": {"device": 4, "inode": 1}, "time": {"device": 4, "inode": 2}}
 
 
 def snapshot(
@@ -87,6 +92,93 @@ class CgroupWorkloadEvidenceTests(unittest.TestCase):
             admitted=memory_sample(base.admitted, limit=limit, events=(3, 5, 11, 3, 1)),
             retired=memory_sample(base.retired, limit=limit, events=(3, 7, 13, 5, 3)),
         )
+
+    def namespace_document(self, workload, identities=_NAMESPACES):
+        document = decode_json_object(encode_cgroup_workload(workload))
+        document["schema_version"] = 5
+        for phase in _PHASES:
+            document[phase].update(schema_version=4, observer_namespaces=deepcopy(identities))
+        return document
+
+    def reject_namespace_samples(self, workload, document):
+        roster = dict.fromkeys(workload.launch_profile["guests"])
+        samples = {phase: document[phase] for phase in _PHASES}
+        with self.assertRaises(EvidenceError):
+            encode_cgroup_workload(replace(workload, **samples))
+        with self.assertRaises(EvidenceError):
+            self.verify(canonical_json(document) + b"\n", domain_initrds=roster)
+
+    def test_observer_namespaces_extend_the_measured_workload_without_upgrading_legacy_samples(self):
+        workload = self.measured_workload()
+        roster = dict.fromkeys(workload.launch_profile["guests"])
+        legacy = encode_cgroup_workload(workload)
+        self.assertEqual(decode_json_object(legacy)["schema_version"], 4)
+        summary = self.verify(legacy, domain_initrds=roster)
+        self.assertNotIn("observer_namespaces", summary)
+        maximum = 2**64 - 1
+        boundary = {"pid": {"device": maximum, "inode": 1}, "time": {"device": 1, "inode": maximum}}
+        for identities in (_NAMESPACES, boundary):
+            with self.subTest(identities=identities):
+                document = self.namespace_document(workload, identities)
+                raw = canonical_json(document) + b"\n"
+                observed = replace(workload, **{phase: document[phase] for phase in _PHASES})
+                self.assertEqual(encode_cgroup_workload(observed), raw)
+                self.assertEqual(self.verify(raw, domain_initrds=roster), summary | {
+                    "observer_namespaces": identities, "artifact_sha256": sha256(raw).hexdigest(),
+                })
+                with self.assertRaises(EvidenceError):
+                    encode_cgroup_workload(replace(observed, launch_profile=None))
+
+    def test_observer_namespaces_must_agree_across_all_three_phases(self):
+        workload = self.measured_workload()
+        for phase in _PHASES:
+            for name in ("pid", "time"):
+                for field in ("device", "inode"):
+                    with self.subTest(phase=phase, name=name, field=field):
+                        document = self.namespace_document(workload)
+                        document[phase]["observer_namespaces"][name][field] += 10
+                        self.reject_namespace_samples(workload, document)
+            with self.subTest(mixed=phase):
+                document = self.namespace_document(workload)
+                document[phase] = getattr(workload, phase)
+                self.reject_namespace_samples(workload, document)
+
+    def test_uniform_invalid_namespace_identities_cannot_pass_as_stable(self):
+        workload = self.measured_workload()
+        for name in ("pid", "time"):
+            for field in ("device", "inode"):
+                for value in (0, -1, True, False, 1.0, "1", None, 2**64):
+                    with self.subTest(name=name, field=field, value=value):
+                        identities = deepcopy(_NAMESPACES)
+                        identities[name][field] = value
+                        self.reject_namespace_samples(workload, self.namespace_document(workload, identities))
+        for identities in (
+            None, [], {"pid": _NAMESPACES["pid"]}, _NAMESPACES | {"mnt": {"device": 4, "inode": 3}},
+            _NAMESPACES | {"time": _NAMESPACES["pid"]}, _NAMESPACES | {"pid": {"inode": 1}},
+            _NAMESPACES | {"time": _NAMESPACES["time"] | {"extra": 1}},
+        ):
+            with self.subTest(identities=identities):
+                self.reject_namespace_samples(workload, self.namespace_document(workload, identities))
+
+    def test_namespace_fields_require_matching_sample_and_envelope_versions(self):
+        workload = self.measured_workload()
+        roster = dict.fromkeys(workload.launch_profile["guests"])
+        legacy = decode_json_object(encode_cgroup_workload(workload))
+        current = self.namespace_document(workload)
+        for document in (legacy | {"schema_version": 5}, current | {"schema_version": 4}):
+            with self.subTest(envelope=document["schema_version"]):
+                with self.assertRaises(EvidenceError):
+                    self.verify(canonical_json(document) + b"\n", domain_initrds=roster)
+        for version in (3, 4):
+            with self.subTest(sample=version):
+                document = self.namespace_document(workload)
+                document["schema_version"] = version + 1
+                for phase in _PHASES:
+                    if version == 4:
+                        document[phase].pop("observer_namespaces")
+                    else:
+                        document[phase]["schema_version"] = 3
+                self.reject_namespace_samples(workload, document)
 
     def test_local_event_deltas_are_distinct_from_leaf_max_and_legacy_absence(self):
         legacy = self.profiled_workload()
