@@ -1819,6 +1819,31 @@ try {
   assert.ok(ghostWorld);
   await candidate.getByRole('combobox').selectOption(ghostWorld);
   await candidate.getByRole('checkbox', { name: /bbbbbbbb/ }).check();
+  // Preserve the original 64-bit tokens while changing one comparison assertion at a time.
+  for (const change of [
+    (report, finding) => { finding.candidate.runs[0].references[0].experiment_id = report.baseline.runs[0].experiment_id; },
+    (_, finding) => { finding.candidate.observed_runs++; },
+    (_, finding) => { finding.candidate.runs[0].omitted_references++; },
+    (_, finding) => { finding.candidate.runs[0].references[0].raw_ref.length = 0; },
+    (_, finding) => { finding.classification = 'baseline-only'; },
+    (_, finding) => { finding.candidate.runs[0].observed_count = JSON.rawJSON('1.00000000000000001'); },
+    report => { report.scopes[0].runs.reverse(); },
+    report => { report.comparison_identity.collectors.push(report.comparison_identity.collectors[0]); },
+  ]) {
+    await page.route(url => url.origin === session.origin && url.pathname === '/api/v1/compare', async route => {
+      const original = await route.fetch();
+      const report = JSON.parse(await original.text(), (_, value, context) =>
+        typeof value === 'number' && !Number.isSafeInteger(value) ? JSON.rawJSON(context.source) : value);
+      const finding = report.findings.find(item => item.candidate.runs[0].observed_count === 1);
+      assert.ok(finding);
+      change(report, finding);
+      await route.fulfill({ response: original, json: report });
+    }, { times: 1 });
+    await compareReport('/api/v1/compare');
+    await comparison.getByRole('alert').filter({ hasText: /unsupported|not a supported|invalid numeric token/ }).waitFor();
+    assert.equal(await comparison.getByRole('heading', { name: 'Findings' }).count(), 0);
+    assert.equal(await exportReport.count(), 0);
+  }
   const strictBytes = await compareAfterPinMismatch('/api/v1/compare', 'baseline');
   await comparison.getByRole('heading', { name: 'Findings' }).waitFor();
   await comparison.getByRole('heading', { name: 'Recorded wall duration' }).waitFor();

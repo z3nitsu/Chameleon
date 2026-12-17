@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import type { ComparisonReport, Coverage, EventReference, ObservationTime } from './api';
+import { integer } from './processTree';
+import { isWorkloadCounter } from './workloadCounters';
+
+type Run = ComparisonReport['baseline']['runs'][number];
+type Finding = ComparisonReport['findings'][number];
+type Scope = ComparisonReport['scopes'][number];
+type Evidence = { seen: Set<string>; count: number };
+
+const MAX_EVENTS = 20_000;
+const outcomes = new Set(['completed', 'rejected', 'failed', 'cancelled', 'timed-out', 'interrupted']);
+const eventTypes = new Set([
+  'process-start', 'process-exit', 'file-create', 'file-modify', 'file-delete', 'dns-query', 'dns-response',
+  'http-request', 'http-response', 'connection-attempt', 'connection-outcome', 'ethernet-exchange',
+  'fixture-exit', 'resource-sample', 'lifecycle',
+]);
+const limitations = new Set([
+  'coverage-missing', 'coverage-partial', 'coverage-unavailable', 'coverage-unsupported',
+  'fixture-completion-unconfirmed', 'clock-domain-unqualified', 'observation-window-mismatch',
+  'unmatchable-observations', 'possible-match-with-unknown-fields',
+]);
+
+function id(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(value);
+}
+
+function counter(value: unknown) {
+  return isWorkloadCounter(value, (1n << 63n) - 1n)
+    && (typeof value !== 'string' || BigInt(value) > BigInt(Number.MAX_SAFE_INTEGER));
+}
+
+// The controller's half-open windows use microseconds. Date alone loses their last three digits.
+function utc(value: unknown): bigint | null {
+  const parts = typeof value === 'string' && /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(?:Z|\+00:00)$/.exec(value);
+  if (!parts || parts[1].startsWith('0000')) return null;
+  const date = new Date(parts[1] + 'Z');
+  if (!Number.isFinite(date.valueOf()) || date.toISOString().slice(0, 19) !== parts[1]) return null;
+  return BigInt(date.valueOf()) * 1000n + BigInt((parts[2] ?? '').padEnd(6, '0'));
+}
+
+function instant(time: ObservationTime | null): bigint | null {
+  if (!time || !id(time.clock_domain) || Object.keys(time).length !== 3) return null;
+  if (time.basis === 'utc') return utc(time.timestamp);
+  return time.basis === 'monotonic' && counter(time.timestamp) ? BigInt(time.timestamp) : null;
+}
+
+function validReferences(evidence: Evidence, run: Run, count: number, refs: EventReference[], omitted: number,
+  coverage?: Coverage | null): boolean {
+  if (!integer(count, 0, MAX_EVENTS) || !Array.isArray(refs) || refs.length !== Math.min(2, count)
+    || omitted !== count - refs.length || (count && run.evidence_status === 'unavailable')) return false;
+  evidence.count += count;
+  if (evidence.count > MAX_EVENTS) return false;
+  for (const ref of refs) {
+    if (ref?.experiment_id !== run.experiment_id || !id(ref.event_id) || Object.keys(ref).length !== 4) return false;
+    const identity = ref.experiment_id + '/' + ref.event_id;
+    if (evidence.seen.has(identity)) return false;
+    evidence.seen.add(identity);
+    const raw = ref.raw_ref;
+    const time = instant(ref.observed_at);
+    if (time === null || !id(raw?.artifact_id) || Object.keys(raw).length !== 3
+      || !integer(raw.length, 1, 32 * 1024) || !integer(raw.offset, 0, 64 * 1024 * 1024 - raw.length)) return false;
+    if (coverage) {
+      const start = coverage.window_start;
+      const lower = instant(start);
+      const upper = instant(coverage.window_end);
+      if (!start || lower === null || upper === null || ref.observed_at.basis !== start.basis
+        || ref.observed_at.clock_domain !== start.clock_domain || time < lower || time >= upper) return false;
+    }
+  }
+  return true;
+}
+
+function windowKey(window: Finding['matched_controller_window_us']) {
+  if (window === null) return null;
+  if (!counter(window?.start_offset) || !counter(window.duration) || BigInt(window.duration) === 0n) return undefined;
+  return window.start_offset + '/' + window.duration;
+}
+
+function validScope(scope: Scope, runs: Run[], baselineSize: number, evidence: Evidence): boolean {
+  const matched = windowKey(scope.matched_controller_window_us);
+  if (matched === undefined || !Array.isArray(scope.runs) || scope.runs.length !== runs.length) return false;
+  const windows = new Set<string>();
+  let baseline = false, candidate = false;
+  for (const [index, run] of runs.entries()) {
+    const row = scope.runs[index];
+    if (row?.experiment_id !== run.experiment_id || !Array.isArray(row.normalization_limitations)
+      || !row.normalization_limitations.every(text => typeof text === 'string')
+      || !integer(row.distinct_keys_with_unknown_optional_fields, 0, MAX_EVENTS)) return false;
+    const coverage = row.coverage;
+    let reason: string | null = 'coverage-missing';
+    if (coverage !== null) {
+      if (coverage?.collector_id !== scope.collector_id || coverage.event_type !== scope.event_type) return false;
+      const { status, window_start: start, window_end: end, artifact_id } = coverage;
+      if (status === 'unavailable' || status === 'unsupported') {
+        if (start !== null || end !== null || artifact_id !== null) return false;
+        reason = 'coverage-' + status;
+      } else {
+        const from = instant(start), to = instant(end);
+        if (!start || !end || !id(artifact_id) || run.evidence_status === 'unavailable'
+          || (status !== 'complete' && status !== 'partial')
+          || start.basis !== end.basis || start.clock_domain !== end.clock_domain
+          || from === null || to === null || from >= to) return false;
+        const controller = start.basis === 'utc' && start.clock_domain === 'controller';
+        const origin = utc(run.started_at), finish = utc(run.ended_at);
+        if (origin === null || finish === null || (controller && (from < origin || to > finish))) return false;
+        if (status === 'partial') reason = 'coverage-partial';
+        else if (run.outcome !== 'completed') reason = 'fixture-completion-unconfirmed';
+        else if (!controller) reason = 'clock-domain-unqualified';
+        else {
+          windows.add((from - origin) + '/' + (to - from));
+          if (index < baselineSize) baseline = true;
+          else candidate = true;
+          reason = !matched ? 'observation-window-mismatch' : row.unmatchable_event_count ? 'unmatchable-observations' : null;
+        }
+      }
+    }
+    if (row.absence_blocked_by !== reason || !validReferences(evidence, run, row.unmatchable_event_count,
+      row.unmatchable_examples, row.omitted_unmatchable_references, coverage)) return false;
+  }
+  return baseline && candidate && windows.size === 1 ? matched !== null && windows.has(matched) : matched === null;
+}
+
+function validCohort(cohort: Finding['baseline'], runs: Run[], scope: Scope | undefined, offset: number,
+  matched: boolean, evidence: Evidence): boolean {
+  if (cohort?.total_runs !== runs.length || !Array.isArray(cohort.runs) || cohort.runs.length !== runs.length) return false;
+  let observed = 0, absent = 0, completeObserved = 0;
+  const complete: number[] = [];
+  for (const [index, run] of runs.entries()) {
+    const row = cohort.runs[index];
+    if (row?.experiment_id !== run.experiment_id) return false;
+    const { observed_count: count, comparison_limited_by: reason, count_complete: full } = row;
+    const entry = scope?.runs[index + offset];
+    if (full !== (reason === null) || (reason !== null && !limitations.has(reason))
+      || (entry && entry.absence_blocked_by !== (reason === 'possible-match-with-unknown-fields' ? null : reason))
+      || !validReferences(evidence, run, count === null ? 0 : count, row.references, row.omitted_references, entry?.coverage)) return false;
+    if (full) {
+      if (count === null || !matched || run.outcome !== 'completed' || run.evidence_status === 'unavailable'
+        || !id(row.coverage_artifact_id)
+        || (entry && entry.coverage?.artifact_id !== row.coverage_artifact_id)) return false;
+      complete.push(count);
+      if (count) completeObserved++;
+    } else if (count === 0 || row.coverage_artifact_id !== null
+      || (count && (reason === 'coverage-unavailable' || reason === 'coverage-unsupported'))) return false;
+    if (row.status !== (count === null ? 'indeterminate' : count === 0 ? 'observed-absence' : 'observed')) return false;
+    if (count === 0) absent++;
+    else if (count !== null) observed++;
+  }
+  return cohort.observed_runs === observed && cohort.observed_absence_runs === absent
+    && cohort.indeterminate_runs === runs.length - observed - absent
+    && cohort.complete_count_runs === complete.length && cohort.complete_observed_runs === completeObserved
+    && cohort.observed_count_variability === (complete.length < 2 ? null : new Set(complete).size > 1);
+}
+
+export function validComparisonFindings(report: ComparisonReport): boolean {
+  if (!Array.isArray(report?.findings) || report.findings.length > 256 || !integer(report.omitted_findings, 0, MAX_EVENTS)
+    || !Array.isArray(report.scopes) || report.scopes.length > 128 || !integer(report.omitted_scopes, 0, MAX_EVENTS)) return false;
+  const ids = new Set<string>();
+  for (const runs of [report.baseline?.runs, report.candidate?.runs]) {
+    if (!Array.isArray(runs) || !integer(runs.length, 1, 8)) return false;
+    for (const [i, run] of runs.entries()) {
+      if (typeof run?.experiment_id !== 'string' || !/^[0-9a-f]{32}$/.test(run.experiment_id)
+        || ids.has(run.experiment_id) || (i > 0 && runs[i - 1].experiment_id >= run.experiment_id)
+        || !outcomes.has(run.outcome) || !['partial', 'complete', 'unavailable'].includes(run.evidence_status)
+        || typeof run.manifest_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(run.manifest_sha256)) return false;
+      ids.add(run.experiment_id);
+    }
+  }
+  const roster = report.comparison_identity?.collectors;
+  if (!Array.isArray(roster) || roster.length > 128 || !roster.every(item => id(item?.id)
+    && typeof item.version === 'string' && /^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/.test(item.version))) return false;
+  const collectors = new Set(roster.map(item => item.id));
+  if (collectors.size !== roster.length) return false;
+  if (report.scopes.length + report.omitted_scopes > collectors.size * eventTypes.size) return false;
+  const before = report.baseline.runs, after = report.candidate.runs;
+  const runs = [...before, ...after];
+  // Every omitted group represents at least one additional event.
+  const evidence: Evidence = { seen: new Set(), count: report.omitted_findings };
+  const scopes = new Map<string, Scope>();
+  for (const scope of report.scopes) {
+    if (!collectors.has(scope?.collector_id) || !eventTypes.has(scope.event_type)) return false;
+    const key = scope.collector_id + '/' + scope.event_type;
+    if (scopes.has(key) || !validScope(scope, runs, before.length, evidence)) return false;
+    scopes.set(key, scope);
+  }
+  // Findings are retained first, so the report byte limit may omit a finding's scope.
+  const missing = new Set<string>();
+  for (const finding of report.findings) {
+    if (!collectors.has(finding?.collector_id) || !eventTypes.has(finding.event_type) || finding.event_type === 'resource-sample'
+      || !finding.normalized || typeof finding.normalized !== 'object' || Array.isArray(finding.normalized)) return false;
+    const key = finding.collector_id + '/' + finding.event_type;
+    const scope = scopes.get(key);
+    if (!scope) missing.add(key);
+    const window = windowKey(finding.matched_controller_window_us);
+    const { baseline, candidate } = finding;
+    if (window === undefined || (scope && windowKey(scope.matched_controller_window_us) !== window)
+      || !validCohort(baseline, before, scope, 0, window !== null, evidence)
+      || !validCohort(candidate, after, scope, before.length, window !== null, evidence)
+      || !(baseline.observed_runs || candidate.observed_runs)) return false;
+    const classification = baseline.observed_runs && candidate.observed_runs ? 'observed-in-both'
+      : baseline.observed_absence_runs === before.length && candidate.complete_observed_runs ? 'candidate-only'
+      : candidate.observed_absence_runs === after.length && baseline.complete_observed_runs ? 'baseline-only'
+      : 'indeterminate';
+    if (finding.classification !== classification) return false;
+  }
+  return missing.size <= report.omitted_scopes;
+}

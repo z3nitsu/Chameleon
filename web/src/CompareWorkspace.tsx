@@ -504,13 +504,14 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
     typeof value === "string" || Number.isSafeInteger(value) ? value.toLocaleString() : "See raw evidence";
 
   function evidenceFor({ collector_id, event_type }: Pick<Finding, "collector_id" | "event_type">): EvidenceHandler {
+    const version = report.comparison_identity.collectors.find((item) => item.id === collector_id)?.version;
     return (reference) => {
       const { experiment_id: runId, event_id: eventId, raw_ref: rawRef } = reference;
       const baseline = report.baseline.runs.find((item) => item.experiment_id === runId);
       const run = baseline ?? report.candidate.runs.find((item) => item.experiment_id === runId);
       if (run) onEvidence({
         runId, eventId, rawRef, manifestSha256: run.manifest_sha256, source: baseline ? "primary" : candidateSource,
-        anchor: { ...reference, collector_id, event_type },
+        anchor: { ...reference, collector_id, collector_version: version, event_type },
       });
     };
   }

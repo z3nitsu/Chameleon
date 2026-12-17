@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { validComparisonFindings } from './comparisonFindings';
 import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
 import { appendFilePage, FILE_PAGE_SIZE, type FileActivity, type FileActivityPage } from './fileActivity';
 import { appendProcessPage, PROCESS_PAGE_SIZE, type ProcessTree, type ProcessTreePage } from './processTree';
@@ -690,7 +691,7 @@ export interface BrokerMeasurement {
 
 interface ComparisonReportFields {
   normalization_version: number | string;
-  comparison_identity: Record<string, unknown>;
+  comparison_identity: Record<string, unknown> & { collectors: { id: string; version: string }[] };
   baseline: WorldValidation & { runs: ComparisonRun[] };
   candidate: WorldValidation & { runs: ComparisonRun[] };
   limitations: string[];
@@ -1221,7 +1222,8 @@ function isBrokerMeasurement(row: BrokerMeasurement, runIds: ReadonlySet<string>
 }
 
 function isComparisonReport(report: ComparisonReport | FixtureProfileReport | undefined): report is ComparisonReport {
-  if (!report || typeof report !== 'object' || !('normalization_version' in report)) return false;
+  if (!report || typeof report !== 'object' || !('normalization_version' in report)
+    || !validComparisonFindings(report)) return false;
   if (report.schema_version === 1) return true;
   if (report.schema_version !== 2 || !Array.isArray(report.broker_measurements)
     || report.broker_measurements.length > MAX_BROKER_MEASUREMENTS
@@ -1443,6 +1445,19 @@ function exactInteger(value: unknown, context?: { source: string }): unknown {
     return context.source;
   }
   return value;
+}
+
+function decodeReport(text: string): unknown {
+  return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => {
+    // Check the wire token before rounding can turn a fractional count or offset into an integer.
+    if (typeof value === 'number' && (!context || !/^(?:0|-?[1-9][0-9]{0,19})$/.test(context.source))) {
+      throw new ResearchError('response', 'The comparison response contains an invalid numeric token.');
+    }
+    if (key === 'timestamp' && typeof value === 'string' && /^[0-9]+$/.test(value)) {
+      throw new ResearchError('response', 'The comparison response contains a quoted numeric timestamp.');
+    }
+    return exactInteger(value, context);
+  });
 }
 
 function decode(text: string): unknown {
@@ -1731,7 +1746,7 @@ export class ResearchClient {
     if (!response.ok) throw responseError(response, decode(await response.text()));
     const bytes = await readResponseBytes(response, MAX_REPORT_BYTES, 'comparison report', signal);
     signal?.throwIfAborted();
-    const report = decodeJsonBytes(bytes) as T;
+    const report = decodeJsonBytes(bytes, decodeReport) as T;
     return {
       report,
       file: new Blob([bytes], { type: 'application/json' }),
@@ -2075,7 +2090,7 @@ export class ResearchClient {
     if (!response.ok) throw responseError(response, decode(await response.text()));
     const verifiedBytes = await readResponseBytes(response, MAX_VERIFIED_REPORT_RESPONSE_BYTES, 'comparison report', signal);
     signal?.throwIfAborted();
-    const verified = decodeJsonBytes(verifiedBytes) as {
+    const verified = decodeJsonBytes(verifiedBytes, decodeReport) as {
       kind?: unknown; report_sha256?: unknown; candidate_source?: unknown;
       report?: ComparisonReport | FixtureProfileReport;
     } | null;
