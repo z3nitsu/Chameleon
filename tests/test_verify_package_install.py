@@ -11,6 +11,7 @@ from pathlib import Path
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
@@ -19,8 +20,9 @@ from chameleon.worlds import load_world
 from tools import verify_package_install as verify
 
 
-_DIST = "chameleon_research-0.1.0.dev0.dist-info"
-_WHEEL = "chameleon_research-0.1.0.dev0-py3-none-any.whl"
+_VERSION = tomllib.loads((verify._ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+_DIST = f"chameleon_research-{_VERSION}.dist-info"
+_WHEEL = f"chameleon_research-{_VERSION}-py3-none-any.whl"
 _RECORD = f"{_DIST}/RECORD"
 _LICENSE = (verify._ROOT / "LICENSE").read_bytes()
 
@@ -30,9 +32,9 @@ def _members(*, workspace=False):
         "chameleon/__init__.py": b"",
         "chameleon/__main__.py": b"# synthetic fixture\n",
         f"{_DIST}/METADATA": (
-            b"Metadata-Version: 2.4\nName: chameleon-research\nVersion: 0.1.0.dev0\nRequires-Python: >=3.12\n"
-            b"License-Expression: GPL-3.0-or-later\nLicense-File: LICENSE\n\n"
-        ),
+            f"Metadata-Version: 2.4\nName: chameleon-research\nVersion: {_VERSION}\nRequires-Python: >=3.12\n"
+            "License-Expression: GPL-3.0-or-later\nLicense-File: LICENSE\n\n"
+        ).encode("ascii"),
         f"{_DIST}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n\n",
         f"{_DIST}/entry_points.txt": b"[console_scripts]\nchameleon = chameleon.__main__:main\n",
         f"{_DIST}/licenses/LICENSE": _LICENSE,
@@ -130,7 +132,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
         if workspace:
             members = _members(workspace=True) if built_assets is None else built_assets
             assets = {name: sha256(value).digest() for name, value in members.items() if name.startswith("chameleon/_workspace/")}
-        verify._verify_archive(raw, distribution="chameleon-research", version="0.1.0.dev0",
+        verify._verify_archive(raw, distribution="chameleon-research", version=_VERSION,
                                workspace_assets=assets, license_bytes=_LICENSE, modules=_MODULES)
 
     def test_accepts_exact_core_or_workspace_asset_shape(self):
@@ -208,6 +210,13 @@ class VerifyPackageInstallTests(unittest.TestCase):
         ):
             with self.subTest(name=name), self.assertRaises(verify.PackageVerificationError):
                 self.check_archive(_wheel(members | {f"{_DIST}/{name}": value}))
+
+    def test_rejects_previous_version_in_resealed_wheel_metadata(self):
+        members = _members()
+        metadata = f"{_DIST}/METADATA"
+        members[metadata] = members[metadata].replace(f"Version: {_VERSION}".encode("ascii"), b"Version: 0.0.1")
+        with self.assertRaisesRegex(verify.PackageVerificationError, "metadata"):
+            self.check_archive(_wheel(members))
 
     def test_wheel_pin_refuses_a_repacked_archive_before_install(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
