@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Never
 
 from .config import ConfigurationError, read_json_object
-from .paired_launch import add_qualification_arguments, qualification_from_args
+from .paired_launch import add_qualification_arguments, add_transfer_requirements, qualification_from_args
 from .worlds import DEFAULT_TIMEOUT_SECONDS, load_world
 
 if TYPE_CHECKING:
@@ -448,14 +448,7 @@ def main(argv: list[str] | None = None) -> int:
         "--require-transfer-clock", action="store_true",
         help="Require both --link-controls reports and paused admission to share a verified host clock",
     )
-    paired_verify_paused.add_argument(
-        "--require-stable-framing", action="store_true",
-        help="Require identical per-TAP virtio header sizes in both --link-controls reports",
-    )
-    paired_verify_paused.add_argument(
-        "--require-quiet-link", action="store_true",
-        help="Require matching host clocks and unchanged bridge and TAP counters between --link-controls reports",
-    )
+    add_transfer_requirements(paired_verify_paused)
     paired_verify_paused.add_argument("--corroborate-journals", action="store_true", help="Cross-check the complete paired lifecycle journals")
     paired_startup = paired_actions.add_parser("verify-startup", help="Match sealed simulator startup to both role journals")
     add_qualification_arguments(paired_startup, required=False)
@@ -1308,7 +1301,9 @@ def main(argv: list[str] | None = None) -> int:
                 from .paired_lab_config import load_paired_lab
                 from .paired_startup_journals import verify_paired_startup_journals
 
-                check_controls = any(value is not None for value in (args.qualification, args.ruleset, args.link_controls))
+                check_controls = args.require_quiet_link or args.require_stable_framing or any(
+                    value is not None for value in (args.qualification, args.ruleset, args.link_controls)
+                )
                 prior = qualification_from_args(args) if check_controls else None
                 lab = load_paired_lab(args.lab)
                 if args.require_interruption_reference:

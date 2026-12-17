@@ -773,6 +773,8 @@ chameleon paired verify-startup --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
   --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256"
 ```
 
+To require unchanged counters or TAP framing during this readback, add `--require-quiet-link` or `--require-stable-framing` with the three qualification inputs. With those inputs, `qualification.report_requirements` records the two checks selected for this verification. It makes no claim about the options used for the original launch.
+
 This checks the paused run and transfer reports against their original journals and the sealed launch record. A successful check sets `reports_verified` to true. Older admissions without a launch record support only the journal check. Neither mode verifies live containment.
 
 The command checks the sealed enrollment, simulator prefix, byte ranges and host admission against the recorded controller run and both role histories. Each role reports its identity digest, acknowledged operations and `resume_acknowledged`. The `diagnostics` entries point to the original journal sequences. A successful verification can report `outcome: failed`. For example, the controller can enter `execute` and refuse its final readiness check before recording any analysis resume. Check the operation list alongside the outcome and evidence status.
@@ -782,6 +784,15 @@ This read-only check never opens a provider session. A missing host admission, i
 ##### Run, recover, and replay
 
 Run and replay require the [clock-bound qualification](#match-host-controls-to-paused-admission) for this enrollment. Set `PAUSED_RUN_ID` to the qualifying run ID, separate from any replay source or interruption reference. Use its independently retained `REPORT_SHA256`, the original firewall listing and both control files with their original digests. The controller checks the four journals and requires clock evidence even if you previously used the historical reader with less strict options.
+
+For stricter admission, add either or both of these options to `paired run`, `paired replay` or the [packet interruption test](#qualify-interrupted-packet-collection).
+
+| Option | Additional reason to refuse dispatch |
+| --- | --- |
+| `--require-quiet-link` | A bridge or TAP counter changed between the two transfer series. This includes changes to error and drop totals. |
+| `--require-stable-framing` | Either TAP used a different virtio header length in the second series. The two TAPs can use different lengths from each other. |
+
+Apply the options to each invocation. A previous `verify-paused` result does not set the policy for a later command. The controller rechecks the original reports before controller setup. These options cover the recorded qualification interval only. Recovery remains available without the reports.
 
 Under the lease, the controller matches the original journal entry, live provider, host policy and clock before restoring the domains. Each new link inspection must follow the final control series. An idle refusal can leave a pending run without a VM mutation. Inspect its status, resolve any drift and recover using the original enrollment. Recovery and paused qualification take no prior qualification arguments. Repeat qualification after a deployment change.
 

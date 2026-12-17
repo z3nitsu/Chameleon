@@ -20,7 +20,7 @@ from chameleon.paired_network_smoke_session import PairedEvidenceLocation
 from tools import qualify_paired_interruption as tool
 from test_libvirt_control import STORAGE
 import test_paired_admission as admission
-from test_paired_controller_cli import QUALIFICATION, QUALIFICATION_FLAGS, incomplete_qualification_flags
+from test_paired_controller_cli import LINK_REQUIREMENTS, QUALIFICATION, QUALIFICATION_FLAGS, incomplete_qualification_flags
 import test_paired_interruption_prefix as packets
 
 
@@ -123,6 +123,17 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.assertNotIn(self.features.namespace.boot_id, output.getvalue())
         self.assertEqual(self.tap.call_count, 2)
         self.active.run.assert_called_once()
+
+    def test_interruption_cli_forwards_independent_link_requirements(self):
+        for flags, quiet, stable in LINK_REQUIREMENTS:
+            with self.subTest(flags=flags), redirect_stdout(StringIO()):
+                self.session.reset_mock()
+                self.assertEqual(tool.main([*self.cli, *flags]), 0)
+                self.session.assert_called_once_with(
+                    self.lab, self.state, operator_authorized=True, capture_dns=True,
+                    qualification=replace(QUALIFICATION, require_quiet_link=quiet, require_stable_framing=stable),
+                )
+                self.active.run.assert_called_once()
 
     def test_cli_requires_all_qualification_inputs_even_with_authorization(self):
         for missing, flags in incomplete_qualification_flags():

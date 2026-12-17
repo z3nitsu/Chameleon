@@ -206,6 +206,7 @@ def verify_launch_qualification(
     result, before = _verify_qualification(
         lab, state, run_id=qualification.run_id, report_sha256=qualification.report_sha256, corroborate_journals=True,
         ruleset=qualification.ruleset, link_controls=qualification.link_controls, require_transfer_clock=True,
+        require_quiet_link=qualification.require_quiet_link, require_stable_framing=qualification.require_stable_framing,
     )
     controls = cast(dict, result["link_controls"])
     if before is None or "clock" not in controls:

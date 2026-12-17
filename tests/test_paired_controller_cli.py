@@ -47,6 +47,12 @@ _QUALIFICATION_GROUPS = (
     ("--link-controls", *map(str, QUALIFICATION.link_controls)),
 )
 QUALIFICATION_FLAGS = tuple(value for group in _QUALIFICATION_GROUPS for value in group)
+LINK_REQUIREMENTS = (
+    ((), False, False),
+    (("--require-quiet-link",), True, False),
+    (("--require-stable-framing",), False, True),
+    (("--require-quiet-link", "--require-stable-framing"), True, True),
+)
 
 SOURCE_ID = "6dba08609a2f468aa7381d71e74bbf59"
 RECORD = RunRecord(
@@ -127,6 +133,31 @@ class PairedControllerCliTests(unittest.TestCase):
         self.assert_cancellable(self.session.replay, SOURCE_ID, manifest_sha256=digest)
         self.session.run.assert_not_called()
         self.session.recover.assert_not_called()
+
+    def test_run_and_replay_forward_independent_link_requirements(self):
+        for operation, source in (("run", None), ("replay", SOURCE_ID)):
+            for flags, quiet, stable in LINK_REQUIREMENTS:
+                with self.subTest(operation=operation, flags=flags):
+                    self.session_type.reset_mock()
+                    code, _, errors = self.invoke(operation, *QUALIFICATION_FLAGS, *flags, source=source)
+                    self.assertEqual((code, errors), (0, ""))
+                    self.session_type.assert_called_once()
+                    qualification = self.session_type.call_args.kwargs["qualification"]
+                    self.assertIs(qualification.require_quiet_link, quiet)
+                    self.assertIs(qualification.require_stable_framing, stable)
+                    self.assertEqual(qualification, replace(
+                        QUALIFICATION, require_quiet_link=quiet, require_stable_framing=stable,
+                    ))
+                    getattr(self.session, operation).assert_called_once()
+
+    def test_recovery_cannot_select_launch_link_requirements(self):
+        for flag in ("--require-quiet-link", "--require-stable-framing"):
+            with self.subTest(flag=flag):
+                code, output, errors = self.invoke("recover", flag)
+                self.assertEqual((code, output), (2, ""))
+                self.assertIn(flag, errors)
+        self.load.assert_not_called()
+        self.session_type.assert_not_called()
 
     def test_recovery_preserves_the_previous_outcome_and_installs_no_run_handler(self):
         self.session.recover.return_value = replace(RECORD, outcome=Outcome.INTERRUPTED, exit_code=None)

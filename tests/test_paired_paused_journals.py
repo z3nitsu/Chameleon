@@ -341,8 +341,34 @@ class PairedPausedJournalTests(unittest.TestCase):
                 session(scenario.lab, self.backup(_DATABASES[:-1]), operator_authorized=True, qualification=inputs).run()
         self.assertEqual(tuple(scenario.mutations), self.mutations)
 
-    def test_clocked_controls_admit_a_fresh_run_and_replay_using_the_original_journals(self):
+    def test_launch_enforces_selected_counter_and_framing_checks_before_controller_setup(self):
+        scenario = self.scenario
+        scenario.qualification.side_effect = paired_qualification.verify_launch_qualification
+        session = scripted_pair.session.PairedNetworkSmokeSession
         inputs = self._launch_inputs()
+        before = self._transfer_report(after=False)
+        with patch.object(session, "_controller", side_effect=AssertionError("unexpected controller")):
+            for option, message in (("require_quiet_link", "counter increased"), ("require_stable_framing", "header size")):
+                after = self._transfer_report(after=True)
+                if option == "require_quiet_link":
+                    self._offset_transfer_counters(after, {"bridge": {"tx_dropped": 1}})
+                else:
+                    after["vnet_header_bytes"]["analysis"] = 12
+                changed = replace(inputs, link_controls=self._transfer_files(before, after))
+                paired_qualification.verify_launch_qualification(scenario.lab, scenario.root, changed)
+                with self.subTest(option=option), self.assertRaisesRegex(ConfigurationError, message):
+                    session(
+                        scenario.lab, scenario.root, operator_authorized=True,
+                        qualification=replace(changed, **{option: True}),
+                    ).run()
+                with self.subTest(option=option), self.assertRaisesRegex(ConfigurationError, "boolean"):
+                    paired_qualification.verify_launch_qualification(
+                        scenario.lab, scenario.root, replace(changed, **{option: 1}),
+                    )
+        self.assertEqual(tuple(scenario.mutations), self.mutations)
+
+    def test_clocked_controls_admit_a_fresh_run_and_replay_using_the_original_journals(self):
+        inputs = replace(self._launch_inputs(), require_quiet_link=True, require_stable_framing=True)
         scenario = self.scenario
         scenario.qualification.side_effect = paired_qualification.verify_launch_qualification
         session = scripted_pair.session.PairedNetworkSmokeSession(
@@ -393,7 +419,11 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.assertEqual(original["schema_version"], 2)
         self.assertIs(original["qualification"]["reports_verified"], False)
         self.assertIn("together", verify(source.run_id, pin, *flags[:3], expected=1))
-        checked = verify(source.run_id, pin, *flags)["qualification"]
+        for option in ("--require-quiet-link", "--require-stable-framing"):
+            self.assertIn("together", verify(source.run_id, pin, option, expected=1))
+        checked = verify(source.run_id, pin, *flags, "--require-quiet-link", "--require-stable-framing")["qualification"]
+        self.assertEqual(checked["report_requirements"], {"quiet_link": True, "stable_framing": True})
+        self.assertNotIn("report_requirements", original["qualification"])
         self.assertIs(checked["reports_verified"], True)
         self.assertIs(checked["live_containment_verified"], False)
         record = checked["record"]

@@ -235,6 +235,9 @@ def _corroborate(
         "ok": True, "schema_version": 2 if launch is not None else 1, "scope": "paired-startup-journals",
         **({"qualification": {
             "record": asdict(launch), "reports_verified": qualification is not None,
+            **({"report_requirements": {
+                "quiet_link": qualification.require_quiet_link, "stable_framing": qualification.require_stable_framing,
+            }} if qualification is not None else {}),
             "live_containment_verified": False,
         }} if launch is not None else {}),
         "run_id": run_id, "manifest_sha256": manifest.sha256, "deployment_sha256": lab.sha256,
