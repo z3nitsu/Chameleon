@@ -3,7 +3,7 @@
 import { createRoot } from 'react-dom/client';
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { ResearchClient } from './api';
+import { ResearchClient, SYNTHETIC_COMPARISON_FIXTURE } from './api';
 import type { RecordedWorldSelection, RunPage, RunSummary } from './api';
 import { CompareWorkspace } from './CompareWorkspace';
 import { ControllerWorkspace } from './ControllerWorkspace';
@@ -205,10 +205,11 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
               <li key={item.experiment_id}>
                 <button type="button" className="run-row" onClick={() => browseRun(item.experiment_id)}
                   aria-current={!pinnedEvidence && item.experiment_id === selected && screen === 'evidence' ? 'true' : undefined}
-                  aria-label={`${worldLabel(item.world)} run ${item.experiment_id}`}>
+                  aria-label={`${worldLabel(item.world)} run ${item.experiment_id}${item.fixture_id === SYNTHETIC_COMPARISON_FIXTURE ? ' · Synthetic demo' : ''}`}>
                   <span className="run-row-title"><strong>{worldLabel(item.world)}</strong>
                     <span className="mono run-id" title={item.experiment_id}>{item.experiment_id.slice(0, 8)}</span>
                   </span>
+                  {item.fixture_id === SYNTHETIC_COMPARISON_FIXTURE && <strong className="run-row-meta">Synthetic demo</strong>}
                   <span className="run-row-meta"><span>{formatStart(item.started_at)}</span>
                     <span className={`run-outcome ${item.outcome === 'completed' ? 'complete' : ''}`}>
                       {item.outcome?.replaceAll('-', ' ') ?? 'Unavailable'}

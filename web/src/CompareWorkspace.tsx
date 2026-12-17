@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { downloadReport } from "./downloadReport";
-import { isDigest } from "./api";
+import { isDigest, SYNTHETIC_COMPARISON_FIXTURE } from "./api";
 import type {
   ComparisonReport, EvidenceSource, FixtureProfileReport, RecordedWorldSelection, ReportDocument, ResearchClient, RunSummary,
 } from "./api";
@@ -225,7 +225,7 @@ function CohortSelector({ role, groups, group, draft, other, disabled, onChange,
                   <span className="compare-run-option-text">
                     <code className="mono">{id}</code>
                     <span className="subtle">
-                      {run.fixture_id ?? "Fixture unavailable"} · {run.outcome ? readable(run.outcome) : "Outcome unavailable"}
+                      {run.fixture_id === SYNTHETIC_COMPARISON_FIXTURE ? <strong>Synthetic demo</strong> : run.fixture_id ?? "Fixture unavailable"} · {run.outcome ? readable(run.outcome) : "Outcome unavailable"}
                       {run.evidence_status && ` · evidence ${readable(run.evidence_status)}`}
                       {run.started_at && <> · <time dateTime={run.started_at}>{run.started_at}</time></>}
                       {assigned && ` · in ${role === "baseline" ? "candidate" : "baseline"}`}
@@ -476,7 +476,7 @@ function matchesCohort(runs: readonly Pick<ResultRun, "experiment_id" | "manifes
   ));
 }
 
-function ComparisonResults({ client, report, candidateSource, onEvidence, onExport }: {
+function ComparisonResults({ client, report, candidateSource, onEvidence: openEvidence, onExport }: {
   client: ResearchClient;
   report: ComparisonReport;
   candidateSource: EvidenceSource;
@@ -488,6 +488,11 @@ function ComparisonResults({ client, report, candidateSource, onEvidence, onExpo
   const [scopeIndex, setScopeIndex] = useState(0);
   const [timelineFocus, setTimelineFocus] = useState<TimelineFocus | null>(null);
   const timelineSection = useRef<HTMLElement>(null);
+  const fixture = report.comparison_identity?.fixture;
+  const syntheticDemo = typeof fixture === "object" && fixture !== null && "id" in fixture && fixture.id === SYNTHETIC_COMPARISON_FIXTURE;
+  function onEvidence(selection: PinnedEvidenceSelection) {
+    openEvidence({ ...selection, syntheticDemo });
+  }
   const filtered = report.findings.map((finding, index) => ({ finding, index })).filter(
     ({ finding }) => classification === "all" || finding.classification === classification
   );
@@ -539,6 +544,7 @@ function ComparisonResults({ client, report, candidateSource, onEvidence, onExpo
             <button className="button" type="button" onClick={onExport}>Export report JSON</button>
           </div>
         </div>
+        {syntheticDemo && <p><strong>Synthetic demo</strong> · No VM ran.</p>}
         <p className="subtle compare-section-note">
           {ROLES.map((role) => (
             <span key={role}>

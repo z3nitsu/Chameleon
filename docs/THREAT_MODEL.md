@@ -14,6 +14,8 @@ Chameleon runs reviewed Linux fixtures on a shared research host. The principal 
 
 The trusted computing base includes the host kernel, KVM, QEMU, libvirt and its authorization policy, host filesystem and local accounts, Chameleon controller and lab policy, the bootstrap and baseline image, and the host components implementing containment and quotas. Root and other privileged host operators can change those assumptions. A configuration check has a time-of-check boundary. The qualification must establish how other roles are prevented from changing an admitted lab's topology during a run.
 
+The [comparison tutorial](COMPARISON.md#try-a-comparison-without-a-vm) reserves the fixture ID `synthetic-comparison-demo`. The controller refuses new reservations with that ID, and replay preparation rejects it. The workspace labels its records and linked evidence. Keep the example in a fresh directory under a trusted private parent, separate from live evidence. These labels communicate provenance supplied by the writer. A digest can detect changed bytes against a trusted pin, but cannot prove that a record represents a real execution.
+
 ## Threats and required controls
 
 | Threat | Required defense | Qualification evidence |

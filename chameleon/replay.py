@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import cast
 
 from .blackout_observation_evidence import BlackoutObservationEvidenceError
-from .controller import CleanupStatus, EvidenceStatus, Outcome, RunSpec
+from .controller import SYNTHETIC_COMPARISON_FIXTURE, CleanupStatus, EvidenceStatus, Outcome, RunSpec
 from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .events import EventType
 from .evidence import EvidenceBundle, EvidenceError
@@ -97,6 +97,8 @@ def prepare_bundle_replay(
             raise ReplayError("Replay requires a lowercase source manifest SHA-256")
         if manifest_sha256 != source_manifest:
             raise ReplayError("The replay source manifest does not match the selected SHA-256")
+    if manifest.run.fixture_id == SYNTHETIC_COMPARISON_FIXTURE:
+        raise ReplayError("Synthetic comparison examples cannot be replayed")
     if manifest.outcome is not Outcome.COMPLETED:
         raise ReplayError("Replay requires a completed source experiment")
     if (

@@ -15,10 +15,12 @@ from .blackout_observation_evidence import (
     verify_blackout_observation_events,
 )
 from .broker_comparison_measurements import summarize_broker_measurements
-from .controller import Outcome
+from .controller import SYNTHETIC_COMPARISON_FIXTURE, Outcome
 from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .evidence import EvidenceBundle, EvidenceError
-from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json
+from .evidence_manifest import (
+    SYNTHETIC_COMPARISON_NOTICE, CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json,
+)
 from .events import ClockBasis, Event, EventType, ResourceSample
 from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
@@ -566,6 +568,8 @@ def compare_bundles(
     broker_measurement_count = sum(len(run.broker_measurements) for run in runs)
     version = report_schema_version if report_schema_version is not None else (2 if broker_measurement_count else 1)
     limitations = list(_REPORT_LIMITATIONS)
+    if baseline[0].manifest.run.fixture_id == SYNTHETIC_COMPARISON_FIXTURE:
+        limitations.insert(0, SYNTHETIC_COMPARISON_NOTICE)
     if use_blackout_root:
         limitations.append(
             "Complete verified Blackout traces use the reviewed fixture launch as the lineage root. "

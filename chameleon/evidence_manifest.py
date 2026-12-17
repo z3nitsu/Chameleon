@@ -29,6 +29,11 @@ MAX_EVENT_LOG_BYTES = 32 * 1024 * 1024
 MAX_COVERAGE = 256
 MAX_MANIFEST_BYTES = 1024 * 1024
 
+SYNTHETIC_COMPARISON_NOTICE = (
+    "Synthetic teaching data. All observations, timestamps, identities and cleanup results are examples. "
+    "No application or VM ran."
+)
+
 
 class EvidenceError(ValueError):
     """An evidence operation failed validation or integrity checks."""

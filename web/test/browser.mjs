@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -2835,9 +2835,53 @@ try {
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(reportPosts, requestedReports);
+  // Add examples to a mixed inventory after the earlier pagination and coverage checks.
+  const demo = join(temporary, 'comparison-demo');
+  const generated = spawnSync(cliProgram, [...cliPrefix, 'demo', 'comparison', demo], {
+    ...serverOptions, encoding: 'utf8', timeout: 15000,
+  });
+  assert.equal(generated.status, 0, generated.error?.message ?? generated.stderr);
+  const receipt = JSON.parse(generated.stdout);
+  for (const { experiment_id: id } of [...receipt.baseline, ...receipt.candidate]) {
+    assert.match(id, /^[a-f0-9]{32}$/);
+    await cp(join(demo, 'evidence', id), join(primaryRoot, id), { recursive: true, force: false, errorOnExist: true });
+  }
+  await page.getByLabel('Bearer token', { exact: true }).fill(session.bearer_token);
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
+  const demoRow = page.getByRole('button', { name: new RegExp(receipt.inspect.experiment_id + ' .*Synthetic demo') });
+  await page.locator('.run-row').first().waitFor();
+  const moreRuns = page.getByRole('button', { name: 'Load more runs' });
+  while (await demoRow.count() === 0 && await moreRuns.isVisible()) {
+    const rows = await page.locator('.run-row').count();
+    await moreRuns.click();
+    await page.locator('.run-row').nth(rows).waitFor();
+  }
+  await demoRow.click();
+  const demoNotice = page.locator('.run-workspace > p').filter({ hasText: 'Synthetic demo · No VM ran.' });
+  await demoNotice.waitFor();
+  await page.getByRole('button', { name: 'Open recorded world', exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Prepare replay' }).count(), 0);
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  const demoReport = await readFile(join(demo, 'comparison.json'));
+  await verifiedSavedReport(await submitSavedReport('comparison.json', demoReport), demoReport, 'strict', 'primary');
+  await comparison.locator('p').filter({ hasText: 'Synthetic demo · No VM ran.' }).waitFor();
+  await comparison.getByRole('list', { name: 'Reported findings' }).getByRole('button').filter({ hasText: '503' }).click();
+  const { experiment_id: demoId, event_id: eventId } = receipt.inspect;
+  const originalResponse = page.waitForResponse(response =>
+    new URL(response.url()).pathname === `/api/v1/runs/${demoId}/events/${eventId}/raw`);
+  await comparison.locator(`.compare-finding-detail button[title^="${demoId} · ${eventId} ·"]`).click();
+  const demoResponse = await originalResponse;
+  assert.equal(demoResponse.status(), 200);
+  assert.equal(new URL(demoResponse.url()).searchParams.get('manifest_sha256'), receipt.inspect.manifest_sha256);
+  const demoBytes = await demoResponse.json();
+  const demoSample = JSON.parse(Buffer.from(demoBytes.data, 'base64').toString('utf8'));
+  assert.equal(demoSample.synthetic, true);
+  assert.equal(demoSample.payload.status_code, 503);
+  await demoNotice.waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence, process lineage and file activity, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, five-world studies, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for synthetic comparison inspection, authentication, scoped evidence, process lineage and file activity, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, five-world studies, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

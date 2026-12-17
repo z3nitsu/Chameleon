@@ -10,6 +10,17 @@ Start on your own computer with the offline tools. Live v0.1 experiments target 
 
 Use Python 3.12 or newer with SQLite support. Run these commands from the reviewed source checkout, or install a local wheel for the CLI and optional browser workspace. [Wheel installation](docs/INSTALL.md#install-and-verify)
 
+Try a [guided comparison](docs/COMPARISON.md#try-a-comparison-without-a-vm) in a new directory. It creates three synthetic Ghost Internet baselines and two synthetic Broken Internet candidates. No application, VM or network service runs during generation.
+
+```sh
+python -m chameleon demo comparison comparison-demo
+python -m chameleon verify-report comparison-demo/comparison.json comparison-demo/evidence
+```
+
+With the [workspace assets](docs/RESEARCH.md#browser-workspace) installed or built, run `python -m chameleon research serve comparison-demo/evidence --workspace`. In **Compare**, choose `comparison-demo/comparison.json` under **Saved report** and select **Open saved report**. Follow the HTTP 503 response to its raw record. The missing file deletion trace shows when a difference must remain indeterminate.
+
+To validate or compile a world from the checkout, use the example documents.
+
 ```sh
 python -m chameleon world validate examples/blackout.v1.json
 python -m chameleon world compile examples/broken-internet.v1.json

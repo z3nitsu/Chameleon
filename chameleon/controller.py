@@ -20,6 +20,7 @@ from .paused_report import PausedReportError, decode_paused_report, encode_pause
 from .storage_capacity import is_storage_capacity_error
 
 STORAGE_CAPACITY_EXHAUSTED = "storage-capacity-exhausted"
+SYNTHETIC_COMPARISON_FIXTURE = "synthetic-comparison-demo"
 MAX_TERMINAL_LIFECYCLE_ROWS = 256
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -711,6 +712,8 @@ class Controller:
     def _reserve(self, spec: RunSpec) -> str:
         if self._pending() is not None:
             raise RecoveryRequired("reconcile the pending run before starting another")
+        if spec.fixture_id == SYNTHETIC_COMPARISON_FIXTURE:
+            raise ValueError("The synthetic comparison fixture is reserved for offline examples")
         run_id = uuid4().hex
         with self._database() as db:
             db.execute(

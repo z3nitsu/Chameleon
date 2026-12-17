@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { canonicalConfigJson } from './api';
+import { canonicalConfigJson, SYNTHETIC_COMPARISON_FIXTURE } from './api';
 import { hexDump, sameLocator, useLoad, visibleText, type Request } from './runEvidence';
 import { PacketWorkspace } from './PacketWorkspace';
 import { FileActivityView, type FileFocus } from './FileActivityView';
@@ -34,6 +34,7 @@ const views = {
 type View = keyof typeof views;
 
 export type PinnedEvidenceSelection = {
+  syntheticDemo?: boolean;
   runId: string;
   manifestSha256: string;
   source: EvidenceSource;
@@ -347,6 +348,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const heading = useRef<HTMLHeadingElement>(null);
   const inspector = useRef<HTMLElement>(null);
   const canReadEvidence = pin !== undefined || run?.availability === 'sealed';
+  const syntheticDemo = pin ? pin.syntheticDemo : run?.fixture_id === SYNTHETIC_COMPARISON_FIXTURE;
   const worldSha256 = run?.availability === 'sealed' ? run.world_sha256 : null;
   const after = history.at(-1) ?? 0;
   const selectedId = selection.client === client ? selection.id : focusEventId;
@@ -398,9 +400,9 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
     return { raw, observation };
   } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin, linkedEvent]);
   const fetchReplay = useMemo<Request<ReplayPlan> | null>(() => (
-    !pin && canReadEvidence && replayRequest?.client === client && replayRequest.manifestSha256 === manifestSha256
+    !pin && !syntheticDemo && canReadEvidence && replayRequest?.client === client && replayRequest.manifestSha256 === manifestSha256
       ? signal => client.prepareReplay(runId, signal, replayRequest.manifestSha256) : null
-  ), [client, runId, pin, canReadEvidence, manifestSha256, replayRequest]);
+  ), [client, runId, pin, syntheticDemo, canReadEvidence, manifestSha256, replayRequest]);
   const lineageSelection = useMemo<ReplayLineageSelection | undefined>(() => {
     if (pin || run?.availability !== 'sealed' || run.outcome !== 'completed' || run.exit_code == null
         || !run.manifest_sha256 || !run.replay_of || !run.replay_source_manifest_sha256) return undefined;
@@ -425,7 +427,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const outcome = page?.outcome ?? run?.outcome;
   const cleanup = page?.cleanup ?? run?.cleanup;
   const evidence = page?.evidence_status ?? run?.evidence_status;
-  const canReplay = outcome === 'completed' && cleanup === 'verified' && evidence === 'complete' && run?.exit_code != null;
+  const canReplay = !syntheticDemo && outcome === 'completed' && cleanup === 'verified' && evidence === 'complete' && run?.exit_code != null;
   const kinds: readonly EventKind[] = views[view];
   const processRelations = view === 'Processes' && page ? observedProcesses(page.events, !eventType) : undefined;
   const term = search.trim().toLowerCase();
@@ -477,6 +479,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
         </button>}
       </div>}
     </header>
+    {syntheticDemo && <p><strong>Synthetic demo</strong> · No VM ran.</p>}
     {!canReadEvidence ? <p className="empty">The sealed manifest for this run is unavailable.</p> : <>
       <dl className="run-facts">
         {pin ? <>
@@ -488,7 +491,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
         </>}
         {(page || !pin) && <>
           <div><dt>Outcome</dt><dd>{outcome ?? 'Unavailable'}</dd></div>
-          <div><dt>{page ? 'Evidence coverage' : 'Declared evidence coverage'}</dt><dd>{evidence ?? 'Unavailable'}</dd></div>
+          <div><dt>{page ? 'Required coverage' : 'Declared required coverage'}</dt><dd>{evidence ?? 'Unavailable'}</dd></div>
           <div><dt>Cleanup</dt><dd>{cleanup ?? 'Unavailable'}</dd></div>
         </>}
         {run && <>

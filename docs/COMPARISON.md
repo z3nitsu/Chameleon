@@ -30,6 +30,36 @@ Both report types include `manifest_sha256` for each run. The digest covers the 
 
 In the workspace, **Export report JSON** saves the exact successful response. The filename contains the SHA-256 of those bytes. The file preserves full integer precision, cohort provenance, and the report's recorded limits regardless of the displayed filter. Treat reports as private research data because they contain run metadata and observations. [Workspace and service](RESEARCH.md#browser-workspace)
 
+## Try a comparison without a VM
+
+The [offline example](../chameleon/comparison_demo.py) asks whether a client records a retry after a service failure. All inputs are synthetic. The example uses the same evidence writer, strict comparison, report verification and raw inspection paths as other bundles. It performs no DNS lookup, HTTP request, guest launch or application execution.
+
+Start in a private directory. Choose a new destination. If creation fails, preserve any partial output for diagnosis and use a different destination for the next attempt.
+
+```sh
+python -m chameleon demo comparison comparison-demo
+python -m chameleon verify-report comparison-demo/comparison.json comparison-demo/evidence
+```
+
+The first command writes five sealed bundles and a saved report, then verifies the report against all five manifests. Its JSON output includes the report digest, the two lists of run and manifest pins and a suggested `inspect` selection. The second command independently recomputes the comparison. Copies of the same example have identical IDs and bytes. Counting copies as additional trials would overstate the evidence.
+
+| Observation | Three Ghost Internet baselines | Two Broken Internet candidates | What to inspect |
+| --- | --- | --- | --- |
+| HTTP response | Three HTTP 200 responses | Two HTTP 503 responses | Both groups use a fixed address. The request can follow either a DNS address or NXDOMAIN. |
+| Retry worker | Absent in all three windows | Present in both windows | The client starts `/demo/retry`, which creates `/demo/retry.flag`. Compare the process lineage across different PIDs. |
+| Cache file | Created in one window | Absent in both windows | A baseline-only finding can vary between unchanged trials. |
+| Temporary file deletion | Recorded in every window | One observed absence and one unavailable trace | The result is **Indeterminate**. Required coverage is complete, while deletion telemetry is optional in this example. |
+
+In the [browser workspace](RESEARCH.md#browser-workspace), serve `comparison-demo/evidence` and open `comparison-demo/comparison.json` under **Compare → Saved report**. Leave the candidate source at its default. Select the 503 finding and follow **response** to the original JSON line. Select **UTF-8** to read it. Every line includes `"synthetic":true`.
+
+For a CLI inspection, substitute the three fields from the printed `inspect` selection.
+
+```sh
+python -m chameleon evidence inspect comparison-demo/evidence EXPERIMENT_ID EVENT_ID --manifest-sha256 MANIFEST_SHA256
+```
+
+The returned `raw_base64` encodes the original line. The synthetic lab identity, clock, snapshot, exit status and cleanup fields illustrate the bundle format. The fixture digest covers the five scenario scripts expressed as ordered event data. The demonstration cannot qualify a deployment or establish a cause for an observed difference. For measured results, see the [KVM case study](CASE_STUDY.md).
+
 ## Fixture profile reports
 
 Use a fixture profile report to inspect what the same pinned `network-smoke` fixture reported across enrolled profiles, such as zero-NIC Blackout and paired Ghost. Supply sealed evidence bundles from the exact same fixture identity and source hash. Within each cohort, the runs must share one effective world, lab deployment and collector policy. The report surfaces differences in the recorded world, deployment and collection metadata between cohorts.

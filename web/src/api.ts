@@ -6,6 +6,8 @@ import {
   isWorkloadCounter, matchesMemorySamples, MAX_UINT64, MEMORY_EVENTS, validMemoryControl, type MemoryControl, type WorkloadSample,
 } from './workloadCounters';
 
+export const SYNTHETIC_COMPARISON_FIXTURE = 'synthetic-comparison-demo';
+
 export interface RunSummary {
   experiment_id: string;
   availability: 'sealed' | 'unavailable';

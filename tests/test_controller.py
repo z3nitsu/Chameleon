@@ -175,6 +175,12 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(record.pending)
         self.assertIsNone(reader.recover())
 
+    def test_synthetic_comparison_cannot_reserve_a_run_or_reach_the_provider(self):
+        with self.assertRaisesRegex(ValueError, "reserved for offline examples"):
+            self.controller.run(replace(SPEC, fixture_id="synthetic-comparison-demo"))
+        self.assertEqual(self.backend.calls, [])
+        self.assertIsNone(self.controller.recover())
+
     def test_validation_failure_leaves_a_rejected_run(self) -> None:
         self.backend.hooks["validate"] = _fail
         record = self.controller.run(SPEC)

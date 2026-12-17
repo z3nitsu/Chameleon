@@ -59,6 +59,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m chameleon")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    demo = commands.add_parser("demo", help="Create synthetic teaching data without running a guest")
+    tutorial = demo.add_subparsers(dest="action", required=True).add_parser(
+        "comparison", help="Build five synthetic evidence bundles and verify a differential report",
+    )
+    tutorial.add_argument("destination", type=Path, help="New directory under a private parent")
+
     world = commands.add_parser("world", help="Validate a world document")
     actions = world.add_subparsers(dest="action", required=True)
     validate = actions.add_parser("validate", help="Print the effective settings and SHA-256")
@@ -751,6 +757,10 @@ def main(argv: list[str] | None = None) -> int:
             return exit_code
         if args.command == "blackout" and args.action == "measure-storage":
             output = _blackout_storage(args.lab)
+        elif args.command == "demo":
+            from .comparison_demo import create_comparison_demo
+
+            output = {"ok": True, **create_comparison_demo(args.destination)}
         elif args.command == "world":
             plan = load_world(args.config)
             if args.action == "compile":
