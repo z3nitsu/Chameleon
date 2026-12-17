@@ -14,6 +14,11 @@
 .study-form .field, .study-form .field > *, .world-study > *, .study-results > *, .study-run > * { min-width: 0; }
 .study-form .field > *, .study-form .button { width: 100%; min-height: 38px; }
 .study-results, .study-run, .study-help { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.study-requirement { grid-column: 1 / -1; display: flex; align-items: center; gap: 7px; width: fit-content; cursor: pointer; }
+.study-intervals { padding: 12px; background: var(--panel); border-inline-start: 3px solid var(--line); }
+.study-issues { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr)); margin-top: 10px; gap: 8px; }
+.study-issues .button { display: grid; justify-content: start; gap: 2px; text-align: left; white-space: normal; }
+.study-issues span { font-size: 13px; font-weight: 400; }
 .study-help { max-width: 74ch; gap: 7px; }
 .study-table { background: var(--panel); border-bottom: 1px solid var(--line); }
 .study-table .data-table tbody th { background: transparent; }

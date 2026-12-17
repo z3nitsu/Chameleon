@@ -101,6 +101,9 @@ export interface WorldStudy {
   plan_sha256: string;
   ok: boolean;
   recorded_outcomes_met: boolean;
+  resource_intervals_required?: true;
+  resource_intervals_met?: boolean;
+  resource_interval_issues?: { experiment_id: string; role: StudyRole; reason: string }[];
   timing_summary: { run_count: number; chronological_experiment_ids: string[] };
   worlds: StudyWorld[];
   limitations: string[];
@@ -232,6 +235,37 @@ function validResourceSummary(world: StudyWorld) {
       summary.retained_bytes?.[kind] === readings.reduce((total, row) => total + row.retained_bytes[kind], 0));
 }
 
+function validIntervalDecision(study: WorldStudy, required: boolean) {
+  const { resource_intervals_required: requested, resource_intervals_met: met, resource_interval_issues: issues } = study;
+  if (!required) return requested === undefined && met === undefined && issues === undefined;
+  if (requested !== true || !Array.isArray(issues)) return false;
+
+  // Reconstruct each issue in canonical run order, including roles without a selected collector.
+  let index = 0;
+  for (const world of study.worlds) {
+    const blackout = world.name === 'blackout';
+    const roles: StudyRole[] = blackout ? ['analysis'] : ['analysis', 'simulator'];
+    for (const run of world.runs) {
+      const data = run.qemu_resources;
+      const binding = blackout ? data.zero_nic_generation_verification : data.paired_generation_verification;
+      for (const role of roles) {
+        const sample = data.resources[role];
+        let reason: string;
+        if (!sample) reason = 'missing-role';
+        else if (sample.status !== 'sampled') reason = sample.status;
+        else if (binding !== 'admission-bound') reason = 'unbound-generation';
+        else if (sample.sample_count < 2 || sample.sample_interval_ns === null
+          || BigInt(sample.sample_interval_ns) <= 0n || sample.cpu_counter_delta_ns === null) reason = 'missing-interval';
+        else continue;
+        const issue = issues[index++];
+        if (issue?.experiment_id !== run.experiment_id || issue.role !== role || issue.reason !== reason
+          || Object.keys(issue).length !== 3) return false;
+      }
+    }
+  }
+  return index === issues.length && met === (index === 0);
+}
+
 function protocolResult(run: StudyRun, kind: Protocol, shaped: boolean): Result {
   const { fixture_receipt: receipt, independent, corroboration_status, expected_code: code } = run[kind];
   if (!receipt || run.fixture_receipts.status !== 'complete') return 'not-met';
@@ -290,11 +324,11 @@ function validCounts(world: StudyWorld, kind: Protocol, policy: WorldConfig['net
     && results.every(status => summary.counts?.[status] === world.runs.filter(run => run[kind].status === status).length);
 }
 
-async function matchesStudy(study: WorldStudy, plan: Plan, digest: string, signal: AbortSignal) {
+async function matchesStudy(study: WorldStudy, plan: Plan, digest: string, signal: AbortSignal, requireResourceIntervals: boolean) {
   const names = Object.keys(WORLD_LABELS) as Name[];
   if (plan?.version !== 1 || !plan.worlds || Object.keys(plan.worlds).length !== names.length
     || study?.schema_version !== 6 || study.scope !== 'recorded-world-repeatability'
-    || study.plan_sha256 !== digest || study.ok !== study.recorded_outcomes_met
+    || study.plan_sha256 !== digest
     || study.fixture?.id !== 'network-smoke' || !isDigest(study.fixture.sha256)
     || !messages(study.limitations) || !Array.isArray(study.worlds) || study.worlds.length !== names.length) return false;
 
@@ -308,12 +342,13 @@ async function matchesStudy(study: WorldStudy, plan: Plan, digest: string, signa
       || world.runs.length < (name === 'blackout' ? 3 : 1) || world.runs.length > 8 || !messages(world.issues)) return false;
     const config = new TextEncoder().encode(canonicalConfigJson(world.world));
     if (await sha256Hex(config, 'Cannot hash the world configuration.', signal) !== selected.world_sha256) return false;
-    for (const run of world.runs) {
+    for (const [position, run] of world.runs.entries()) {
       const start = instant(run?.timing?.started_at);
       const end = instant(run?.timing?.ended_at);
       if (start === null || end === null || !counter(run.timing.recorded_wall_duration_us)
         || end - start !== BigInt(run.timing.recorded_wall_duration_us)
         || !isRunId(run.experiment_id) || starts.has(run.experiment_id) || !isDigest(run.manifest_sha256)
+        || (position > 0 && world.runs[position - 1].experiment_id >= run.experiment_id)
         || !selected.runs.some(pin => pin?.experiment_id === run.experiment_id && pin.manifest_sha256 === run.manifest_sha256)
         || !validRun(run, world, study.fixture)) return false;
       starts.set(run.experiment_id, start);
@@ -326,19 +361,21 @@ async function matchesStudy(study: WorldStudy, plan: Plan, digest: string, signa
   const ordered = [...starts].sort(([a, left], [b, right]) => Number(left - right) || a.localeCompare(b));
   return starts.size <= 16 && summary?.run_count === starts.size && Array.isArray(summary.chronological_experiment_ids)
     && summary.chronological_experiment_ids.length === starts.size && ordered.every(([id], i) => summary.chronological_experiment_ids[i] === id)
-    && study.ok === study.worlds.every(world => world.recorded_outcomes_met);
+    && study.recorded_outcomes_met === study.worlds.every(world => world.recorded_outcomes_met)
+    && validIntervalDecision(study, requireResourceIntervals)
+    && study.ok === (study.recorded_outcomes_met && (!requireResourceIntervals || study.resource_intervals_met === true));
 }
 
 export async function reviewStudy(client: ResearchClient, file: File, pin: string, source: EvidenceSource,
-  signal: AbortSignal): Promise<ReportDocument<WorldStudy>> {
+  signal: AbortSignal, requireResourceIntervals = false): Promise<ReportDocument<WorldStudy>> {
   if (!file.size || file.size > 64 * 1024) throw new ResearchError('invalid_request', 'Select a nonempty study plan up to 64 KiB.');
   const bytes = await file.arrayBuffer();
   signal.throwIfAborted();
   // Post the original selection without rounding any independent DNS scope identifiers.
-  const result = await client.verifyWorldStudy(new Blob([bytes]), pin, source, signal);
+  const result = await client.verifyWorldStudy(new Blob([bytes]), pin, source, signal, requireResourceIntervals);
   const plan = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Plan;
   const study = result.report as WorldStudy;
-  if (!await matchesStudy(study, plan, pin, signal)) {
+  if (!await matchesStudy(study, plan, pin, signal, requireResourceIntervals)) {
     throw new ResearchError('response', 'The returned world study does not match the pinned selection.');
   }
   signal.throwIfAborted();

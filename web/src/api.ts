@@ -2065,11 +2065,17 @@ export class ResearchClient {
     return this.requestReport('/fixture-profiles', signal, { baseline, candidate });
   }
 
-  async verifyWorldStudy(plan: Blob, pin: string, source: EvidenceSource, signal?: AbortSignal): Promise<ReportDocument<unknown>> {
+  async verifyWorldStudy(plan: Blob, pin: string, source: EvidenceSource, signal?: AbortSignal,
+    requireResourceIntervals = false): Promise<ReportDocument<unknown>> {
+    if (typeof requireResourceIntervals !== 'boolean') {
+      throw new ResearchError('invalid_request', 'The resource interval requirement must be a boolean.');
+    }
     if (!isDigest(pin) || (source !== 'primary' && source !== 'candidate') || !plan.size || plan.size > 64 * 1024) {
       throw new ResearchError('invalid_request', 'Select a study plan up to 64 KiB, its canonical digest and an evidence source.');
     }
-    const path = '/studies/worlds/verify' + query({ plan_sha256: pin, connected_source: source });
+    const path = '/studies/worlds/verify' + query({
+      plan_sha256: pin, connected_source: source, require_resource_intervals: requireResourceIntervals ? 'true' : undefined,
+    });
     const response = await this.send(path, signal, plan);
     const bytes = await readResponseBytes(response, MAX_SAVED_REPORT_BYTES, 'world study', signal);
     signal?.throwIfAborted();

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
 import {
   isDigest, type EvidenceSource, type FixtureReceiptKind, type RecordedInteger,
   type RecordedWorldSelection, type ReportDocument, type ResearchClient,
@@ -82,7 +82,42 @@ function OutcomeTable({ study, selected, choose }: {
   </div>;
 }
 
-function StudyRunDetails({ client, onEvidence, onOpenWorld, source, world, run }: Props & Selection & { source: EvidenceSource }) {
+const intervalReasons: Record<string, string> = {
+  'missing-role': 'No role record',
+  'not-selected': 'Collector not selected',
+  unavailable: 'Samples unavailable',
+  'unbound-generation': 'Process identity unverified',
+  'missing-interval': 'Insufficient samples',
+};
+
+function IntervalCheck({ study, inspect }: { study: WorldStudy; inspect: (selection: Selection) => void }) {
+  if (!study.resource_intervals_required) return null;
+  const runs = new Map(study.worlds.flatMap(world => world.runs.map((run, i) =>
+    [run.experiment_id, { world, run, number: i + 1 }] as const)));
+  return <section className="study-intervals" aria-label="QEMU interval check">
+    <p className={study.ok ? 'study-met' : 'study-warning'}>
+      {study.ok ? 'All study requirements met' : 'Study requirements unmet'}
+    </p>
+    <h3 className={study.resource_intervals_met ? 'study-met' : 'study-warning'}>
+      {study.resource_intervals_met ? 'All required QEMU intervals measured' : 'QEMU interval requirement unmet'}
+    </h3>
+    <p className="subtle">Each analysis and simulator process needs two or more samples tied to the admitted process,
+      a positive time span and a measured CPU delta. Blackout requires analysis only.</p>
+    {!!study.resource_interval_issues?.length && <div className="study-issues">
+      {study.resource_interval_issues.map(({ experiment_id: id, role, reason }) => {
+        const { world, run, number } = runs.get(id)!;
+        return <button className="button" type="button" key={id + role} onClick={() => inspect({ world, run })}>
+          <strong>{WORLD_LABELS[world.name]} {number} / {role}</strong>
+          <span>{intervalReasons[reason]}</span>
+        </button>;
+      })}
+    </div>}
+  </section>;
+}
+
+function StudyRunDetails({ client, onEvidence, onOpenWorld, source, world, run, measurements }: Props & Selection & {
+  source: EvidenceSource; measurements: Ref<HTMLDetailsElement>;
+}) {
   const { inspect, inspector } = useFixtureInspection(client, 'Study original bytes');
   const pin = { runId: run.experiment_id, manifestSha256: run.manifest_sha256, source };
   const target = { run: pin.runId, manifestSha256: pin.manifestSha256, source, context: WORLD_LABELS[world.name] };
@@ -122,19 +157,20 @@ function StudyRunDetails({ client, onEvidence, onOpenWorld, source, world, run }
     <FixtureNetworkCorroboration report={networkForRun(run)}
       inspectEvent={(ref, label) => inspect({ ...target, label, locator: ref.raw_ref, reference: { kind: 'event', id: ref.event_id } })}
       inspectSynAck={locator => inspect({ ...target, label: 'TAP SYN-ACK', locator, reference: { kind: 'syn-ack', id: 'syn-ack' } })} />
-    <details className="study-measurements">
+    <details className="study-measurements" ref={measurements}>
       <summary>Timing, QEMU samples and evidence identity</summary>
       <p>Controller UTC window · <code>{run.timing.started_at}</code> to <code>{run.timing.ended_at}</code></p>
       {binding && <p>Process identity · {binding}</p>}
       {roles.length === 0 ? <p className="subtle">No QEMU samples selected for this run.</p> :
         <div className="compare-table-scroll">
           <table className="data-table" aria-label="Run resource measurements">
-            <thead><tr><th>Role</th><th>Samples</th><th>CPU delta (ns)</th><th>Peak sampled RSS (bytes)</th><th>Record</th></tr></thead>
+            <thead><tr><th>Role</th><th>Samples</th><th>Interval (ns)</th><th>CPU delta (ns)</th><th>Peak sampled RSS (bytes)</th><th>Record</th></tr></thead>
             <tbody>{roles.map(([role, row]) => {
               const peak = row.peak_rss_sample;
               return <tr key={role}>
                 <th scope="row">{role}</th>
                 <td>{row.sample_count || row.status.replaceAll('-', ' ')}</td>
+                <td>{row.sample_interval_ns ?? 'Unavailable'}</td>
                 <td>{row.cpu_counter_delta_ns ?? 'Unavailable'}</td><td>{row.peak_sampled_rss_bytes ?? 'Unavailable'}</td>
                 <td>{peak && <button type="button" className="compare-evidence-link" onClick={() => inspect({
                   ...target, label: role + ' peak RSS', locator: peak.raw_ref, reference: { kind: 'event', id: peak.event_id },
@@ -156,7 +192,15 @@ function StudyResults({ result, source, ...props }: Props & { result: ReportDocu
   const study = result.report;
   const met = study.worlds.filter(item => item.recorded_outcomes_met).length;
   const initial = study.worlds.find(item => !item.recorded_outcomes_met) ?? study.worlds[0];
-  const [{ world, run }, choose] = useState<Selection>({ world: initial, run: initial.runs[0] });
+  const [selected, choose] = useState<Selection & { inspectIntervals?: boolean }>({ world: initial, run: initial.runs[0] });
+  const { world, run } = selected;
+  const measurements = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (!selected.inspectIntervals || !measurements.current) return;
+    measurements.current.open = true;
+    measurements.current.querySelector('summary')?.focus();
+    measurements.current.scrollIntoView({ block: 'start' });
+  }, [selected]);
   return <section className="study-results" aria-label="Verified study">
     <div className="section-head">
       <div>
@@ -165,6 +209,7 @@ function StudyResults({ result, source, ...props }: Props & { result: ReportDocu
       </div>
       <button type="button" className="button" onClick={() => downloadReport(result, 'world-study')}>Export study JSON</button>
     </div>
+    <IntervalCheck study={study} inspect={item => choose({ ...item, inspectIntervals: true })} />
     <OutcomeTable study={study} selected={world} choose={choose} />
     <StudyResources study={study} source={source} onEvidence={props.onEvidence} />
     {world.issues.map(issue => <p key={issue} className="study-warning"><strong>{WORLD_LABELS[world.name]}</strong> · {issue}</p>)}
@@ -176,7 +221,7 @@ function StudyResults({ result, source, ...props }: Props & { result: ReportDocu
         </option>)}
       </select>
     </label>}
-    <StudyRunDetails key={run.experiment_id} {...props} world={world} run={run}
+    <StudyRunDetails measurements={measurements} key={run.experiment_id} {...props} world={world} run={run}
       source={world.name === 'blackout' ? 'primary' : source} />
     <details className="study-scope">
       <summary>Report identity and interpretation limits</summary>
@@ -192,6 +237,7 @@ export function WorldStudyWorkspace(props: Props) {
   const [file, setFile] = useState<File>();
   const [pin, setPin] = useState('');
   const [source, setSource] = useState<EvidenceSource>('primary');
+  const [requireIntervals, setRequireIntervals] = useState(false);
   const [verification, setVerification] = useState<Verification>();
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), [props.client]);
@@ -213,7 +259,7 @@ export function WorldStudyWorkspace(props: Props) {
     pending.current = controller;
     setVerification({ status: 'loading' });
     try {
-      const result = await reviewStudy(props.client, file, pin, source, controller.signal);
+      const result = await reviewStudy(props.client, file, pin, source, controller.signal, requireIntervals);
       if (!controller.signal.aborted) setVerification({ status: 'ready', result, source });
     } catch (error) {
       if (!controller.signal.aborted) setVerification({
@@ -248,6 +294,13 @@ export function WorldStudyWorkspace(props: Props) {
         </select>
       </label>
       <button className="button primary" type="submit" disabled={verification?.status === 'loading'}>Verify study</button>
+      <label className="study-requirement">
+        <input type="checkbox" checked={requireIntervals} onChange={event => {
+          clear();
+          setRequireIntervals(event.target.checked);
+        }} />
+        Require QEMU intervals
+      </label>
     </form>
     {!verification && <div className="study-help">
       <h2>Review a saved selection</h2>

@@ -24,7 +24,9 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
   const planFile = study.getByLabel('Study plan', { exact: true });
   const pin = study.getByLabel('Plan SHA-256', { exact: true });
   const source = study.getByRole('combobox', { name: 'Connected runs', exact: true });
+  const intervals = study.getByRole('checkbox', { name: 'Require QEMU intervals', exact: true });
   const result = region(study, 'Verified study');
+  const intervalCheck = region(result, 'QEMU interval check');
   const selected = region(result, 'Selected study run');
   const preview = region(study, 'Study original bytes');
   const outcomes = result.getByRole('table', { name: 'World outcomes', exact: true });
@@ -45,6 +47,7 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
     const params = new URL(request.url()).searchParams;
     assert.equal(params.get('plan_sha256'), fingerprint);
     assert.equal(params.get('connected_source') ?? 'primary', await source.inputValue());
+    assert.deepEqual(params.getAll('require_resource_intervals'), await intervals.isChecked() ? ['true'] : []);
     return response;
   }
 
@@ -55,7 +58,7 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
     assert.equal(await exportButton.count(), 0);
   }
 
-  async function verify(prefix, count) {
+  async function verify(prefix, count, issues) {
     const response = await submit(seed[prefix + 'plan'], seed[prefix + 'plan_sha256'], 200);
     await study.getByRole('status').filter({ hasText: `${count} of 5 worlds met their recorded expectations` }).waitFor();
     const rows = outcomes.getByRole('row');
@@ -67,11 +70,30 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
     const download = await pending;
     const bytes = await readFile(await download.path());
     assert.deepEqual(bytes, Buffer.concat([await response.body(), Buffer.from('\n')]));
-    assert.equal(digest(bytes), seed[prefix + 'report_sha256']);
     assert.equal(download.suggestedFilename(), `chameleon-world-study.${digest(bytes)}.json`);
     const report = JSON.parse(bytes);
-    assert.equal(report.ok, count === 5);
+    assert.equal(report.recorded_outcomes_met, count === 5);
+    assert.equal(report.ok, count === 5 && !issues?.length);
     assert.equal(report.plan_sha256, seed[prefix + 'plan_sha256']);
+    if (issues) {
+      if (!issues.length) assert.equal(digest(bytes), seed[prefix + 'report_sha256']);
+      assert.equal(report.resource_intervals_required, true);
+      assert.equal(report.resource_intervals_met, issues.length === 0);
+      assert.deepEqual(report.resource_interval_issues, issues);
+      await intervalCheck.getByRole('heading', { name: issues.length
+        ? 'QEMU interval requirement unmet' : 'All required QEMU intervals measured' }).waitFor();
+      await intervalCheck.getByText(report.ok ? 'All study requirements met' : 'Study requirements unmet', { exact: true }).waitFor();
+      const links = intervalCheck.getByRole('button');
+      assert.equal(await links.count(), issues.length);
+      for (const [index, issue] of issues.entries()) {
+        await links.nth(index).click();
+        await selected.filter({ hasText: issue.experiment_id }).waitFor();
+        await selected.getByRole('columnheader', { name: 'Interval (ns)' }).waitFor();
+      }
+    } else {
+      assert.equal(await intervalCheck.count(), 0);
+      assert.equal(digest(bytes), seed[prefix + 'report_sha256']);
+    }
     return Object.fromEntries(report.worlds.map(world => [world.name, world]));
   }
 
@@ -110,6 +132,7 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
 
   await page.setViewportSize({ width: 1400, height: 950 });
   await openStudy.click();
+  assert.equal(await intervals.isChecked(), false);
   assert.equal(await source.inputValue(), 'primary');
   await submit(seed.plan, seed.plan_sha256, 404);
   await rejected('Experiment was not found');
@@ -332,4 +355,52 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
   await page.setViewportSize({ width: 390, height: 850 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     'World study results and original bytes overflowed the mobile viewport.');
+
+  // Changing the acceptance rule invalidates the previous result, byte preview and export.
+  await intervals.check();
+  await result.waitFor({ state: 'detached' });
+  assert.equal(await preview.count(), 0);
+  assert.equal(await exportButton.count(), 0);
+  const customIssues = ['analysis', 'simulator'].map(role => ({
+    experiment_id: worlds.custom.runs[0].experiment_id, role, reason: 'not-selected',
+  }));
+  await verify('measured_', 5, []);
+  // All five worlds meet their recorded expectations even though two intervals are missing.
+  assert.deepEqual(await verify('', 5, customIssues), worlds);
+  assert.deepEqual(await verify('partial_', 3, [
+    { experiment_id: ghost.experiment_id, role: 'simulator', reason: 'unavailable' },
+    { experiment_id: interrupted.experiment_id, role: 'simulator', reason: 'missing-interval' },
+    ...customIssues,
+  ]), partial);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'The interval check overflowed the mobile viewport.');
+  await intervals.uncheck();
+  await result.waitFor({ state: 'detached' });
+  assert.equal(await exportButton.count(), 0);
+
+  // A failed decision alone cannot establish that every missing interval was disclosed.
+  await intervals.check();
+  for (const change of [
+    json => { json.resource_interval_issues.pop(); },
+    json => { json.resource_interval_issues.reverse(); },
+    json => { json.resource_intervals_met = true; json.ok = true; },
+    json => {
+      delete json.resource_intervals_required;
+      delete json.resource_intervals_met;
+      delete json.resource_interval_issues;
+      json.ok = true;
+    },
+  ]) {
+    await page.route(studyRoute, async route => {
+      const response = await route.fetch({ maxRedirects: 0 });
+      const json = await response.json();
+      assert.deepEqual(json.resource_interval_issues, customIssues);
+      change(json);
+      await route.fulfill({ response, json });
+    }, { times: 1 });
+    await submit(seed.plan, seed.plan_sha256, 200);
+    await rejected('The returned world study does not match the pinned selection');
+  }
+  await intervals.uncheck();
+  await verify('', 5);
 }

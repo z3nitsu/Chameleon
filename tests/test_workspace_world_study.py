@@ -27,7 +27,7 @@ class WorkspaceWorldStudyTests(unittest.TestCase):
         self.candidate.mkdir()
 
     def test_existing_last_run_prevents_copying_any_study_bundles(self):
-        occupied = self.candidate / f"{0x100a:032x}"
+        occupied = self.candidate / f"{0x100b:032x}"
         occupied.write_bytes(b"existing")
         with self.assertRaises(FileExistsError):
             seed.seed_studies(self.primary, self.candidate)
@@ -43,18 +43,21 @@ class WorkspaceWorldStudyTests(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         seeded = json.loads(completed.stdout)
-        for root, indexes in ((self.primary, range(1, 4)), (self.candidate, range(4, 11))):
+        for root, indexes in ((self.primary, range(1, 4)), (self.candidate, range(4, 12))):
             self.assertEqual({path.name for path in root.iterdir()}, {f"{0x1000 + i:032x}" for i in indexes})
         roots = {name: self.primary if name == "blackout" else self.candidate for name in WORLD_NAMES}
         cli = integration.WorldRepeatabilityIntegrationTests
-        for prefix, failed in (("", []), ("unmet_", ["slow-internet"]), ("partial_", ["ghost-internet", "slow-internet"])):
+        for prefix, failed in (
+            ("", []), ("measured_", []), ("unmet_", ["slow-internet"]), ("partial_", ["ghost-internet", "slow-internet"]),
+        ):
             met = not failed
             with self.subTest(prefix=prefix):
                 plan_path = self.root / "plan.json"
                 plan_path.write_bytes(canonical_json(seeded[prefix + "plan"]) + b"\n")
                 code, stdout, stderr = cli._cli(
                     "verify-world-repeatability", str(plan_path), *cli._root_args(roots),
-                    "--plan-sha256", seeded[prefix + "plan_sha256"], "--include-resources", "--include-timing", "--canonical",
+                    "--plan-sha256", seeded[prefix + "plan_sha256"], "--include-timing", "--canonical",
+                    "--require-resource-intervals" if prefix == "measured_" else "--include-resources",
                 )
                 self.assertEqual((code, stderr), (0 if met else 1, ""))
                 report = json.loads(stdout)

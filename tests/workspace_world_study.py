@@ -26,7 +26,7 @@ def _samples(pid):
 
 class _WorkspaceStudy(integration.WorldRepeatabilityIntegrationTests):
     def seal(self, name, index, **options):
-        # The custom world has no DNS capture scope to bind paired process generations.
+        # Custom needs explicit host admission because it has no DNS capture scope.
         samples = None
         if name == "blackout":
             samples = _samples(100)
@@ -39,7 +39,7 @@ class _WorkspaceStudy(integration.WorldRepeatabilityIntegrationTests):
             first, last = _samples(100)
             peak = (700_000_000, observation(pid=100, start=200, rss=(1 << 41) + 1))
             samples = ((first, peak, last), _samples(101)[:1])
-        elif name != "custom":
+        elif name != "custom" or options.get("retain_host_admission"):
             samples = (_samples(100), _samples(101))
         start = 4 * (index - 1)
         return super().seal(
@@ -49,9 +49,11 @@ class _WorkspaceStudy(integration.WorldRepeatabilityIntegrationTests):
         )
 
 
-def _report_digest(plan, roots, *, expected):
-    report = verify_world_repeatability(plan, roots, include_timing=True, include_resources=True)
-    if report["recorded_outcomes_met"] is not expected:
+def _report_digest(plan, roots, *, expected, require_intervals=False):
+    report = verify_world_repeatability(
+        plan, roots, include_timing=True, include_resources=True, require_resource_intervals=require_intervals,
+    )
+    if report["recorded_outcomes_met"] is not expected or (require_intervals and not report["resource_intervals_met"]):
         raise ValueError("Unexpected synthetic study outcome")
     return sha256(canonical_json({"ok": expected, **report}) + b"\n").hexdigest()
 
@@ -63,6 +65,10 @@ def seed_studies(primary: Path, candidate: Path):
     try:
         study.setUp()
         plan = decode_world_repeatability_plan(study.plan())
+        original = study.bundles["custom"]
+        study.bundles["custom"] = [study.seal("custom", 11, retain_host_admission=True)]
+        measured = decode_world_repeatability_plan(study.plan())
+        study.bundles["custom"] = original
         study.bundles["slow-internet"] = [study.seal("slow-internet", 8, dns_timeout=True, dns_timestamps=(123,))]
         unmet = decode_world_repeatability_plan(study.plan())
         study.bundles["ghost-internet"] = [study.seal("ghost-internet", 9, dns_answers=())]
@@ -71,7 +77,7 @@ def seed_studies(primary: Path, candidate: Path):
         roots = {name: primary if name == "blackout" else candidate for name in study.roots}
         bundles = {
             run.experiment_id: world.name
-            for selection in (plan, unmet, partial) for world in selection.worlds for run in world.runs
+            for selection in (plan, unmet, partial, measured) for world in selection.worlds for run in world.runs
         }
         for identifier in bundles:
             for root in (primary, candidate):
@@ -80,9 +86,11 @@ def seed_studies(primary: Path, candidate: Path):
         for identifier, name in bundles.items():
             shutil.copytree(study.roots[name] / identifier, roots[name] / identifier)
         return {
+            "measured_plan": measured.to_dict(), "measured_plan_sha256": measured.sha256,
             "plan": plan.to_dict(), "plan_sha256": plan.sha256,
             "unmet_plan": unmet.to_dict(), "unmet_plan_sha256": unmet.sha256,
             "partial_plan": partial.to_dict(), "partial_plan_sha256": partial.sha256,
+            "measured_report_sha256": _report_digest(measured, roots, expected=True, require_intervals=True),
             "partial_report_sha256": _report_digest(partial, roots, expected=False),
             "report_sha256": _report_digest(plan, roots, expected=True),
             "unmet_report_sha256": _report_digest(unmet, roots, expected=False),
