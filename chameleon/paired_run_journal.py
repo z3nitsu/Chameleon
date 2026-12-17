@@ -16,12 +16,14 @@ from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from pathlib import Path
 
+from .config import decode_json_object
 from .connected_link_observation import ConnectedLinkPreCaptureFacts
 from .console_capture import ActiveConsolePrefix, LogIdentity
 from .controller import RecoveryRequired, _require_memory_temp_store
 from .evidence_manifest import _utc, canonical_json
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_paired_observation import PairedNetworkSmokeEnrollment, PausedPairedNetworkSmokeFacts
+from .paired_launch_record import PairedLaunchRecord
 from .simulator_boot import SimulatorBootEnrollment
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .simulator_link import LinkRole
@@ -32,11 +34,20 @@ from .smoke_journal import (
     Mutation, ProcessGeneration, SmokeJournal, SmokeRunIdentity, _digest, _host_boot_id, _read_retained_run_identity, _run,
 )
 
+_MAX_LAUNCH_RECORD = 1024
 _MUTATION_KEY_BUDGET = 64 * 1024 * 1024
 _ANALYSIS_PAUSED = (Mutation.RESTORE, Mutation.DEFINE_NETWORK_SMOKE, Mutation.START_PAUSED)
 _SIMULATOR_PAUSED = (Mutation.RESTORE, Mutation.DEFINE_SIMULATOR_PROBE, Mutation.START_PAUSED)
 _SIMULATOR_RUNNING = (*_SIMULATOR_PAUSED, Mutation.RESUME)
 _PAUSED_CLEANUP_PREFIXES = ((), (Mutation.STOP,), (Mutation.DEFINE_BLANK,), (Mutation.STOP, Mutation.DEFINE_BLANK))
+
+# Recovery of an older deployment must not allocate pages for a new launch.
+_LAUNCH_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS paired_launch_qualification (
+    run_id TEXT PRIMARY KEY REFERENCES paired_before_start(run_id),
+    record BLOB NOT NULL CHECK (typeof(record) = 'blob' AND length(record) BETWEEN 1 AND {_MAX_LAUNCH_RECORD})
+);
+"""
 
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS paired_deployment (
@@ -76,7 +87,8 @@ CREATE TABLE IF NOT EXISTS paired_simulator_ready (
 
 
 def _facts_sha256(facts: PairedBeforeStart | NetworkSmokeDirectProvider | ConnectedLinkPreCaptureFacts | SmokeRunIdentity) -> str:
-    return sha256(canonical_json(asdict(facts))).hexdigest()
+    fields = facts.to_dict() if type(facts) is PairedBeforeStart else asdict(facts)
+    return sha256(canonical_json(fields)).hexdigest()
 
 
 def _check_readiness_ranges(
@@ -133,10 +145,16 @@ class PairedBeforeStart:
     link_policy_sha256: str
     simulator_boot_sha256: str
     simulator_peer_sha256: str
+    qualification: PairedLaunchRecord | None = None
 
     def __post_init__(self) -> None:
         _run(self.run_id)
         _host_boot_id(self.host_boot_id)
+        if self.qualification is not None and (
+            type(self.qualification) is not PairedLaunchRecord or self.run_id in self.qualification.run_ids
+            or self.qualification.finished.clock.boot_id != self.host_boot_id
+        ):
+            raise ValueError("Paired launch qualification differs from the host boot or reuses a run ID")
         for digest in (
             self.deployment_sha256, self.world_sha256, self.provider_sha256, self.link_sha256, self.host_policy_sha256,
             self.link_policy_sha256, self.simulator_boot_sha256, self.simulator_peer_sha256,
@@ -146,6 +164,22 @@ class PairedBeforeStart:
     @property
     def sha256(self) -> str:
         return _facts_sha256(self)
+
+    def to_dict(self) -> dict[str, object]:
+        fields = asdict(self)
+        if self.qualification is None:
+            # Historical observations and paused-only checks use the original digest.
+            del fields["qualification"]
+        return fields
+
+    @classmethod
+    def from_mapping(cls, value: object) -> PairedBeforeStart:
+        if type(value) is not dict:
+            raise ValueError("Expected a paired before-start record")
+        fields = dict(value)
+        if "qualification" in fields:
+            fields["qualification"] = PairedLaunchRecord.decode(fields["qualification"], fields.get("host_boot_id"))
+        return cls(**fields)
 
     def matches_host(self, provider: NetworkSmokeDirectProvider, link: ConnectedLinkPreCaptureFacts) -> bool:
         """Compare the provider and stable link policy across independently timed inspections."""
@@ -158,6 +192,7 @@ class PairedBeforeStart:
     def from_observations(
         cls, run_id: str, *, deployment_sha256: str, provider: NetworkSmokeDirectProvider,
         link: ConnectedLinkPreCaptureFacts, boot: SimulatorBootEnrollment, peer: SimulatorPeerEnrollment,
+        qualification: PairedLaunchRecord | None = None,
     ) -> PairedBeforeStart:
         if (
             type(provider) is not NetworkSmokeDirectProvider or type(link) is not ConnectedLinkPreCaptureFacts
@@ -166,12 +201,39 @@ class PairedBeforeStart:
             or peer.boot_enrollment_sha256 != boot.sha256 or peer.link_policy_sha256 != link.topology.link_policy_sha256
         ):
             raise RecoveryRequired("The pre-start provider, host link and simulator do not belong to one paired run")
+        if qualification is not None:
+            if type(qualification) is not PairedLaunchRecord or (
+                qualification.link_started_ns != link.tap_channels.before.analysis.observed_at_ns
+            ):
+                raise RecoveryRequired("The qualified inspection differs from the observed pre-start link")
+            qualification.finished.clock.require_link_scope(link.topology.namespace)
         return cls(
             run_id=run_id, deployment_sha256=deployment_sha256, host_boot_id=link.topology.namespace.boot_id,
+            qualification=qualification,
             world_sha256=boot.world.sha256, provider_sha256=_facts_sha256(provider), link_sha256=_facts_sha256(link),
             host_policy_sha256=_host_policy_sha256(link),
             link_policy_sha256=peer.link_policy_sha256, simulator_boot_sha256=boot.sha256, simulator_peer_sha256=peer.sha256,
         )
+
+
+def _read_launch_record(db: sqlite3.Connection, run_id: str) -> dict[str, object] | None:
+    # Old read-only backups predate the extension table. A qualified row cannot
+    # silently fall back to the old format because its digest covers the record.
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'paired_launch_qualification'").fetchone() is None:
+        return None
+    rows = db.execute(
+        "SELECT CASE WHEN typeof(record) = 'blob' AND length(record) BETWEEN 1 AND ? THEN record END "
+        "FROM paired_launch_qualification WHERE run_id = ? LIMIT 2", (_MAX_LAUNCH_RECORD, run_id),
+    ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1 or type(rows[0][0]) is not bytes:
+        raise RecoveryRequired("Invalid paired launch qualification journal entry")
+    raw = rows[0][0]
+    fields = decode_json_object(raw)
+    if canonical_json(fields) != raw:
+        raise RecoveryRequired("Noncanonical paired launch qualification journal entry")
+    return fields
 
 
 def _read_before_start(db: sqlite3.Connection, run_id: str, deployment_sha256: str) -> PairedBeforeStart | None:
@@ -185,7 +247,12 @@ def _read_before_start(db: sqlite3.Connection, run_id: str, deployment_sha256: s
     values = dict(zip(columns, rows[0], strict=True))
     digest = values.pop("observation_sha256", None)
     try:
-        before = PairedBeforeStart(**values)
+        if "qualification" in values:
+            raise RecoveryRequired("Unexpected qualification column in the before-start journal")
+        qualification = _read_launch_record(db, run_id)
+        if qualification is not None:
+            values["qualification"] = qualification
+        before = PairedBeforeStart.from_mapping(values)
     except (TypeError, ValueError) as exc:
         raise RecoveryRequired("The durable paired before-start record is invalid") from exc
     if before.run_id != run_id or before.deployment_sha256 != deployment_sha256 or before.sha256 != digest:
@@ -538,13 +605,19 @@ class PairedRunJournal:
             analysis, simulator = self._phases(record.run_id)
             if analysis not in (_ANALYSIS_PAUSED[:1], _ANALYSIS_PAUSED[:2]) or simulator not in (_SIMULATOR_PAUSED[:1], _SIMULATOR_PAUSED[:2]):
                 raise RecoveryRequired("Before-start observation requires both acknowledged restores and no prior start")
-            row = asdict(record)
+            row = record.to_dict()
             db.execute(
                 "INSERT INTO paired_before_start VALUES (:run_id, :deployment_sha256, :host_boot_id, :world_sha256, "
                 ":provider_sha256, :link_sha256, :host_policy_sha256, :link_policy_sha256, "
                 ":simulator_boot_sha256, :simulator_peer_sha256, :digest)",
                 row | {"digest": record.sha256},
             )
+            if record.qualification is not None:
+                db.execute(_LAUNCH_SCHEMA)
+                db.execute(
+                    "INSERT INTO paired_launch_qualification (run_id, record) VALUES (?, ?)",
+                    (record.run_id, canonical_json(asdict(record.qualification))),
+                )
 
     def verify_cleanup_observations(
         self, run_id: str, *, provider: NetworkSmokeDirectProvider, link: ConnectedLinkPreCaptureFacts,

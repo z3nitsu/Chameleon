@@ -18,6 +18,7 @@ from .paired_idle_preflight import PairedIdlePreflight
 from .paired_interruption_prefix import require_interruption_profile, verify_interrupted_exchange, verify_reference_exchange
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_network_smoke_evidence import PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR
+from .paired_launch import PairedQualification
 from .paired_startup_journals import verify_paired_startup_journals
 from .paired_state import _ANALYSIS_DB, _SIMULATOR_DB
 from .pcap import PCAP_COLLECTOR
@@ -183,11 +184,14 @@ def verify_interruption_run(
 
 
 def verify_interruption_reference(
-    state: Path, root: Path | None, lab: PairedNetworkSmokeLab, run_id: str, pin: str,
+    state: Path, root: Path | None, lab: PairedNetworkSmokeLab, run_id: str, pin: str, *,
+    qualification: PairedQualification | None = None,
 ) -> dict[str, object]:
     """Apply the live reference checks to a quiescent copy without contacting a provider."""
     require_interruption_profile(lab)
-    startup = verify_paired_startup_journals(state, lab, run_id=run_id, manifest_sha256=pin, evidence_root=root)
+    startup = verify_paired_startup_journals(
+        state, lab, run_id=run_id, manifest_sha256=pin, evidence_root=root, qualification=qualification,
+    )
     _require_natural_analysis_shutdown(startup)
     # Startup verification already rejected an omitted root for separate storage.
     evidence = state.absolute() / "evidence" if root is None else root.absolute()

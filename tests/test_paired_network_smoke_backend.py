@@ -303,7 +303,11 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             boot=lab.simulator.simulator_boot, peer=lab.simulator.peer_enrollment,
         )
         self.historical_start = before
-        return VerifiedPairedQualification(before, HostClockSample(self.clock, 1), ids)
+        return VerifiedPairedQualification(
+            before, HostClockSample(self.clock, 1), ids,
+            before_report_sha256="1" * 64, paused_report_sha256="2" * 64,
+            after_report_sha256="3" * 64, ruleset_sha256="4" * 64,
+        )
 
     def sample_clock(self, boot_id):
         self.assertEqual(boot_id, self.clock.boot_id)
@@ -1216,6 +1220,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
 
         with (
             patch.object(backend, "open_paired_dns_capture", side_effect=OSError("scripted collector open failure")),
+            patch.object(VerifiedPairedQualification, "record", return_value=None),
             patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", new=stage_legacy_first),
         ):
             record = capturing.run()
@@ -1373,7 +1378,10 @@ class PairedStartupJournalTests(unittest.TestCase):
         def guest_only(store, run_id, prefix, *, host_admission=None):
             return stage(store, run_id, prefix)
 
-        with patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", new=guest_only):
+        with (
+            patch.object(VerifiedPairedQualification, "record", return_value=None),
+            patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", new=guest_only),
+        ):
             record = self.pair.session().run()
         self.assertEqual(record.outcome, Outcome.COMPLETED)
         self.enterContext(patch.object(type(Path()), "lstat", self.real_lstat))

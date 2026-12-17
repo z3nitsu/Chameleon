@@ -439,6 +439,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     paired_verify_paused.add_argument("--corroborate-journals", action="store_true", help="Cross-check the complete paired lifecycle journals")
     paired_startup = paired_actions.add_parser("verify-startup", help="Match sealed simulator startup to both role journals")
+    add_qualification_arguments(paired_startup, required=False)
     paired_startup.add_argument(
         "--require-interruption-reference", action="store_true",
         help="Require a completed paired run with the original DNS exchange and matching packet totals",
@@ -1286,17 +1287,19 @@ def main(argv: list[str] | None = None) -> int:
                 from .paired_lab_config import load_paired_lab
                 from .paired_startup_journals import verify_paired_startup_journals
 
+                check_controls = any(value is not None for value in (args.qualification, args.ruleset, args.link_controls))
+                prior = qualification_from_args(args) if check_controls else None
                 lab = load_paired_lab(args.lab)
                 if args.require_interruption_reference:
                     from .paired_interruption_evidence import verify_interruption_reference
 
                     output = verify_interruption_reference(
-                        args.state, args.evidence_root, lab, args.run, args.manifest_sha256,
+                        args.state, args.evidence_root, lab, args.run, args.manifest_sha256, qualification=prior,
                     )
                 else:
                     output = verify_paired_startup_journals(
                         args.state, lab, run_id=args.run, manifest_sha256=args.manifest_sha256,
-                        evidence_root=args.evidence_root,
+                        evidence_root=args.evidence_root, qualification=prior,
                     )
             else:
                 manifest_sha256 = getattr(args, "manifest_sha256", None)

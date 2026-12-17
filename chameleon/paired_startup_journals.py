@@ -17,10 +17,12 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceManifest, experiment_id
 from .paired_host_admission import PairedHostAdmission
 from .paired_idle_preflight import PairedIdlePreflight
+from .paired_launch import PairedQualification
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX, _read_paired_simulator_startup,
 )
+from .paired_qualification import verify_launch_qualification
 from .paired_run_journal import (
     PairedSimulatorReady, _facts_sha256, _require_role_identities, read_retained_before_start, read_retained_role_journal,
 )
@@ -141,7 +143,7 @@ def _require_readiness_row(db: sqlite3.Connection, ready: PairedSimulatorReady) 
 
 def _corroborate(
     state: Path, lab: PairedNetworkSmokeLab, bundle: EvidenceBundle, status: ControllerStatus,
-    expected_idle: PairedIdlePreflight | None,
+    expected_idle: PairedIdlePreflight | None, qualification: PairedQualification | None,
 ) -> dict[str, object]:
     manifest = bundle.manifest
     record, history = _require_controller(status, lab, manifest)
@@ -216,8 +218,25 @@ def _corroborate(
         ):
             raise ConfigurationError("The paired startup journals differ from the sealed host admission")
 
+    launch = before.qualification
+    if launch is not None:
+        launch.finished.clock.require_link_scope(topology.namespace)
+    if qualification is not None:
+        if launch is None:
+            raise ConfigurationError("The original startup has no sealed paired qualification")
+        verified = verify_launch_qualification(lab, state, qualification)
+        if (
+            launch != verified.record(launch.link_started_ns)
+            or before.provider_sha256 != verified.before.provider_sha256
+            or before.host_policy_sha256 != verified.before.host_policy_sha256
+        ):
+            raise ConfigurationError("The paired qualification differs from the sealed launch or its host policy")
     return {
-        "ok": True, "schema_version": 1, "scope": "paired-startup-journals",
+        "ok": True, "schema_version": 2 if launch is not None else 1, "scope": "paired-startup-journals",
+        **({"qualification": {
+            "record": asdict(launch), "reports_verified": qualification is not None,
+            "live_containment_verified": False,
+        }} if launch is not None else {}),
         "run_id": run_id, "manifest_sha256": manifest.sha256, "deployment_sha256": lab.sha256,
         "before_start_sha256": before.sha256, "readiness_sha256": ready.sha256,
         "startup": {
@@ -234,7 +253,7 @@ def _corroborate(
 
 def verify_paired_startup_journals(
     state: Path, lab: PairedNetworkSmokeLab, *, run_id: str, manifest_sha256: str, evidence_root: Path | None = None,
-    expected_idle: PairedIdlePreflight | None = None,
+    expected_idle: PairedIdlePreflight | None = None, qualification: PairedQualification | None = None,
 ) -> dict[str, object]:
     """Inspect retained records without opening a controller session or contacting the provider."""
     try:
@@ -252,7 +271,7 @@ def verify_paired_startup_journals(
         bundle = EvidenceBundle.open(root, run_id)
         if bundle.manifest.sha256 != pin:
             raise ConfigurationError("The sealed startup manifest differs from the supplied digest")
-        result = _corroborate(state, lab, bundle, status, expected_idle)
+        result = _corroborate(state, lab, bundle, status, expected_idle, qualification)
         if _identity(root.lstat()) != _identity(initial) or root.resolve(strict=True) != root:
             raise ConfigurationError("The paired evidence root changed during verification")
         if inspect_controller_status(state, run_id=run_id, include_history=True) != status:

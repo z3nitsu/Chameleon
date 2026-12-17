@@ -144,6 +144,26 @@ class PairedNetworkSmokeResourceTests(unittest.TestCase):
         self.assertEqual(self.scenario.states, dict.fromkeys(_ROLES, "blank"))
         self.assert_resource_bundle(self.scenario.bundle())
 
+    def test_recovery_reconstructs_qualified_tap_and_role_pins_before_initial_stage(self):
+        scenario = self.scenario
+        operator = session.PairedNetworkSmokeSession(
+            scenario.lab, scenario.root, operator_authorized=True, capture_dns=True, capture_resources=True,
+        )
+        with patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", side_effect=OSError("storage unavailable")):
+            blocked = operator.run()
+        self.assertTrue(blocked.publication_pending)
+        self.assertFalse(self.stage_path.with_name("simulator-startup.stage").exists())
+        mutations = tuple(scenario.mutations)
+        recovered = self.operator_session(resources=False).recover()
+        self.assertFalse(recovered.pending)
+        self.assertEqual(tuple(scenario.mutations), mutations)
+        proof = read_paired_host_admission(scenario.bundle(), scenario.lab.provenance)
+        self.assertEqual(proof.to_dict()["schema_version"], 4)
+        self.assertEqual(proof.before_start.qualification.paused_run_id, scenario.historical_start.run_id)
+        topology = scenario.lab.analysis.topology
+        self.assertEqual(proof.capture_scope, (topology.namespace, topology.analysis_ifindex))
+        self.assertEqual(proof.resource_generations, tuple(_pins(scenario)[role] for role in _ROLES))
+
     def test_recovery_keeps_legacy_startup_bytes_and_resource_samples(self):
         stage = NetworkSmokeEvidenceStore.stage_simulator_readiness
 
@@ -154,6 +174,8 @@ class PairedNetworkSmokeResourceTests(unittest.TestCase):
             return stage(store, run_id, prefix, host_admission=host_admission)
 
         with (
+            # Simulate a historical journal and stage predating qualification pins.
+            patch.object(fixture.VerifiedPairedQualification, "record", return_value=None),
             patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", new=stage_legacy),
             patch.object(NetworkSmokeEvidenceStore, "_publish_bundle", side_effect=OSError("interrupted publication")),
         ):

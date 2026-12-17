@@ -261,7 +261,7 @@ class PairedNetworkSmokeBackend:
 
     def _require_qualified_host(
         self, provider: NetworkSmokeDirectProvider, link: ConnectedLinkPreCaptureFacts, budget: Budget,
-    ) -> None:
+    ) -> VerifiedPairedQualification:
         """Match prior negative controls to this deployment and the live link under lease."""
         launch = self._launch
         if type(launch) is not VerifiedPairedQualification:
@@ -284,6 +284,7 @@ class PairedNetworkSmokeBackend:
         ):
             raise ContainmentRejected("The live paired link must follow the controls on the same host clock")
         budget.check()
+        return launch
 
     def verify_idle(self, budget: Budget) -> bool:
         self._qualification_cleanup = None
@@ -370,8 +371,10 @@ class PairedNetworkSmokeBackend:
         self._startup = None
         provider = self._provider(budget)
         before = self._link(budget)
+        qualification = None
         if clock is None:
-            self._require_qualified_host(provider, before, budget)
+            launch = self._require_qualified_host(provider, before, budget)
+            qualification = launch.record(before.tap_channels.before.analysis.observed_at_ns)
         elif clock.observed_at_ns > before.tap_channels.before.analysis.observed_at_ns:
             raise ContainmentRejected("The pre-start link inspection predates its clock reading")
         if self._dns_scope is not None and self._dns_scope != (before.topology.namespace, before.topology.analysis_ifindex):
@@ -383,7 +386,7 @@ class PairedNetworkSmokeBackend:
         s = self.lab.simulator
         before_start = PairedBeforeStart.from_observations(
             budget.run_id, deployment_sha256=self.lab.sha256, provider=provider, link=before,
-            boot=s.simulator_boot, peer=s.peer_enrollment,
+            boot=s.simulator_boot, peer=s.peer_enrollment, qualification=qualification,
         )
         self._journal.record_before_start(before_start)
         analysis = self._analysis.prepare_start(budget, provider=provider)
@@ -794,11 +797,16 @@ class PairedNetworkSmokeBackend:
             before_start = self._journal.before_start(budget.run_id)
             if before_start is None:
                 raise ContainmentRejected("Paired readiness lacks a durable before-start observation")
-            staged = self._evidence.staged_simulator_host_admission(budget.run_id)
-            # Recovery may use different collector options. Keep the original
-            # admission format and scope when rechecking an already staged receipt.
-            scope = None if staged is None else staged.capture_scope
-            retain_roles = (self._capture_resources or self.lab.capture_qdisc) if staged is None else staged.role_identities is not None
+            if before_start.qualification is not None:
+                scope, retain_roles = self._evidence.reserved_startup_profile(budget.run_id, self.lab.provenance)
+                topology = self.lab.analysis.topology
+                if scope is not None and scope != (topology.namespace, topology.analysis_ifindex):
+                    raise ContainmentRejected("Reserved startup scope differs from the enrolled analysis TAP")
+            else:
+                # Preserve the exact historical admission format on a legacy retry.
+                staged = self._evidence.staged_simulator_host_admission(budget.run_id)
+                scope = None if staged is None else staged.capture_scope
+                retain_roles = (self._capture_resources or self.lab.capture_qdisc) if staged is None else staged.role_identities is not None
             self._evidence.stage_simulator_readiness(
                 budget.run_id, ready.prefix,
                 host_admission=PairedHostAdmission.from_journal(

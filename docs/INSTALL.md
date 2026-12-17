@@ -752,6 +752,17 @@ chameleon paired verify-startup --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
 
 The default evidence root is `$STATE/evidence`. For separately enrolled evidence storage or a consistent backup, pass `--evidence-root "$EVIDENCE_ROOT"` pointing to the directory of sealed runs. Use protected copies taken while the deployment was idle. Recovery of unsettled state requires the original deployment.
 
+For a qualified launch, the result includes `qualification.record` with the original run IDs and digests. By default `reports_verified` is false. To check the reports as well, supply the same independently retained pins and ruleset used at launch. Provide all three options together.
+
+```sh
+chameleon paired verify-startup --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" \
+  --qualification "$PAUSED_RUN_ID" "$REPORT_SHA256" --ruleset "$RULESET" \
+  --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256"
+```
+
+This checks the paused run and transfer reports against their original journals and the sealed launch record. A successful check sets `reports_verified` to true. Older admissions without a launch record support only the journal check. Neither mode verifies live containment.
+
 The command checks the sealed enrollment, simulator prefix, byte ranges and host admission against the recorded controller run and both role histories. Each role reports its identity digest, acknowledged operations and `resume_acknowledged`. The `diagnostics` entries point to the original journal sequences. A successful verification can report `outcome: failed`. For example, the controller can enter `execute` and refuse its final readiness check before recording any analysis resume. Check the operation list alongside the outcome and evidence status.
 
 This read-only check never opens a provider session. A missing host admission, inconsistent role history, stale manifest pin or unfinished publication prevents verification. Earlier guest-only receipts remain available for direct inspection. [Trust and limitations](THREAT_MODEL.md#managed-paired-connected-worlds) · [Startup evidence](COLLECTION.md#paired-network-smoke-startup)

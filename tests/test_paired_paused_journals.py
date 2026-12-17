@@ -369,6 +369,52 @@ class PairedPausedJournalTests(unittest.TestCase):
             self.assertTrue(scenario.bundle().verify())
         self.assertEqual(scenario.qualification.call_count, 2)
 
+        def verify(run_id, digest, *args, expected=0):
+            command = [
+                "paired", "verify-startup", "--lab", str(self.lab_path), "--state", str(scenario.root),
+                "--run", run_id, "--manifest-sha256", digest, *args,
+            ]
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(command)
+            self.assertEqual(code, expected, err.getvalue())
+            self.assertNotIn(str(self.ruleset), out.getvalue() + err.getvalue())
+            if expected:
+                self.assertEqual(out.getvalue(), "")
+                return json.loads(err.getvalue())["error"]
+            return json.loads(out.getvalue())
+
+        flags = [
+            "--qualification", inputs.run_id, inputs.report_sha256, "--ruleset", str(self.ruleset),
+            "--link-controls", *map(str, inputs.link_controls),
+        ]
+        backup = self.files(scenario.root)
+        original = verify(source.run_id, pin)
+        self.assertEqual(original["schema_version"], 2)
+        self.assertIs(original["qualification"]["reports_verified"], False)
+        self.assertIn("together", verify(source.run_id, pin, *flags[:3], expected=1))
+        checked = verify(source.run_id, pin, *flags)["qualification"]
+        self.assertIs(checked["reports_verified"], True)
+        self.assertIs(checked["live_containment_verified"], False)
+        record = checked["record"]
+        self.assertEqual(record["paused_run_id"], self.run_id)
+        self.assertEqual(record["paused_report_sha256"], self.report_digest)
+        self.assertEqual(record["ruleset_sha256"], sha256(self.listing).hexdigest())
+        self.assertEqual(record["before_report_sha256"], inputs.link_controls[1])
+        self.assertEqual(record["after_report_sha256"], inputs.link_controls[3])
+        self.assertEqual(record["finished"]["clock"], self.clock)
+        later = verify(replay.run_id, scenario.bundle().manifest.sha256, *flags)["qualification"]["record"]
+        self.assertGreater(later["link_started_ns"], record["link_started_ns"])
+        self.assertEqual(later, record | {"link_started_ns": later["link_started_ns"]})
+
+        # Equivalent JSON bytes can be independently pinned, but were not used by this launch.
+        path = inputs.link_controls[2]
+        raw = path.read_bytes() + b"\n"
+        path.write_bytes(raw)
+        different = sha256(raw).hexdigest()
+        self.assertIn("differs from the sealed launch", verify(source.run_id, pin, *flags[:-1], different, expected=1))
+        self.assertEqual(self.files(scenario.root), backup)
+
     def test_live_host_drift_after_corroboration_refuses_launch_before_restore(self):
         inputs = self._launch_inputs()
         scenario = self.scenario

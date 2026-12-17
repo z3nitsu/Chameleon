@@ -20,6 +20,8 @@ _FIELDS = {
     "schema_version", "before_start", "analysis_identity_sha256", "simulator_identity_sha256",
     "observed_size_bytes", "readiness_sha256",
 }
+_FIELDS_WITH_ROLES = _FIELDS | {"capture_scope", "role_identities"}
+_FIELDS_BY_VERSION = {1: _FIELDS, 2: _FIELDS | {"capture_scope"}, 3: _FIELDS_WITH_ROLES, 4: _FIELDS_WITH_ROLES}
 _CAPTURE_SCOPE_FIELDS = {"boot_id", "device", "inode", "analysis_ifindex"}
 _ROLE_FIELDS = {"output", "directory", "definition_sha256", "process"}
 
@@ -68,6 +70,12 @@ class PairedHostAdmission:
                 raise EvidenceError("Paired host admission has an invalid analysis TAP capture scope")
             if self.capture_scope[0].boot_id != self.before_start.host_boot_id:
                 raise EvidenceError("Paired capture scope differs from the original host boot")
+            qualification = self.before_start.qualification
+            if qualification is not None:
+                try:
+                    qualification.finished.clock.require_link_scope(self.capture_scope[0])
+                except ValueError as exc:
+                    raise EvidenceError("Paired capture scope conflicts with the launch clock") from exc
         if self.role_identities is not None:
             if type(self.role_identities) is not tuple or len(self.role_identities) != 2:
                 raise EvidenceError("Paired host admission requires both original role identities")
@@ -106,7 +114,7 @@ class PairedHostAdmission:
     def to_dict(self) -> dict[str, object]:
         fields: dict[str, object] = {
             "schema_version": 1,
-            "before_start": asdict(self.before_start),
+            "before_start": self.before_start.to_dict(),
             "analysis_identity_sha256": self.analysis_identity_sha256,
             "simulator_identity_sha256": self.simulator_identity_sha256,
             "observed_size_bytes": self.observed_size_bytes,
@@ -119,6 +127,10 @@ class PairedHostAdmission:
             analysis, simulator = self.role_identities
             fields.setdefault("capture_scope", None)
             fields.update(schema_version=3, role_identities={"analysis": asdict(analysis), "simulator": asdict(simulator)})
+        if self.before_start.qualification is not None:
+            fields["schema_version"] = 4
+            fields.setdefault("capture_scope", None)
+            fields.setdefault("role_identities", None)
         return fields
 
     @classmethod
@@ -126,15 +138,18 @@ class PairedHostAdmission:
         if type(value) is not dict or type(value.get("schema_version")) is not int:
             raise EvidenceError("Paired host admission has an unsupported version or fields")
         version = value["schema_version"]
-        additional = {1: set(), 2: {"capture_scope"}, 3: {"capture_scope", "role_identities"}}.get(version)
-        if additional is None or value.keys() != _FIELDS | additional or type(value["before_start"]) is not dict:
+        if value.keys() != _FIELDS_BY_VERSION.get(version) or type(value["before_start"]) is not dict:
             raise EvidenceError("Paired host admission has an unsupported version or fields")
+        if version != 4 and "qualification" in value["before_start"]:
+            raise EvidenceError("Legacy paired host admission cannot include a launch qualification")
         try:
-            before = PairedBeforeStart(**value["before_start"])
+            before = PairedBeforeStart.from_mapping(value["before_start"])
         except (TypeError, ValueError) as exc:
             raise EvidenceError("Paired host admission has an invalid before-start record") from exc
+        if version == 4 and before.qualification is None:
+            raise EvidenceError("Paired host admission version 4 requires a launch qualification")
         capture_scope = None
-        if version == 2 or (version == 3 and value["capture_scope"] is not None):
+        if version == 2 or value.get("capture_scope") is not None:
             scope = value["capture_scope"]
             if type(scope) is not dict or scope.keys() != _CAPTURE_SCOPE_FIELDS:
                 raise EvidenceError("Paired host admission has an invalid analysis TAP capture scope")
@@ -144,7 +159,7 @@ class PairedHostAdmission:
                 raise EvidenceError("Paired host admission has an invalid capture namespace") from exc
             capture_scope = (namespace, scope["analysis_ifindex"])
         role_identities = None
-        if version == 3:
+        if version == 3 or value.get("role_identities") is not None:
             roles = value["role_identities"]
             if type(roles) is not dict or roles.keys() != {"analysis", "simulator"}:
                 raise EvidenceError("Paired host admission requires both original role identities")

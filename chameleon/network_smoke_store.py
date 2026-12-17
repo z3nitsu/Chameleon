@@ -381,6 +381,11 @@ def _require_startup_capture_scope(startup: _StagedSimulatorStartup, reservation
     admission = startup.host_admission
     if admission is not None and admission.capture_scope not in (None, reservation.dns_scope):
         raise NetworkSmokeStoreError("Paired host admission capture scope differs from the reserved analysis TAP")
+    if admission is not None and admission.before_start.qualification is not None:
+        if admission.capture_scope != reservation.dns_scope:
+            raise NetworkSmokeStoreError("Qualified startup lacks the reserved analysis TAP")
+        if reservation.capture_resources and admission.role_identities is None:
+            raise NetworkSmokeStoreError("Qualified resource collection requires both admitted process identities")
     if reservation.capture_qdisc and (admission is None or admission.role_identities is None):
         raise NetworkSmokeStoreError("Paired qdisc statistics require the admitted simulator output identity")
     if reservation.spec.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256:
@@ -1185,6 +1190,15 @@ class NetworkSmokeEvidenceStore:
         for ancestor in (directory, self._spool, self._root):
             _confirm_directory(ancestor)
 
+    def reserved_startup_profile(
+        self, run_id: str, provenance: PairedNetworkSmokeProvenance,
+    ) -> tuple[tuple[NetworkNamespaceIdentity, int] | None, bool]:
+        """Reconstruct the original startup selection even if staging never committed."""
+        _, reservation = self._reservation(run_id)
+        if reservation.paired is None or reservation.paired != provenance:
+            raise NetworkSmokeStoreError("The startup reservation differs from the enrolled pair")
+        return reservation.dns_scope, reservation.capture_resources or reservation.capture_qdisc
+
     def staged_simulator_host_admission(self, run_id: str) -> PairedHostAdmission | None:
         """Read the immutable staged startup receipt under the caller's lab lease."""
         directory, reservation = self._reservation(run_id)
@@ -1208,6 +1222,8 @@ class NetworkSmokeEvidenceStore:
         if existing is None and (_present(directory / "console.stage") or _present(self._root / run_id)):
             raise NetworkSmokeStoreError("Simulator readiness must be staged before paired analysis capture or publication")
         if existing is not None and existing.host_admission is None and existing.prefix == startup.prefix:
+            if host_admission is not None and host_admission.before_start.qualification is not None:
+                raise NetworkSmokeStoreError("A qualified startup cannot reuse a guest-only simulator receipt")
             # Keep committed legacy bytes on retry, after validating any supplied receipt.
             startup = existing
         _commit_once(path, startup.encoded(run_id), MAX_STAGED_STARTUP_BYTES)

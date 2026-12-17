@@ -8,10 +8,16 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from chameleon import paired_run_journal
 
 from chameleon.console_capture import ActiveConsolePrefix, LogIdentity
 from chameleon.controller import RecoveryRequired
-from chameleon.paired_run_journal import PairedBeforeStart, PairedRunJournal
+from chameleon.evidence_manifest import canonical_json
+from chameleon.host_clock import HostClock, HostClockSample
+from chameleon.paired_launch_record import PairedLaunchRecord
+from chameleon.paired_run_journal import PairedBeforeStart, PairedRunJournal, read_retained_before_start
 from chameleon.simulator_link import LinkRole
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
@@ -23,6 +29,15 @@ from test_simulator_paired_console import link_frame, ready_frame
 DEPLOYMENT = "d" * 64
 ANALYSIS = LinkRole.ANALYSIS
 SIMULATOR = LinkRole.SIMULATOR
+
+
+def launch_record(boot_id: str) -> PairedLaunchRecord:
+    return PairedLaunchRecord(
+        before_run_id="ed" * 16, before_report_sha256="1" * 64,
+        paused_run_id="ea" * 16, paused_report_sha256="2" * 64,
+        after_run_id="ef" * 16, after_report_sha256="3" * 64, ruleset_sha256="4" * 64,
+        finished=HostClockSample(HostClock(boot_id, 4, 12345), 20), link_started_ns=99,
+    )
 
 
 class PairedRunJournalTests(unittest.TestCase):
@@ -96,6 +111,87 @@ class PairedRunJournalTests(unittest.TestCase):
 
     def readiness(self, *, journal=None, peer=None):
         return (journal or self.journal).simulator_readiness(self.run_id, boot=self.boot, peer=peer or self.peer)
+
+    def test_legacy_recovery_opens_at_capacity_and_new_launch_rolls_back(self):
+        self.restore()
+        qualified = replace(self.record, qualification=launch_record(self.record.host_boot_id))
+        connect = sqlite3.connect
+
+        def capped(path):
+            db = connect(path)
+            if Path(path) == self.path:
+                pages, = db.execute("PRAGMA page_count").fetchone()
+                db.execute(f"PRAGMA max_page_count={pages}")
+            return db
+
+        with patch.object(sqlite3, "connect", side_effect=capped):
+            journal = self.open()
+            with self.assertRaises(RecoveryRequired) as failure:
+                journal.record_before_start(qualified)
+            self.assertEqual(failure.exception.__cause__.sqlite_errorcode, sqlite3.SQLITE_FULL)
+            self.assertIsNone(self.open().before_start(self.run_id))
+        self.open().record_before_start(qualified)
+        self.assertEqual(self.open().before_start(self.run_id), qualified)
+
+    def test_qualified_before_start_is_atomic_and_bound_to_the_original_digest(self):
+        self.restore()
+        launch = launch_record(self.record.host_boot_id)
+        qualified = replace(self.record, qualification=launch)
+        self.assertNotEqual(qualified.sha256, self.record.sha256)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute(paired_run_journal._LAUNCH_SCHEMA)
+            db.execute("CREATE TRIGGER reject_launch BEFORE INSERT ON paired_launch_qualification "
+                       "BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+        with self.assertRaises(RecoveryRequired):
+            self.journal.record_before_start(qualified)
+        self.assertIsNone(self.open().before_start(self.run_id))
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP TRIGGER reject_launch")
+        self.journal.record_before_start(qualified)
+        self.assertEqual(self.open().before_start(self.run_id), qualified)
+        self.open().record_before_start(qualified)
+        with self.assertRaises(RecoveryRequired):
+            self.open().record_before_start(self.record)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            changed = replace(qualified, qualification=replace(launch, after_report_sha256="7" * 64))
+            db.execute("UPDATE paired_launch_qualification SET record = ?",
+                       (canonical_json(changed.to_dict()["qualification"]),))
+        with self.assertRaises(RecoveryRequired):
+            self.open().before_start(self.run_id)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM paired_launch_qualification")
+        with self.assertRaises(RecoveryRequired):
+            self.open().before_start(self.run_id)
+
+    def test_old_journal_without_launch_table_retains_its_original_read_only_digest(self):
+        self.restore()
+        self.journal.record_before_start(self.record)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='paired_launch_qualification'").fetchone())
+            db.execute("PRAGMA query_only=ON")
+            restored = read_retained_before_start(
+                db, self.run_id, deployment_sha256=DEPLOYMENT, analysis_sha256="a" * 64, simulator_sha256="b" * 64,
+            )
+        self.assertEqual(restored, self.record)
+        self.assertNotIn("qualification", restored.to_dict())
+        self.assertEqual(restored.sha256, sha256(canonical_json(restored.to_dict())).hexdigest())
+        self.assertEqual(self.open().before_start(self.run_id), restored)
+
+    def test_launch_provenance_requires_distinct_reports_a_common_boot_and_ordered_link(self):
+        launch = launch_record(self.record.host_boot_id)
+        for change in (
+            {"before_run_id": launch.after_run_id}, {"paused_run_id": self.record.run_id},
+            {"after_report_sha256": launch.paused_report_sha256}, {"ruleset_sha256": "not-a-pin"},
+            {"link_started_ns": launch.finished.observed_at_ns}, {"link_started_ns": True},
+            {"finished": HostClockSample(HostClock("aaaaaaaa-1111-4111-8111-111111111111", 4, 12345), 1)},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replace(self.record, qualification=replace(launch, **change))
+        with self.assertRaises(RecoveryRequired):
+            PairedBeforeStart.from_observations(
+                self.run_id, deployment_sha256=DEPLOYMENT, provider=self.pair.provider, link=self.pair.before,
+                boot=self.boot, peer=self.peer, qualification=replace(launch, link_started_ns=1000),
+            )
 
     def test_before_start_is_exact_immutable_and_required_before_both_starts(self):
         self.restore()

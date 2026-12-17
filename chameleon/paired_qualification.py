@@ -213,6 +213,10 @@ def verify_launch_qualification(
     return VerifiedPairedQualification(
         before, HostClockSample(HostClock.decode(controls["clock"]), controls["after"]["finished_ns"]),
         (controls["before"]["run_id"], before.run_id, controls["after"]["run_id"]),
+        before_report_sha256=controls["before"]["report_sha256"],
+        paused_report_sha256=qualification.report_sha256,
+        after_report_sha256=controls["after"]["report_sha256"],
+        ruleset_sha256=cast(dict, result["ruleset_verification"])["ruleset_sha256"],
     )
 
 

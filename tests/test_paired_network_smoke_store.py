@@ -43,11 +43,13 @@ from test_network_smoke_definition import BOOT as ANALYSIS_BOOT, PAIRED_IMAGE, P
 from test_network_smoke_evidence import result, transcript
 from test_network_smoke_store import DEPLOYMENT, EXAMPLES, RUN
 from test_paired_qdisc_console import _NAMESPACE, _OBSERVATION, _listing
+from test_paired_run_journal import launch_record
 from test_simulator_paired_console import link_frame, ready_frame
 from test_simulator_paired_definition import BOOT, BOOT_POLICY, IMAGE, PEER, bind
 
 
 DEFAULT_GENERATIONS = ((100, 200), (101, 201))
+HOST_BOOT = "11111111-2222-4333-8444-555555555555"
 
 
 def _read_artifact(bundle, artifact_id):
@@ -97,7 +99,7 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         boot, peer = self.provenance.simulator_boot, self.provenance.simulator_peer
         before = PairedBeforeStart(**({
             "run_id": RUN, "deployment_sha256": DEPLOYMENT,
-            "host_boot_id": "11111111-2222-4333-8444-555555555555", "world_sha256": self.world.sha256,
+            "host_boot_id": HOST_BOOT, "world_sha256": self.world.sha256,
             "provider_sha256": "a" * 64, "link_sha256": "b" * 64, "host_policy_sha256": "c" * 64,
             "link_policy_sha256": peer.link_policy_sha256, "simulator_boot_sha256": boot.sha256,
             "simulator_peer_sha256": peer.sha256,
@@ -308,6 +310,10 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         reopened = storage.NetworkSmokeEvidenceStore(self.root)
         with self.assertRaises(EvidenceError):
             reopened.stage_simulator_readiness(RUN, self.prefix, host_admission=self._host_admission(world_sha256="f" * 64))
+        with self.assertRaisesRegex(EvidenceError, "guest-only"):
+            reopened.stage_simulator_readiness(
+                RUN, self.prefix, host_admission=self._host_admission(qualification=launch_record(HOST_BOOT)),
+            )
         self.assertEqual(reopened.stage_simulator_readiness(RUN, self.prefix, host_admission=self._host_admission()), ready)
         self.assertEqual(path.read_bytes(), original)
         bundle = reopened.publish(self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE))
@@ -344,6 +350,77 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         path.write_bytes(canonical_json(original | {"host_admission": foreign.to_dict()}) + b"\n" + self.prefix)
         with self.assertRaisesRegex(EvidenceError, "reserved analysis TAP"):
             self.store.staged_simulator_host_admission(RUN)
+
+    def test_qualified_admission_preserves_explicit_nullable_scope_and_role_identities(self):
+        launch = launch_record(HOST_BOOT)
+        base = self._host_admission(qualification=launch, retain_role_identities=True)
+        scope = (NetworkNamespaceIdentity(boot_id=HOST_BOOT, device=4, inode=259), 7)
+        for capture in (None, scope):
+            for roles in (None, base.role_identities):
+                with self.subTest(capture=capture is not None, identities=roles is not None):
+                    admission = replace(base, capture_scope=capture, role_identities=roles)
+                    wire = decode_json_object(canonical_json(admission.to_dict()))
+                    self.assertEqual(wire["schema_version"], 4)
+                    self.assertEqual(wire["before_start"]["qualification"]["paused_run_id"], launch.paused_run_id)
+                    self.assertEqual(wire["capture_scope"] is None, capture is None)
+                    self.assertEqual(wire["role_identities"] is None, roles is None)
+                    self.assertEqual(PairedHostAdmission.from_mapping(wire), admission)
+
+        self.reservation["dns_scope"] = scope
+        full = replace(base, capture_scope=scope)
+        bundle, _ = self._seal_startup_only(self.prefix, host_admission=full)
+        self.assertLessEqual(len(_read_artifact(bundle, PAIRED_STARTUP_INDEX)), 4096)
+        self.assertEqual(self.store.staged_simulator_host_admission(RUN), full)
+        self.assertEqual(read_paired_host_admission(bundle, self.provenance), full)
+
+    def test_legacy_admission_versions_forbid_injected_launch_qualifications_even_when_null(self):
+        legacy = self._host_admission()
+        scope = (NetworkNamespaceIdentity(boot_id=HOST_BOOT, device=4, inode=259), 7)
+        qualified = self._host_admission(qualification=launch_record(HOST_BOOT))
+        proof = qualified.to_dict()["before_start"]["qualification"]
+        for version, admission in enumerate((
+            legacy, replace(legacy, capture_scope=scope), self._host_admission(retain_role_identities=True),
+        ), 1):
+            wire = admission.to_dict()
+            self.assertEqual(wire["schema_version"], version)
+            self.assertNotIn("qualification", wire["before_start"])
+            self.assertEqual(PairedHostAdmission.from_mapping(wire), admission)
+            for injected in (None, proof):
+                with self.subTest(version=version, null=injected is None), self.assertRaises(EvidenceError):
+                    PairedHostAdmission.from_mapping(wire | {"before_start": wire["before_start"] | {"qualification": injected}})
+
+    def test_qualified_admission_rejects_incomplete_or_invalid_fields(self):
+        wire = self._host_admission(qualification=launch_record(HOST_BOOT)).to_dict()
+        before = wire["before_start"]
+        proof = before["qualification"]
+        clock = proof["finished"]["clock"]
+        alias = {"boot_id": HOST_BOOT, "device": clock["time_namespace_device"],
+                 "inode": clock["time_namespace_inode"], "analysis_ifindex": 7}
+        for missing in ("capture_scope", "role_identities", "before_start"):
+            with self.subTest(missing=missing), self.assertRaises(EvidenceError):
+                PairedHostAdmission.from_mapping({k: v for k, v in wire.items() if k != missing})
+        for change in (
+            {"capture_scope": {}}, {"capture_scope": alias}, {"role_identities": {}}, {"extra": True},
+            {"before_start": {k: v for k, v in before.items() if k != "qualification"}},
+            {"before_start": before | {"qualification": None}},
+            {"before_start": before | {"qualification": proof | {"ruleset": "unexpected"}}},
+            {"before_start": before | {"qualification": proof | {"paused_report_sha256": "invalid"}}},
+        ):
+            with self.subTest(change=change), self.assertRaises(EvidenceError):
+                PairedHostAdmission.from_mapping(wire | change)
+
+    def test_stripping_qualification_from_a_resealed_index_invalidates_readiness(self):
+        admission = self._host_admission(qualification=launch_record(HOST_BOOT), retain_role_identities=True)
+        original, _ = self._seal_startup_only(self.prefix, host_admission=admission)
+        index = decode_json_object(_read_artifact(original, PAIRED_STARTUP_INDEX))
+        saved = index["host_admission"]
+        saved["schema_version"] = 3
+        with self.assertRaises(EvidenceError):
+            PairedHostAdmission.from_mapping(saved)
+        del saved["before_start"]["qualification"]
+        bundle = self._reseal_startup(original, prefix=self.prefix, index=canonical_json(index) + b"\n")
+        with self.assertRaisesRegex(EvidenceError, "readiness digest"):
+            read_paired_host_admission(bundle, self.provenance)
 
     def test_role_identity_preimages_must_reproduce_the_durable_readiness_digests(self):
         admission = self._host_admission(retain_role_identities=True)
