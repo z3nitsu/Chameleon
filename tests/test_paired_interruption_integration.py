@@ -129,7 +129,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                 self.scenario.root, self.scenario.evidence, self.scenario.lab, reference, "0" * 64,
             )
 
-    def _next_run(self):
+    def _next_run(self, *, reused_definitions=None):
         # Rebind the scripted provider's console paths and domain definitions. Both
         # sessions use the original state, enrollment, controller and role journals.
         scenario = self.scenario
@@ -150,8 +150,9 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         ):
             paused = scenario.paused[role]
             output = paused.enrollment.output_identity
+            definition = (reused_definitions or {}).get(role, rebind(inactive))
             enrolled = replace(
-                paused.enrollment, run_id=run_id, inactive_sha256=sha256(rebind(inactive)).hexdigest(),
+                paused.enrollment, run_id=run_id, inactive_sha256=sha256(definition).hexdigest(),
                 output_path=paused.enrollment.output_path.replace(previous, run_id),
                 output_identity=replace(output, inode=output.inode + 100),
             )
@@ -275,9 +276,9 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         record, prefix, _ = self._interrupt_with_tap_samples()
         self.assertEqual(self._verify(record, prefix)["packet_coverage"], "unavailable")
 
-    def _qualify(self, *, observe_taps=False):
+    def _qualify(self, *, observe_taps=False, reused_definitions=None):
         reference, digest = self._complete_reference()
-        self._next_run()
+        self._next_run(reused_definitions=reused_definitions)
         if observe_taps:
             record, prefix, taps = self._interrupt_with_tap_samples()
         else:
@@ -437,6 +438,23 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                         self._verify_history(*receipt)
                 finally:
                     path.write_bytes(original)
+
+    def _reject_reused_definition(self, role, original):
+        # Each run still verifies on its own, including its sealed admission and role journals.
+        report = self._qualify(reused_definitions={role: original})
+        with self.assertRaisesRegex(ConfigurationError, "distinct fixture definitions"):
+            qualification.verify_interruption_order(self.scenario.root, report["reference"], report["run_id"])
+        with self.assertRaisesRegex(ConfigurationError, "distinct fixture definitions"):
+            self._verify_history(*self._receipt(report))
+
+    def test_interruption_rejects_reference_analysis_definition(self):
+        self._reject_reused_definition(fixture.ANALYSIS, admission.a._INACTIVE)
+
+    def test_interruption_rejects_reference_simulator_definition(self):
+        self._reject_reused_definition(fixture.SIMULATOR, admission.s.INACTIVE)
+
+    def test_interruption_rejects_reference_definition_from_other_role(self):
+        self._reject_reused_definition(fixture.ANALYSIS, admission.s.INACTIVE)
 
     def test_historical_readback_requires_the_reference_to_precede_the_interruption(self):
         report = self._qualify()
