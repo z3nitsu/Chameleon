@@ -18,7 +18,7 @@ from uuid import uuid4
 from . import boot_artifacts, libvirt_control
 from .config import ConfigurationError
 from .controller import Budget, Controller, ExperimentBackend, RecoveryRequired, RunSpec
-from .device_refusal import DEVICE_SEQUENCE, DEVICE_SOCKET, REFUSAL_REASONS, DeviceControl
+from .device_refusal import DEVICE_SEQUENCE, DEVICE_SOCKET, REFUSAL_REASONS, DeviceControl, render_device_definition
 from .device_refusal_evidence import encode_device_control, require_device_socket_id
 from .direct_log_provider import _private_monolithic_socket
 from .host_link_identity import _boot_id, _calling_proc_thread, _open_directory, _open_proc_namespace, _require_procfs
@@ -191,6 +191,38 @@ def _observe(
         )
 
 
+def _load_baseline(baseline_path: str, endpoint_path: str) -> DeviceControl:
+    label = "device control baseline"
+    data = _fields(_fragment(baseline_path, label), _BASELINE_FIELDS, label)
+    if type(data["binding"]) is not dict or type(data["storage"]) is not dict:
+        raise PreflightError("Expected baseline binding and storage objects")
+    binding = LabBinding.from_mapping(data["binding"])
+    return DeviceControl(
+        endpoint=load_refusal_endpoint(Path(endpoint_path)), binding=binding,
+        policy=StoragePolicy.from_mapping(data["storage"]),
+        baseline_xml=_read_reference(data["baseline_xml"], limit=_MAX_XML_BYTES, label=label),
+        case="clean", domain_sha256=binding.domain_xml_sha256, share_path=None,
+    )
+
+
+def render_device_refusal(
+    *, baseline_path: str, endpoint_path: str, case: str, share_path: str | None,
+) -> bytes:
+    """Check protected inputs and the empty share locally without contacting libvirt."""
+    _require_linux()
+    if not all(_canonical_path(path) for path in (baseline_path, endpoint_path)):
+        raise ConfigurationError("Expected canonical absolute baseline and endpoint paths")
+    try:
+        baseline = _load_baseline(baseline_path, endpoint_path)
+        raw = render_device_definition(baseline, case=case, share_path=share_path)
+        if share_path is not None:
+            with ExitStack() as stack:
+                _pin_private_share(share_path, stack)
+        return raw
+    except (OSError, RuntimeError, ValueError, TypeError):
+        raise ConfigurationError("Could not verify device definition inputs") from None
+
+
 def check_device_refusal(
     *, baseline_path: str, endpoint_path: str, socket_id: str, case: str, domain_sha256: str,
     share_path: str | None, receipt_path: str, operator_authorized: bool,
@@ -211,15 +243,8 @@ def check_device_refusal(
     try:
         require_device_socket_id(socket_id)
         stage = "protected baseline and endpoint"
-        label = "device control baseline"
-        data = _fields(_fragment(baseline_path, label), _BASELINE_FIELDS, label)
-        if type(data["binding"]) is not dict or type(data["storage"]) is not dict:
-            raise PreflightError("Expected baseline binding and storage objects")
-        control = DeviceControl(
-            endpoint=load_refusal_endpoint(Path(endpoint_path)), binding=LabBinding.from_mapping(data["binding"]),
-            policy=StoragePolicy.from_mapping(data["storage"]),
-            baseline_xml=_read_reference(data["baseline_xml"], limit=_MAX_XML_BYTES, label=label),
-            case=case, domain_sha256=domain_sha256, share_path=share_path,
+        control = replace(
+            _load_baseline(baseline_path, endpoint_path), case=case, domain_sha256=domain_sha256, share_path=share_path,
         )
         stage = "private receipt destination"
         with private_receipt_output(Path(receipt_path), excluded_directory=share_path) as publish, ExitStack() as stack:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Shared checks for a powered-off single-device control and its retained observations."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from itertools import combinations
 from pathlib import PurePosixPath
@@ -26,6 +26,45 @@ REFUSAL_REASONS = (
     "The reviewed XML contains an element outside the Blackout profile.",
 )
 _ADDRESS = ("type domain bus slot function", False)
+
+
+def render_device_definition(
+    baseline: "DeviceControl", *, case: str, share_path: str | None = None,
+) -> bytes:
+    """Produce an offline review candidate from the clean enrollment, never a provider observation."""
+    if (
+        type(baseline) is not DeviceControl or baseline.case != "clean"
+        or type(case) is not str or case not in DEVICE_SEQUENCE
+        or (case == "read-only-share") != (share_path is not None)
+        or share_path is not None and (type(share_path) is not str or not _canonical_path(share_path))
+    ):
+        raise PreflightError("Invalid clean enrollment or device selection")
+    if case == "clean":
+        return baseline.baseline_xml
+    domain = _parse_pinned_xml(baseline.baseline_xml, baseline.domain_sha256, "blank baseline")
+    devices = _element(domain, "devices")
+    enrolled = _required_children(baseline.endpoint)
+    if share_path is None:
+        device = ET.SubElement(devices, "interface", type="ethernet")
+        ET.SubElement(device, "mac", enrolled["mac"])
+        ET.SubElement(device, "model", enrolled["model"])
+        ET.SubElement(device, "link", state="down")
+    else:
+        device = ET.SubElement(devices, "filesystem", type="mount", accessmode="squash")
+        ET.SubElement(device, "source", dir=share_path)
+        ET.SubElement(device, "target", dir="chameleon-test")
+        ET.SubElement(device, "readonly")
+    ET.SubElement(device, "address", enrolled["address"])
+    ET.indent(domain)
+    raw = ET.tostring(domain, encoding="utf-8") + b"\n"
+    if len(raw) > _MAX_XML_BYTES:
+        raise PreflightError("Device definition exceeds the provider response limit")
+    candidate = replace(baseline, case=case, share_path=share_path, domain_sha256=sha256(raw).hexdigest())
+    candidate._check_change(
+        _parse_pinned_xml(baseline.baseline_xml, baseline.domain_sha256, "blank baseline"),
+        _parse_pinned_xml(raw, candidate.domain_sha256, "device candidate"),
+    )
+    return raw
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -354,13 +354,18 @@ def main(argv: list[str] | None = None) -> int:
         "check-device-refusal", allow_abbrev=False,
         help="Capture one powered-off control on a dedicated read-only libvirt endpoint",
     )
+    definition = paired_actions.add_parser(
+        "render-device-refusal", allow_abbrev=False,
+        help="Render private inactive XML for offline review without contacting libvirt",
+    )
+    for selection in (definition, device):
+        selection.add_argument("--baseline", metavar="PATH", required=True, help="Protected clean baseline from prepare-baseline")
+        selection.add_argument("--refusal-endpoint", metavar="PATH", required=True, help="Protected disposable endpoint JSON")
+        selection.add_argument("--case", required=True, choices=("clean", "disabled-nic", "read-only-share"))
+        selection.add_argument("--share", help="Canonical empty 0700 share directory for the read-only-share case only")
     device.add_argument("--operator-authorized", action="store_true", help="Confirm exclusive use of the disposable provider")
-    device.add_argument("--baseline", metavar="PATH", required=True, help="Protected clean baseline from prepare-baseline")
-    device.add_argument("--refusal-endpoint", metavar="PATH", required=True, help="Protected disposable endpoint JSON")
     device.add_argument("--socket-id", required=True, metavar="DEVICE:INODE", help="Reviewed read-only provider socket")
-    device.add_argument("--case", required=True, choices=("clean", "disabled-nic", "read-only-share"))
     device.add_argument("--domain-sha256", required=True, help="Independent SHA-256 of the current inactive XML")
-    device.add_argument("--share", help="Canonical empty 0700 share directory for the read-only-share case only")
     device.add_argument("--receipt", metavar="PATH", required=True, help="New private receipt file under a 0700 directory")
     transfers = paired_actions.add_parser("qualify-link-controls", help="Exercise an exclusively held paired link with both guests off")
     transfers.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
@@ -1161,6 +1166,17 @@ def main(argv: list[str] | None = None) -> int:
                     disk_path=args.disk, snapshot_name=args.snapshot_name, owner_uid=args.owner_uid,
                     max_file_bytes=args.max_file_bytes, max_virtual_bytes=args.max_virtual_bytes,
                 )
+            elif args.action == "render-device-refusal":
+                from .device_refusal_capture import render_device_refusal
+
+                xml = render_device_refusal(
+                    baseline_path=args.baseline, endpoint_path=args.refusal_endpoint, case=args.case, share_path=args.share,
+                )
+                if hasattr(sys.stdout, "buffer"):
+                    sys.stdout.buffer.write(xml)
+                else:
+                    sys.stdout.write(xml.decode("utf-8"))
+                return 0
             elif args.action == "check-device-refusal":
                 from .device_refusal_capture import check_device_refusal
 

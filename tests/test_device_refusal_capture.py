@@ -8,6 +8,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
@@ -16,6 +17,7 @@ from unittest.mock import Mock, patch
 
 from chameleon import device_refusal_capture as capture
 from chameleon.__main__ import main
+from chameleon.paired_baseline_template import render_paired_baseline
 import test_device_refusal_controls as controls
 from test_storage import QEMU_IMG
 
@@ -34,12 +36,17 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
         self.assertEqual((code, err.getvalue()), (0, ""))
         return json.loads(out.getvalue())
 
-    def _prepare(self, root, disk):
+    def _prepare(self, root, disk, *, template=False):
         name = controls.BINDING.snapshot_name
         subprocess.run([QEMU_IMG, "create", "-q", "-f", "qcow2", str(disk), "8M"], check=True, timeout=10)
         subprocess.run([QEMU_IMG, "snapshot", "-c", name, str(disk)], check=True, timeout=10)
         disk.chmod(0o600)
         baseline = controls.ANALYSIS_BLANK.replace(controls.BINDING.disk_path.encode(), str(disk).encode())
+        if template:
+            baseline = render_paired_baseline(
+                controls.ANALYSIS, name="chameleon-analysis", disk_path=str(disk),
+                machine="pc-q35-8.2", memory_mib=256, vcpus=1,
+            )
         snapshot = controls.SNAPSHOT_XML.replace(controls.DOMAIN_XML, baseline)
         endpoint = _private(root / "endpoint.json", json.dumps(asdict(controls.ANALYSIS)).encode())
         fragment = self._run(
@@ -51,6 +58,57 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
         self.assertEqual(fragment["storage"]["inode"], disk.stat().st_ino)
         fields = _private(root / "baseline.json", json.dumps(fragment).encode())
         return baseline, snapshot, endpoint, fields
+
+    def _render(self, fields, endpoint, case, *extra, success=True):
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = main([
+                "paired", "render-device-refusal", "--baseline", fields, "--refusal-endpoint", endpoint,
+                "--case", case, *extra,
+            ])
+        if success:
+            self.assertEqual((code, err.getvalue()), (0, ""))
+            return out.getvalue().encode()
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertEqual(json.loads(err.getvalue()), {"ok": False, "error": "Could not verify device definition inputs"})
+
+    @unittest.skipUnless(shutil.which("virt-xml-validate"), "requires local libvirt XML schemas")
+    def test_templates_validate_against_installed_domain_schema(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        baseline, _, endpoint, fields = self._prepare(root, root / "blank.qcow2", template=True)
+        share = root / "empty"
+        share.mkdir(mode=0o700)
+        for case in ("clean", "disabled-nic", "read-only-share"):
+            with self.subTest(case=case):
+                args = ("--share", str(share)) if case == "read-only-share" else ()
+                raw = self._render(fields, endpoint, case, *args)
+                if case == "clean":
+                    self.assertEqual(raw, baseline)
+                path = _private(root / f"{case}.xml", raw)
+                result = subprocess.run(["virt-xml-validate", path, "domain"], capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_render_requires_protected_inputs_and_never_queries_the_provider(self):
+        root = self._setup_control().parent
+        fields, endpoint = self.options["baseline"], self.options["refusal_endpoint"]
+        share = root / "empty"
+        share.mkdir(mode=0o700)
+        alias = root / "alias"
+        alias.symlink_to(share)
+        self._render(fields, endpoint, "read-only-share", "--share", str(share))
+        self._render(fields, endpoint, "read-only-share", "--share", str(alias), success=False)
+        share.chmod(0o755)
+        self._render(fields, endpoint, "read-only-share", "--share", str(share), success=False)
+        share.chmod(0o700)
+        (share / "private").touch()
+        self._render(fields, endpoint, "read-only-share", "--share", str(share), success=False)
+        self._render(fields, endpoint, "disabled-nic", "--share", str(share), success=False)
+        self._render(fields, endpoint, "read-only-share", success=False)
+        self._render(fields, fields, "disabled-nic", success=False)
+        with (root / "domain.xml").open("ab") as stream:
+            stream.write(b" ")
+        self._render(fields, endpoint, "clean", success=False)
+        self.pin.assert_not_called()
+        self.provider.assert_not_called()
 
     def _refuse(self, stage, **changes):
         options = self.options | changes

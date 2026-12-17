@@ -434,6 +434,24 @@ The offline baseline commands can use a protected JSON file describing just this
 
 In the [powered-off baseline procedure](#prepare-the-powered-off-baselines), use `--refusal-endpoint "$ENDPOINT"` in place of `--enrollment "$LINK_ENROLLMENT" --role "$ROLE"` for both `paired render-baseline` and `paired prepare-baseline`. Prepare just the one disposable domain on its own daemon. The endpoint file cannot replace a link enrollment for live operations. Each extra device must explicitly use the reserved bus with PCI domain `0x0000`, slot `0x00` and function `0x0`. Bus 2 is written as `0x02` in the inactive XML. Keep the dedicated root port's hotplug setting off.
 
+To prepare a candidate for each step without contacting libvirt, set `CASE` as listed below, `BASELINE_FIELDS` to the protected fragment and `CANDIDATE` to a new filename in a private directory outside the share. Prepare the empty `SHARE_DIR` before rendering the share case. With the local libvirt schema tools installed, run
+
+```sh
+(
+  set -euC
+  umask 077
+  set --
+  if [ "$CASE" = read-only-share ]; then
+    set -- --share "$SHARE_DIR"
+  fi
+  chameleon paired render-device-refusal --case "$CASE" \
+    --refusal-endpoint "$ENDPOINT" --baseline "$BASELINE_FIELDS" "$@" > "$CANDIDATE"
+  virt-xml-validate "$CANDIDATE" domain
+)
+```
+
+Review the private XML before any authorized definition change. Never start a candidate. A disabled link or read-only share still introduces a host interface. Schema validation only checks syntax and structure. Libvirt can normalize XML, so never substitute the candidate hash for an independent observation.
+
 Independently verify the daemon and record the device number and inode of its private [read-only socket](https://libvirt.org/daemons.html#monolithic-sockets) in decimal as `DEVICE:INODE`. Retain this value as `SOCKET_ID` for the entire sequence. Use the socket at `/run/libvirt/libvirt-sock-ro` and the quiet, read-only `dumpxml --inactive` command shown in the baseline procedure. For each case, review the exact returned bytes independently and set `EXPECTED_XML_SHA256` to their SHA-256.
 
 Set `CASE` and run the [installed check](../chameleon/device_refusal_capture.py) once for each of the following definitions, in order. The operator prepares and reviews each definition separately. The command can only query libvirt. It cannot change a definition or start a guest.
