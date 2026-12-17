@@ -6,12 +6,12 @@ from hashlib import sha256
 
 from .console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
 from .evidence_manifest import EvidenceError, canonical_json
-from .events import Collector
-from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, _StagedSimulatorStartup
+from .paired_network_smoke_evidence import (
+    PAIRED_QDISC_COLLECTOR as PAIRED_QDISC_COLLECTOR, PairedNetworkSmokeProvenance, _StagedSimulatorStartup,
+)
 from .paired_qdisc_console import PairedQdiscConsoleError, PairedQdiscObservation, verify_paired_qdisc_console
 
 
-PAIRED_QDISC_COLLECTOR = Collector("paired-simulator-qdisc", "1")
 PAIRED_QDISC_CONSOLE = "paired-simulator-qdisc-console"
 PAIRED_QDISC_INDEX = "paired-simulator-qdisc-index"
 MAX_PAIRED_QDISC_INDEX_BYTES = 2048

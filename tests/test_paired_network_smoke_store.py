@@ -409,6 +409,53 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(EvidenceError):
                 PairedHostAdmission.from_mapping(wire | change)
 
+    def _change_admission(self, original, admission):
+        index = decode_json_object(_read_artifact(original, PAIRED_STARTUP_INDEX))
+        index["host_admission"] = admission.to_dict()
+        return self._reseal_startup(original, prefix=self.prefix, index=canonical_json(index) + b"\n")
+
+    def test_resealed_scope_requires_selected_packet_collection(self):
+        admission = self._host_admission(qualification=launch_record(HOST_BOOT))
+        original, _ = self._seal_startup_only(self.prefix, host_admission=admission)
+        scope = (NetworkNamespaceIdentity(boot_id=HOST_BOOT, device=4, inode=259), 7)
+        altered = self._change_admission(original, replace(admission, capture_scope=scope))
+        with self.assertRaisesRegex(EvidenceError, "capture scope.*collector"):
+            read_paired_host_admission(altered, self.provenance)
+
+    def test_qualified_packet_collection_cannot_lose_scope_before_first_frame(self):
+        scope = (NetworkNamespaceIdentity(boot_id=HOST_BOOT, device=4, inode=259), 7)
+        self.reservation.update(dns_scope=scope, include_tcp=True)
+        admission = replace(self._host_admission(qualification=launch_record(HOST_BOOT)), capture_scope=scope)
+        original, _ = self._seal_startup_only(self.prefix, host_admission=admission)
+        self.assertEqual(read_paired_host_admission(original, self.provenance), admission)
+        altered = self._change_admission(original, replace(admission, capture_scope=None))
+        with self.assertRaisesRegex(EvidenceError, "capture scope.*collector"):
+            verify_paired_network_smoke_readiness(altered, self.provenance)
+
+    def test_legacy_selected_packet_collection_preserves_unknown_scope(self):
+        self.reservation["dns_scope"] = (NetworkNamespaceIdentity(boot_id=HOST_BOOT, device=4, inode=259), 7)
+        admission = self._host_admission()
+        original, _ = self._seal_startup_only(self.prefix, host_admission=admission)
+        self.assertEqual(read_paired_host_admission(original, self.provenance), admission)
+
+    def test_qdisc_collection_requires_the_admitted_output_even_if_cancelled(self):
+        self.reservation["capture_qdisc"] = True
+        admission, _, _, _ = self._qdisc_samples()
+        original, _ = self._seal_startup_only(self.prefix, host_admission=admission)
+        self.assertEqual(read_paired_host_admission(original, self.provenance), admission)
+        altered = self._change_admission(original, replace(admission, role_identities=None))
+        with self.assertRaisesRegex(EvidenceError, "admitted simulator output identity"):
+            read_paired_host_admission(altered, self.provenance)
+
+    def test_qualified_resources_cannot_lose_role_identities_before_first_sample(self):
+        self.reservation["capture_resources"] = True
+        admission = self._host_admission(qualification=launch_record(HOST_BOOT), retain_role_identities=True)
+        original, _ = self._seal_startup_only(self.prefix, host_admission=admission)
+        self.assertEqual(read_paired_host_admission(original, self.provenance), admission)
+        altered = self._change_admission(original, replace(admission, role_identities=None))
+        with self.assertRaisesRegex(EvidenceError, "both admitted process identities"):
+            read_paired_host_admission(altered, self.provenance)
+
     def test_stripping_qualification_from_a_resealed_index_invalidates_readiness(self):
         admission = self._host_admission(qualification=launch_record(HOST_BOOT), retain_role_identities=True)
         original, _ = self._seal_startup_only(self.prefix, host_admission=admission)

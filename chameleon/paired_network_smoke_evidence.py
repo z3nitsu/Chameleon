@@ -18,18 +18,22 @@ from .network_smoke_enrollment import (
     decode_analysis_peer, decode_network_smoke_image_receipt,
 )
 from .paired_host_admission import PairedHostAdmission
+from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
+from .pcap import PCAP_COLLECTOR
 from .probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE
 from .simulator_boot import SimulatorBootEnrollment, SimulatorBootError, SimulatorImageReceipt, decode_simulator_boot
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .simulator_paired_console import PairedSimulatorConsoleReadiness, SimulatorPairedConsoleError, find_paired_simulator_readiness
 from .simulator_peer_enrollment import SimulatorPeerEnrollment, decode_simulator_peer
 from .smoke_evidence import _DIGEST, _SNAPSHOT
+from .tcp_control_observation import TCP_CONTROL_COLLECTOR
 from .virtualization import LabBinding
 from .worlds import validate_connected_world_plan
 
 
 PAIRED_ENROLLMENT_COLLECTOR = Collector("paired-enrollment", "1")
 PAIRED_STARTUP_COLLECTOR = Collector("paired-simulator-console", "1")
+PAIRED_QDISC_COLLECTOR = Collector("paired-simulator-qdisc", "1")
 PAIRED_ENROLLMENT_ARTIFACT = "paired-enrollment"
 PAIRED_STARTUP_ARTIFACT = "paired-simulator-console"
 PAIRED_STARTUP_INDEX = "paired-simulator-startup-index"
@@ -249,6 +253,15 @@ def _read_paired_simulator_startup(
         startup = _StagedSimulatorStartup.from_index(manifest.run.experiment_id, provenance, original, recorded)
     except SimulatorPairedConsoleError as exc:
         raise EvidenceError("The sealed simulator prefix does not establish paired guest-local readiness") from exc
+    collectors = dict(manifest.run.collectors)
+    packet_version = collectors.get(PCAP_COLLECTOR.id)
+    if packet_version not in (None, PCAP_COLLECTOR.version, TCP_CONTROL_COLLECTOR.version):
+        raise EvidenceError("Paired startup has an unsupported packet collector")
+    startup.require_collectors(
+        packets=packet_version is not None,
+        resources=any(item.id in collectors for item in PAIRED_RESOURCE_COLLECTORS),
+        qdisc=PAIRED_QDISC_COLLECTOR.id in collectors,
+    )
     if startup.readiness.prefix_sha256 != prefix.sha256:
         raise EvidenceError("The sealed simulator startup index differs from the original prefix digest or locators")
     return startup
@@ -259,6 +272,22 @@ class _StagedSimulatorStartup:
     prefix: bytes
     readiness: PairedSimulatorConsoleReadiness
     host_admission: PairedHostAdmission | None = None
+
+    def require_collectors(self, *, packets: bool, resources: bool, qdisc: bool) -> None:
+        """Check the admission against selections even if collection ended before the first sample."""
+        admission = self.host_admission
+        if qdisc and (admission is None or admission.role_identities is None):
+            raise EvidenceError("Paired qdisc statistics require the admitted simulator output identity")
+        if admission is None:
+            return
+        qualified = admission.before_start.qualification is not None
+        # Older admissions can lack scope even when packet collection was selected.
+        if admission.capture_scope is not None and not packets:
+            raise EvidenceError("Paired capture scope requires the packet collector")
+        if qualified and packets and admission.capture_scope is None:
+            raise EvidenceError("Qualified capture scope is missing for the selected packet collector")
+        if qualified and resources and admission.role_identities is None:
+            raise EvidenceError("Qualified resource collection requires both admitted process identities")
 
     @classmethod
     def from_prefix(

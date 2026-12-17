@@ -382,13 +382,12 @@ def _require_startup_capture_scope(startup: _StagedSimulatorStartup, reservation
     admission = startup.host_admission
     if admission is not None and admission.capture_scope not in (None, reservation.dns_scope):
         raise NetworkSmokeStoreError("Paired host admission capture scope differs from the reserved analysis TAP")
-    if admission is not None and admission.before_start.qualification is not None:
-        if admission.capture_scope != reservation.dns_scope:
-            raise NetworkSmokeStoreError("Qualified startup lacks the reserved analysis TAP")
-        if reservation.capture_resources and admission.role_identities is None:
-            raise NetworkSmokeStoreError("Qualified resource collection requires both admitted process identities")
-    if reservation.capture_qdisc and (admission is None or admission.role_identities is None):
-        raise NetworkSmokeStoreError("Paired qdisc statistics require the admitted simulator output identity")
+    try:
+        startup.require_collectors(
+            packets=reservation.dns_scope is not None, resources=reservation.capture_resources, qdisc=reservation.capture_qdisc,
+        )
+    except EvidenceError as exc:
+        raise NetworkSmokeStoreError(str(exc)) from exc
     if reservation.spec.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256:
         provenance = reservation.paired
         try:

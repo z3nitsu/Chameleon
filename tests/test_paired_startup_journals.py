@@ -2,8 +2,9 @@
 """CLI readback of paired startup from sealed evidence and protected journal copies."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import sys
@@ -13,9 +14,15 @@ from unittest.mock import patch
 
 from chameleon import paired_cli, paired_lab_config
 from chameleon.__main__ import main
+from chameleon.config import ConfigurationError, decode_json_object
+from chameleon.controller import Outcome
 from chameleon.controller_status import _CONTROLLER_DB
-from chameleon.paired_network_smoke_evidence import PAIRED_STARTUP_ARTIFACT
+from chameleon.evidence import EvidenceBundle, EvidenceWriter
+from chameleon.evidence_manifest import EvidenceError, canonical_json
+from chameleon.paired_network_smoke_evidence import PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX
+from chameleon.paired_startup_journals import verify_paired_startup_journals
 from chameleon.paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
+from chameleon.pcap import PCAP_COLLECTOR
 import test_paired_lab_config as scripted_enrollment
 import test_paired_network_smoke_backend as scripted_pair
 
@@ -80,3 +87,54 @@ class PairedStartupCliTests(unittest.TestCase):
         (backup / (_SIMULATOR_DB + "-wal")).write_bytes(b"unsettled")
         self.invoke(backup, *args, accepted=False)
         self.assertFalse((backup / "evidence").exists())
+
+
+class PairedStartupCaptureScopeTests(unittest.TestCase):
+    def test_inserting_the_enrolled_tap_cannot_claim_unselected_packet_capture(self):
+        scenario = scripted_pair.PairedStartupJournalTests()
+        self.addCleanup(scenario.doCleanups)
+        scenario.setUp()
+        record = scenario.run_pair()
+        self.assertIs(record.outcome, Outcome.COMPLETED)
+        source = scenario.pair.bundle()
+        manifest = source.manifest
+        self.assertNotIn(PCAP_COLLECTOR.id, dict(manifest.run.collectors))
+        original = verify_paired_startup_journals(
+            scenario.state, scenario.lab, run_id=scenario.run_id, manifest_sha256=manifest.sha256,
+        )
+        self.assertTrue(original["ok"])
+        self.assertEqual(original["schema_version"], 2)
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        writer = EvidenceWriter(root, manifest.run.to_dict())
+        topology = scenario.lab.analysis.topology
+        for artifact in manifest.artifacts:
+            with source.open_artifact(artifact.artifact_id) as stream:
+                if artifact.artifact_id == PAIRED_STARTUP_INDEX:
+                    index = decode_json_object(stream.read())
+                    admission = index["host_admission"]
+                    self.assertEqual(admission["schema_version"], 4)
+                    self.assertIsNone(admission["capture_scope"])
+                    self.assertEqual(admission["readiness_sha256"], original["readiness_sha256"])
+                    admission["capture_scope"] = {**asdict(topology.namespace), "analysis_ifindex": topology.analysis_ifindex}
+                    writer.add_artifact(artifact.artifact_id, artifact.collector_id, BytesIO(canonical_json(index) + b"\n"))
+                else:
+                    writer.add_artifact(artifact.artifact_id, artifact.collector_id, stream)
+        events = source.verify()
+        for event in events:
+            writer.add_event(event.to_dict())
+        writer.seal(
+            ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
+            cleanup=manifest.cleanup.value, coverage=[item.to_dict() for item in manifest.coverage],
+            limitations=list(manifest.limitations),
+        )
+        changed = EvidenceBundle.open(root, scenario.run_id)
+        self.assertEqual(changed.verify(), events)
+        pin = changed.manifest.sha256
+        self.assertNotEqual(pin, manifest.sha256)
+        with self.assertRaises(ConfigurationError) as caught:
+            verify_paired_startup_journals(
+                scenario.state, scenario.lab, run_id=scenario.run_id, manifest_sha256=pin, evidence_root=root,
+            )
+        self.assertIsInstance(caught.exception.__cause__, EvidenceError)
+        self.assertRegex(str(caught.exception.__cause__), "Paired capture scope requires the packet collector")
