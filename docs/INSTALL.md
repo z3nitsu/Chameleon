@@ -779,6 +779,14 @@ chameleon paired replay "$SOURCE_ID" --lab LAB.json --state STATE_DIRECTORY \
 
 Use a dedicated Linux deployment with exclusive operator control. This checkout tool **starts both enrolled guests once** and exercises the normal snapshot, admission and cleanup path. Obtain authorization for that run and the host inspections. Use an existing registered state directory and a successful network-smoke v2 experiment from the same deployment. Record its manifest SHA-256 independently. A replay reference also requires the retained original. Both the completed reference and the interrupted experiment require natural analysis guest shutdown. An acknowledged forced stop of the analysis VM disqualifies the run. The simulator may still require a stop during cleanup. The reference needs a corroborated DNS exchange and a closed capture without a socket drop or capture limit. Every packet counted by the socket must have a retained record. The capture can include TCP. Both DNS packets need a valid full or partial UDP checksum.
 
+If there is no eligible reference, obtain separate authorization for a normal paired run. Use an enrolled world with a responding simulated DNS service and include DNS capture from the start. The default run omits packet collection.
+
+```sh
+chameleon paired run --lab "$LAB" --state "$STATE" --capture-dns
+```
+
+Confirm successful execution and verified cleanup. Save the experiment ID as `REFERENCE_ID` and the independently recorded manifest digest as `REFERENCE_SHA256`.
+
 Check that reference offline before scheduling the interruption. The installed command uses the same evidence checks as the live tool. Use the original protected state or a consistent backup. For separately stored evidence, include `--evidence-root "$EVIDENCE_ROOT"`.
 
 ```sh
