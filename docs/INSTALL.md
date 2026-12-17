@@ -196,6 +196,8 @@ Use `chameleon network-smoke` when the same reviewed `network-smoke` fixture mus
 
 Set `schema_version` to `1` for modular `virtqemud` or `2` for dedicated monolithic `libvirtd`. The remaining fields are `lab_id`, `binding`, `storage`, `baseline_xml`, `boot`, `qemu_uid`, `image_receipt`, and `logging`. The `baseline_xml` and `image_receipt` values are absolute canonical paths to the protected baseline definition and builder receipt. The `binding`, `storage`, and `boot` objects enroll the same domain, snapshot, and direct boot files. The `logging` object uses the same `logs`, `daemon`, and `driver_config_sha256` fields as the paired enrollment's `logging.provider`. [Zero-NIC enrollment loader](../chameleon/network_smoke_lab_config.py)
 
+For version 1, review the [modular socket permissions](#prepare-the-direct-file-provider) before enrollment. The same checks apply during recovery. Reconcile pending runs with the original trusted provider before changing its configuration or upgrading.
+
 For version 2, use the dedicated monolithic provider launch and configuration. Set `logging.daemon.socket_path` to `/run/libvirt/libvirt-sock` and pin `libvirtd.conf` in `logging.daemon.daemon_config_sha256`. The controller connects through `qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock`. Keep the sole enrolled domain on an isolated dedicated host or outer VM. Enroll one bounded serial mount and one separate bounded diagnostics mount, both separate from the VM disk and controller state. Give the zero-NIC fixture its own daemon and state. [Three Blackout controls](VALIDATION.md#comparison-and-replay) exercised this profile in a zero-NIC Ubuntu VM. [Dedicated monolithic provider](#dedicated-monolithic-provider)
 
 Run the read-only preflight from the enrolled controller account. Keep the provider, domain, state of the blank snapshot, and boot paths stable for the check.
@@ -541,6 +543,8 @@ Save the version 1 recipe as a protected, single-link JSON file owned by root or
   "diagnostics": {"capacity_bytes": 8388608, "inode_capacity": 128}
 }
 ```
+
+Keep the modular read-write socket private to the authorized controller. Use a root-owned socket with mode `0600` for a root controller or mode `0660` with a dedicated controller group. Verify group membership, effective ACLs and daemon authentication independently. The controller rejects write access for other users and a group or mode change during inspection. The existing monolithic profile requires root:root and mode `0600` on all three sockets.
 
 For a modular deployment, set `daemon.kind` to `modular`, pin `/usr/sbin/virtqemud` in `executable_sha256`, and replace `daemon_config_sha256` with `argv_sha256`, the reviewed digest of the original NUL-delimited argument bytes. Provider preparation uses `/run/libvirt/virtqemud-sock` for modular and `/run/libvirt/libvirt-sock` for monolithic. Both profiles pin `/etc/libvirt/qemu.conf` with the active `stdio_handler = "file"` setting and `/usr/bin/qemu-system-x86_64`. [Provider recipe](../chameleon/paired_provider_recipe.py) · [Config checks](../chameleon/direct_log_config.py)
 

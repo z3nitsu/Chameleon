@@ -211,10 +211,17 @@ def _require_root(process: int, fdinfo: int, expected: LogIdentity, mount_id: in
         os.close(root)
 
 
+def _socket_access(info: os.stat_result) -> tuple[int, int]:
+    """Return the socket group and permission bits for a single inspection."""
+    return info.st_gid, stat.S_IMODE(info.st_mode)
+
+
 def _root_owned_socket(parent: int, path: str) -> os.stat_result:
     info = _entry_stat(path, parent)
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
         raise DirectLogProviderError("The dedicated provider socket path differs from its enrolled root-owned inode")
+    if path == PurePosixPath(_MODULAR_SOCKET).name and info.st_mode & stat.S_IWOTH:
+        raise DirectLogProviderError("The modular read-write provider socket allows writes by other users")
     return info
 
 
@@ -292,7 +299,8 @@ def observe_direct_log_daemon_policy(
             if monolithic:
                 socket_identity = _private_monolithic_socket(parent, path.name)
             else:
-                socket_identity = LogIdentity(*_identity(_root_owned_socket(parent, path.name)))
+                socket_info = _root_owned_socket(parent, path.name)
+                socket_identity = LogIdentity(*_identity(socket_info))
             fields = dict(
                 pid=pid, start_ticks=start_ticks, executable_sha256=executable_sha256, argv_sha256=argv_sha256,
                 socket_path=str(path), socket_identity=socket_identity,
@@ -310,7 +318,9 @@ def observe_direct_log_daemon_policy(
                 if _private_monolithic_socket(parent, path.name) != socket_identity:
                     raise DirectLogProviderError("The candidate monolithic socket changed during enrollment")
             else:
-                _socket_at(parent, path.name, socket_identity)
+                current = _socket_at(parent, path.name, socket_identity)
+                if _socket_access(current) != _socket_access(socket_info):
+                    raise DirectLogProviderError("The modular socket group or mode changed during enrollment")
             _check_chain(chain)
             _require_generation(process, policy)
             _require_caller_pid_namespace(proc)
@@ -501,11 +511,11 @@ def inspect_direct_log_provider(
                         raise DirectLogProviderError("The paired daemon network namespace differs from the enrolled link")
                 _require_root(process, fdinfo, root, root_mount)
 
-            def require_listener() -> tuple[int, tuple[tuple[LogIdentity, int], ...]]:
+            def require_listener() -> tuple[int, tuple[tuple[LogIdentity, int], ...], tuple[int, int]]:
                 with ExitStack() as sample:
                     require_current_daemon(sample)
                     _check_chain(chain)
-                    _socket_at(socket_parent, path.name, policy.socket_identity)
+                    socket_info = _socket_at(socket_parent, path.name, policy.socket_identity)
                     if monolithic is not None and _private_monolithic_socket(socket_parent, path.name) != policy.socket_identity:
                         raise DirectLogProviderError("The monolithic read-write socket changed during inspection")
                     table = _read_entry(daemon_net, "unix", _MAX_UNIX_TABLE)
@@ -520,7 +530,7 @@ def inspect_direct_log_provider(
                             slot = _find_listener_fd(daemon_fd, inode, budget)
                             _require_owned_listener(process, policy, slot, inode, budget, socket_path=sibling)
                             companions.append((identity, inode))
-                    return current, tuple(companions)
+                    return current, tuple(companions), _socket_access(socket_info)
 
             # Hold the original network namespace while bracketing the sampled
             # daemon, so a departing namespace cannot recycle the identity.
@@ -533,14 +543,17 @@ def inspect_direct_log_provider(
                     "config_sha256": monolithic.daemon_config_sha256, "budget": budget, "operator_authorized": True,
                 }
                 daemon_config = inspect_monolithic_daemon_config(**config_inputs)
-            listener_inode, companions = require_listener()
+            listener_inode, companions, access = require_listener()
             _check_peer(policy, budget)
             if monolithic is not None:
                 for sibling in _MONOLITHIC_COMPANIONS:
                     _check_peer(policy, budget, socket_path=sibling)
                 if inspect_monolithic_daemon_config(**config_inputs) != daemon_config:
                     raise DirectLogProviderError("The monolithic daemon configuration changed across endpoint verification")
-            if require_listener() != (listener_inode, companions):
+            latest, latest_companions, latest_access = require_listener()
+            if latest_access != access:
+                raise DirectLogProviderError("The provider socket group or mode changed across endpoint verification")
+            if (latest, latest_companions) != (listener_inode, companions):
                 raise DirectLogProviderError("The dedicated listener changed across endpoint verification")
             if tuple(inspect_direct_log_storage(item, budget) for item in storage_policies) != storage:
                 raise DirectLogProviderError("The enrolled log storage caps changed across endpoint verification")

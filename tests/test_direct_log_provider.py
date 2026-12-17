@@ -49,6 +49,19 @@ MONOLITHIC_TABLE = provider._UNIX_HEADER + b"\n" + b"".join(
 DAEMON_CONFIG = DirectLogConfigFacts(411, 567, BOOT, "b" * 64, LogIdentity(5, 92), 201, 0o600, 3, 4)
 
 
+def refused_socket_samples():
+    for mode in (0o602, 0o666, 0o777):
+        for initial in (True, False):
+            yield {"st_mode": stat.S_IFSOCK | mode}, initial
+    for drift in ({"st_mode": stat.S_IFSOCK | 0o660}, {"st_mode": stat.S_IFSOCK | 0o640}, {"st_gid": 1000}):
+        yield drift, False
+
+
+def private_socket(**changes):
+    fields = dict(st_mode=stat.S_IFSOCK | 0o600, st_uid=0, st_gid=0, st_nlink=1, st_dev=8, st_ino=772)
+    return SimpleNamespace(**(fields | changes))
+
+
 def stage():
     return Budget("run", monotonic() + 10)
 
@@ -71,7 +84,7 @@ class ProviderEnrollmentTests(unittest.TestCase):
         self.proc_data = {"stat": PROC_STAT, "status": PROC_STATUS, "cmdline": ARGV}
         self.read = self.enterContext(patch.object(provider, "_read_entry", side_effect=lambda _fd, name, _limit: self.proc_data[name]))
         self.exe = self.enterContext(patch.object(provider.os, "readlink", return_value=POLICY.executable_path))
-        self.socket_stat = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=0, st_gid=0, st_nlink=1, st_dev=8, st_ino=772)
+        self.socket_stat = private_socket()
         self.entry = self.enterContext(patch.object(provider, "_entry_stat", side_effect=self._entry))
         for name in ("_check_peer", "_measure_executable", "inspect_monolithic_daemon_config"):
             self.enterContext(patch.object(provider, name, side_effect=AssertionError(f"Unexpected observation of {name}")))
@@ -149,6 +162,22 @@ class ProviderEnrollmentTests(unittest.TestCase):
         self.entry.return_value = SimpleNamespace(**(vars(self.socket_stat) | {"st_mode": stat.S_IFLNK | 0o777}))
         with self.assertRaisesRegex(provider.DirectLogProviderError, "root-owned inode"):
             self.observe()
+
+    def test_stable_dedicated_controller_group_remains_eligible(self):
+        self.socket_stat = private_socket(st_mode=stat.S_IFSOCK | 0o660, st_gid=1000)
+        self.assertEqual(self.observe(), POLICY)
+
+    def test_modular_enrollment_rejects_public_write_access_and_permission_drift(self):
+        for change, initial in refused_socket_samples():
+            with self.subTest(change=change, initial=initial):
+                unsafe = private_socket(**change)
+                self.entry.reset_mock()
+                self.entry.side_effect = [
+                    unsafe if initial else self.socket_stat, unsafe, self._entry("/proc", None), self._entry("411", 11),
+                ]
+                with self.assertRaisesRegex(provider.DirectLogProviderError, "socket"):
+                    self.observe()
+                self.assertEqual(self.entry.call_args_list, [call("virtqemud-sock", 9)] * (1 if initial else 2))
 
     def test_rejects_generation_and_boot_drift_and_substituted_proc_mount(self):
         self.read.side_effect = [PROC_STAT, PROC_STAT, PROC_STATUS, ARGV, PROC_STAT.replace(b"567", b"568")]
@@ -328,21 +357,30 @@ class ProviderObservationTests(unittest.TestCase):
         self.pin = self.enterContext(patch.object(provider, "_pin_mount_namespace"))
         self.enterContext(patch.object(provider, "_linux_flags", return_value=(1, 2)))
         self.enterContext(patch.object(provider, "_directory_chain", return_value=[SimpleNamespace(fd=8), SimpleNamespace(fd=9)]))
-        self.entry = self.enterContext(patch.object(provider, "_entry_stat", return_value=SimpleNamespace(st_dev=9, st_ino=12)))
+        self.socket_stat = private_socket()
+        self.entry = self.enterContext(patch.object(provider, "_entry_stat", side_effect=self._entry))
         self.enterContext(patch.object(provider, "_check_chain"))
-        self.enterContext(patch.object(provider.os, "fstat", side_effect=lambda fd: SimpleNamespace(st_dev=9, st_ino=fd)))
-        self.enterContext(patch.object(provider.os, "stat", return_value=SimpleNamespace(st_dev=9, st_ino=11)))
+        observed_os = self.enterContext(patch.object(provider, "os", wraps=provider.os))
+        observed_os.fstat.side_effect = lambda fd: SimpleNamespace(st_dev=9, st_ino=fd)
+        observed_os.stat.return_value = SimpleNamespace(st_dev=9, st_ino=11)
         self.enterContext(patch.object(provider, "_mount_id", side_effect=lambda _, fd, _ino: 5 if fd == 8 else 99))
         self.root = self.enterContext(patch.object(provider, "_require_root"))
         self.enterContext(patch.object(provider, "_boot_id", return_value=BOOT))
         self.generation = self.enterContext(patch.object(provider, "_require_generation"))
-        self.path = self.enterContext(patch.object(provider, "_socket_at"))
+        self.path = self.enterContext(patch.object(provider, "_socket_at", wraps=provider._socket_at))
         self.table = self.enterContext(patch.object(provider, "_read_entry", return_value=UNIX_TABLE))
         self.enterContext(patch.object(provider, "_find_listener_fd", return_value=7))
         self.listener = self.enterContext(patch.object(provider, "_require_owned_listener"))
         self.exe = self.enterContext(patch.object(provider, "_measure_executable", return_value=SimpleNamespace(st_dev=9, st_ino=5)))
         self.exe_end = self.enterContext(patch.object(provider, "_executable_at"))
         self.peer = self.enterContext(patch.object(provider, "_check_peer"))
+
+    def _entry(self, name, parent):
+        if (name, parent) == ("411", 11):
+            return SimpleNamespace(st_dev=9, st_ino=12)
+        if (name, parent) in (("virtqemud-sock", 9), ("libvirt-sock", 9)):
+            return self.socket_stat
+        self.fail(f"Unexpected path lookup {name!r} relative to {parent}")
 
     def observe(self, budget=None, diagnostics=DIAGNOSTICS, peer=None, policy=POLICY, network_namespace=None):
         return provider.inspect_direct_log_provider(
@@ -363,6 +401,22 @@ class ProviderObservationTests(unittest.TestCase):
         self.assertEqual(self.storage.call_args_list, [call(SERIAL, launch), call(DIAGNOSTICS, launch)] * 2)
         self.assertEqual([item[0] for item in order.mock_calls], ["root", "exe", "root", "listener", "peer", "root", "listener", "root", "exe_end"])
         self.assertEqual(self.path.call_args_list, [call(9, "virtqemud-sock", POLICY.socket_identity)] * 2)
+
+    def test_modular_peer_probe_preserves_dedicated_group_access(self):
+        self.socket_stat = private_socket(st_mode=stat.S_IFSOCK | 0o660, st_gid=1000)
+        self.assertEqual(self.observe().socket_identity, POLICY.socket_identity)
+
+    def test_modular_peer_probe_rejects_public_write_access_and_permission_drift(self):
+        for change, initial in refused_socket_samples():
+            with self.subTest(change=change, initial=initial):
+                self.open_directory.side_effect = [11, 12, 14, 15, 16, 17, 18]
+                self.peer.reset_mock()
+                unsafe = private_socket(**change)
+                self.socket_stat = unsafe if initial else private_socket()
+                self.peer.side_effect = lambda *_: setattr(self, "socket_stat", unsafe)
+                with self.assertRaisesRegex(provider.DirectLogProviderError, "socket"):
+                    self.observe()
+                self.assertEqual(self.peer.call_count, 0 if initial else 1)
 
     def test_changed_mount_namespace_refuses_to_probe(self):
         self.pin.side_effect = [None, provider.DirectLogProviderError("provider namespace differs")]
