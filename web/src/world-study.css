@@ -32,6 +32,16 @@
 .study-measurements > * + *, .study-scope > * + * { margin-top: 8px; }
 .study-scope { border-top: 1px solid var(--line); padding-top: 12px; }
 .study-scope li + li { margin-top: 5px; }
+.study-resources { padding-block: 8px 12px; border-bottom: 1px solid var(--line); }
+.study-resources > * + * { margin-top: 10px; }
+.study-resources .button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.study-resources .data-table { font-variant-numeric: tabular-nums; }
+.study-peaks { display: flex; flex-wrap: wrap; gap: 4px 12px; min-width: 56px; max-width: 105px; }
+.study-peaks button { color: var(--accent); }
 .study-run .compare-profile-inspector { background: var(--panel); border: 1px solid var(--line); }
 @media (max-width: 1120px) {
   .study-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }

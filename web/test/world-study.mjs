@@ -119,6 +119,50 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
   const [run] = slow.runs;
   const [first, blackout] = worlds.blackout.runs;
   await selected.filter({ hasText: first.experiment_id }).waitFor();
+
+  const comparison = result.locator('details.study-resources');
+  await comparison.locator('summary').click();
+  const table = name => comparison.getByRole('table', { name: name + ' resource comparison' });
+  const analysisRow = table('Analysis').getByRole('row').filter({ hasText: 'Blackout' });
+  assert.equal(await analysisRow.getByRole('button').count(), 3);
+  assert.deepEqual((await analysisRow.getByRole('cell').allTextContents()).slice(0, 4),
+    ['3 of 3', '6', '3', '3,686,400']);
+  const totals = worlds.blackout.resource_summary.retained_bytes;
+  await analysisRow.getByText(totals.normalized_events.toLocaleString('en-US') + ' normalized').waitFor();
+  await table('Analysis').getByRole('row').filter({ hasText: 'Custom' }).getByText('Collection not selected').waitFor();
+  if (process.env.CHAMELEON_STUDY_SCREENSHOT) {
+    await comparison.screenshot({ path: process.env.CHAMELEON_STUDY_SCREENSHOT });
+  }
+
+  async function openPeak(label, record, role, root) {
+    const peak = record.qemu_resources.resources[role].peak_rss_sample;
+    const window = fetchRun(record, 'event-window', root);
+    const original = fetchRun(record, `events/${peak.event_id}/raw`, root);
+    await button(comparison, label).click();
+    assert.equal((await window).anchor_event_id, peak.event_id);
+    const raw = await original;
+    assert.deepEqual(raw.raw_ref, peak.raw_ref);
+    const { artifact_id: artifact, offset, length } = peak.raw_ref;
+    const retained = await readFile(join(root === 'primary' ? primaryRoot : candidateRoot,
+      record.experiment_id, `artifact-${artifact}.raw`));
+    const bytes = retained.subarray(offset, offset + length);
+    assert.deepEqual(Buffer.from(raw.data, 'base64'), bytes);
+    const evidence = region(page, 'Selected evidence');
+    await evidence.locator('.run-raw-facts').getByText(artifact, { exact: true }).waitFor();
+    await button(evidence, 'Hex').click();
+    const displayed = await evidence.locator('[aria-label="Raw byte display"] + pre').innerText();
+    assert.equal(displayed.replace(/^[0-9a-f]+  /gm, '').replace(/\s/g, ''), bytes.toString('hex'));
+    await openStudy.click();
+  }
+
+  await openPeak('Open Blackout analysis peak for run 2', blackout, 'analysis', 'primary');
+  await button(comparison, 'Simulator').click();
+  await table('Simulator').getByText('No simulator', { exact: true }).waitFor();
+  await openPeak('Open Slow Internet simulator peak for run 1', run, 'simulator', 'candidate');
+  await page.setViewportSize({ width: 390, height: 850 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await page.setViewportSize({ width: 1400, height: 950 });
+  await comparison.locator('summary').click();
   await result.getByLabel(/^Blackout run/).selectOption(blackout.experiment_id);
   await selected.filter({ hasText: blackout.experiment_id }).waitFor();
   await inspect(blackout, 'Inspect exit receipt', blackout.fixture_receipts.terminal, 'terminal', 'primary');
@@ -188,6 +232,16 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
     row => { row.trace_exit = null; },
     row => { row.timing.recorded_wall_duration_us += 1; },
     row => { row.qemu_resources.resources.analysis.sample_count = 0; },
+    row => { row.qemu_resources.resources.analysis.collector_id = 'host-qemu-stat-simulator'; },
+    row => { row.qemu_resources.resources.analysis.peak_rss_sample.event_id = 'host-qemu-stat-simulator-2'; },
+    row => { row.qemu_resources.resources.simulator.peak_rss_sample.raw_ref.offset += 1; },
+    row => { row.qemu_resources.resources.analysis.last_sample.raw_ref.offset += 1; },
+    row => { row.qemu_resources.resources.simulator.sample_interval_ns = 0; },
+    row => {
+      const { first_sample, last_sample, peak_rss_sample } = row.qemu_resources.resources.analysis;
+      for (const ref of [first_sample, last_sample, peak_rss_sample]) ref.raw_ref.offset += 1;
+    },
+    row => { row.qemu_resources.resources.analysis.last_sample.raw_ref.length = 4096 + 31; },
     row => { row.dns.independent.pairs[0].answers = []; },
   ]) {
     await page.route(studyRoute, async route => {
@@ -200,8 +254,46 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
     await rejected('The returned world study does not match the pinned selection');
   }
 
+  // A changed aggregate cannot authorize an export or point a peak link at the wrong evidence.
+  for (const change of [
+    world => { world.resource_summary.roles.analysis.peak_rss_runs.reverse(); },
+    world => { world.resource_summary.roles.analysis.peak_sampled_rss_bytes += 1; },
+    world => { world.resource_summary.roles.analysis.sample_count -= 1; },
+    world => { world.resource_summary.roles.analysis.interval_runs = 0; },
+    world => { world.resource_summary.roles.analysis.status_counts.sampled -= 1; },
+    world => { world.resource_summary.generation_verification_counts['admission-bound'] += 1; },
+    world => { world.resource_summary.retained_bytes.normalized_events += 1; },
+    world => { world.resource_summary.roles.simulator = world.resource_summary.roles.analysis; },
+    world => { world.collectors = world.collectors.filter(item => item.id !== 'host-qemu-stat'); },
+  ]) {
+    await page.route(studyRoute, async route => {
+      const response = await route.fetch({ maxRedirects: 0 });
+      const json = await response.json();
+      change(json.worlds[0]);
+      await route.fulfill({ response, json });
+    }, { times: 1 });
+    await submit(seed.plan, seed.plan_sha256, 200);
+    await rejected('The returned world study does not match the pinned selection');
+  }
+
   const partial = await verify('partial_', 3);
   const [ghost] = partial['ghost-internet'].runs;
+  await comparison.locator('summary').click();
+  const cells = (label, world) => table(label).getByRole('row').filter({ hasText: world }).getByRole('cell');
+  assert.deepEqual((await cells('Analysis', 'Ghost Internet').allTextContents()).slice(0, 5),
+    ['1 of 1', '2', '1', '0', 'Run 1']);
+  assert.deepEqual((await cells('Analysis', 'Slow Internet').allTextContents()).slice(0, 4),
+    ['1 of 1', '3', '1', '9,007,199,254,745,088']);
+  const [interrupted] = partial['slow-internet'].runs;
+  assert.equal(interrupted.qemu_resources.resources.analysis.peak_rss_sample.event_id, 'host-qemu-stat-analysis-2');
+  await openPeak('Open Slow Internet analysis peak for run 1', interrupted, 'analysis', 'candidate');
+  await button(comparison, 'Simulator').click();
+  await cells('Simulator', 'Ghost Internet').getByText('1 unavailable', { exact: true }).waitFor();
+  assert.deepEqual((await cells('Simulator', 'Ghost Internet').allTextContents()).slice(1, 5),
+    ['0', '0', 'Unavailable', 'None']);
+  assert.deepEqual((await cells('Simulator', 'Slow Internet').allTextContents()).slice(0, 3),
+    ['1 of 1', '1', '0']);
+  await comparison.locator('summary').click();
   await selected.filter({ hasText: ghost.experiment_id }).waitFor();
   await selected.getByText(/DNS unmet · HTTP corroborated/).waitFor();
   await selected.getByRole('row').filter({ hasText: 'DNS' }).getByRole('cell', { name: 'Corroborated', exact: true }).waitFor();

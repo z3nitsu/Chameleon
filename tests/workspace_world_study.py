@@ -30,6 +30,15 @@ class _WorkspaceStudy(integration.WorldRepeatabilityIntegrationTests):
         samples = None
         if name == "blackout":
             samples = _samples(100)
+        elif name == "ghost-internet" and options.get("dns_answers") == ():
+            # Zero counters still represent a measured interval. The simulator has no samples.
+            zero = observation(pid=100, start=200, rss=0)
+            samples = (((100_000_000, zero), (1_400_000_000, zero)), ())
+        elif options.get("interrupted"):
+            # Exercise an interior peak above JavaScript's safe integer range and a single read.
+            first, last = _samples(100)
+            peak = (700_000_000, observation(pid=100, start=200, rss=(1 << 41) + 1))
+            samples = ((first, peak, last), _samples(101)[:1])
         elif name != "custom":
             samples = (_samples(100), _samples(101))
         start = 4 * (index - 1)

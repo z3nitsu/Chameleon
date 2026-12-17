@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {
-  canonicalConfigJson, isCorroborationRange, isDigest, isLogicalId, isRunId, matchesCorroborationReport, ResearchError, sha256Hex,
+  canonicalConfigJson, isCorroborationRange, isDigest, isRunId, matchesCorroborationReport, ResearchError, sha256Hex,
   type EvidenceSource, type FixtureCorroborationStatus, type FixtureNetworkCorroborationReport,
   type FixtureProfileRun, type RawReference, type RecordedInteger, type ReportDocument, type ResearchClient,
   type ResearchEvent, type WorldConfig,
 } from './api';
 import { integer, validEventEnvelope } from './processTree';
+import { sameLocator } from './runEvidence';
 import { isWorkloadCounter } from './workloadCounters';
 
 export const WORLD_LABELS = {
@@ -31,6 +32,10 @@ type Plan = { version: 1; worlds: Record<Name, Selection> };
 type Reference = { event_id: string; raw_ref: RawReference };
 type Binding = 'admission-bound' | 'legacy-unbound';
 interface Samples {
+  collector_id: string;
+  first_sample: Reference | null;
+  last_sample: Reference | null;
+  sample_interval_ns: RecordedInteger | null;
   status: 'sampled' | 'unavailable' | 'not-selected';
   sample_count: number;
   cpu_counter_delta_ns: RecordedInteger | null;
@@ -64,7 +69,22 @@ export interface StudyRun extends Omit<FixtureProfileRun, 'trace'> {
   };
 }
 
+export type StudyRole = 'analysis' | 'simulator';
+interface RoleSummary {
+  status_counts: Record<Samples['status'], number>;
+  sample_count: number;
+  interval_runs: number;
+  peak_sampled_rss_bytes: RecordedInteger | null;
+  peak_rss_runs: string[];
+}
+
 export interface StudyWorld {
+  collectors: { id: string; version: string }[];
+  resource_summary: {
+    roles: Partial<Record<StudyRole, RoleSummary>>;
+    generation_verification_counts: Record<Binding, number>;
+    retained_bytes: StudyRun['qemu_resources']['retained_bytes'];
+  };
   name: Name;
   world: WorldConfig;
   world_sha256: string;
@@ -117,13 +137,38 @@ function instant(timestamp: string) {
   return BigInt(time.valueOf()) * 1000n + BigInt((parts[2] ?? '').padEnd(6, '0'));
 }
 
-function validSamples(row: Samples, artifact: string) {
-  if (!row || !integer(row.sample_count, 0, 64)) return false;
-  const { peak_rss_sample: peak, peak_sampled_rss_bytes: rss, cpu_counter_delta_ns: cpu } = row;
-  if (!row.sample_count) return (row.status === 'not-selected' || row.status === 'unavailable')
-    && peak === null && rss === null && cpu === null;
-  return row.status === 'sampled' && counter(rss) && (row.sample_count > 1 ? counter(cpu) : cpu === null)
-    && isLogicalId(peak?.event_id) && peak?.raw_ref?.artifact_id === artifact && isCorroborationRange(peak.raw_ref);
+// CHAMQRC1 stores a 30-byte record header and 1–4096 bytes from /proc/<pid>/stat.
+// CHAMQRP1 adds an 88-byte header to each sealed role's single-process capture.
+const recordHeader = 30;
+const maxStatBytes = 4096;
+function validSamples(row: Samples, role: StudyRole | 'zero-nic') {
+  const collector = role === 'zero-nic' ? 'host-qemu-stat' : 'host-qemu-stat-' + role;
+  const artifact = role === 'zero-nic' ? collector : 'paired-qemu-resources-' + role;
+  if (row?.collector_id !== collector || !integer(row.sample_count, 0, 64)) return false;
+  const { peak_rss_sample: peak, peak_sampled_rss_bytes: rss, cpu_counter_delta_ns: cpu,
+    sample_count: count, first_sample: first, last_sample: last, sample_interval_ns: interval } = row;
+  if (!count) return (row.status === 'not-selected' || row.status === 'unavailable')
+    && [first, last, interval, peak, rss, cpu].every(value => value === null);
+  if (row.status !== 'sampled' || !counter(rss) || !first || !last || !peak
+    || [first, last, peak].some(ref => ref.raw_ref?.artifact_id !== artifact || !isCorroborationRange(ref.raw_ref)
+      || !integer(ref.raw_ref.length, recordHeader + 1, recordHeader + maxStatBytes))
+    || first.raw_ref.offset !== 25 + (role === 'zero-nic' ? 0 : 88)
+    || first.event_id !== collector + '-1' || last.event_id !== collector + '-' + count) return false;
+
+  // Managed captures number each role's contiguous records from one.
+  if (typeof peak.event_id !== 'string') return false;
+  const sequence = Number(peak.event_id.slice(collector.length + 1));
+  if (!integer(sequence, 1, count) || peak.event_id !== collector + '-' + sequence
+    || (sequence === 1 && !sameLocator(first.raw_ref, peak.raw_ref))
+    || (sequence === count && !sameLocator(last.raw_ref, peak.raw_ref))) return false;
+  if (count === 1) return interval === null && cpu === null;
+  if (!counter(interval) || BigInt(interval) < BigInt(count - 1) || !counter(cpu)) return false;
+  const before = (a: RawReference, b: RawReference, distance: number) => {
+    const gap = b.offset - (a.offset + a.length);
+    return integer(gap, (distance - 1) * (recordHeader + 1), (distance - 1) * (recordHeader + maxStatBytes));
+  };
+  return (sequence === 1 || before(first.raw_ref, peak.raw_ref, sequence - 1))
+    && (sequence === count || before(peak.raw_ref, last.raw_ref, count - sequence));
 }
 
 function validResources(run: StudyRun, blackout: boolean) {
@@ -137,13 +182,54 @@ function validResources(run: StudyRun, blackout: boolean) {
   const { paired_generation_verification: paired, zero_nic_generation_verification: single } = data;
   if (data.scope === 'unpaired-network-smoke') return blackout && roles === 0 && paired === undefined && single === undefined;
   if (data.scope !== 'retained-qemu-resource-samples') return false;
-  if (blackout) return roles === 1 && paired === undefined && validSamples(analysis, 'host-qemu-stat')
+  if (blackout) return roles === 1 && paired === undefined && validSamples(analysis, 'zero-nic')
     && analysis.status !== 'not-selected' && single === (analysis.sample_count ? 'admission-bound' : undefined);
-  return roles === 2 && single === undefined && validSamples(analysis, 'paired-qemu-resources-analysis')
-    && validSamples(simulator, 'paired-qemu-resources-simulator')
+  return roles === 2 && single === undefined && validSamples(analysis, 'analysis')
+    && validSamples(simulator, 'simulator')
     && (analysis.status === 'not-selected') === (simulator.status === 'not-selected')
     && (analysis.sample_count || simulator.sample_count
       ? paired === 'admission-bound' || paired === 'legacy-unbound' : paired === undefined);
+}
+
+function validResourceSummary(world: StudyWorld) {
+  const summary = world.resource_summary;
+  if (!summary?.roles || typeof summary.roles !== 'object' || Array.isArray(summary.roles)
+    || !Array.isArray(world.collectors) || world.collectors.some(row => typeof row?.id !== 'string')) return false;
+
+  const readings = world.runs.map(run => run.qemu_resources);
+  const blackout = world.name === 'blackout';
+  const collectors = world.collectors.filter(row => row.id.startsWith('host-qemu-stat'));
+  const selected = collectors.length > 0;
+  const expected = !selected ? [] : blackout ? ['host-qemu-stat'] : ['host-qemu-stat-analysis', 'host-qemu-stat-simulator'];
+  if (collectors.length !== expected.length || !expected.every(id => collectors.some(c => c.id === id && c.version === '1'))) return false;
+  const roles: StudyRole[] = blackout ? (selected ? ['analysis'] : []) : ['analysis', 'simulator'];
+  if (Object.keys(summary.roles).length !== roles.length || readings.some(row =>
+    Object.keys(row.resources).length !== roles.length)) return false;
+
+  for (const role of roles) {
+    const totals = summary.roles[role];
+    const samples = readings.map(row => row.resources[role]);
+    if (!totals || samples.some(row => !row || (row.status !== 'not-selected') !== selected)) return false;
+    const statuses = ['sampled', 'unavailable', 'not-selected'] as const;
+    if (statuses.some(status => totals.status_counts?.[status] !== samples.filter(row => row.status === status).length)
+      || totals.sample_count !== samples.reduce((sum, row) => sum + row.sample_count, 0)
+      || totals.interval_runs !== samples.filter(row => row.cpu_counter_delta_ns !== null).length) return false;
+
+    // Compare exact bytes and retain all ties in the report's run order, including a measured zero.
+    const peak = samples.reduce<RecordedInteger | null>((highest, row) => {
+      const value = row.peak_sampled_rss_bytes;
+      return value !== null && (highest === null || BigInt(value) > BigInt(highest)) ? value : highest;
+    }, null);
+    const ids = readings.filter(row => peak !== null && row.resources[role].peak_sampled_rss_bytes === peak)
+      .map(row => row.experiment_id);
+    if (totals.peak_sampled_rss_bytes !== peak || !Array.isArray(totals.peak_rss_runs)
+      || totals.peak_rss_runs.length !== ids.length || ids.some((id, i) => totals.peak_rss_runs[i] !== id)) return false;
+  }
+  return (['admission-bound', 'legacy-unbound'] as const).every(binding =>
+    summary.generation_verification_counts?.[binding] === readings.filter(row =>
+      (row.paired_generation_verification ?? row.zero_nic_generation_verification) === binding).length)
+    && (['raw_artifacts', 'normalized_events'] as const).every(kind =>
+      summary.retained_bytes?.[kind] === readings.reduce((total, row) => total + row.retained_bytes[kind], 0));
 }
 
 function protocolResult(run: StudyRun, kind: Protocol, shaped: boolean): Result {
@@ -232,7 +318,7 @@ async function matchesStudy(study: WorldStudy, plan: Plan, digest: string, signa
         || !validRun(run, world, study.fixture)) return false;
       starts.set(run.experiment_id, start);
     }
-    if (!validCounts(world, 'dns', world.world.network) || !validCounts(world, 'http', world.world.network)) return false;
+    if (!validResourceSummary(world) || !validCounts(world, 'dns', world.world.network) || !validCounts(world, 'http', world.world.network)) return false;
     const missing = [world.protocols.dns, world.protocols.http].filter(s => s.expected_code !== null && !s.counts.corroborated);
     if (world.issues.length !== missing.length || world.recorded_outcomes_met !== (!missing.length && world.runs.every(run => run.matches))) return false;
   }

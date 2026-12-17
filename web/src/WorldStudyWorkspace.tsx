@@ -11,6 +11,7 @@ import type { PinnedEvidenceSelection } from './RunWorkspace';
 import {
   networkForRun, RESULT_LABELS, reviewStudy, WORLD_LABELS, type StudyRun, type StudyWorld, type WorldStudy,
 } from './worldStudy';
+import { StudyResources } from './StudyResources';
 import './world-study.css';
 
 interface Props {
@@ -165,6 +166,7 @@ function StudyResults({ result, source, ...props }: Props & { result: ReportDocu
       <button type="button" className="button" onClick={() => downloadReport(result, 'world-study')}>Export study JSON</button>
     </div>
     <OutcomeTable study={study} selected={world} choose={choose} />
+    <StudyResources study={study} source={source} onEvidence={props.onEvidence} />
     {world.issues.map(issue => <p key={issue} className="study-warning"><strong>{WORLD_LABELS[world.name]}</strong> · {issue}</p>)}
     {world.runs.length > 1 && <label className="field study-run-choice">
       {WORLD_LABELS[world.name]} run
