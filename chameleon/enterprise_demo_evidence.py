@@ -5,7 +5,9 @@ from hashlib import sha256
 from pathlib import Path
 
 from .config import ConfigurationError, decode_json_object
-from .enterprise_demo_fixture import ENTERPRISE_SCOPE, EnterpriseDemoClient, EnterpriseDemoGroup, compile_enterprise_demo
+from .enterprise_demo_fixture import (
+    ENTERPRISE_SCOPE, ENTERPRISE_STAGE_SECONDS, EnterpriseDemoClient, EnterpriseDemoGroup, compile_enterprise_demo,
+)
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _SHA256, _fields
 from .network_environment import validate_network_environment
@@ -99,6 +101,9 @@ def verify_enterprise_demo(packet: dict[str, object], *, include_frames: bool = 
     records = data["instances"]
     if start >= end or type(records) is not list or len(records) != len(groups):
         raise ConfigurationError("Enterprise demo requires one complete roster and shared broker window")
+    # The stage budget starts before the broker. Every successful port checks it
+    # again at EOF, but the recorded window also includes worker teardown.
+    exchange_window = (start, min(end, start + ENTERPRISE_STAGE_SECONDS * 1_000_000_000))
     summaries = []
     for raw_group, group in zip(records, groups, strict=True):
         row = _fields(raw_group, "enterprise demo instance", _INSTANCE_FIELDS)
@@ -111,10 +116,10 @@ def verify_enterprise_demo(packet: dict[str, object], *, include_frames: bool = 
                                      guest_mac=server.guest_mac)
         assert peer_frame is not None
         clients = [
-            _verify_client(ports[0], allowed, group, window=(start, end), peer_delivery=peer_frame),
-            _verify_client(ports[1], denied, group, window=(start, end), peer_delivery=None),
+            _verify_client(ports[0], allowed, group, window=exchange_window, peer_delivery=peer_frame),
+            _verify_client(ports[1], denied, group, window=exchange_window, peer_delivery=None),
         ]
-        _, received = _port_capture(ports[2], server.attachment.machine_id, count=0, window=(start, end))
+        _, received = _port_capture(ports[2], server.attachment.machine_id, count=0, window=exchange_window)
         if received != [peer_frame.hex()]:
             raise ConfigurationError("Enterprise demo application server received missing, extra, or cross-instance output")
         summary: dict[str, object] = {"instance_id": group.environment.instance_id, "clients": clients,

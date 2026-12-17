@@ -22,6 +22,7 @@ from .simulation import DNS_PORT, FIXTURE_ZONE, HTTP_PORT, HTTP_TARGET
 
 ENTERPRISE_SCOPE = "local-enterprise-network-demo"
 ENTERPRISE_PEER_PORT = 8443
+ENTERPRISE_STAGE_SECONDS = 10
 _CLIENTS = ("workstation-a", "workstation-b")
 _SERVER = "application-server"
 _ROLES = (*_CLIENTS, _SERVER)

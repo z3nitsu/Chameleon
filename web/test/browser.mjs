@@ -1170,6 +1170,23 @@ try {
   await page.getByRole('alert').filter({ hasText: 'The verification response does not match the selected enterprise packet.' }).waitFor();
   assert.equal(await enterpriseInstance.count(), 0);
   assert.equal(await enterpriseIngress.count(), 0);
+  // Even a response that repeats the selected bytes and digest cannot extend the exchange deadline.
+  const lateCapture = readExactStudyJson(enterpriseText, JSON.rawJSON);
+  const deadline = BigInt(enterpriseDocument.window_start_ns) + 10_000_000_000n;
+  lateCapture.window_end_ns = JSON.rawJSON(String(deadline + 1n));
+  lateCapture.instances.at(-1).ports[1].exchanges.at(-1).completed_ns = JSON.rawJSON(String(deadline));
+  const lateBytes = Buffer.from(JSON.stringify(lateCapture));
+  await enterpriseInput.setInputFiles({ name: 'late.json', mimeType: 'application/json', buffer: lateBytes });
+  assert.equal((await verifyEnterprise()).status(), 400);
+  const lateReport = structuredClone(enterpriseReport);
+  lateReport.packet_sha256 = createHash('sha256').update(lateBytes).digest('hex');
+  lateReport.window_end_ns = String(deadline + 1n);
+  lateReport.instances.at(-1).ports[1].exchanges.at(-1).completed_ns = String(deadline);
+  await page.route(url => url.pathname === enterprisePath, route => route.fulfill({ json: lateReport }), { times: 1 });
+  assert.equal((await verifyEnterprise()).status(), 200);
+  await page.getByRole('alert').filter({ hasText: 'The verification response does not match the selected enterprise packet.' }).waitFor();
+  assert.equal(await enterpriseInstance.count(), 0);
+  assert.equal(await enterpriseIngress.count(), 0);
   assert.deepEqual(await readFile(enterpriseFile), enterpriseBytes);
 
   await page.getByRole('button', { name: 'DNS studies', exact: true }).click();

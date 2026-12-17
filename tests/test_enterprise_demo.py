@@ -171,6 +171,36 @@ class EnterpriseDemoTests(unittest.TestCase):
         raw = _packet_bytes(_offline_packet()).replace(b'"version":1', b'"version":1,"version":1', 1)
         self.verify(raw, expected_digest=sha256(raw).hexdigest(), ok=False)
 
+    def test_a_shorter_broker_window_still_limits_each_exchange(self):
+        document = _offline_packet()
+        rows = document["instances"][0]["ports"][1]["exchanges"]
+        rows[-1]["completed_ns"] = document["window_end_ns"]
+        self.verify(_packet_bytes(document), ok=False)
+        rows[-1]["completed_ns"] = rows[-2]["completed_ns"]
+        self.verify(_packet_bytes(document))
+
+    def test_each_port_must_finish_before_the_shared_deadline_even_if_teardown_runs_late(self):
+        document = _offline_packet()
+        start = 2**60 + 13
+        deadline = start + 10_000_000_000
+        document.update(window_start_ns=start, window_end_ns=deadline + 1_000_000_000)
+        for instance in document["instances"]:
+            for port in instance["ports"]:
+                for index, row in enumerate(port["exchanges"]):
+                    row["completed_ns"] = start + index
+        # Preserve nanosecond differences beyond the exact range of floating point.
+        for instance in document["instances"]:
+            for port in instance["ports"][:2]:
+                last = port["exchanges"][-1]
+                last["completed_ns"] = deadline - 1
+                self.verify(_packet_bytes(document))
+                for late in (deadline, deadline + 1):
+                    with self.subTest(instance=instance["instance_id"], machine=port["machine_id"], late=late):
+                        last["completed_ns"] = late
+                        raw = _packet_bytes(document)
+                        self.verify(raw, expected_digest=sha256(raw).hexdigest(), ok=False)
+                last["completed_ns"] = start + 4
+
     @unittest.skipUnless(sys.platform == "linux", "requires owned Linux Unix sockets")
     def test_linux_cli_observes_three_independent_enterprise_instances(self):
         run = subprocess.run([sys.executable, "-B", "-m", "chameleon", "network", "demo-enterprise",
@@ -189,6 +219,8 @@ class EnterpriseDemoTests(unittest.TestCase):
             self.assertEqual((forwarded["egress_machine"], server["received"]), (_SERVER, [forwarded["egress"]]))
             self.assertEqual((denied["egress_machine"], denied["egress"]), (None, None))
             for workstation in (a, b):
+                self.assertLess(workstation["exchanges"][-1]["completed_ns"] - document["window_start_ns"],
+                                10_000_000_000)
                 self.assertEqual(workstation["received"], [row["egress"] for row in workstation["exchanges"]
                                                           if row["egress_machine"] == workstation["machine_id"]])
         observed = [instance["ports"][2]["received"][0] for instance in document["instances"]]

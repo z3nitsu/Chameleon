@@ -827,6 +827,7 @@ const MAX_BROKER_MEASUREMENTS = 128;
 const MAX_REPLAY_NETWORK_ENVIRONMENTS = 32;
 const MAX_BROKER_ISOLATION_BYTES = 128 * 1024;
 const MAX_ENTERPRISE_DEMO_BYTES = 4 * 1024 * 1024;
+const ENTERPRISE_STAGE_NS = 10_000_000_000n;
 const MAX_CORROBORATION_REPORT_BYTES = 64 * 1024;
 const MAX_CORROBORATION_PAIRS = 4;
 const CORROBORATION_STATUSES = [
@@ -1501,7 +1502,7 @@ function matchesEnterprisePort(
       || exchange.ingress !== retained.ingress || exchange.egress_machine !== egress || exchange.egress_machine !== retained.egress_machine
       || (egress === null ? exchange.egress !== null : !isEnterpriseFrame(exchange.egress)) || exchange.egress !== retained.egress) return false;
     const when = BigInt(exchange.completed_ns);
-    if (when < previous || when >= end) return false;
+    if (when < previous || when >= end || when - start >= ENTERPRISE_STAGE_NS) return false;
     previous = when;
   }
   return port.received.every((frame, index) => isEnterpriseFrame(frame) && frame === original.received[index]

@@ -10,7 +10,9 @@ from time import monotonic
 from .config import ConfigurationError, read_json_object
 from .controller import Budget, RunCancelled
 from .enterprise_demo_evidence import verify_enterprise_demo
-from .enterprise_demo_fixture import ENTERPRISE_SCOPE, EnterpriseDemoGroup, compile_enterprise_demo
+from .enterprise_demo_fixture import (
+    ENTERPRISE_SCOPE, ENTERPRISE_STAGE_SECONDS, EnterpriseDemoGroup, compile_enterprise_demo,
+)
 from .ethernet_broker_evidence import _collect_rows
 from .ethernet_broker_service import EthernetServiceResult
 from .local_ethernet import _LocalPeers, open_local_ethernet_environments, serve_local_ethernet_environments
@@ -20,7 +22,6 @@ from .network_frames import TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN, decode_tcp_frame
 from .run_cancellation import cancellation_signals
 
 
-_STAGE_SECONDS = 10
 _MAX_FRAMES_PER_PORT = 8
 
 
@@ -120,7 +121,7 @@ def run_enterprise_demo(topology_path: Path, *, instances: int = 2) -> dict[str,
         fixtures = compile_enterprise_demo(plan, instances=instances)
         groups = tuple((fixture.environment, fixture.ports) for fixture in fixtures)
         with cancellation_signals() as cancellation, open_local_ethernet_environments(groups, complete=True) as (runtimes, peers):
-            budget = Budget(ENTERPRISE_SCOPE, monotonic() + _STAGE_SECONDS, cancellation)
+            budget = Budget(ENTERPRISE_SCOPE, monotonic() + ENTERPRISE_STAGE_SECONDS, cancellation)
             with ThreadPoolExecutor(max_workers=1) as worker:
                 service = worker.submit(
                     serve_local_ethernet_environments, runtimes, budget=budget,
