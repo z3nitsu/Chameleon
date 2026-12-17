@@ -753,13 +753,34 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.change(backup, _ANALYSIS_DB, "UPDATE enrollments SET start_ticks = ? WHERE run_id = ?", ticks)
         self.refused(backup, report_digest=digest)
 
-    def test_legacy_reports_corroborate_without_role_pins_and_mixed_shapes_fail(self) -> None:
-        backup = self.backup()
+    def _legacy_report(self) -> dict:
         legacy = {key: value for key, value in self.observation.items() if key not in _LINK_FIELDS | {"schema_version"}}
         legacy["roles"] = {
             name: {key: value for key, value in role.items() if key != "identity_sha256"}
             for name, role in self.observation["roles"].items()
         }
+        return legacy
+
+    def test_paused_definitions_cannot_match_either_blank_or_the_peer_even_when_repinned(self) -> None:
+        lab = self.scenario.lab
+        for role, peer, journal in (("analysis", "simulator", _ANALYSIS_DB), ("simulator", "analysis", _SIMULATOR_DB)):
+            for source, definition in (
+                ("analysis blank", lab.analysis.binding.domain_xml_sha256),
+                ("simulator blank", lab.simulator.binding.domain_xml_sha256),
+                ("peer", self.identities[peer].definition_sha256),
+            ):
+                backup = self.backup()
+                self.change(backup, journal, "UPDATE enrollments SET definition_sha256 = ? WHERE run_id = ?", definition)
+                identity = replace(self.identities[role], definition_sha256=definition)
+                current = deepcopy(self.observation)
+                current["roles"][role]["identity_sha256"] = sha256(canonical_json(asdict(identity))).hexdigest()
+                for report in (current, self._legacy_report()):
+                    with self.subTest(role=role, source=source, version=report.get("schema_version")):
+                        self.refused(backup, report_digest=self.replace_report(backup, report))
+
+    def test_legacy_reports_corroborate_without_role_pins_and_mixed_shapes_fail(self) -> None:
+        backup = self.backup()
+        legacy = self._legacy_report()
         digest = self.replace_report(backup, legacy)
         self.assertIs(self.verified(backup, report_digest=digest)["journal_corroboration"]["role_identities_pinned"], False)
         self.refused(backup, report_digest=digest, ruleset=True)

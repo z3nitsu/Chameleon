@@ -11,7 +11,9 @@ from .controller import RecoveryRequired
 from .controller_status import RetainedPausedReport, _controller_database, _read_database
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_paused_links import PINNED_ROLE_VERSIONS
-from .paired_run_journal import _facts_sha256, read_paused_before_start, read_paused_role_journal
+from .paired_run_journal import (
+    _facts_sha256, _require_role_identities, read_paused_before_start, read_paused_role_journal,
+)
 from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
 from .simulator_link import LinkRole
 
@@ -69,12 +71,7 @@ def corroborate_paused_journals(
                     "acknowledged_operations": [operation.value for operation in operations],
                     "identity_sha256": digest,
                 }
-            first, second = identities
-            if (
-                first.process is None or second.process is None or first.output == second.output
-                or first.process.pid == second.process.pid or first.process.active_id == second.process.active_id
-            ):
-                raise ConfigurationError("Paired journal corroboration requires distinct recorded role generations and consoles")
+            _require_role_identities(*identities, blank_definitions=lab.blank_definitions)
     except ConfigurationError:
         raise
     except (RecoveryRequired, ValueError) as exc:

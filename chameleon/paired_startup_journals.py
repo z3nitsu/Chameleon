@@ -22,7 +22,7 @@ from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX, _read_paired_simulator_startup,
 )
 from .paired_run_journal import (
-    PairedSimulatorReady, _facts_sha256, read_retained_before_start, read_retained_role_journal,
+    PairedSimulatorReady, _facts_sha256, _require_role_identities, read_retained_before_start, read_retained_role_journal,
 )
 from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
@@ -200,6 +200,7 @@ def _corroborate(
                 "acknowledged_operations": [item.value for item in operations],
             }
 
+        _require_role_identities(*identities, blank_definitions=lab.blank_definitions)
         link, service = startup.readiness.link, startup.readiness.service
         ready = PairedSimulatorReady(
             run_id=run_id, before_start_sha256=before.sha256, analysis=identities[0], simulator=identities[1],

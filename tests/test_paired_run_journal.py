@@ -220,6 +220,27 @@ class PairedRunJournalTests(unittest.TestCase):
             self.journal.require_mutation(ANALYSIS, self.run_id, Mutation.RESUME, boot=self.boot, peer=self.peer)
         self.journal.require_mutation(SIMULATOR, self.run_id, Mutation.STOP)
 
+    def test_conflicting_definitions_refuse_resume_but_permit_stop(self):
+        self.prepare()
+        digest = self.analysis.identity(self.run_id).definition_sha256
+        with closing(sqlite3.connect(self.root / "simulator.sqlite3")) as db, db:
+            db.execute("UPDATE enrollments SET definition_sha256 = ?", (digest,))
+        reopened = self.open()
+        with self.assertRaisesRegex(RecoveryRequired, "definition"):
+            reopened.require_mutation(SIMULATOR, self.run_id, Mutation.RESUME)
+        reopened.require_mutation(SIMULATOR, self.run_id, Mutation.STOP)
+
+    def test_readiness_requires_distinct_definitions_and_file_identities(self):
+        self.prepare()
+        self.acknowledge(SIMULATOR, Mutation.RESUME)
+        ready = self.retain()
+        for identity in (
+            replace(ready.analysis, definition_sha256=ready.simulator.definition_sha256),
+            replace(ready.analysis, output=ready.simulator.directory, directory=ready.simulator.output),
+        ):
+            with self.subTest(identity=identity), self.assertRaises(ValueError):
+                replace(ready, analysis=identity)
+
     def test_changed_durable_generation_cannot_revalidate_original_ready_row(self):
         self.prepare()
         self.acknowledge(SIMULATOR, Mutation.RESUME)

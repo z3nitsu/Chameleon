@@ -327,6 +327,29 @@ def read_paused_role_journal(
     return identity, history
 
 
+def _require_role_identities(
+    analysis: SmokeRunIdentity, simulator: SmokeRunIdentity, *, blank_definitions: tuple[str, ...] = (),
+) -> None:
+    """Reject contradictory simultaneous identities even if their individual digests match."""
+    for identity in (analysis, simulator):
+        if (
+            type(identity) is not SmokeRunIdentity or type(identity.process) is not ProcessGeneration
+            or type(identity.output) is not LogIdentity or type(identity.directory) is not LogIdentity
+            or identity.output.device != identity.directory.device or type(identity.definition_sha256) is not str
+        ):
+            raise ValueError("Paired startup requires two pinned role generations")
+        if _digest(identity.definition_sha256) in blank_definitions:
+            raise ValueError("A paired fixture definition matches an enrolled blank domain")
+    if analysis.definition_sha256 == simulator.definition_sha256:
+        raise ValueError("Paired domains with distinct UUIDs require distinct fixture definitions")
+    directories = (analysis.directory, simulator.directory)
+    if (
+        analysis.process.pid == simulator.process.pid or analysis.process.active_id == simulator.process.active_id
+        or analysis.output == simulator.output or analysis.output in directories or simulator.output in directories
+    ):
+        raise ValueError("Paired startup requires distinct role processes and console files")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PairedSimulatorReady:
     """First verified prefix with both raw ranges and durable role identities."""
@@ -346,19 +369,7 @@ class PairedSimulatorReady:
     def __post_init__(self) -> None:
         _run(self.run_id)
         _digest(self.before_start_sha256)
-        for identity in (self.analysis, self.simulator):
-            if (
-                type(identity) is not SmokeRunIdentity or type(identity.process) is not ProcessGeneration
-                or type(identity.output) is not LogIdentity or type(identity.directory) is not LogIdentity
-                or identity.output.device != identity.directory.device or identity.output == identity.directory
-            ):
-                raise ValueError("Paired readiness requires two pinned role generations")
-            _digest(identity.definition_sha256)
-        if (
-            self.analysis.process.pid == self.simulator.process.pid
-            or self.analysis.process.active_id == self.simulator.process.active_id or self.analysis.output == self.simulator.output
-        ):
-            raise ValueError("Paired readiness requires two distinct role processes and consoles")
+        _require_role_identities(self.analysis, self.simulator)
         if type(self.prefix) is not bytes:
             raise ValueError("Paired readiness has an invalid bounded prefix or frame ranges")
         _check_readiness_ranges(len(self.prefix), self.observed_size_bytes, self.frame_ranges)
@@ -406,7 +417,13 @@ def _reviewed_readiness(
 class PairedRunJournal:
     """Hold paired startup gates alongside the two existing role RPC journals."""
 
-    def __init__(self, path: Path, *, deployment_sha256: str, analysis: SmokeJournal, simulator: SmokeJournal) -> None:
+    def __init__(
+        self, path: Path, *, deployment_sha256: str, analysis: SmokeJournal, simulator: SmokeJournal,
+        blank_definitions: tuple[str, str] | None = None,
+    ) -> None:
+        if blank_definitions is not None and (type(blank_definitions) is not tuple or len(blank_definitions) != 2):
+            raise ValueError("Expected both enrolled blank definitions")
+        self._blank_definitions = tuple(_digest(pin) for pin in (blank_definitions or ()))
         self.deployment_sha256 = _digest(deployment_sha256)
         if type(analysis) is not SmokeJournal or type(simulator) is not SmokeJournal or analysis.deployment_sha256 == simulator.deployment_sha256:
             raise ValueError("Paired startup requires distinct typed and deployment-bound role journals")
@@ -470,11 +487,10 @@ class PairedRunJournal:
             raise RecoveryRequired("Could not verify the paired role generation records") from exc
         if analysis is None or simulator is None or analysis.process is None or simulator.process is None:
             raise RecoveryRequired("The paired run lacks two locally pinned role generations")
-        if (
-            analysis.process.pid == simulator.process.pid or analysis.process.active_id == simulator.process.active_id
-            or analysis.output == simulator.output
-        ):
-            raise RecoveryRequired("The paired run lacks distinct role generations and consoles")
+        try:
+            _require_role_identities(analysis, simulator, blank_definitions=self._blank_definitions)
+        except ValueError as exc:
+            raise RecoveryRequired(str(exc)) from exc
         return analysis, simulator
 
     def _before_start(self, db: sqlite3.Connection, run_id: str) -> PairedBeforeStart | None:

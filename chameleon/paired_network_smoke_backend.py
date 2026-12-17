@@ -110,6 +110,10 @@ class PairedNetworkSmokeLab:
             raise ConfigurationError(str(exc)) from exc
         _ = self.run_spec
 
+    @property
+    def blank_definitions(self) -> tuple[str, str]:
+        return self.analysis.binding.domain_xml_sha256, self.simulator.binding.domain_xml_sha256
+
     def require_console_directories(self, controller_uid: int) -> None:
         """Check the single controller account and both private serial parents."""
         analysis, simulator = self.analysis, self.simulator

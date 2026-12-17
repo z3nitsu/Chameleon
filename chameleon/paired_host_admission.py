@@ -11,7 +11,7 @@ from .console_capture import LogIdentity
 from .evidence_manifest import EvidenceError
 from .link_topology import LinkTopologyError, NetworkNamespaceIdentity, _ifindex
 from .paired_run_journal import (
-    PairedBeforeStart, PairedSimulatorReady, _check_readiness_ranges, _facts_sha256, _readiness_sha256,
+    PairedBeforeStart, PairedSimulatorReady, _check_readiness_ranges, _facts_sha256, _readiness_sha256, _require_role_identities,
 )
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .smoke_journal import ProcessGeneration, SmokeRunIdentity, _digest
@@ -71,26 +71,14 @@ class PairedHostAdmission:
         if self.role_identities is not None:
             if type(self.role_identities) is not tuple or len(self.role_identities) != 2:
                 raise EvidenceError("Paired host admission requires both original role identities")
+            try:
+                _require_role_identities(*self.role_identities)
+            except ValueError as exc:
+                raise EvidenceError(str(exc)) from exc
             digests = (self.analysis_identity_sha256, self.simulator_identity_sha256)
             for identity, digest in zip(self.role_identities, digests, strict=True):
-                if (
-                    type(identity) is not SmokeRunIdentity or type(identity.process) is not ProcessGeneration
-                    or type(identity.output) is not LogIdentity or type(identity.directory) is not LogIdentity
-                    or identity.output.device != identity.directory.device or identity.output == identity.directory
-                    or type(identity.definition_sha256) is not str
-                ):
-                    raise EvidenceError("Paired host admission has an invalid role identity")
-                try:
-                    _digest(identity.definition_sha256)
-                except ValueError as exc:
-                    raise EvidenceError("Paired host admission has an invalid role definition digest") from exc
                 if _facts_sha256(identity) != digest:
                     raise EvidenceError("Paired host admission role identity differs from its recorded digest")
-            analysis, simulator = self.role_identities
-            first = cast(ProcessGeneration, analysis.process)
-            second = cast(ProcessGeneration, simulator.process)
-            if first.pid == second.pid or first.active_id == second.active_id or analysis.output == simulator.output:
-                raise EvidenceError("Paired host admission requires distinct role process and output identities")
 
     @classmethod
     def from_journal(

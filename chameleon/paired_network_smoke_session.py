@@ -221,8 +221,11 @@ class PairedNetworkSmokeSession:
 
             analysis_journal = SmokeJournal(state / _ANALYSIS_DB, deployment_sha256=lab.analysis.sha256)
             simulator_journal = SmokeJournal(state / _SIMULATOR_DB, deployment_sha256=lab.simulator.sha256)
-            journal = PairedRunJournal(state / _PAIRED_RUN_DB, deployment_sha256=lab.sha256,
-                                       analysis=analysis_journal, simulator=simulator_journal)
+            journal = PairedRunJournal(
+                state / _PAIRED_RUN_DB, deployment_sha256=lab.sha256, analysis=analysis_journal,
+                simulator=simulator_journal, blank_definitions=lab.blank_definitions,
+            )
+
             def guard(role: LinkRole, run_id: str, operation: Mutation) -> None:
                 if paused_only and operation is Mutation.RESUME:
                     raise ContainmentRejected("Paused qualification forbids domain resume")

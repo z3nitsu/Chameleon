@@ -352,6 +352,22 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "role identity differs from its recorded digest"):
             PairedHostAdmission.from_mapping(wire | {"role_identities": roles | {"analysis": changed}})
 
+    def test_rehashed_admission_cannot_reuse_the_other_role_definition_or_directory(self):
+        wire = self._host_admission(retain_role_identities=True).to_dict()
+        roles = wire["role_identities"]
+        other = roles["simulator"]
+        for change in (
+            {"definition_sha256": other["definition_sha256"]},
+            {"output": other["directory"], "directory": other["output"]},
+        ):
+            analysis = roles["analysis"] | change
+            repinned = wire | {
+                "role_identities": roles | {"analysis": analysis},
+                "analysis_identity_sha256": sha256(canonical_json(analysis)).hexdigest(),
+            }
+            with self.subTest(change=change), self.assertRaises(EvidenceError):
+                PairedHostAdmission.from_mapping(repinned)
+
     def test_rejects_malformed_and_foreign_boot_capture_scopes(self):
         legacy = self._host_admission()
         scope = {"boot_id": legacy.before_start.host_boot_id, "device": 4, "inode": 259, "analysis_ifindex": 7}

@@ -614,6 +614,25 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
         self.assertEqual(self.executable_checks, [ANALYSIS, SIMULATOR])
 
+    def test_simulator_resume_refuses_a_journaled_blank_definition_and_still_resets(self):
+        def change_definition(*args, **kwargs):
+            observed = self.observe_pair(*args, **kwargs)
+            with closing(sqlite3.connect(self.root / session._SIMULATOR_DB)) as db, db:
+                changed = db.execute(
+                    "UPDATE enrollments SET definition_sha256 = ? WHERE run_id = ?",
+                    (self.lab.analysis.binding.domain_xml_sha256, self.run_id),
+                )
+                self.assertEqual(changed.rowcount, 1)
+            return observed
+
+        with patch.object(backend, "observe_paused_pair", side_effect=change_definition) as observe:
+            record = self.session().run()
+        observe.assert_called_once()
+        self.assertFalse(any(operation is Mutation.RESUME for _, operation in self.mutations))
+        self.assertEqual(record.cleanup, CleanupStatus.VERIFIED)
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        self.assertEqual(self.startup_checks, [])
+
     def test_normal_run_refuses_changed_analysis_executable_before_simulator_resume(self):
         analysis = self.logs.analysis_serial
         copied = replace(analysis.executable, inode=analysis.executable.inode + 1)
