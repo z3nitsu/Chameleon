@@ -141,6 +141,21 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
         row["policy"]["max_file_bytes"] -= 4096
         self._refuse_resealed(2, row)
 
+    def test_rejects_matching_disks_too_small_for_the_active_l1_table(self):
+        # At 512 bytes per cluster, a 2 GiB disk needs at least 65,536 L1 entries.
+        # The table alone takes 512 KiB, larger than the entire 64 KiB fixture.
+        receipts = []
+        readings = 0
+        for index, raw in enumerate(self.originals):
+            row = json.loads(raw)
+            for disk in row["readings"]:
+                self.assertEqual(disk["file_bytes"], 64 * 1024)
+                disk["qcow2"].update(cluster_bytes=512, virtual_bytes=2**31)
+                readings += 1
+            receipts.append(self._write(f"undersized-{index}", canonical_json(row) + b"\n"))
+        self.assertEqual((len(receipts), readings), (5, 13))
+        self._refuse(tuple(receipts))
+
     def test_provider_socket_cannot_be_the_regular_disk_even_with_five_matching_receipts(self):
         receipts = []
         for index, raw in enumerate(self.originals):

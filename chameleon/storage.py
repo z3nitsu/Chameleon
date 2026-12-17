@@ -134,6 +134,19 @@ def _table_range(offset: int, count: int, file_size: int, cluster: int) -> None:
         raise StorageError("QCOW2 metadata table has an invalid range")
 
 
+def _minimum_l1_bytes(virtual_size: int, cluster: int) -> int:
+    # The supported profile excludes extended L2 entries. Each 8-byte L1
+    # entry addresses a cluster of 8-byte L2 entries, one per guest cluster.
+    span = cluster * (cluster // 8)
+    return 8 * ((virtual_size + span - 1) // span)
+
+
+def _check_l1(offset: int, entries: int, file_size: int, cluster: int, virtual_size: int) -> None:
+    if entries * 8 < _minimum_l1_bytes(virtual_size, cluster):
+        raise StorageError("QCOW2 L1 table cannot cover the virtual disk")
+    _table_range(offset, entries * 8, file_size, cluster)
+
+
 def _extensions(stream: BinaryIO, header_size: int, cluster: int, file_size: int) -> None:
     data = _read_at(stream, _HEADER.size, cluster - _HEADER.size, file_size)
     optional_size = header_size - _HEADER.size
@@ -178,7 +191,7 @@ def _snapshot_metadata(
                 or not snapshot_id.isascii() or not snapshot_id.isprintable()
             ):
                 raise StorageError("QCOW2 baseline must identify an unambiguous, offline snapshot of the bound size")
-            _table_range(l1, l1_size * 8, file_size, cluster)
+            _check_l1(l1, l1_size, file_size, cluster, virtual_size)
             matches.append(snapshot_id)
         cursor += (_SNAPSHOT.size + len(body) + 7) & ~7
     if len(matches) != 1:
@@ -202,7 +215,7 @@ def inspect_qcow2(stream: BinaryIO, *, file_size: int, snapshot_name: str, max_v
         raise StorageError("QCOW2 header geometry is invalid")
     if not 0 < virtual_size <= max_virtual_bytes or virtual_size % 512 or not 1 <= snapshots <= _MAX_SNAPSHOTS:
         raise StorageError("QCOW2 virtual size or number of snapshots is outside policy")
-    _table_range(l1_offset, l1_size * 8, file_size, cluster)
+    _check_l1(l1_offset, l1_size, file_size, cluster, virtual_size)
     _table_range(refcount_offset, refcount_clusters * cluster, file_size, cluster)
     _extensions(stream, header_size, cluster, file_size)
     snapshot_id = _snapshot_metadata(stream, file_size, cluster, snapshot_offset, snapshots, snapshot_name, virtual_size)

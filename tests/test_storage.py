@@ -82,6 +82,25 @@ class Qcow2MetadataTests(unittest.TestCase):
         with self.assertRaisesRegex(StorageError, "invalid range"):
             inspect(disk)
 
+    def test_active_and_selected_l1_tables_must_cover_the_last_sector(self):
+        disk = image(snapshot(BASELINE))
+        capacity = CLUSTER * (CLUSTER // 8)
+        for size in (capacity, capacity + 512):
+            struct.pack_into(">Q", disk, 24, size)
+            struct.pack_into(">Q", disk, 4 * CLUSTER + 48, size)
+            if size == capacity:
+                self.assertEqual(inspect(disk, maximum=size).virtual_bytes, size)
+                continue
+            for active, saved in ((1, 2), (2, 1), (2, 2)):
+                struct.pack_into(">I", disk, 36, active)
+                struct.pack_into(">I", disk, 4 * CLUSTER + 8, saved)
+                with self.subTest(active=active, saved=saved):
+                    if active == saved:
+                        self.assertEqual(inspect(disk, maximum=size).virtual_bytes, size)
+                    else:
+                        with self.assertRaisesRegex(StorageError, "L1"):
+                            inspect(disk, maximum=size)
+
     def test_snapshot_selector_requires_unique_offline_record_with_no_vm_state(self) -> None:
         for data in (
             image(snapshot("wrong")),
@@ -277,6 +296,19 @@ class StoragePolicyObservationTests(unittest.TestCase):
 
 @unittest.skipUnless(QEMU_IMG, "requires Linux and installed qemu-img")
 class NativeQemuStorageTests(unittest.TestCase):
+    def test_real_small_cluster_snapshot_with_multiple_l1_clusters(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            disk = Path(temporary) / "small-clusters.qcow2"
+            subprocess.run([
+                QEMU_IMG, "create", "-q", "-f", "qcow2", "-o", "cluster_size=512", str(disk), "2G",
+            ], check=True, timeout=10)
+            subprocess.run([QEMU_IMG, "snapshot", "-c", BASELINE, str(disk)], check=True, timeout=10)
+            with disk.open("rb") as stream:
+                metadata = inspect_qcow2(
+                    stream, file_size=disk.stat().st_size, snapshot_name=BASELINE, max_virtual_bytes=2**31,
+                )
+            self.assertEqual((metadata.cluster_bytes, metadata.virtual_bytes), (512, 2**31))
+
     def test_inspects_real_qemu_img_snapshot_without_writing_the_disk(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             disk = Path(temporary) / "test.qcow2"

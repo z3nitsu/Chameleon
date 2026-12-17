@@ -8,7 +8,7 @@ from .evidence_manifest import EvidenceError, _fields, _unsigned
 from .idle_storage import _STAT_BLOCK_BYTES
 from .storage import (
     DiskRevision, Qcow2Metadata, StoragePolicy, StorageReceipt, _MAX_INTEGER, _MAX_SNAPSHOTS, _MIN_CLUSTER_BITS,
-    _SNAPSHOT, _WRITABLE_BY_OTHER,
+    _SNAPSHOT, _WRITABLE_BY_OTHER, _minimum_l1_bytes,
 )
 from .virtualization import LabBinding
 
@@ -47,7 +47,7 @@ def _metadata(value: object, binding: LabBinding, policy: StoragePolicy, size: i
     table = (count - 1) * aligned + selected
     if count > 1:
         table = min(table, (count - 2) * aligned + ((selected + 7) & ~7) + minimum)
-    if size < max(2 * cluster, cluster + table):
+    if size < cluster + max(cluster, table, _minimum_l1_bytes(virtual, cluster)):
         raise EvidenceError("The recorded disk cannot hold the required QCOW2 metadata")
     return Qcow2Metadata(virtual, cluster, count, identifier)
 
