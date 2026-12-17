@@ -132,6 +132,15 @@ class PairedLinkControlTests(unittest.TestCase):
                 report["vnet_header_bytes"] = {"analysis": 12, "simulator": 10}
                 self.assertEqual(self.verify(report)["vnet_header_bytes"], {"analysis": 12, "simulator": 10})
 
+    def test_extended_headers_are_limited_to_known_virtio_layouts(self):
+        for sizes in ((10, 24), (20, 12), (24, 20)):
+            headers = dict(zip(_ROLES, sizes, strict=True))
+            report = self.report | {"vnet_header_bytes": headers}
+            self.assertEqual(self.verify(report)["vnet_header_bytes"], headers)
+        for size in (13, 16, 19, 21, 23, 25, 24.0):
+            with self.subTest(size=size):
+                self.check_changes(((("vnet_header_bytes", "simulator"), size),))
+
     def test_idle_counters_match_every_interface_and_cannot_be_omitted(self):
         self.assertIs(self.verify(self.report)["idle_counters_verified"], True)
         for edge in ("before", "after"):

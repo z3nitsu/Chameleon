@@ -63,7 +63,9 @@ def enrolled_controls(policy: LinkTopologyPolicy, host_macs: dict, direction: st
 
 
 def check_header_size(size: object) -> None:
-    if type(size) is not int or size not in (10, 12):
+    # Linux virtio_net.h: legacy, merged buffers, hash and hash with tunnel offsets.
+    # The transfer still requires every extension byte to be zero.
+    if type(size) is not int or size not in (10, 12, 20, 24):
         raise ConfigurationError("Unsupported virtio network header size on the enrolled TAP")
 
 

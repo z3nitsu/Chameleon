@@ -41,10 +41,10 @@ def _ports():
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux descriptors and private datagrams")
 class PairedControlTransferTests(unittest.TestCase):
-    def exercise(self, sender, control, *, response=None, reflect=False):
+    def exercise(self, sender, control, *, sizes=_SIZES, response=None, reflect=False):
         with _ports() as (taps, peers), ThreadPoolExecutor(max_workers=1) as worker:
             def relay():
-                self.assertEqual(peers[sender].recv(2048), bytes(_SIZES[sender]) + control.frame)
+                self.assertEqual(peers[sender].recv(2048), bytes(sizes[sender]) + control.frame)
                 if response is not None:
                     target = sender if reflect else 1 - sender
                     self.assertEqual(peers[target].send(response), len(response))
@@ -53,7 +53,7 @@ class PairedControlTransferTests(unittest.TestCase):
             before = monotonic_ns()
             try:
                 start, sent, end, received = _transfer(
-                    taps, _SIZES, sender, control, Budget("transfer", monotonic() + 4),
+                    taps, sizes, sender, control, Budget("transfer", monotonic() + 4),
                 )
             finally:
                 task.result(timeout=4)
@@ -68,6 +68,21 @@ class PairedControlTransferTests(unittest.TestCase):
                     header = bytes([flags]) + bytes(_SIZES[1 - sender] - 1)
                     _, received = self.exercise(sender, control, response=header + control.frame)
                     self.assertEqual(received, control.frame.hex())
+
+    def test_extended_headers_preserve_frame_boundaries_and_refuse_metadata(self):
+        for sizes in ((10, 24), (20, 12), (24, 20)):
+            for sender, controls in enumerate(_CONTROLS):
+                with self.subTest(sizes=sizes, sender=sender):
+                    control = controls[0]
+                    width = sizes[1 - sender]
+                    response = bytes(width) + control.frame
+                    _, received = self.exercise(sender, control, sizes=sizes, response=response)
+                    self.assertEqual(received, control.frame.hex())
+                    for offset in range(12, width):
+                        changed = bytearray(response)
+                        changed[offset] = 1
+                        with self.assertRaises(ConfigurationError):
+                            self.exercise(sender, control, sizes=sizes, response=changed)
 
     def test_denied_frame_requires_a_full_quiet_window_after_send(self):
         elapsed, received = self.exercise(1, _CONTROLS[1][1])
