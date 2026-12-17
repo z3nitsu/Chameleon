@@ -19,6 +19,7 @@ from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_paused_journals import corroborate_paused_journals
 from .paired_paused_links import LINK_REPORT_VERSIONS, PAIRED_PAUSED_REPORT_VERSION, PINNED_ROLE_VERSIONS, verify_paused_links
 from .paired_run_journal import PairedBeforeStart
+from .paired_state import paired_journal_revisions
 from .smoke_cli import _managed_record_result, _read_operator_file
 
 
@@ -243,6 +244,7 @@ def _verify_qualification(
         raise ConfigurationError("Transfer verification requires --link-controls, --ruleset and --corroborate-journals")
     if type(report_sha256) is not str or not _DIGEST.fullmatch(report_sha256):
         raise ConfigurationError("Paired paused verification requires a lowercase report SHA-256 digest")
+    revisions = paired_journal_revisions(state) if corroborate_journals else None
     retained = _retained_paired_pause(state, run_id)
     if retained is None:
         raise ConfigurationError("No successful paired paused qualification was retained for the selected run")
@@ -308,4 +310,6 @@ def _verify_qualification(
         result["journal_corroboration"] = corroborate_paused_journals(state, lab, retained)
     if (corroborate_journals or firewall is not None) and _retained_paired_pause(state, run_id) != retained:
         raise ConfigurationError("The retained controller record changed across paired corroboration")
+    if revisions is not None and paired_journal_revisions(state) != revisions:
+        raise ConfigurationError("The paired journals changed during paused qualification verification")
     return result, before

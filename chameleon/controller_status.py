@@ -103,6 +103,11 @@ def _identity(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink
 
 
+def _file_revision(info: os.stat_result) -> tuple[int, ...]:
+    """Include in-place changes when bracketing independent journal snapshots."""
+    return (*_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _operator_path(info: os.stat_result) -> bool:
     if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return False
@@ -142,15 +147,14 @@ def _read_header(database: Path, initial: os.stat_result, *, max_file_bytes: int
         return stream.read(100)
 
 
-@contextmanager
-def _controller_database(
-    state: Path, *, name: str = _CONTROLLER_DB, max_file_bytes: int | None = _JOURNAL_LIMIT,
-) -> Iterator[Path]:
-    """Pin one known private journal path while its read-only inspection is active."""
+def _journal_directory(state: Path) -> os.stat_result:
     directory = state.lstat()
     if not stat.S_ISDIR(directory.st_mode) or not _operator_path(directory) or state.resolve(strict=True) != state:
         raise ControllerStatusError("Controller state must be an existing protected directory.")
-    database = state / name
+    return directory
+
+
+def _journal_file(database: Path, directory: os.stat_result, *, max_file_bytes: int | None) -> os.stat_result:
     initial = database.lstat()
     if (
         not _operator_path(initial) or not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1
@@ -159,6 +163,17 @@ def _controller_database(
     ):
         raise ControllerStatusError("Controller journal must be a protected local file.")
     _no_sidecars(database)
+    return initial
+
+
+@contextmanager
+def _controller_database(
+    state: Path, *, name: str = _CONTROLLER_DB, max_file_bytes: int | None = _JOURNAL_LIMIT,
+) -> Iterator[Path]:
+    """Pin one known private journal path while its read-only inspection is active."""
+    directory = _journal_directory(state)
+    database = state / name
+    initial = _journal_file(database, directory, max_file_bytes=max_file_bytes)
     header = _read_header(database, initial, max_file_bytes=initial.st_size if max_file_bytes is None else max_file_bytes)
     if len(header) != 100 or not header.startswith(_SQLITE_HEADER) or header[18:20] != b"\x01\x01":
         raise ControllerStatusError("Controller status requires a rollback-journal SQLite database.")

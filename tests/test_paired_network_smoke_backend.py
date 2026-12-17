@@ -1364,6 +1364,27 @@ class PairedStartupJournalTests(unittest.TestCase):
             with self.subTest(field=next(iter(change))), self.assertRaises(ConfigurationError):
                 self.verify(**change)
 
+    def test_startup_refuses_a_reset_withdrawn_after_role_corroboration(self):
+        self.run_pair()
+        check = startup_journals._corroborate
+
+        def withdraw_reset(*args):
+            result = check(*args)
+            with closing(sqlite3.connect(self.state / session._ANALYSIS_DB)) as db, db:
+                updated = db.execute(
+                    "UPDATE mutations SET acknowledged_utc = NULL WHERE operation = 'reset' AND run_id = ?",
+                    (self.run_id,),
+                )
+                self.assertEqual(updated.rowcount, 1)
+            return result
+
+        with patch.object(startup_journals, "_corroborate", side_effect=withdraw_reset) as read:
+            with self.assertRaisesRegex(ConfigurationError, "journals changed"):
+                verify_paired_startup_journals(
+                    self.state, self.lab, run_id=self.run_id, manifest_sha256=self.digest,
+                )
+            read.assert_called_once()
+
     def test_startup_refuses_evidence_replacement_during_journal_checks(self):
         self.run_pair()
         read_before = startup_journals.read_retained_before_start

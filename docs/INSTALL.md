@@ -739,7 +739,7 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
   --require-transfer-clock
 ```
 
-The command checks the original four journals, the saved firewall listing and both complete transfer series. Check `link_controls.clock` for the common boot ID and time namespace device and inode. The six clock readings must agree on that identity. A positive gap must separate each transfer series from the paused inspection, including their outer clock readings. Touching intervals fail verification.
+The command checks the original four journals, the saved firewall listing and both complete transfer series. Keep the controller and all three paired journals idle throughout verification. If a journal changes during the check, use a consistent copy of all four and verify the original pins again. An earlier successful check cannot authorize a new launch on its own. Check `link_controls.clock` for the common boot ID and time namespace device and inode. The six clock readings must agree on that identity. A positive gap must separate each transfer series from the paused inspection, including their outer clock readings. Touching intervals fail verification.
 
 Omit `--require-transfer-clock` for historical inspection. A version 3 paused report can still be verified with two version 2 transfer reports under the original operator clock assumption. Its result omits `link_controls.clock`. Mixing reports with and without clock readings fails verification.
 

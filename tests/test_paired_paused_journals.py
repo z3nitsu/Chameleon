@@ -325,6 +325,23 @@ class PairedPausedJournalTests(unittest.TestCase):
         controls = self._transfer_files(self._transfer_report(after=False), self._transfer_report(after=True))
         return PairedQualification(self.run_id, self.report_digest, self.ruleset, controls)
 
+    def test_launch_refuses_a_reset_withdrawn_after_role_corroboration(self):
+        state = self.backup()
+        inputs = self._launch_inputs()
+        check = paired_qualification.corroborate_paused_journals
+
+        def withdraw_reset(*args):
+            result = check(*args)
+            self.change(state, _SIMULATOR_DB,
+                        "UPDATE mutations SET acknowledged_utc = NULL WHERE operation = 'reset' AND run_id = ?")
+            return result
+
+        with patch.object(paired_qualification, "corroborate_paused_journals", side_effect=withdraw_reset) as read:
+            with self.assertRaisesRegex(ConfigurationError, "journals changed"):
+                paired_qualification.verify_launch_qualification(self.scenario.lab, state, inputs)
+            read.assert_called_once()
+        self.assertEqual(tuple(self.scenario.mutations), self.mutations)
+
     def test_launch_rechecks_independent_pins_and_journals_before_controller_setup(self):
         scenario = self.scenario
         inputs = self._launch_inputs()

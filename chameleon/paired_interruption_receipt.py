@@ -10,7 +10,7 @@ import stat
 import sys
 
 from .config import ConfigurationError, decode_json_object
-from .controller_status import _controller_database, _identity, _operator_path, inspect_controller_status
+from .controller_status import _controller_database, _file_revision, _identity, _operator_path, inspect_controller_status
 from .evidence import EvidenceBundle, _read_regular
 from .evidence_manifest import experiment_id
 from .network_smoke_store import read_paired_packet_prefix
@@ -29,8 +29,7 @@ _LIMIT = 16 * 1024
 
 
 def _revision(path: Path) -> tuple[int, ...]:
-    info = path.lstat()
-    return (*_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return _file_revision(path.lstat())
 
 
 def _protected_directory(path: Path) -> tuple[int, ...]:

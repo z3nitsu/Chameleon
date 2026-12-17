@@ -24,6 +24,7 @@ from typing import Literal, cast
 from . import boot_artifacts
 from .config import ConfigurationError
 from .console_capture import LogIdentity
+from .controller_status import _CONTROLLER_DB, _file_revision, _identity, _journal_directory, _journal_file
 from .smoke_cli import (
     _PAIR_REGISTRY, _SQLITE_SUFFIXES, _STATE_FILES, _domain_registry_name, _entry_if_present, _private_path,
     _register_state_registry, _registry_file, _require_no_blackout_evidence_mode, _state_bootstrap_lock, _verify_state_root,
@@ -44,6 +45,20 @@ CREATE TABLE paired_lifecycle_bootstrap (
 """
 
 type _LifecyclePhase = Literal["initializing", "ready"]
+
+
+def paired_journal_revisions(state: Path) -> tuple[tuple[int, ...], ...]:
+    """Sample all four journals together, outside their independent SQLite transactions."""
+    state = state.absolute()
+    try:
+        directory = _journal_directory(state)
+        revisions = [_identity(directory)]
+        for name in (_CONTROLLER_DB, _PAIRED_RUN_DB, _ANALYSIS_DB, _SIMULATOR_DB):
+            info = _journal_file(state / name, directory, max_file_bytes=None)
+            revisions.append(_file_revision(info))
+        return tuple(revisions)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigurationError("Could not check the retained paired journals") from exc
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

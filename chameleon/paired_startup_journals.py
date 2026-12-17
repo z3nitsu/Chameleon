@@ -25,7 +25,7 @@ from .paired_qualification import verify_launch_qualification
 from .paired_run_journal import (
     PairedSimulatorReady, _facts_sha256, _require_role_identities, read_retained_before_start, read_retained_role_journal,
 )
-from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
+from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB, paired_journal_revisions
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .simulator_link import LinkRole
 from .smoke_journal import Mutation, _digest
@@ -264,6 +264,7 @@ def verify_paired_startup_journals(
     try:
         run_id, pin = experiment_id(run_id), _digest(manifest_sha256)
         state = state.absolute()
+        revisions = paired_journal_revisions(state)
         status = inspect_controller_status(state, run_id=run_id, include_history=True)
         if evidence_root is None:
             if lab.evidence_storage is not None:
@@ -293,6 +294,8 @@ def verify_paired_startup_journals(
         final.verify()
         if _identity(directory.lstat()) != _identity(selected):
             raise ConfigurationError("The selected evidence changed during startup verification")
+        if paired_journal_revisions(state) != revisions:
+            raise ConfigurationError("The paired journals changed during startup verification")
         return result
     except ConfigurationError:
         raise
