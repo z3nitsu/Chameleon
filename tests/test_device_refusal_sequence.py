@@ -295,6 +295,37 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
                 with self.subTest(case=row["case"], trial=trial):
                     self._refuse_resealed(index, row)
 
+    def test_original_xml_pins_cannot_admit_conflicting_resource_rows(self):
+        reviewed = tuple(sha256(controls._domain(device)).hexdigest() for device in (b"", controls._NIC, controls._SHARE))
+        original_info = controls.DOMAIN_INFO
+        # Only the first NIC refusal changes. All original XML and the other
+        # provider observations retain their original bytes and digests.
+        for old, new in (
+            (b"Max memory:     3145728 KiB\n", b"Max memory:     65536 KiB\n"),
+            (b"Used memory:    3145728 KiB\n", b"Used memory:    2097152 KiB\n"),
+            (b"CPU(s):         2\n", b"CPU(s):         1\n"),
+            (b"CPU(s):         2\n", b"CPU(s):         2\nCPU(s):         2\n"),
+            (b"Used memory:    3145728 KiB\n", b"Used memory:    3145728 MiB\n"),
+            (b"Max memory:     3145728 KiB\n", b""),
+            (b"CPU(s):         2\n", b"CPU(s):         2\nOther: 1\vCPU(s): 4\n"),
+        ):
+            with self.subTest(new=new):
+                row = json.loads(self.originals[1])
+                run_id = row["rejected"][0]["run_id"]
+                query, = [entry for entry in row["queries"] if entry[:2] == [run_id, "dominfo"]]
+                self.assertEqual(query[2], sha256(original_info).hexdigest())
+                changed_info = original_info.replace(old, new, 1)
+                self.assertNotEqual(changed_info, original_info)
+                digest = sha256(changed_info).hexdigest()
+                row["blobs"][digest] = b64encode(changed_info).decode("ascii")
+                query[2] = digest
+                changed_receipt = self._write("conflicting-resources", canonical_json(row) + b"\n")
+                receipts = (self.receipts[0], changed_receipt, *self.receipts[2:])
+                code, out, err = _cli(receipts, "--reviewed-domains", *reviewed)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIs(json.loads(err)["ok"], False)
+                self._private(err)
+
     def test_rejects_reordered_missing_or_misattributed_provider_queries(self):
         for index in (0, 1, 3):
             row = json.loads(self.originals[index])

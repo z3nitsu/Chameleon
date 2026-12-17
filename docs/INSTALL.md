@@ -505,6 +505,8 @@ chameleon evidence verify-device-refusals \
 
 The [verifier](../chameleon/device_refusal_evidence.py) checks the bytes of each receipt, replays the recorded queries against the idle adapter and compares the disk measurements within and between cases. It requires the same endpoint, binding, storage policy, provider socket identity, boot and namespaces. Monotonic observation windows must be separated and all observation and rejection IDs must be distinct. Every observation needs its own verified receipt.
 
+Capture and replay check every powered-off `dominfo` reply, including the queries that ended in a refusal. The `CPU(s)` field must match the current vCPU count, or the configured count when the XML omits `current`. The `Max memory` and `Used memory` fields must match the reviewed `memory` and `currentMemory` values in KiB. Missing, duplicate or conflicting fields invalidate the observation even with matching XML pins. These values describe the inactive configuration. They do not measure host memory use.
+
 Expect five `observations`, four controller refusals and `live_containment_verified` set to false. Require `reviewed_domains_verified: true` for qualification. Omitting `--reviewed-domains` allows historical inspection using only the five receipt digests and reports `reviewed_domains_verified: false`. For each fault, the first rejection checks the original digest and the second checks the device policy. The saved controller phases and blocked retry describe the temporary test journal. The verifier cannot reobserve physical directory state, establish provider authenticity or authorize a boot. [Limits](THREAT_MODEL.md#admission-and-negative-controls)
 
 #### Prepare the direct-file provider

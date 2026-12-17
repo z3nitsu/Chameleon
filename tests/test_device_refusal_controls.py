@@ -345,6 +345,24 @@ class DeviceRefusalControlTests(TestCase):
                         self.verify(expected, _domain(device), overrides={INFO[6:]: info})
                     self.assertEqual(info.call_count, attempt)
 
+    def test_off_domain_reports_reviewed_current_memory_and_online_vcpus(self):
+        baseline = ANALYSIS_BLANK.replace(
+            b"<currentMemory unit='KiB'>3145728</currentMemory>", b"<currentMemory unit='KiB'>2097152</currentMemory>",
+        ).replace(b"<vcpu placement='static'>", b"<vcpu placement='static' current='1'>")
+        off_info = DOMAIN_INFO.replace(b"CPU(s):         2", b"CPU(s):         1").replace(
+            b"Used memory:    3145728 KiB", b"Used memory:    2097152 KiB",
+        )
+        definition = _domain(_NIC, baseline)
+        raw, seen, _ = self.verify("disabled-nic", definition, baseline=baseline, overrides={INFO[6:]: off_info})
+        self.assertTrue(raw)
+        self.assertEqual(seen.count(INFO[6:]), 6)
+        for reported in (
+            off_info.replace(b"CPU(s):         1", b"CPU(s):         2"),
+            off_info.replace(b"Used memory:    2097152 KiB", b"Used memory:    3145728 KiB"),
+        ):
+            with self.subTest(reported=reported), self.assertRaisesRegex(PreflightError, "resources differ"):
+                self.verify("disabled-nic", definition, baseline=baseline, overrides={INFO[6:]: reported})
+
     def test_the_controller_must_refuse_the_exact_device_change_for_the_expected_reason(self):
         domain = _domain(_NIC)
         for fault in (domain + b"\n", PreflightError("Unrelated controller read failure")):

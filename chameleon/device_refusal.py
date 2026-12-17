@@ -9,7 +9,7 @@ from xml.etree import ElementTree as ET
 
 from .controller import Budget
 from .libvirt_control import CommandRunner, StorageInspector, _READ_VIRSH
-from .paired_baseline_capture import require_paired_baseline_domain
+from .paired_baseline_capture import _paired_domain
 from .simulator_link import LinkEndpoint, _required_children
 from .storage import StoragePolicy, StorageReceipt
 from .virtualization import (
@@ -77,6 +77,7 @@ class DeviceControl:
     domain_sha256: str
     share_path: str | None
     domain_name: str = field(init=False)
+    _domain_resources: tuple[tuple[str, str], ...] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -92,8 +93,14 @@ class DeviceControl:
             paths.append(PurePosixPath(self.share_path))
         if any(a.is_relative_to(b) or b.is_relative_to(a) for a, b in combinations(paths, 2)):
             raise PreflightError("The provider socket, disk and empty share require separate paths")
-        name = require_paired_baseline_domain(self.endpoint, self.binding, self.baseline_xml)
+        name, baseline = _paired_domain(self.endpoint, self.binding, self.baseline_xml)
         object.__setattr__(self, "domain_name", name)
+        vcpu = _element(baseline, "vcpu")
+        object.__setattr__(self, "_domain_resources", (
+            ("CPU(s)", str(int(vcpu.get("current", _text(vcpu))))),
+            ("Max memory", f"{int(_text(_element(baseline, 'memory')))} KiB"),
+            ("Used memory", f"{int(_text(_element(baseline, 'currentMemory')))} KiB"),
+        ))
 
     def require_distinct_identities(self, socket_id: str, namespaces: dict[str, tuple[int, int]]) -> None:
         """Compare the observed device and inode pairs of the four simultaneous host objects."""
@@ -118,11 +125,22 @@ class DeviceControl:
         if type(raw) is not bytes or not 0 < len(raw) <= min(limit, bound):
             raise PreflightError("Invalid device control response length")
         # A refusal may stop at the XML digest or the device allowlist before
-        # the idle adapter can compare the domain name with the definition.
+        # the idle adapter can compare the observed domain with the definition.
         if command == "dominfo":
             name, _ = _check_domain_info(raw, self.binding.domain_uuid, state="shut off")
             if name != self.domain_name:
                 raise PreflightError("Device observation changed the enrolled domain name")
+            expected = dict(self._domain_resources)
+            reported = {}
+            # Use the same UTF-8 line boundaries as the state and identity checks.
+            for line in raw.decode("utf-8").splitlines():
+                label, _, value = line.partition(":")
+                if label.strip() in expected:
+                    if label != label.strip() or label in reported:
+                        raise PreflightError("The inactive domain reports a malformed or duplicate resource field")
+                    reported[label] = value.strip(" \t")
+            if reported != expected:
+                raise PreflightError("The inactive domain resources differ from the reviewed baseline")
         if command == "dumpxml" and sha256(raw).hexdigest() != self.domain_sha256:
             raise PreflightError("Unreviewed inactive XML")
         return command
