@@ -129,7 +129,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                 self.scenario.root, self.scenario.evidence, self.scenario.lab, reference, "0" * 64,
             )
 
-    def _next_run(self, *, reused_definitions=None):
+    def _next_run(self, *, reused_definitions=None, reused_generation=None):
         # Rebind the scripted provider's console paths and domain definitions. Both
         # sessions use the original state, enrollment, controller and role journals.
         scenario = self.scenario
@@ -162,9 +162,10 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
             )
             process = paused.qemu
             arguments = replace(process.link.arguments, domain_xml_sha256=projection.domain_xml_sha256)
+            tick_delta = 0 if role is reused_generation else 100
             runtime = replace(
-                process, start_ticks=process.start_ticks + 100, link=replace(process.link, arguments=arguments),
-                threads=tuple(replace(thread, start_ticks=thread.start_ticks + 100) for thread in process.threads),
+                process, start_ticks=process.start_ticks + tick_delta, link=replace(process.link, arguments=arguments),
+                threads=tuple(replace(thread, start_ticks=thread.start_ticks + tick_delta) for thread in process.threads),
             )
             serial, diagnostics = scenario.writers[role]
             serial = replace(serial, run_id=run_id, runtime=runtime, output=enrolled.output_identity)
@@ -276,9 +277,9 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         record, prefix, _ = self._interrupt_with_tap_samples()
         self.assertEqual(self._verify(record, prefix)["packet_coverage"], "unavailable")
 
-    def _qualify(self, *, observe_taps=False, reused_definitions=None):
+    def _qualify(self, *, observe_taps=False, reused_definitions=None, reused_generation=None):
         reference, digest = self._complete_reference()
-        self._next_run(reused_definitions=reused_definitions)
+        self._next_run(reused_definitions=reused_definitions, reused_generation=reused_generation)
         if observe_taps:
             record, prefix, taps = self._interrupt_with_tap_samples()
         else:
@@ -455,6 +456,32 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
 
     def test_interruption_rejects_reference_definition_from_other_role(self):
         self._reject_reused_definition(fixture.ANALYSIS, admission.s.INACTIVE)
+
+    def _reject_reused_generation(self, role):
+        # The individual admissions and TAP checks agree, but reset must retire both processes.
+        report = self._qualify(observe_taps=True, reused_generation=role)
+        with self.assertRaisesRegex(ConfigurationError, "distinct QEMU generations"):
+            qualification.verify_interruption_order(self.scenario.root, report["reference"], report["run_id"])
+        with self.assertRaisesRegex(ConfigurationError, "distinct QEMU generations"):
+            self._verify_history(*self._receipt(report), require_tap_features=True)
+
+    def test_interruption_rejects_reference_analysis_generation(self):
+        self._reject_reused_generation(fixture.ANALYSIS)
+
+    def test_interruption_rejects_reference_simulator_generation(self):
+        self._reject_reused_generation(fixture.SIMULATOR)
+
+    def test_interruption_rejects_reassigned_generation_even_with_new_active_id(self):
+        report = self._qualify()
+        with closing(sqlite3.connect(self.scenario.root / session._ANALYSIS_DB)) as db:
+            generation = db.execute(
+                "SELECT pid, start_ticks FROM enrollments WHERE run_id = ?", (report["reference"],),
+            ).fetchone()
+        with closing(sqlite3.connect(self.scenario.root / session._SIMULATOR_DB)) as db, db:
+            db.execute("UPDATE enrollments SET pid=?, start_ticks=?, active_id=99 WHERE run_id=?",
+                       (*generation, report["run_id"]))
+        with self.assertRaisesRegex(ConfigurationError, "distinct QEMU generations"):
+            qualification.verify_interruption_order(self.scenario.root, report["reference"], report["run_id"])
 
     def test_historical_readback_requires_the_reference_to_precede_the_interruption(self):
         report = self._qualify()

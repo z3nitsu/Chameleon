@@ -53,6 +53,7 @@ def verify_interruption_order(
     ):
         raise ConfigurationError("The settled reference must precede the interruption in the controller journal")
     definitions: set[str] = set()
+    generations: set[tuple[int, str]] = set()
     for name in (_ANALYSIS_DB, _SIMULATOR_DB):
         with (
             _controller_database(state.absolute(), name=name, max_file_bytes=None) as path,
@@ -68,7 +69,7 @@ def verify_interruption_order(
             if type(last) is not int or type(first) is not int or not 0 < last < first:
                 raise ConfigurationError("The reference must precede the interruption in both role journals")
             rows = db.execute(
-                "SELECT run_id, definition_sha256 FROM enrollments WHERE run_id IN (?, ?) LIMIT 3",
+                "SELECT run_id, definition_sha256, pid, start_ticks FROM enrollments WHERE run_id IN (?, ?) LIMIT 3",
                 (reference, run_id),
             ).fetchall()
             if len(rows) != 2 or {row[0] for row in rows} != {reference, run_id}:
@@ -77,9 +78,17 @@ def verify_interruption_order(
                 definitions.update(_digest(row[1]) for row in rows)
             except ValueError as exc:
                 raise ConfigurationError("Invalid paired fixture definition digest") from exc
+            # The individual startup checks validate canonical ticks and the same enrolled boot.
+            # A libvirt active ID can change without establishing a new host process.
+            for _, _, pid, ticks in rows:
+                if type(pid) is not int or type(ticks) is not str:
+                    raise ConfigurationError("Missing paired QEMU generation")
+                generations.add((pid, ticks))
     # Each inactive XML includes a console path specific to both the role and the run ID.
     if len(definitions) != 4:
         raise ConfigurationError("The reference and interruption require distinct fixture definitions across both roles")
+    if len(generations) != 4:
+        raise ConfigurationError("The reference and interruption require distinct QEMU generations across both roles")
     return baseline, current
 
 
