@@ -124,6 +124,8 @@ Before the second launch, the tool checks the retained baseline, current staging
 
 The controller records the second result and verifies reset before the tool opens an unnamed filler file. The allocator and publisher must each report `ENOSPC`. While the filler is held, the first bundle must remain readable, the second capture must match its staging digests, and the controller must record publication as pending. The tool closes the filler, rechecks both observations and asks a fresh controller to retry only that publication. It compares the resulting bundle with the original staged inputs and the controller lifecycle through `finish`.
 
+The baseline and recovery runs require distinct fixture XML digests in the mutation journal. A digest matching the blank baseline or another run fails verification. The tool checks the baseline before dispatching the second run and checks both definitions again during archive verification.
+
 Require exit zero, `ok: true`, scope `native-blackout-evidence-quota`, two distinct run IDs, verified cleanup, zero additional provider mutations and no pending publication. Cancellation observed before allocation skips the filler. After exhaustion, the tool releases the filler and checks the original recovery inputs even if the operator cancels. A cancelled test cannot establish a passing result.
 
 Compare `deployment_sha256`, `world_sha256` and `mount_policy_sha256` with the preflight result. The report's `filesystem.samples` records the block size, available data bytes and available inodes at six points. Each sample uses the open evidence directory and checks the mount identity before and after reading the counters.

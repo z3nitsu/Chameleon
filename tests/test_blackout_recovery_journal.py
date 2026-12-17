@@ -106,6 +106,23 @@ class BlackoutRecoveryJournalTests(unittest.TestCase):
     def _verify(self, resume):
         return journal_read.verify_recovered_journals(self.state, lab=self.lab, spec=self.spec, resume=resume)
 
+    def test_resume_requires_a_run_specific_definition_even_with_acknowledged_startup(self):
+        self._allocate()
+        self._write(self.mutations_path, "UPDATE enrollments SET definition_sha256=? WHERE run_id=?",
+                    self.lab.binding.domain_xml_sha256, RUN)
+        with self.assertRaisesRegex(journal_read.BlackoutJournalError, "blank domain"):
+            self._observe()
+
+        self._write(self.mutations_path, "UPDATE enrollments SET definition_sha256=? WHERE run_id=?", DEFINITION, RUN)
+        self.mutations.enroll(OTHER, output=LogIdentity(7, 10), directory=LogIdentity(7, 9))
+        self.mutations.pin_definition(OTHER, "f" * 64)
+        resume = self._observe()
+        self.assertEqual(resume.identity.definition_sha256, DEFINITION)
+        self._complete()
+        self._write(self.mutations_path, "UPDATE enrollments SET definition_sha256=? WHERE run_id=?", DEFINITION, OTHER)
+        with self.assertRaisesRegex(journal_read.BlackoutJournalError, "distinct fixture definitions"):
+            self._verify(resume)
+
     def test_idle_and_reread_of_one_acknowledged_resume_do_not_change_sqlite_bytes(self):
         self.assertEqual(journal_read.verify_idle_journals(self.state, lab=self.lab), self.identity)
         self.assertIsNone(self._observe())

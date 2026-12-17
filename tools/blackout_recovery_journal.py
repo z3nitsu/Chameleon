@@ -256,7 +256,7 @@ def _uint(value: str) -> int:
     return int(value)
 
 
-def _run_identity(db: sqlite3.Connection, run_id: str, host_boot_id: str) -> SmokeRunIdentity:
+def _run_identity(db: sqlite3.Connection, run_id: str, host_boot_id: str, lab: SmokeLab) -> SmokeRunIdentity:
     boot = _rows(db, "SELECT boot_id FROM simulator_host_boots WHERE run_id = ? LIMIT 2", run_id)
     if boot != ((_host_boot_id(host_boot_id),),):
         raise BlackoutJournalError("The journal does not bind the run to the observed host boot")
@@ -269,7 +269,17 @@ def _run_identity(db: sqlite3.Connection, run_id: str, host_boot_id: str) -> Smo
     directory = LogIdentity(_uint(dir_dev), _uint(dir_ino))
     if output.device != directory.device or output == directory:
         raise BlackoutJournalError("The enrolled console and directory identities conflict")
-    return SmokeRunIdentity(output, directory, _digest(definition), ProcessGeneration(active, pid, _uint(ticks)))
+    definition = _digest(definition)
+    # The admitted XML contains the console path for this run. Neither the
+    # blank baseline nor another run's fixture can contain that path.
+    if definition == lab.binding.domain_xml_sha256:
+        raise BlackoutJournalError("A Blackout fixture definition matches the enrolled blank domain")
+    if db.execute(
+        "SELECT 1 FROM enrollments WHERE run_id != ? AND definition_sha256 = ? LIMIT 1",
+        (run_id, definition),
+    ).fetchone() is not None:
+        raise BlackoutJournalError("Blackout runs require distinct fixture definitions")
+    return SmokeRunIdentity(output, directory, definition, ProcessGeneration(active, pid, _uint(ticks)))
 
 
 def verify_idle_journals(state: Path, *, lab: SmokeLab) -> LogIdentity:
@@ -313,7 +323,7 @@ def observe_acknowledged_resume(
             run["reset_required"], run["collection_attempted"], run["publication_pending"],
         ) != (1, 1, 1):
             raise BlackoutJournalError("Acknowledged resume is missing its pending execution state")
-        identity = _run_identity(mutations, run_id, host_boot_id)
+        identity = _run_identity(mutations, run_id, host_boot_id, lab)
         return BlackoutResumeFacts(run_id, state_identity, lab.sha256, host_boot_id, run["start_utc"], identity, rows)
 
 
@@ -341,7 +351,7 @@ def verify_recovered_journals(
             or (run["reset_required"], run["collection_attempted"], run["pending"], run["publication_pending"]) != (1, 1, 0, 0)
         ):
             raise BlackoutJournalError("Recovery did not finish the original run as a verified interruption")
-        if _run_identity(mutations, run_id, resume.host_boot_id) != resume.identity:
+        if _run_identity(mutations, run_id, resume.host_boot_id, lab) != resume.identity:
             raise BlackoutJournalError("Recovery changed the original process or console enrollment")
         rows = _lifecycle_rows(controller, run_id)
         if tuple(row.phase for row in rows) != _EXECUTION_PHASES + _RECOVERY_PHASES:
@@ -376,7 +386,7 @@ def verify_reset_ready(state: Path, *, lab: SmokeLab, spec: RunSpec, resume: Bla
             or (run["end_utc"], run["outcome"], run["cleanup"]) != (None, None, CleanupStatus.NOT_REQUIRED)
             or (run["reset_required"], run["collection_attempted"], run["publication_pending"]) != (1, 1, 1)
             or (run["exit_code"], run["evidence"]) != (0, EvidenceStatus.COMPLETE)
-            or _run_identity(mutations, run_id, resume.host_boot_id) != resume.identity
+            or _run_identity(mutations, run_id, resume.host_boot_id, lab) != resume.identity
             or _acknowledged_operations(mutations, run_id) != _STARTUP
         ):
             raise BlackoutJournalError("Reset contention requires the complete original smoke observation")
@@ -435,7 +445,7 @@ def verify_fault_journals(
             or (run["reset_required"], run["collection_attempted"], run["pending"], run["publication_pending"]) != (1, 1, 0, 0)
         ):
             raise BlackoutJournalError("The terminal run does not match the selected Blackout fault")
-        identity = _run_identity(mutations, run_id, resume.host_boot_id)
+        identity = _run_identity(mutations, run_id, resume.host_boot_id, lab)
         if identity != resume.identity:
             raise BlackoutJournalError("Fault qualification changed the original process or console enrollment")
         _natural_reset_mutations(mutations, run_id)
@@ -510,7 +520,7 @@ def _quota_observation(
     elif tuple(row["run_id"] for row in active) != ((run_id,) if pending else ()):
         raise BlackoutJournalError("The pending Blackout allocation differs from the quota stage")
 
-    identity = _run_identity(mutations, run_id, host_boot_id)
+    identity = _run_identity(mutations, run_id, host_boot_id, lab)
     calls = _natural_reset_mutations(mutations, run_id)
     if stage != "baseline" and mutations.execute(
         "SELECT 1 FROM mutations WHERE sequence >= ? AND run_id != ? LIMIT 1", (calls[0][0], run_id),

@@ -14,10 +14,11 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.controller import Phase
+from chameleon.evidence_manifest import canonical_json
 from chameleon.smoke_control import SmokeLibvirtControl
 from chameleon.smoke_evidence import _StagedCapture
 import test_blackout_quota_integration as scripted
-from tools import verify_blackout_quota
+from tools import blackout_recovery_journal as journal, verify_blackout_quota
 
 
 def _frame(report):
@@ -42,6 +43,19 @@ def prepare_trial(test, *, separate_volume=True):
 
 
 class QuotaArchiveVolumeTests(unittest.TestCase):
+    def test_blank_definition_in_control_prevents_dispatch_of_the_second_run(self):
+        case = scripted.BlackoutQuotaIntegrationTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        db = case.scenario.case
+        db._write(db.mutations_path, "UPDATE enrollments SET definition_sha256=? WHERE run_id=?",
+                  case.lab.binding.domain_xml_sha256, case.first)
+        with patch.object(scripted.quota, "run_blackout_command") as dispatch:
+            with self.assertRaisesRegex(journal.BlackoutJournalError, "blank domain"):
+                case._qualify()
+            dispatch.assert_not_called()
+        case.volume.require_staging_space.assert_not_called()
+
     def test_rejects_original_directory_and_separate_copy_on_original_device(self):
         case, report = prepare_trial(self, separate_volume=False)
         raw = _frame(report)
@@ -120,6 +134,25 @@ class BlackoutQuotaArchiveTests(unittest.TestCase):
         ):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 self.verify(_frame(self.report | {field: value}))
+
+    def test_repinned_journals_reject_blank_and_reused_fixture_definitions(self):
+        state, lab = self.case.job.state, self.case.lab
+        records = tuple(journal.verify_quota_journals(
+            state, lab, self.report[stage + "_run_id"], spec=self.journals.spec,
+            host_boot_id=self.case.policy.host_boot_id, stage=stage,
+        ) for stage in ("baseline", "recovered"))
+        history = journal._quota_history(state, lab, records)
+        self.assertEqual(sha256(canonical_json(history)).hexdigest(), self.report["journal_sha256"])
+        first, second = (record.identity.definition_sha256 for record in records)
+        self.assertEqual(len({first, second, lab.binding.domain_xml_sha256}), 3)
+        for digest, reason in ((first, "distinct fixture definitions"), (lab.binding.domain_xml_sha256, "blank domain")):
+            with self.subTest(reason=reason):
+                self.journals._write(self.journals.mutations_path,
+                                     "UPDATE enrollments SET definition_sha256=? WHERE run_id=?", digest, self.recovered)
+                history["recovered"]["identity"]["definition_sha256"] = digest
+                changed = self.report | {"journal_sha256": sha256(canonical_json(history)).hexdigest()}
+                with self.assertRaisesRegex(journal.BlackoutJournalError, reason):
+                    self.verify(_frame(changed))
 
     def test_cannot_reconstruct_the_filler_charge_from_a_five_sample_receipt(self):
         report = json.loads(self.raw)
