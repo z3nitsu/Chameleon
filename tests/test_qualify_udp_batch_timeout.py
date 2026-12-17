@@ -122,7 +122,9 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
             )
             with patch.object(control, "_require_current_monitor"):
                 self.provider.resume.side_effect = control.resume
-                managed = _ManagedResumeControl(self.journal, self.provider, {self.first_port: (owner, generation)})
+                managed = _ManagedResumeControl(
+                    self.journal, self.provider, {self.first_port: (owner, generation)}, native_namespace=self.namespace.identity,
+                )
                 self.assertIs(managed.resume_journaled(self.first_port, Mock(), budget), True)
                 self.cut = self.observe_cut()
                 startup.after_resume(self.first_port, budget)
@@ -156,6 +158,17 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
     def portable_output_identity(path, _uid):
         info = path.stat()
         return info.st_dev, info.st_ino
+
+    def test_foreign_resume_namespace_blocks_the_provider_and_leaves_no_pending_intent(self):
+        owner, generation = self.record_paused_roster()
+        foreign = replace(self.config.namespace, inode=self.config.namespace.inode + 1)
+        control = _ManagedResumeControl(
+            self.journal, self.provider, {self.first_port: (owner, generation)}, native_namespace=foreign,
+        )
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+            control.resume_journaled(self.first_port, Mock(), Budget(RUN, 110))
+        self.provider.resume.assert_not_called()
+        self.assertTrue(all(state.pending is None for state in self.journal.states(RUN)))
 
     def test_normal_runner_expires_after_the_first_ack_and_retires_under_a_fresh_budget(self):
         def reopen(state, *, operator_authorized):

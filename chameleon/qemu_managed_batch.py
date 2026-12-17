@@ -113,9 +113,17 @@ class _ManagedPausedControl:
 
 
 class _ManagedResumeControl(_ManagedPausedControl):
+    def __init__(
+        self, journal: QemuBatchJournal, provider: QemuEthernetBatchProvider,
+        ports: dict[EthernetPort, tuple[BatchOwner, BatchGeneration]], *,
+        native_namespace: NetworkNamespaceIdentity | None,
+    ) -> None:
+        super().__init__(journal, provider, ports)
+        self._native_namespace = native_namespace
+
     def resume_journaled(self, port: EthernetPort, attachment: QemuStreamAttachment, budget: Budget) -> bool:
         owner, generation = self._ports[port]
-        intent = self._journal.begin(owner, BatchOperation.RESUME)
+        intent = self._journal.begin(owner, BatchOperation.RESUME, native_namespace=self._native_namespace)
         if intent.generation != generation or self._provider.resume(intent, budget) is not True:
             return False
         self._journal.acknowledge(intent)
@@ -191,8 +199,12 @@ class ManagedQemuEthernetBatch:
             budget, port_count=len(self._attachments), max_ports=max_ports, max_frames_per_port=max_frames_per_port,
         )
         with self._admit_paused(namespace, budget, scope=scope, startup_ports=startup_ports) as (runtimes, ports):
+            control = _ManagedResumeControl(
+                self._journal, self._provider, ports,
+                native_namespace=namespace.identity if self._native_guard_required else None,
+            )
             return serve_paused_qemu_ethernet_batch(
-                runtimes, control=_ManagedResumeControl(self._journal, self._provider, ports), budget=budget,
+                runtimes, control=control, budget=budget,
                 max_ports=max_ports, max_frames_per_port=max_frames_per_port, startup=startup,
             )
 
@@ -294,7 +306,9 @@ class ManagedQemuEthernetBatch:
                         if startup_ports[role] != candidate.enrollment.port:
                             raise ContainmentRejected("Ethernet startup port differs from the acknowledged paused guest")
                 if self._native_guard_required:
-                    self._journal.require_native_admission(budget.run_id, tuple(ports.values()))
+                    self._journal.require_native_admission(
+                        budget.run_id, tuple(ports.values()), native_namespace=namespace.identity,
+                    )
                 groups = tuple(
                     (environment, tuple(candidates[environment.instance_id, entry.machine_id] for entry in environment.attachments))
                     for environment in self._environments

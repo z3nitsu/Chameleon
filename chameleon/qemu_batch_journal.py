@@ -757,10 +757,16 @@ class QemuBatchJournal:
         if updated.rowcount != 1:
             raise RecoveryRequired("Could not persist the exact QEMU batch member transition")
 
-    def begin(self, owner: BatchOwner, operation: BatchOperation) -> BatchIntent:
+    def begin(
+        self, owner: BatchOwner, operation: BatchOperation, *, native_namespace: NetworkNamespaceIdentity | None = None,
+    ) -> BatchIntent:
         """Persist the permitted transition before any call affecting the guest."""
         if type(owner) is not BatchOwner or type(operation) is not BatchOperation:
             raise ValueError("QEMU batch mutation requires a typed owner and operation")
+        if native_namespace is not None and (
+            operation is not BatchOperation.RESUME or type(native_namespace) is not NetworkNamespaceIdentity
+        ):
+            raise ValueError("Only native resume accepts a pinned network namespace")
         with self._database(write=True) as db:
             state, states = self._owner_state(db, owner)
             if operation is BatchOperation.RESUME and self._paused_marker(db, owner.run_id) is not None:
@@ -776,15 +782,17 @@ class QemuBatchJournal:
                 if any(member.pending is not None or member.phase not in phases for member in states):
                     raise RecoveryRequired("QEMU batch launch requires every member settled in its eligible phase")
             if operation is BatchOperation.RESUME:
-                self._require_native_roster(db, states)
+                self._require_native_roster(db, states, expected=native_namespace)
             intent = BatchIntent(state.owner, operation, state.generation)
             self._store_state(db, replace(state, pending=intent))
             return intent
 
     def require_native_admission(
-        self, run_id: str, launches: tuple[tuple[BatchOwner, BatchGeneration], ...],
+        self, run_id: str, launches: tuple[tuple[BatchOwner, BatchGeneration], ...], *, native_namespace: NetworkNamespaceIdentity,
     ) -> None:
         """Match every paused port to the guarded reservation before opening its broker."""
+        if type(native_namespace) is not NetworkNamespaceIdentity:
+            raise ValueError("Native admission requires a pinned network namespace")
         _require_format(run_id, _HEX_ID, "run ID")
         with self._database() as db:
             finished, states = self._states(db, run_id)
@@ -794,20 +802,22 @@ class QemuBatchJournal:
                 or set(launches) != {(state.owner, state.generation) for state in states}
             ):
                 raise RecoveryRequired("Native admission requires the exact settled paused roster")
-            if not self._native_reservation(db, run_id):
-                raise RecoveryRequired("Native admission requires the original guarded reservation")
-            self._require_native_roster(db, states)
+            self._require_native_roster(db, states, expected=native_namespace)
 
     def _require_native_roster(
-        self, db: sqlite3.Connection, states: tuple[BatchMemberState, ...],
+        self, db: sqlite3.Connection, states: tuple[BatchMemberState, ...], *, expected: NetworkNamespaceIdentity | None = None,
     ) -> None:
         """Recheck positive claims without making cleanup depend on a successful launch."""
-        if self._verify_native_guards(db, states):
+        if self._verify_native_guards(db, states, expected=expected):
             self._verified_generations(states, "Native QEMU admission")
 
-    def _verify_native_guards(self, db: sqlite3.Connection, states: tuple[BatchMemberState, ...]) -> bool:
+    def _verify_native_guards(
+        self, db: sqlite3.Connection, states: tuple[BatchMemberState, ...], *, expected: NetworkNamespaceIdentity | None = None,
+    ) -> bool:
         owner = states[0].owner
         network = self._native_namespace(db, owner.run_id, owner.boot_id)
+        if expected is not None and network != expected:
+            raise RecoveryRequired("Native admission requires the original reserved network namespace")
         marked = self._native_reservation(db, owner.run_id)
         # Guarded dispatch also exists in journals that predate native reservation markers.
         guards = tuple(self._native_guard_dispatch(db, state) for state in states)
@@ -1349,7 +1359,7 @@ class QemuBatchJournal:
                 if marker is None or any(state.generation is None for state in states):
                     raise RecoveryRequired("A QEMU paused qualification report requires every original paused generation")
                 enrollment_sha256 = self._paused_enrollment(db, run_id)
-                self._require_native_roster(db, states)
+                self._require_native_roster(db, states, expected=native_namespace)
                 self._verify_paused_report(run_id, *paused_report, enrollment_sha256=enrollment_sha256)
                 if finished:
                     if not marker["has_report"] or self._stored_paused_report(db, run_id) != paused_report:

@@ -228,16 +228,49 @@ class QemuBatchJournalTests(unittest.TestCase):
             db.execute("DELETE FROM batch_native_guard_dispatch WHERE launch_id = ?", (owner.launch_id,))
 
     def test_native_resume_rechecks_every_guard_before_storing_intent(self):
-        roster = self.guarded_roster()
+        roster = self.guarded_roster(network=NATIVE_NAMESPACE)
         journal = self.open(existing_only=True)
-        journal.require_native_admission(RUN, tuple(reversed(roster)))
+        journal.require_native_admission(RUN, tuple(reversed(roster)), native_namespace=NATIVE_NAMESPACE)
         with self.assertRaisesRegex(RecoveryRequired, "settled paused roster"):
-            journal.require_native_admission(RUN, roster[:-1])
+            journal.require_native_admission(RUN, roster[:-1], native_namespace=NATIVE_NAMESPACE)
         journal.acknowledge(journal.begin(roster[0][0], RESUME))
         self.remove_guard(roster[-1][0])
         with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
             journal.begin(roster[1][0], RESUME)
         self.assertTrue(all(state.pending is None for state in journal.states(RUN)))
+
+    def test_native_admission_and_resume_require_the_namespace_even_after_row_loss(self):
+        for change in ("DELETE FROM batch_native_network_namespaces",
+                       "UPDATE batch_native_network_namespaces SET namespace_inode = '1'"):
+            with self.subTest(change=change):
+                self.path = self.path.with_name(change[:6] + ".sqlite3")
+                roster = self.guarded_roster(network=NATIVE_NAMESPACE)
+                journal = self.open(existing_only=True)
+                journal.require_native_admission(RUN, roster, native_namespace=NATIVE_NAMESPACE)
+                journal.acknowledge(journal.begin(roster[0][0], RESUME, native_namespace=NATIVE_NAMESPACE))
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute(change)
+                with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+                    journal.begin(roster[1][0], RESUME, native_namespace=NATIVE_NAMESPACE)
+                self.assertTrue(all(state.pending is None for state in journal.states(RUN)))
+
+    def test_missing_namespace_refuses_paused_admission_and_report(self):
+        roster = self.guarded_roster(network=NATIVE_NAMESPACE, paused_only=True)
+        journal = self.open(existing_only=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM batch_native_network_namespaces")
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+            journal.require_native_admission(RUN, roster, native_namespace=NATIVE_NAMESPACE)
+        for owner, _ in roster:
+            journal.acknowledge(journal.begin(owner, STOP))
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+            journal.finish(RUN, paused_report=encode_paused_report(self.paused_report()), native_namespace=NATIVE_NAMESPACE)
+        self.assertEqual(journal.active_run_id(), RUN)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO batch_native_network_namespaces VALUES (?, 1, ?, ?)",
+                       (RUN, str(NATIVE_NAMESPACE.device), str(NATIVE_NAMESPACE.inode)))
+        journal.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+        self.assertIsNone(journal.paused_report(RUN))
 
     def test_native_resume_requires_one_pid_and_time_namespace(self):
         for field in ("pid_namespace_device", "pid_namespace_inode", "time_namespace_device", "time_namespace_inode"):
@@ -257,8 +290,8 @@ class QemuBatchJournalTests(unittest.TestCase):
     def test_unmarked_guarded_launch_still_requires_a_complete_roster(self):
         roster = self.guarded_roster(marked=False)
         journal = self.open(existing_only=True)
-        with self.assertRaisesRegex(RecoveryRequired, "guarded reservation"):
-            journal.require_native_admission(RUN, roster)
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+            journal.require_native_admission(RUN, roster, native_namespace=NATIVE_NAMESPACE)
         journal.acknowledge(journal.begin(roster[0][0], RESUME))
         self.remove_guard(roster[1][0])
         with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
