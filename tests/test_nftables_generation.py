@@ -61,9 +61,10 @@ class NftablesGenerationTests(unittest.TestCase):
     def _reply(self, reply: bytes, *, ancillary=(), flags=0, sender=(0, 0)) -> None:
         self.client.recvmsg.return_value = (reply, ancillary, flags, sender)
 
-    def _read(self, *, policy=POLICY, namespace=None, authorized=True):
+    def _read(self, *, policy=POLICY, namespace=None, authorized=True, deadline=None):
         return read_nftables_generation(
             policy, namespace=self.namespace if namespace is None else namespace, operator_authorized=authorized,
+            deadline=deadline,
         )
 
     def test_one_exact_unicast_query_keeps_only_the_full_native_generation(self) -> None:
@@ -81,6 +82,18 @@ class NftablesGenerationTests(unittest.TestCase):
         self.assertTrue(all(0 < timeout.args[0] <= 1 for timeout in self.client.settimeout.call_args_list))
         self.client.setsockopt.assert_not_called()
         self.client.__exit__.assert_called_once()
+
+    def test_expired_stage_prevents_query_and_remaining_time_limits_transport(self) -> None:
+        self._reply(generation_reply())
+        with (
+            patch("chameleon.host_link_identity.monotonic", return_value=20.0),
+            patch("chameleon.route_netlink.monotonic", return_value=20.125),
+        ):
+            with self.assertRaisesRegex(NftablesGenerationError, "timed out"):
+                self._read(deadline=20.0)
+            self.socket.assert_not_called()
+            self.assertEqual(self._read(deadline=20.5), 0xABCD1234)
+        self.assertEqual(self.client.settimeout.call_args_list, [call(0.375), call(0.375)])
 
     def test_generation_bounds_and_opaque_task_name_handling(self) -> None:
         for number, name in ((1, b"\0"), (0x12340000, b"\xfe\n\x00"), (0xFFFFFFFF, b"x" * 15 + b"\0")):

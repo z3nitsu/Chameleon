@@ -108,7 +108,7 @@ class ConnectedLinkObservationTests(unittest.TestCase):
             for call in getattr(self.calls, name).call_args_list:
                 self.assertEqual(call.args, (POLICY,))
                 expected = {"namespace": self.namespace, "operator_authorized": True}
-                if name == "inspect_link_qdiscs":
+                if name != "read_tcx_observation":
                     expected["deadline"] = self.budget.deadline
                 self.assertEqual(call.kwargs, expected)
 

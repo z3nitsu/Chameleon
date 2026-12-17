@@ -11,7 +11,7 @@ import sys
 from dataclasses import dataclass
 from time import monotonic
 
-from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
+from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace, link_query_deadline
 from .link_firewall import MAX_FIREWALL_JSON_BYTES, LinkFirewallError, LinkFirewallFacts, inspect_link_firewall
 from .link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
 
@@ -55,9 +55,9 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _read_ruleset() -> bytes:
-    deadline = monotonic() + _COMMAND_TIMEOUT
+def _read_ruleset(deadline: float) -> bytes:
     with selectors.DefaultSelector() as selector:
+        _remaining(deadline)
         process = subprocess.Popen(
             _NFT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd="/", env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}, close_fds=True, bufsize=0,
@@ -112,6 +112,7 @@ def _read_ruleset() -> bytes:
 
 def read_link_firewall_observation(
     policy: LinkTopologyPolicy, *, namespace: PinnedNetworkNamespace, operator_authorized: bool,
+    deadline: float | None = None,
 ) -> LinkFirewallObservation:
     """Check a full native ruleset in the operator-enrolled dedicated namespace.
 
@@ -133,7 +134,7 @@ def read_link_firewall_observation(
     try:
         executable = _nft_identity()
         namespace.recheck()
-        raw = _read_ruleset()
+        raw = _read_ruleset(link_query_deadline(deadline, _COMMAND_TIMEOUT))
         namespace.recheck()
         if _nft_identity() != executable:
             raise LinkFirewallObservationError("The fixed nftables executable changed during the listing")

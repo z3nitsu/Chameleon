@@ -81,10 +81,29 @@ class LinkFirewallObservationTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def _read(self, *, policy=POLICY, namespace=None, authorized=True):
+    def _read(self, *, policy=POLICY, namespace=None, authorized=True, deadline=None):
         return read_link_firewall_observation(
             policy, namespace=self.namespace if namespace is None else namespace, operator_authorized=authorized,
+            deadline=deadline,
         )
+
+    def test_expired_stage_never_spawns_the_listing(self):
+        with patch("chameleon.host_link_identity.monotonic", return_value=17.0):
+            with self.assertRaisesRegex(LinkFirewallObservationError, "timed out"):
+                self._read(deadline=17.0)
+        self.popen.assert_not_called()
+
+    def test_listing_uses_the_remaining_budget_and_keeps_a_separate_reap_timeout(self):
+        with (
+            patch("chameleon.host_link_identity.monotonic", return_value=17.0),
+            patch("chameleon.link_firewall_observation.monotonic", side_effect=(17.125, 17.25, 17.5)),
+            self.assertRaisesRegex(LinkFirewallObservationError, "timed out"),
+        ):
+            self._read(deadline=17.5)
+        self.command.selector.select.assert_called_once_with(0.25)
+        self.command.process.kill.assert_called_once()
+        self.command.process.wait.assert_called_once_with(timeout=0.25)
+        self._assert_closed()
 
     def _assert_closed(self):
         self.command.process.stdout.close.assert_called_once()

@@ -7,9 +7,8 @@ import socket
 import sys
 from errno import EACCES, EPERM, errorcode
 from struct import Struct
-from time import monotonic
 
-from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
+from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace, link_query_deadline
 from .link_topology import LinkTopologyError, LinkTopologyPolicy
 from .route_netlink import (
     _I32,
@@ -83,8 +82,7 @@ def _parse_reply(reply: bytes, port_id: int, request: bytes) -> int:
     return value
 
 
-def _read_generation() -> int:
-    deadline = monotonic() + _QUERY_SECONDS
+def _read_generation(deadline: float) -> int:
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_NETFILTER) as client:
         client.bind((0, 0))
         port_id, groups = client.getsockname()
@@ -101,6 +99,7 @@ def _read_generation() -> int:
 
 def read_nftables_generation(
     policy: LinkTopologyPolicy, *, namespace: PinnedNetworkNamespace, operator_authorized: bool,
+    deadline: float | None = None,
 ) -> int:
     """Read the nonzero 32-bit base generation using one fixed nftables GETGEN.
 
@@ -121,7 +120,7 @@ def read_nftables_generation(
         raise NftablesGenerationError("The nftables generation query requires Linux NETLINK_NETFILTER")
     try:
         namespace.recheck()
-        generation = _read_generation()
+        generation = _read_generation(link_query_deadline(deadline, _QUERY_SECONDS))
         namespace.recheck()
     except TimeoutError:
         raise NftablesGenerationError("The nftables generation query timed out") from None

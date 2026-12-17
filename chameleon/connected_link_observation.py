@@ -141,11 +141,11 @@ def _inspect_link[SocketFacts, LinkFacts](
         budget.check()
         sockets_before = observe_sockets(namespace)
         budget.check()
-        generation = read_nftables_generation(policy, namespace=namespace, operator_authorized=True)
+        generation = read_nftables_generation(policy, namespace=namespace, operator_authorized=True, deadline=budget.deadline)
         budget.check()
-        firewall = read_link_firewall_observation(policy, namespace=namespace, operator_authorized=True)
+        firewall = read_link_firewall_observation(policy, namespace=namespace, operator_authorized=True, deadline=budget.deadline)
         budget.check()
-        observed_hooks = read_link_hook_inventory(policy, namespace=namespace, operator_authorized=True)
+        observed_hooks = read_link_hook_inventory(policy, namespace=namespace, operator_authorized=True, deadline=budget.deadline)
         hooks = inspect_link_hook_inventory(policy, observation=observed_hooks)
         budget.check()
         qdiscs = inspect_link_qdiscs(policy, namespace=namespace, operator_authorized=True, deadline=budget.deadline)
@@ -154,7 +154,7 @@ def _inspect_link[SocketFacts, LinkFacts](
         if any(slot.program_count for slot in tcx.slots):
             raise LinkTopologyError("An enrolled interface has attached TCX programs")
         budget.check()
-        last_firewall = read_link_firewall_observation(policy, namespace=namespace, operator_authorized=True)
+        last_firewall = read_link_firewall_observation(policy, namespace=namespace, operator_authorized=True, deadline=budget.deadline)
         budget.check()
         if firewall != last_firewall:
             raise LinkTopologyError("The enrolled firewall changed during connected link inspection")
@@ -162,7 +162,7 @@ def _inspect_link[SocketFacts, LinkFacts](
         budget.check()
         after = _snapshot(namespace, policy, view, taps_attached=taps_attached, deadline=budget.deadline)
         budget.check()
-        if read_nftables_generation(policy, namespace=namespace, operator_authorized=True) != generation:
+        if read_nftables_generation(policy, namespace=namespace, operator_authorized=True, deadline=budget.deadline) != generation:
             raise LinkTopologyError("The nftables generation changed during connected link inspection")
     budget.check()
     topology = validate_link_topology(policy, before.topology, after.topology)

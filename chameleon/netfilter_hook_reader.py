@@ -9,7 +9,7 @@ from errno import EACCES, EPERM, errorcode
 from struct import Struct
 from time import monotonic
 
-from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
+from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace, link_query_deadline
 from .link_hook_inventory import (
     NFNL_HOOK_TYPE_NFTABLES,
     HookDump,
@@ -251,6 +251,7 @@ def _read_dump(query: HookQuery, batch_deadline: float) -> HookDump:
 
 def read_link_hook_inventory(
     policy: LinkTopologyPolicy, *, namespace: PinnedNetworkNamespace, operator_authorized: bool,
+    deadline: float | None = None,
 ) -> HookInventoryObservation:
     """Read the fixed hook lists under the operator's existing CAP_NET_ADMIN.
 
@@ -274,9 +275,9 @@ def read_link_hook_inventory(
     if sys.platform != "linux" or not hasattr(socket, "AF_NETLINK"):
         raise NetfilterHookReaderError("Linux NETLINK_NETFILTER is required to read hook registrations")
 
-    deadline = monotonic() + _BATCH_SECONDS
     dumps: list[HookDump] = []
     try:
+        deadline = link_query_deadline(deadline, _BATCH_SECONDS)
         for query in required_hook_queries(policy.link):
             namespace.recheck()
             dumps.append(_read_dump(query, deadline))

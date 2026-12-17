@@ -91,8 +91,29 @@ class NetfilterHookReaderTests(unittest.TestCase):
             clients.append(self.client(*rows, done(peer), peer=peer))
         return clients
 
-    def read(self, *, policy=POLICY, namespace=None, authorized=True):
-        return read_link_hook_inventory(policy, namespace=namespace or self.namespace, operator_authorized=authorized)
+    def read(self, *, policy=POLICY, namespace=None, authorized=True, deadline=None):
+        return read_link_hook_inventory(
+            policy, namespace=namespace or self.namespace, operator_authorized=authorized, deadline=deadline,
+        )
+
+    def test_expired_stage_prevents_socket_creation(self):
+        with patch("chameleon.host_link_identity.monotonic", return_value=15.0):
+            with self.assertRaisesRegex(NetfilterHookReaderError, "timed out"):
+                self.read(deadline=15.0)
+        self.socket.assert_not_called()
+
+    def test_hook_batch_cannot_refresh_the_stage_budget_between_queries(self):
+        clients = self.synthetic_batch()
+        self.socket.side_effect = clients
+        with (
+            patch("chameleon.host_link_identity.monotonic", return_value=15.0),
+            patch("chameleon.netfilter_hook_reader.monotonic", return_value=15.0),
+            patch("chameleon.route_netlink.monotonic", return_value=15.125),
+        ):
+            self.read(deadline=15.25)
+        for client in clients:
+            self.assertGreaterEqual(client.settimeout.call_count, 2)
+            self.assertTrue(all(c.args == (0.125,) for c in client.settimeout.call_args_list))
 
     def test_independent_v7_batch_matches_the_enrolled_hook_inventory(self) -> None:
         clients = self.synthetic_batch()

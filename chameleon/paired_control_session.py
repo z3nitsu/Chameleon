@@ -155,7 +155,7 @@ def _sample(
         links, deadline=budget.deadline, idle_samples={device.name: (mac, counts) for device, mac, counts in records},
     )
     inspect_packet_socket_absence(pinned, expected=policy.namespace)
-    if read_nftables_generation(policy, namespace=pinned, operator_authorized=True) != generation:
+    if read_nftables_generation(policy, namespace=pinned, operator_authorized=True, deadline=budget.deadline) != generation:
         raise ConfigurationError("The firewall generation changed during the controls")
     pinned.recheck()
     budget.check()

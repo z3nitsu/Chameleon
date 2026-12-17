@@ -11,7 +11,9 @@ import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from math import inf
 from threading import current_thread, get_native_id
+from time import monotonic
 
 from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
 from .route_netlink import LinkIdentity, inspect_link
@@ -32,6 +34,19 @@ _LINK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,14}")
 
 class HostLinkIdentityError(LinkTopologyError):
     """An attributable Linux namespace or link control could not be established."""
+
+
+def link_query_deadline(deadline: float | None, timeout: float) -> float:
+    """Limit a host query to the remaining stage budget and its own local timeout."""
+    now = monotonic()
+    limit = now + timeout
+    if deadline is None:
+        return limit
+    if type(deadline) not in (int, float) or not -inf < deadline < inf:
+        raise HostLinkIdentityError("The link observation requires a finite monotonic deadline")
+    if deadline <= now:
+        raise HostLinkIdentityError("The link observation timed out before the query")
+    return min(deadline, limit)
 
 
 def _identity(info: os.stat_result) -> tuple[int, int]:

@@ -273,7 +273,7 @@ class CounterSampleTests(unittest.TestCase):
             idle_samples={link.name: (mac, counts) for link, mac, counts in self.records},
         )
         self.sockets.assert_called_once_with(self.pinned, expected=self.policy.namespace)
-        self.gen.assert_called_once_with(self.policy, namespace=self.pinned, operator_authorized=True)
+        self.gen.assert_called_once_with(self.policy, namespace=self.pinned, operator_authorized=True, deadline=100.0)
         self.assertEqual(self.pinned.recheck.call_count, 2)
 
     def test_unchanged_names_with_wrong_link_settings_fail(self):

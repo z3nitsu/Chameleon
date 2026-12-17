@@ -3,10 +3,7 @@
 
 from __future__ import annotations
 
-from math import inf
-from time import monotonic
-
-from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
+from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace, link_query_deadline
 from .link_qdisc_inventory import (
     LinkQdiscInventoryError, LinkQdiscInventoryFacts, QdiscInventoryObservation,
     QdiscRegistration, inspect_link_qdisc_inventory,
@@ -102,7 +99,8 @@ def _sample_interfaces(devices: tuple[tuple[int, str], ...], deadline: float) ->
 
 
 def inspect_link_qdiscs(
-    policy: LinkTopologyPolicy, *, namespace: PinnedNetworkNamespace, operator_authorized: bool, deadline: float | None = None,
+    policy: LinkTopologyPolicy, *, namespace: PinnedNetworkNamespace, operator_authorized: bool,
+    deadline: float | None = None,
 ) -> LinkQdiscInventoryFacts:
     """Collect a completed whole-namespace dump under the operator's lab lease.
 
@@ -124,11 +122,8 @@ def inspect_link_qdiscs(
         (policy.simulator_ifindex, policy.link.simulator.tap_name),
     )
     enrolled_indices = {index for index, _ in devices}
-    if deadline is not None and (type(deadline) not in (int, float) or not -inf < deadline < inf):
-        raise LinkQdiscReaderError("The qdisc observation requires a finite monotonic deadline")
-    limit = monotonic() + _BRACKET_SECONDS
-    deadline = limit if deadline is None else min(deadline, limit)
     try:
+        deadline = link_query_deadline(deadline, _BRACKET_SECONDS)
         namespace.recheck()
         before = _sample_interfaces(devices, deadline)
         namespace.recheck()
