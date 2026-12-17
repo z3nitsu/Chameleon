@@ -328,7 +328,8 @@ def read_paused_role_journal(
 
 
 def _require_role_identities(
-    analysis: SmokeRunIdentity, simulator: SmokeRunIdentity, *, blank_definitions: tuple[str, ...] = (),
+    analysis: SmokeRunIdentity, simulator: SmokeRunIdentity, *, provider_pid: int | None = None,
+    blank_definitions: tuple[str, ...] = (),
 ) -> None:
     """Reject contradictory simultaneous identities even if their individual digests match."""
     for identity in (analysis, simulator):
@@ -338,6 +339,8 @@ def _require_role_identities(
             or identity.output.device != identity.directory.device or type(identity.definition_sha256) is not str
         ):
             raise ValueError("Paired startup requires two pinned role generations")
+        if identity.process.pid == provider_pid:
+            raise ValueError("A paired QEMU process cannot share the enrolled provider daemon PID")
         if _digest(identity.definition_sha256) in blank_definitions:
             raise ValueError("A paired fixture definition matches an enrolled blank domain")
     if analysis.definition_sha256 == simulator.definition_sha256:
@@ -419,8 +422,11 @@ class PairedRunJournal:
 
     def __init__(
         self, path: Path, *, deployment_sha256: str, analysis: SmokeJournal, simulator: SmokeJournal,
-        blank_definitions: tuple[str, str] | None = None,
+        provider_pid: int, blank_definitions: tuple[str, str] | None = None,
     ) -> None:
+        if type(provider_pid) is not int or not 1 < provider_pid < 2**31:
+            raise ValueError("Paired startup requires the enrolled provider daemon PID")
+        self._provider_pid = provider_pid
         if blank_definitions is not None and (type(blank_definitions) is not tuple or len(blank_definitions) != 2):
             raise ValueError("Expected both enrolled blank definitions")
         self._blank_definitions = tuple(_digest(pin) for pin in (blank_definitions or ()))
@@ -488,7 +494,9 @@ class PairedRunJournal:
         if analysis is None or simulator is None or analysis.process is None or simulator.process is None:
             raise RecoveryRequired("The paired run lacks two locally pinned role generations")
         try:
-            _require_role_identities(analysis, simulator, blank_definitions=self._blank_definitions)
+            _require_role_identities(
+                analysis, simulator, provider_pid=self._provider_pid, blank_definitions=self._blank_definitions,
+            )
         except ValueError as exc:
             raise RecoveryRequired(str(exc)) from exc
         return analysis, simulator

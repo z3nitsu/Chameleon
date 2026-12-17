@@ -46,7 +46,10 @@ class PairedRunJournalTests(unittest.TestCase):
         self.journal = self.open()
 
     def open(self):
-        return PairedRunJournal(self.path, deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.simulator)
+        return PairedRunJournal(
+            self.path, deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.simulator,
+            provider_pid=self.pair.provider.endpoint.pid,
+        )
 
     def acknowledge(self, role, operation, *, gate=True):
         if gate:
@@ -123,13 +126,25 @@ class PairedRunJournalTests(unittest.TestCase):
 
     def test_pair_and_both_role_digests_are_immutable_across_reopen(self):
         with self.assertRaisesRegex(RecoveryRequired, "different deployment or role"):
-            PairedRunJournal(self.path, deployment_sha256=DEPLOYMENT, analysis=self.simulator, simulator=self.analysis)
+            PairedRunJournal(
+                self.path, deployment_sha256=DEPLOYMENT, analysis=self.simulator, simulator=self.analysis,
+                provider_pid=self.pair.provider.endpoint.pid,
+            )
         with self.assertRaisesRegex(RecoveryRequired, "different deployment or role"):
-            PairedRunJournal(self.path, deployment_sha256="e" * 64, analysis=self.analysis, simulator=self.simulator)
+            PairedRunJournal(
+                self.path, deployment_sha256="e" * 64, analysis=self.analysis, simulator=self.simulator,
+                provider_pid=self.pair.provider.endpoint.pid,
+            )
         with self.assertRaisesRegex(ValueError, "distinct typed"):
-            PairedRunJournal(self.path, deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.analysis)
+            PairedRunJournal(
+                self.path, deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.analysis,
+                provider_pid=self.pair.provider.endpoint.pid,
+            )
         with self.assertRaisesRegex(ValueError, "distinct private"):
-            PairedRunJournal(self.root / "analysis.sqlite3", deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.simulator)
+            PairedRunJournal(
+                self.root / "analysis.sqlite3", deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.simulator,
+                provider_pid=self.pair.provider.endpoint.pid,
+            )
 
     def test_named_pending_rpc_quarantines_other_role_without_settling_it(self):
         elsewhere = "1" * 32 if self.run_id != "1" * 32 else "2" * 32

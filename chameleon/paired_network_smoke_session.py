@@ -223,7 +223,8 @@ class PairedNetworkSmokeSession:
             simulator_journal = SmokeJournal(state / _SIMULATOR_DB, deployment_sha256=lab.simulator.sha256)
             journal = PairedRunJournal(
                 state / _PAIRED_RUN_DB, deployment_sha256=lab.sha256, analysis=analysis_journal,
-                simulator=simulator_journal, blank_definitions=lab.blank_definitions,
+                simulator=simulator_journal, provider_pid=lab.analysis.log.provider.daemon.pid,
+                blank_definitions=lab.blank_definitions,
             )
 
             def guard(role: LinkRole, run_id: str, operation: Mutation) -> None:

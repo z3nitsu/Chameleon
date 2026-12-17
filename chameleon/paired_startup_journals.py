@@ -200,7 +200,9 @@ def _corroborate(
                 "acknowledged_operations": [item.value for item in operations],
             }
 
-        _require_role_identities(*identities, blank_definitions=lab.blank_definitions)
+        _require_role_identities(
+            *identities, provider_pid=logs.provider.daemon.pid, blank_definitions=lab.blank_definitions,
+        )
         link, service = startup.readiness.link, startup.readiness.service
         ready = PairedSimulatorReady(
             run_id=run_id, before_start_sha256=before.sha256, analysis=identities[0], simulator=identities[1],

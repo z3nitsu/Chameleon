@@ -196,6 +196,15 @@ class PairedAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(admission.PairedHostLinkChanged, "channel"):
             self.observe()
 
+    def test_rejects_simulator_using_provider_pid_before_writer_inspection(self):
+        runtime = replace(self.s_paused.qemu, pid=self.provider.endpoint.pid)
+        self.s_reader.return_value.check_paused.return_value = replace(self.s_paused, qemu=runtime)
+        self.s_serial.return_value = replace(self.s_console, runtime=runtime)
+        with self.assertRaisesRegex(logging.PairedDirectLogError, "provider"):
+            self.observe()
+        self.a_serial.assert_not_called()
+        self.s_serial.assert_not_called()
+
     def test_rejects_a_crossed_simulator_serial_mount(self):
         self.s_serial.return_value = replace(self.s_console, mount_id=31)
         with self.assertRaisesRegex(logging.PairedDirectLogError, "paused process or enrolled cap"):

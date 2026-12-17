@@ -344,6 +344,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         journal = PairedRunJournal(
             self.root / session._PAIRED_RUN_DB, deployment_sha256=self.lab.sha256,
             analysis=self.roles[ANALYSIS].journal, simulator=self.roles[SIMULATOR].journal,
+            provider_pid=self.lab.analysis.log.provider.daemon.pid,
         )
         before = journal.before_start(self.run_id)
         ready = journal.simulator_readiness(self.run_id, boot=self.lab.simulator.simulator_boot,
@@ -369,7 +370,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         analysis = SmokeJournal(self.root / "qualify-analysis.sqlite3", deployment_sha256=a.sha256)
         simulator = SmokeJournal(self.root / "qualify-simulator.sqlite3", deployment_sha256=s.sha256)
         journal = PairedRunJournal(self.root / "qualify-pair.sqlite3", deployment_sha256=self.lab.sha256,
-                                   analysis=analysis, simulator=simulator)
+                                   analysis=analysis, simulator=simulator, provider_pid=a.log.provider.daemon.pid)
         evidence = Mock(spec=NetworkSmokeEvidenceStore)
         controller_backend = backend.PairedNetworkSmokeBackend(
             self.lab, self.role_control(a, analysis, operator_authorized=True, require_mutation=journal.require_mutation),
@@ -615,17 +616,22 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(self.executable_checks, [ANALYSIS, SIMULATOR])
 
     def test_simulator_resume_refuses_a_journaled_blank_definition_and_still_resets(self):
-        def change_definition(*args, **kwargs):
+        self._refuse_simulator_identity("definition_sha256", self.lab.analysis.binding.domain_xml_sha256)
+
+    def test_simulator_resume_refuses_provider_pid_in_role_journal_and_still_resets(self):
+        self._refuse_simulator_identity("pid", self.lab.analysis.log.provider.daemon.pid)
+
+    def _refuse_simulator_identity(self, column, value):
+        def change_identity(*args, **kwargs):
             observed = self.observe_pair(*args, **kwargs)
             with closing(sqlite3.connect(self.root / session._SIMULATOR_DB)) as db, db:
                 changed = db.execute(
-                    "UPDATE enrollments SET definition_sha256 = ? WHERE run_id = ?",
-                    (self.lab.analysis.binding.domain_xml_sha256, self.run_id),
+                    f"UPDATE enrollments SET {column} = ? WHERE run_id = ?", (value, self.run_id),
                 )
                 self.assertEqual(changed.rowcount, 1)
             return observed
 
-        with patch.object(backend, "observe_paused_pair", side_effect=change_definition) as observe:
+        with patch.object(backend, "observe_paused_pair", side_effect=change_identity) as observe:
             record = self.session().run()
         observe.assert_called_once()
         self.assertFalse(any(operation is Mutation.RESUME for _, operation in self.mutations))
@@ -1275,6 +1281,7 @@ class PairedStartupJournalTests(unittest.TestCase):
         journal = PairedRunJournal(
             self.state / session._PAIRED_RUN_DB, deployment_sha256=self.lab.sha256,
             analysis=self.pair.roles[ANALYSIS].journal, simulator=self.pair.roles[SIMULATOR].journal,
+            provider_pid=self.lab.analysis.log.provider.daemon.pid,
         )
         ready = journal.simulator_readiness(self.run_id, boot=self.lab.simulator.simulator_boot,
                                            peer=self.lab.simulator.peer_enrollment)

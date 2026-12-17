@@ -162,7 +162,7 @@ class PairedPausedJournalTests(unittest.TestCase):
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
         link_controls: tuple[Path, str, Path, str] | None = None, require_quiet_link: bool = False,
         require_transfer_clock: bool = False, require_stable_framing: bool = False,
-    ) -> None:
+    ) -> str:
         before = self.files(state)
         code, output, error = self.invoke(
             state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset,
@@ -175,6 +175,7 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.assertTrue(result["error"])
         self.assertEqual(self.files(state), before)
         self.assertEqual(tuple(self.scenario.mutations), self.mutations)
+        return result["error"]
 
     def change(self, state: Path, journal: str, statement: str, *params) -> None:
         with closing(sqlite3.connect(state / journal)) as db, db:
@@ -822,6 +823,27 @@ class PairedPausedJournalTests(unittest.TestCase):
             for name, role in self.observation["roles"].items()
         }
         return legacy
+
+    def test_paused_guests_cannot_share_the_enrolled_provider_pid_even_when_repinned(self) -> None:
+        daemon = self.scenario.lab.analysis.log.provider.daemon
+        options = {
+            "ruleset": True, "require_transfer_clock": True, "require_quiet_link": True, "require_stable_framing": True,
+            "link_controls": self._transfer_files(self._transfer_report(after=False), self._transfer_report(after=True)),
+        }
+        self.verified(self.backup(), **options)
+        for role, journal in (("analysis", _ANALYSIS_DB), ("simulator", _SIMULATOR_DB)):
+            with self.subTest(role=role):
+                state = self.backup()
+                self.change(state, journal, "UPDATE enrollments SET pid = ? WHERE run_id = ?", daemon.pid)
+                original = self.identities[role]
+                identity = replace(original, process=replace(original.process, pid=daemon.pid))
+                report = deepcopy(self.observation)
+                report["roles"][role]["identity_sha256"] = sha256(canonical_json(asdict(identity))).hexdigest()
+                pin = self.replace_report(state, report)
+                self.verified(state, report_digest=pin, corroborate=False)
+                self.assertRegex(self.refused(state, report_digest=pin, **options), "(?i)provider|daemon")
+                legacy_pin = self.replace_report(state, self._legacy_report())
+                self.assertRegex(self.refused(state, report_digest=legacy_pin), "(?i)provider|daemon")
 
     def test_paused_definitions_cannot_match_either_blank_or_the_peer_even_when_repinned(self) -> None:
         lab = self.scenario.lab

@@ -71,7 +71,9 @@ def corroborate_paused_journals(
                     "acknowledged_operations": [operation.value for operation in operations],
                     "identity_sha256": digest,
                 }
-            _require_role_identities(*identities, blank_definitions=lab.blank_definitions)
+            _require_role_identities(
+                *identities, provider_pid=logs.provider.daemon.pid, blank_definitions=lab.blank_definitions,
+            )
     except ConfigurationError:
         raise
     except (RecoveryRequired, ValueError) as exc:

@@ -44,7 +44,7 @@ class NativeWorldJournalStorageTests(unittest.TestCase):
             sealed = read_paired_network_smoke_provenance(template)
             analysis = SmokeJournal(state / _ANALYSIS_DB, deployment_sha256=sealed.analysis.binding_sha256)
             simulator = SmokeJournal(state / _SIMULATOR_DB, deployment_sha256=sealed.simulator.binding_sha256)
-            PairedRunJournal(state / _PAIRED_RUN_DB, deployment_sha256=deployment, analysis=analysis, simulator=simulator)
+            PairedRunJournal(state / _PAIRED_RUN_DB, deployment_sha256=deployment, analysis=analysis, simulator=simulator, provider_pid=101)
             roles = (analysis, simulator)
 
         def restore(budget):
