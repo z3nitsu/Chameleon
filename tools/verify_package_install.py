@@ -71,12 +71,17 @@ def _read_wheel(path: Path) -> bytes:
         return raw
 
 
-def _check_headers(data: bytes, expected: dict[str, str], *, forbidden: tuple[str, ...] = ()) -> None:
+def _check_headers(
+    data: bytes, expected: dict[str, str | tuple[str, ...]], *, forbidden: tuple[str, ...] = (),
+) -> None:
     message = BytesParser().parsebytes(data, headersonly=True)
-    if message.defects or any(message.get_all(name) != [value] for name, value in expected.items()) or any(
-        name in message for name in forbidden
-    ):
+    if message.defects or any(name in message for name in forbidden):
         raise PackageVerificationError("The wheel metadata differs from the Chameleon distribution contract")
+    for name, value in expected.items():
+        allowed = (value,) if isinstance(value, str) else value
+        fields = message.get_all(name, [])
+        if len(fields) != 1 or fields[0] not in allowed:
+            raise PackageVerificationError(f"Missing, repeated or unsupported wheel metadata field: {name}")
 
 
 def _check_record(archive: ZipFile, record: str, actual: dict[str, tuple[str, str]]) -> None:
@@ -130,9 +135,10 @@ def _verify_archive(
         if any(actual[name][0] != _record_digest(digest) for name, digest in modules.items()):
             raise PackageVerificationError("Wheel Python sources differ from the tracked checkout files")
         _check_headers(archive.read(f"{dist}/METADATA"), {
+            "Metadata-Version": ("2.4", "2.5", "2.6"),
             "Name": distribution, "Version": version, "Requires-Python": ">=3.12",
             "License-Expression": "GPL-3.0-or-later", "License-File": "LICENSE",
-        }, forbidden=("Requires-Dist", "Provides-Extra"))
+        }, forbidden=("License", "Requires", "Requires-Dist", "Provides-Extra"))
         _check_headers(archive.read(f"{dist}/WHEEL"), {
             "Wheel-Version": "1.0", "Root-Is-Purelib": "true", "Tag": "py3-none-any",
         })

@@ -211,6 +211,22 @@ class VerifyPackageInstallTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(verify.PackageVerificationError):
                 self.check_archive(_wheel(members | {f"{_DIST}/{name}": value}))
 
+    def test_core_metadata_requires_one_supported_version_and_no_conflicting_declarations(self):
+        members = _members()
+        path = f"{_DIST}/METADATA"
+        version, body = members[path].split(b"\n", 1)
+        for supported in (b"2.4", b"2.5", b"2.6"):
+            with self.subTest(supported=supported):
+                self.check_archive(_wheel(members | {path: b"Metadata-Version: " + supported + b"\n" + body}))
+        for header in (
+            b"", b"Metadata-Version: 2.3\n", b"Metadata-Version: 3.0\n",
+            version + b"\nmetadata-version: 2.4\n",
+            version + b"\nLicense: proprietary\n",
+            version + b"\nRequires: unexpected\n",
+        ):
+            with self.subTest(header=header), self.assertRaisesRegex(verify.PackageVerificationError, "metadata"):
+                self.check_archive(_wheel(members | {path: header + body}))
+
     def test_rejects_previous_version_in_resealed_wheel_metadata(self):
         members = _members()
         metadata = f"{_DIST}/METADATA"
