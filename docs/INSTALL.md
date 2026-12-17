@@ -267,6 +267,8 @@ for device in "$BRIDGE" "$ANALYSIS_TAP" "$SIMULATOR_TAP"; do
 done
 ```
 
+Linux route netlink queries for bridge membership, VLANs, addresses, proxy entries, routes, interface identity and queueing disciplines share the enclosing stage deadline. Each query can still time out earlier. Keep an external watchdog for blocking kernel operations. An expired observation cannot authorize launch.
+
 The checker requires one observed software `noqueue` root on each of the three devices. `tc qdisc replace` installs a reportable root using Linux's registered `noqueue` scheduler. `tc -s -d qdisc show dev "$BRIDGE" invisible` can show the resulting root. The full link check verifies the kernel inventory and rejects additional qdiscs. [Linux scheduler registration](https://github.com/torvalds/linux/blob/v7.0/net/sched/sch_api.c#L2364-L2369) · [Project qdisc policy](../chameleon/link_qdisc_inventory.py)
 
 Save a protected version 1 recipe with the prepared names and the exact intended guest identities. This example uses PCI bus `1` in each domain.

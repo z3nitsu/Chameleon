@@ -148,7 +148,7 @@ def _inspect_link[SocketFacts, LinkFacts](
         observed_hooks = read_link_hook_inventory(policy, namespace=namespace, operator_authorized=True)
         hooks = inspect_link_hook_inventory(policy, observation=observed_hooks)
         budget.check()
-        qdiscs = inspect_link_qdiscs(policy, namespace=namespace, operator_authorized=True)
+        qdiscs = inspect_link_qdiscs(policy, namespace=namespace, operator_authorized=True, deadline=budget.deadline)
         budget.check()
         tcx = read_tcx_observation(policy, namespace=namespace, operator_authorized=True)
         if any(slot.program_count for slot in tcx.slots):

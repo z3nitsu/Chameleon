@@ -347,6 +347,7 @@ def _read_controls(proc: int, expected_name: str) -> _LinkControls:
 
 def inspect_link_sysctls(
     pinned: PinnedNetworkNamespace, ifindex: int, *, expected_name: str, paired: bool = False,
+    deadline: float | None = None,
 ) -> LinkSysctlObservation:
     """Read exact link controls between matching queries of one enrolled interface."""
     if type(pinned) is not PinnedNetworkNamespace:
@@ -358,10 +359,10 @@ def inspect_link_sysctls(
         raise HostLinkIdentityError("An exact Linux interface name is required for per-link controls")
     pinned.recheck()
     try:
-        before = inspect_link(ifindex, expected_name=expected_name, paired=paired)
+        before = inspect_link(ifindex, expected_name=expected_name, paired=paired, deadline=deadline)
         first = _read_controls(pinned._proc_fd, expected_name)
         second = _read_controls(pinned._proc_fd, expected_name)
-        after = inspect_link(ifindex, expected_name=expected_name, paired=paired)
+        after = inspect_link(ifindex, expected_name=expected_name, paired=paired, deadline=deadline)
     except OSError as exc:
         raise HostLinkIdentityError("Could not read the exact Linux interface controls") from exc
     if before != after or first != second:

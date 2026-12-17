@@ -101,20 +101,20 @@ def _port(link: LinkIdentity, payload: bytes, bridge: int) -> BridgePortState:
                            _value(fields, _BRPORT_GROUP_FWD_MASK, 2))
 
 
-def _require_empty_vlan_database(ifindex: int) -> None:
+def _require_empty_vlan_database(ifindex: int, *, deadline: float | None) -> None:
     # Linux emits an interface header with no attributes when its VLAN group is empty.
     request = _BR_VLAN_MSG.pack(_AF_BRIDGE, 0, 0, ifindex)
-    rows = _dump(_RTM_GETVLAN, request, _RTM_NEWVLAN)
+    rows = _dump(_RTM_GETVLAN, request, _RTM_NEWVLAN, deadline=deadline)
     if rows != (request,):
         raise RouteNetlinkError("The enrolled interface's empty VLAN database was not established")
 
 
-def read_bridge_link_state(policy: LinkTopologyPolicy) -> BridgeLinkState:
+def read_bridge_link_state(policy: LinkTopologyPolicy, *, deadline: float | None = None) -> BridgeLinkState:
     """Read bridge membership, port settings, VLAN scope and XDP state in the current namespace."""
     if type(policy) is not LinkTopologyPolicy:
         raise RouteNetlinkError("An enrolled bridge and TAP pair are required")
     enrolled = policy.link.bridge
-    raw_bridge = _read_link(enrolled.ifindex)
+    raw_bridge = _read_link(enrolled.ifindex, deadline=deadline)
     bridge = _paired_ethernet_identity(raw_bridge, ifindex=enrolled.ifindex, expected_name=enrolled.name)
     if bridge.kind != "bridge" or bridge.master_ifindex is not None:
         raise RouteNetlinkError("The enrolled Linux bridge is absent or has an upper master")
@@ -129,7 +129,7 @@ def read_bridge_link_state(policy: LinkTopologyPolicy) -> BridgeLinkState:
     expected = {policy.analysis_ifindex: policy.link.analysis.tap_name,
                 policy.simulator_ifindex: policy.link.simulator.tap_name}
     ports: dict[int, BridgePortState] = {}
-    for row in _bridge_member_payloads(enrolled.ifindex):
+    for row in _bridge_member_payloads(enrolled.ifindex, deadline=deadline):
         link = _paired_ethernet_identity(row)
         if expected.get(link.ifindex) != link.name or link.ifindex in ports:
             raise RouteNetlinkError("Linux bridge membership differs from the enrolled TAP pair")
@@ -137,7 +137,7 @@ def read_bridge_link_state(policy: LinkTopologyPolicy) -> BridgeLinkState:
     if ports.keys() != expected.keys():
         raise RouteNetlinkError("Linux bridge membership omits an enrolled TAP")
     for index in (enrolled.ifindex, policy.analysis_ifindex, policy.simulator_ifindex):
-        _require_empty_vlan_database(index)
+        _require_empty_vlan_database(index, deadline=deadline)
     return BridgeLinkState(bridge, ports[policy.analysis_ifindex], ports[policy.simulator_ifindex],
                            bool(_value(fields, _BR_STP_STATE, 4)), _boolean(fields, _BR_VLAN_FILTERING),
                            _value(fields, _BR_VLAN_DEFAULT_PVID, 2), _value(fields, _BR_GROUP_FWD_MASK, 2))

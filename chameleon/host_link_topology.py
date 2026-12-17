@@ -31,18 +31,18 @@ def _snapshot(
     pinned: PinnedNetworkNamespace, policy: LinkTopologyPolicy, view: SysfsNetworkView, *,
     taps_attached: bool, deadline: float | None = None,
 ) -> _HostLinkSnapshot:
-    bridge = read_bridge_link_state(policy)
+    bridge = read_bridge_link_state(policy, deadline=deadline)
     links = (bridge.bridge, bridge.analysis.link, bridge.simulator.link)
     channels = TapChannelPair(
         require_tap_channels(bridge.analysis.link, attached=taps_attached),
         require_tap_channels(bridge.simulator.link, attached=taps_attached),
     )
     indices = tuple(link.ifindex for link in links)
-    network = read_link_network_counts(indices)
+    network = read_link_network_counts(indices, deadline=deadline)
     uppers = inspect_link_uppers(pinned, policy, view)
     interfaces: dict[int, InterfaceObservation] = {}
     for link in links:
-        controls = inspect_link_sysctls(pinned, link.ifindex, expected_name=link.name, paired=True)
+        controls = inspect_link_sysctls(pinned, link.ifindex, expected_name=link.name, paired=True, deadline=deadline)
         if controls.link != link or controls.namespace != pinned.identity or link.kind is None:
             raise LinkTopologyError("An enrolled interface changed during topology collection")
         values = network[link.ifindex]
@@ -85,10 +85,11 @@ def inspect_host_link_topology(policy: LinkTopologyPolicy, view: SysfsNetworkVie
     if type(policy) is not LinkTopologyPolicy or type(view) is not SysfsNetworkView or view.namespace != policy.namespace:
         raise LinkTopologyError("A topology policy and its enrolled sysfs namespace view are required")
     started = monotonic_ns()
+    deadline = (started + _MAX_BRACKET_NS) / 1_000_000_000
     with pin_network_namespace(expected=policy.namespace) as pinned:
-        before = _snapshot(pinned, policy, view, taps_attached=False)
-        after = _snapshot(pinned, policy, view, taps_attached=False)
+        before = _snapshot(pinned, policy, view, taps_attached=False, deadline=deadline)
+        after = _snapshot(pinned, policy, view, taps_attached=False, deadline=deadline)
         pinned.recheck()
-    if monotonic_ns() - started > _MAX_BRACKET_NS:
+    if monotonic_ns() - started >= _MAX_BRACKET_NS:
         raise LinkTopologyError("The host topology observation exceeded its bracket deadline")
     return validate_link_topology(policy, before.topology, after.topology)

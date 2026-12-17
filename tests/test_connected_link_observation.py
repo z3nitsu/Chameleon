@@ -107,7 +107,10 @@ class ConnectedLinkObservationTests(unittest.TestCase):
                      "inspect_link_qdiscs", "read_tcx_observation"):
             for call in getattr(self.calls, name).call_args_list:
                 self.assertEqual(call.args, (POLICY,))
-                self.assertEqual(call.kwargs, {"namespace": self.namespace, "operator_authorized": True})
+                expected = {"namespace": self.namespace, "operator_authorized": True}
+                if name == "inspect_link_qdiscs":
+                    expected["deadline"] = self.budget.deadline
+                self.assertEqual(call.kwargs, expected)
 
     def test_requires_both_queues_on_each_paused_observation(self):
         self.calls._snapshot.side_effect = (snapshot(200, attached=True), snapshot(220, attached=True))

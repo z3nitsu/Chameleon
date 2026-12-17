@@ -266,6 +266,7 @@ class CounterSampleTests(unittest.TestCase):
         macs, taps, bridge = self.sample()
         self.assertEqual(macs, self.hosts)
         self.assertTrue(all(item.kwargs.get("paired") is True for item in self.read.call_args_list))
+        self.assertEqual([item.kwargs["deadline"] for item in self.read.call_args_list], [self.budget.deadline] * 3)
         self.assertEqual((bridge["rx_packets"], taps["analysis"]["rx_packets"], taps["simulator"]["rx_packets"]), (0, 1, 2))
         self.inventory.assert_called_once_with(
             tuple(record[0] for record in self.records), deadline=100.0,
@@ -313,7 +314,7 @@ class PairedCounterInventoryTests(unittest.TestCase):
             link + attribute(1, bytes.fromhex(self.macs[role].replace(":", ""))) + attribute(23, pack("=25Q", *range(i, i + 25)))
             for i, (link, role) in enumerate(zip(self.links, ("bridge", "analysis", "simulator"), strict=True))
         ]
-        self.enterContext(patch.object(route_netlink, "_read_link", side_effect=lambda index: self.rows[index - 10]))
+        self.enterContext(patch.object(route_netlink, "_read_link", side_effect=lambda index, *, deadline: self.rows[index - 10]))
         self.dump = self.enterContext(patch.object(route_netlink, "_dump"))
         self.sockets = self.enterContext(patch.object(session, "inspect_packet_socket_absence"))
         self.enterContext(patch.object(session, "read_nftables_generation", return_value=21))

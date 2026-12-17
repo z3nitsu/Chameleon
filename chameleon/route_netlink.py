@@ -377,11 +377,12 @@ def _message_header(datagram: bytes, offset: int, port_id: int) -> tuple[int, in
     return length, message_type, flags
 
 
-def _read_link(ifindex: int) -> bytes:
+def _read_link(ifindex: int, *, deadline: float | None = None) -> bytes:
     """Return a matching direct RTM_NEWLINK payload for a trusted collector."""
     _require_ifindex(ifindex)
-    with _request(_RTM_GETLINK, _IFINFO.pack(0, 0, 0, ifindex, 0, 0)) as (client, port_id, deadline):
-        reply = _receive(client, deadline)
+    request = _IFINFO.pack(0, 0, 0, ifindex, 0, 0)
+    with _request(_RTM_GETLINK, request, deadline=deadline) as (client, port_id, query_deadline):
+        reply = _receive(client, query_deadline)
     length, message_type, flags = _message_header(reply, 0, port_id)
     if message_type == _NLMSG_ERROR:
         raise RouteNetlinkError("The kernel did not provide the requested link identity.")
@@ -452,14 +453,14 @@ def _dump(
     raise RouteNetlinkError("Linux netlink dump exceeded its datagram limit before completion.")
 
 
-def _bridge_members(bridge_ifindex: int) -> list[tuple[LinkIdentity, bytes]]:
+def _bridge_members(bridge_ifindex: int, *, deadline: float | None = None) -> list[tuple[LinkIdentity, bytes]]:
     _require_ifindex(bridge_ifindex)
     request = _IFINFO.pack(0, 0, 0, 0, 0, 0)
     request += _ATTRIBUTE.pack(_ATTRIBUTE.size + _U32.size, _IFLA_MASTER) + _U32.pack(bridge_ifindex)
     members: list[tuple[LinkIdentity, bytes]] = []
     indices: set[int] = set()
     names: set[str] = set()
-    for payload in _dump(_RTM_GETLINK, request, _RTM_NEWLINK, require_filtered=True):
+    for payload in _dump(_RTM_GETLINK, request, _RTM_NEWLINK, require_filtered=True, deadline=deadline):
         identity = _link_identity(payload)
         if identity.master_ifindex != bridge_ifindex or identity.ifindex in indices or identity.name in names:
             raise RouteNetlinkError("Linux netlink dump returned a duplicate or unrelated bridge member.")
@@ -470,9 +471,9 @@ def _bridge_members(bridge_ifindex: int) -> list[tuple[LinkIdentity, bytes]]:
     return members
 
 
-def _bridge_member_payloads(bridge_ifindex: int) -> tuple[bytes, ...]:
+def _bridge_member_payloads(bridge_ifindex: int, *, deadline: float | None = None) -> tuple[bytes, ...]:
     """Return validated filtered member payloads for a trusted collector."""
-    return tuple(payload for _, payload in _bridge_members(bridge_ifindex))
+    return tuple(payload for _, payload in _bridge_members(bridge_ifindex, deadline=deadline))
 
 
 def dump_bridge_members(bridge_ifindex: int) -> tuple[LinkIdentity, ...]:
@@ -561,7 +562,9 @@ def require_loopback_only(*, deadline: float | None = None) -> None:
         raise RouteNetlinkError("The sole Linux link does not match the expected loopback identity and XDP state.")
 
 
-def _enrolled_link_reply(ifindex: int, expected_name: str, *, paired: bool = False) -> tuple[LinkIdentity, bytes]:
+def _enrolled_link_reply(
+    ifindex: int, expected_name: str, *, paired: bool = False, deadline: float | None = None,
+) -> tuple[LinkIdentity, bytes]:
     _require_ifindex(ifindex)
     if type(paired) is not bool:
         raise RouteNetlinkError("The paired link profile requires a boolean selection.")
@@ -570,18 +573,20 @@ def _enrolled_link_reply(ifindex: int, expected_name: str, *, paired: bool = Fal
         or not expected_name.isascii() or _IFNAME.fullmatch(expected_name.encode("ascii")) is None
     ):
         raise RouteNetlinkError("An enrolled canonical Linux interface name is required.")
-    payload = _read_link(ifindex)
+    payload = _read_link(ifindex, deadline=deadline)
     read_identity = _paired_ethernet_identity if paired else _link_identity
     return read_identity(payload, ifindex, expected_name), payload
 
 
-def inspect_link(ifindex: int, *, expected_name: str, paired: bool = False) -> LinkIdentity:
+def inspect_link(
+    ifindex: int, *, expected_name: str, paired: bool = False, deadline: float | None = None,
+) -> LinkIdentity:
     """Query an enrolled ifindex and confirm its exact name using the local kernel.
 
     Paired reads enforce TAP ownership and framing before returning the
     identity. Namespace enrollment, generation and topology need separate checks.
     """
-    identity, _ = _enrolled_link_reply(ifindex, expected_name, paired=paired)
+    identity, _ = _enrolled_link_reply(ifindex, expected_name, paired=paired, deadline=deadline)
     return identity
 
 
@@ -605,14 +610,14 @@ def inspect_link_counters(ifindex: int, *, expected_name: str) -> tuple[LinkIden
 
 
 def inspect_ethernet_counters(
-    ifindex: int, *, expected_name: str, paired: bool = False,
+    ifindex: int, *, expected_name: str, paired: bool = False, deadline: float | None = None,
 ) -> tuple[LinkIdentity, str, LinkCounters]:
     """Read the enrolled host interface, its current MAC and counters in one reply.
 
     The caller pins the namespace and excludes link changes. A TAP's host MAC
     and its guest endpoint MAC are separate identities.
     """
-    identity, payload = _enrolled_link_reply(ifindex, expected_name, paired=paired)
+    identity, payload = _enrolled_link_reply(ifindex, expected_name, paired=paired, deadline=deadline)
     if not _is_ethernet(payload) or identity.tun_mode == "tun":
         raise RouteNetlinkError("The enrolled link must be a non-loopback Ethernet interface.")
     address, counters = _ethernet_sample(payload)

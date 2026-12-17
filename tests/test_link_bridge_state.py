@@ -55,10 +55,15 @@ class BridgeLinkStateTests(unittest.TestCase):
         self.read = self.enterContext(patch("chameleon.link_bridge_state._read_link", return_value=bridge()))
         self.members = self.enterContext(patch("chameleon.link_bridge_state._bridge_member_payloads",
                                                return_value=(SIMULATOR, ANALYSIS)))
-        self.vlans = self.enterContext(patch("chameleon.link_bridge_state._dump", side_effect=lambda _, body, __: (body,)))
+        self.vlans = self.enterContext(patch(
+            "chameleon.link_bridge_state._dump", side_effect=lambda _, body, __, *, deadline: (body,),
+        ))
 
     def test_requires_explicit_empty_vlan_rows_for_the_bridge_and_ports(self) -> None:
-        result = read_bridge_link_state(TOPOLOGY)
+        result = read_bridge_link_state(TOPOLOGY, deadline=37.25)
+        self.read.assert_called_once_with(BRIDGE_INDEX, deadline=37.25)
+        self.members.assert_called_once_with(BRIDGE_INDEX, deadline=37.25)
+        self.assertEqual([c.kwargs["deadline"] for c in self.vlans.call_args_list], [37.25] * 3)
         self.assertEqual(result.bridge.ifindex, BRIDGE_INDEX)
         self.assertFalse(result.stp_enabled)
         self.assertEqual((result.vlan_filtering, result.vlan_default_pvid, result.group_forward_mask), (False, 0, 0))

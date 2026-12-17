@@ -448,6 +448,15 @@ class SyntheticLinkTests(unittest.TestCase):
                     query(index, expected_name=name)
         self.socket_factory.assert_not_called()
 
+    def test_direct_and_filtered_queries_refuse_an_expired_stage_before_open(self) -> None:
+        with patch("chameleon.route_netlink.monotonic", return_value=7.0):
+            for query in (inspect_link, inspect_ethernet_counters):
+                with self.subTest(query=query), self.assertRaisesRegex(RouteNetlinkError, "timed out"):
+                    query(INDEX, expected_name=NAME, paired=True, deadline=7.0)
+            with self.assertRaisesRegex(RouteNetlinkError, "timed out"):
+                _bridge_member_payloads(BRIDGE_INDEX, deadline=7.0)
+        self.socket_factory.assert_not_called()
+
     def test_transport_deadline_and_error_fail_closed(self) -> None:
         with patch("chameleon.route_netlink.monotonic", side_effect=[10.0, 10.1, 11.1]):
             with self.assertRaisesRegex(RouteNetlinkError, "timed out"):

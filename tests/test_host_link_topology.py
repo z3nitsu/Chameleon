@@ -55,7 +55,9 @@ class HostLinkTopologyTests(unittest.TestCase):
         self.assertEqual(self.uppers.call_count, 2)
         self.assertEqual(self.controls.call_count, 6)
         self.assertTrue(all(item.kwargs.get("paired") is True for item in self.controls.call_args_list))
-        self.assertEqual(self.inventory.call_args_list, [call((BRIDGE, ANALYSIS, SIMULATOR), deadline=None)] * 2)
+        self.assertEqual(self.inventory.call_args_list, [call((BRIDGE, ANALYSIS, SIMULATOR), deadline=5.0)] * 2)
+        for query in (self.bridge, self.network, self.controls):
+            self.assertTrue(all(item.kwargs["deadline"] == 5.0 for item in query.call_args_list))
         self.assertEqual(value.namespace, NAMESPACE)
         self.assertLess(value.before_ns, value.after_ns)
         self.assertFalse(value.live_containment_verified)
@@ -80,7 +82,8 @@ class HostLinkTopologyTests(unittest.TestCase):
         self.inventory.side_effect = (None, RouteNetlinkError("The paired namespace has an unexpected link."))
         with self.assertRaisesRegex(LinkTopologyError, "unexpected link"):
             inspect_host_link_topology(TOPOLOGY, VIEW)
-        self.assertEqual(self.inventory.call_args_list, [call((BRIDGE, ANALYSIS, SIMULATOR), deadline=None)] * 2)
+        self.assertEqual(self.inventory.call_count, 2)
+        self.assertEqual(self.inventory.call_args_list[0], self.inventory.call_args_list[1])
 
     def test_rejects_drift_between_link_and_sysctl_observations(self) -> None:
         switched = replace(ANALYSIS, master_ifindex=None)
@@ -102,7 +105,7 @@ class HostLinkTopologyTests(unittest.TestCase):
         with self.assertRaisesRegex(LinkTopologyError, "enrolled sysfs"):
             inspect_host_link_topology(TOPOLOGY, replace(VIEW, namespace=replace(NAMESPACE, inode=123)))
         self.pin.assert_not_called()
-        with patch("chameleon.host_link_topology.monotonic_ns", side_effect=(0, 1, 2, 5_000_000_001)):
+        with patch("chameleon.host_link_topology.monotonic_ns", side_effect=(0, 1, 2, 5_000_000_000)):
             with self.assertRaisesRegex(LinkTopologyError, "deadline"):
                 inspect_host_link_topology(TOPOLOGY, VIEW)
 

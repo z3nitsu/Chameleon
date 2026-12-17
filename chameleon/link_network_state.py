@@ -122,11 +122,11 @@ def _route_references(payload: bytes, family: int) -> tuple[set[int], int | None
 
 
 class _Nexthops:
-    def __init__(self) -> None:
+    def __init__(self, *, deadline: float | None = None) -> None:
         self._records: dict[int, dict[int, memoryview]] = {}
         self._resolved: dict[int, frozenset[int]] = {}
         request = _NHMSG.pack(AF_UNSPEC, 0, 0, 0, 0)
-        for payload in _dump(_RTM_GETNEXTHOP, request, _RTM_NEWNEXTHOP):
+        for payload in _dump(_RTM_GETNEXTHOP, request, _RTM_NEWNEXTHOP, deadline=deadline):
             if len(payload) < _NHMSG.size or payload[0] not in (AF_INET, AF_INET6, AF_UNSPEC):
                 raise RouteNetlinkError("Linux returned an invalid nexthop object")
             attrs = _attributes(memoryview(payload)[_NHMSG.size:],
@@ -174,13 +174,17 @@ class _Nexthops:
         return indices
 
 
-def read_link_network_counts(indices: tuple[int, ...]) -> dict[int, LinkNetworkCounts]:
+def read_link_network_counts(
+    indices: tuple[int, ...], *, deadline: float | None = None,
+) -> dict[int, LinkNetworkCounts]:
     """Read complete kernel dumps and retain counts for one to three known ifindices.
 
     Include both IP families, all address scopes, FIB and multicast routes,
     and configured proxy entries. A namespace-wide proxy entry applies to all
     requested interfaces. Automatic proxying and namespace drift need separate
     observations. No addresses, route contents or neighbor data leave the reader.
+    An optional absolute monotonic deadline applies to every dump, including
+    the nexthop lookup when a route references a shared object.
     """
     if (type(indices) is not tuple or not 1 <= len(indices) <= _MAX_TRACKED_LINKS
         or any(type(index) is not int or not 0 < index <= _MAX_IFINDEX for index in indices)
@@ -191,21 +195,25 @@ def read_link_network_counts(indices: tuple[int, ...]) -> dict[int, LinkNetworkC
     proxies: Counter[int] = Counter()
     for family in (AF_INET, AF_INET6):
         request = _IFADDR.pack(family, 0, 0, 0, 0)
-        addresses[family] = Counter(index for row in _dump(_RTM_GETADDR, request, _RTM_NEWADDR)
-                                    if (index := _address_index(row, family)) in tracked)
+        addresses[family] = Counter(
+            index for row in _dump(_RTM_GETADDR, request, _RTM_NEWADDR, deadline=deadline)
+            if (index := _address_index(row, family)) in tracked
+        )
         proxy_request = _NDMSG.pack(family, 0, 0, 0, 0, _NTF_PROXY, 0)
-        proxies.update(index for row in _dump(_RTM_GETNEIGH, proxy_request, _RTM_NEWNEIGH)
-                       if (index := _proxy_index(row, family)) == 0 or index in tracked)
+        proxies.update(
+            index for row in _dump(_RTM_GETNEIGH, proxy_request, _RTM_NEWNEIGH, deadline=deadline)
+            if (index := _proxy_index(row, family)) == 0 or index in tracked
+        )
 
     routes: Counter[int] = Counter()
     nexthops: _Nexthops | None = None
     for family in _FIB_FAMILIES:
         request = _RTMSG.pack(family, 0, 0, 0, 0, 0, 0, 0, 0)
-        for row in _dump(_RTM_GETROUTE, request, _RTM_NEWROUTE):
+        for row in _dump(_RTM_GETROUTE, request, _RTM_NEWROUTE, deadline=deadline):
             devices, identifier = _route_references(row, family)
             if identifier is not None:
                 if nexthops is None:
-                    nexthops = _Nexthops()
+                    nexthops = _Nexthops(deadline=deadline)
                 devices.update(nexthops.interfaces(identifier))
             routes.update(devices & tracked)
     return {index: LinkNetworkCounts(addresses[AF_INET][index], addresses[AF_INET6][index], routes[index],

@@ -135,7 +135,10 @@ def _sample(
         (policy.analysis_ifindex, link.analysis.tap_name),
         (policy.simulator_ifindex, link.simulator.tap_name),
     )
-    records = tuple(inspect_ethernet_counters(index, expected_name=name, paired=True) for index, name in devices)
+    records = tuple(
+        inspect_ethernet_counters(index, expected_name=name, paired=True, deadline=budget.deadline)
+        for index, name in devices
+    )
     links = tuple(item[0] for item in records)
     bridge = links[0]
     if (

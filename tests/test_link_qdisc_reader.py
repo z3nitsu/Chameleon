@@ -101,6 +101,19 @@ class LinkQdiscReaderTests(unittest.TestCase):
         )
         self.client.setsockopt.assert_called_once_with(270, 12, 1)
 
+    def test_stage_deadline_caps_all_seven_queries(self):
+        self.replies((kernel(b"".join(self.roots) + done()),))
+        with patch("chameleon.route_netlink.monotonic", return_value=11.5):
+            self.inspect(deadline=11.75)
+        self.assertEqual(self.client.settimeout.call_args_list, [call(0.25)] * 14)
+
+    def test_unusable_stage_deadline_prevents_socket_creation(self):
+        with patch("chameleon.route_netlink.monotonic", return_value=11.5):
+            for value in (11.5, 11, True, float("nan"), float("inf")):
+                with self.subTest(deadline=value), self.assertRaises(reader.LinkQdiscReaderError):
+                    self.inspect(deadline=value)
+        self.socket_factory.assert_not_called()
+
     def test_requires_explicit_authorization_and_the_exact_pinned_namespace_before_io(self):
         for value in (False, 1, None):
             with (
