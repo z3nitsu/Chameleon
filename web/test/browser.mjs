@@ -92,6 +92,7 @@ from test_network_peer_port import UDP_PORT, ports_for
 from test_network_policy import BROKEN, GHOST, machine_settings
 from test_paired_dns_capture_evidence import AFTER as TAP_AFTER, BEFORE as TAP_BEFORE, auxdata as tap_auxdata, envelope
 from test_paired_dns_capture_store import _SCOPE as TAP_SCOPE
+from test_paired_run_journal import launch_record
 from test_paired_http_store import PairedHttpStoreTests
 from test_paired_network_smoke_store import PairedNetworkSmokeStoreTests
 from test_qemu_dns_environment import with_machine_world
@@ -346,7 +347,14 @@ def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True,
         staged.setUp()
         startup.setUp()
         startup.prefix = staged.prefix
-        admission = startup._host_admission(run_id=run_id, host_boot_id=TAP_SCOPE[0].boot_id)
+        qualification = None
+        if include_tcp:
+            launch = launch_record(TAP_SCOPE[0].boot_id)
+            clock = replace(launch.finished.clock, time_namespace_inode=2**63 + 17)
+            qualification = replace(launch, finished=replace(launch.finished, clock=clock))
+        admission = startup._host_admission(
+            run_id=run_id, host_boot_id=TAP_SCOPE[0].boot_id, qualification=qualification,
+        )
         if retain_scope:
             admission = replace(admission, capture_scope=TAP_SCOPE)
         staged._reserve(run_id=run_id, dns_scope=TAP_SCOPE, include_tcp=include_tcp)

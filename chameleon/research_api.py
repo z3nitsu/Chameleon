@@ -36,7 +36,7 @@ from .isolation_study_packet import (
     _IsolationArtifactSelection, _VerifiedIsolationStudy, _read_verified_isolation_study,
 )
 from .network_attribution import _LOGICAL_ID
-from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT
+from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT, verify_paired_raw_collectors
 from .normalization import NormalizationError
 from .observation_verification import VerifiedTimeline, read_verified_timeline
 from .packet_capture_pcap import MAX_MANAGED_PCAP_RECORDS
@@ -834,6 +834,35 @@ class ResearchAPI:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, f"{label} evidence failed verification.") from None
         root.check()
         return {**report, "source": source}
+
+    def paired_startup(self, run_id: str, *, manifest_sha256: str, source: str = "primary") -> dict[str, object]:
+        """Inspect the sealed startup index without opening the host journals or operator files."""
+        root, bundle = self._pinned_bundle(run_id, manifest_sha256=manifest_sha256, source=source)
+        try:
+            retained = verify_paired_raw_collectors(bundle, bundle.verify())
+        except (OSError, ValueError):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Paired startup evidence failed verification.") from None
+        root.check()
+        if retained is None:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The run has no retained paired enrollment.")
+        provenance, startup = retained
+        status = "unavailable"
+        index = None
+        if startup is not None:
+            # The reader already required byte equality with this canonical encoding.
+            index = startup.index(run_id)
+            admission = startup.host_admission
+            status = "guest-only" if admission is None else (
+                "qualified" if admission.before_start.qualification is not None else "admitted"
+            )
+        return {
+            "schema_version": 1, "scope": "sealed-paired-startup", "status": status, "source": source,
+            "experiment_id": run_id, "manifest_sha256": manifest_sha256,
+            "deployment_sha256": provenance.deployment_sha256, "world_sha256": provenance.simulator_boot.world.sha256,
+            "index_json": index.decode("ascii") if index is not None else None,
+            "index_sha256": sha256(index).hexdigest() if index is not None else None,
+            "reports_verified": False, "journals_verified": False, "live_containment_verified": False,
+        }
 
     def paired_packets(
         self, run_id: str, *, manifest_sha256: str, source: str = "primary", record: int | None = None,

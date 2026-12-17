@@ -944,7 +944,7 @@ def read_paired_startup_evidence(
 
 def verify_paired_raw_collectors(
     bundle: EvidenceBundle, events: tuple[Event, ...], *, for_replay: bool = False,
-) -> None:
+) -> tuple[PairedNetworkSmokeProvenance, _StagedSimulatorStartup | None] | None:
     """Verify managed startup even if no optional packet, HTTP or resource collector ran."""
     raw_sources = {PAIRED_ENROLLMENT_COLLECTOR.id, PAIRED_STARTUP_COLLECTOR.id, PAIRED_QDISC_COLLECTOR.id}
     manifest = bundle.manifest
@@ -962,7 +962,8 @@ def verify_paired_raw_collectors(
         or any(item.collector_id in raw_sources for item in manifest.artifacts)
         or (for_replay and _claims_paired_run(dict(manifest.run.collectors), names))
     ):
-        read_paired_startup_evidence(bundle)
+        return read_paired_startup_evidence(bundle)
+    return None
 
 
 def _require_paired_packet_sources(coverage: tuple[CoverageRecord, ...], events: tuple[Event, ...]) -> None:

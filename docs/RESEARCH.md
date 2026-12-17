@@ -16,6 +16,7 @@
 | `verify_saved_report(raw, candidate_source=None)` | Recomputes a saved strict comparison or fixture profile report using the report's manifest digests. Returns `kind`, the SHA-256 of the original file bytes, the selected `candidate_source`, and the recomputed `report`. |
 | `verify_broker_isolation(raw)` | Replays a fixed local broker isolation packet up to 128 KiB. Returns its SHA-256 and the original ASCII trace row, including the terminating line feed, for each control. Offsets and lengths are relative to the decoded `broker_jsonl` field for that control's ingress port. |
 | `inspect_fixture_receipt(run_id, kind, source="primary", manifest_sha256=None)` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
+| `paired_startup(run_id, manifest_sha256=..., source="primary")` | Reopens the sealed enrollment and startup evidence. Returns the original index and its digest when retained. |
 | `paired_packets(run_id, manifest_sha256=..., source="primary", record=None)` | Verifies the entire paired TAP capture and returns the selected source and packet records in capture order, including packets without a normalized event. Select one record to read its original bytes. |
 | `network_corroboration(run_id, manifest_sha256=..., source="primary")` | Matches the pinned fixture receipts with independently retained TAP and simulator access log observations. Returns the protocol verdicts and original event locators. |
 | `list_udp_probe_packets(after_run_id=None, limit=20)` | Lists canonical packet run IDs with ordinary completion markers in the operator-selected `udp_packet_root`. It scans at most 512 entries and returns up to 20 IDs. |
@@ -125,6 +126,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/runs/{run_id}/world` | Optional `source` query value. Returns `experiment_id`, `world`, and `world_sha256`. |
 | `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response and optional `source` and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/fixture-receipts/{kind}/raw` | Receipt kind `dns`, `http`, or `terminal` and optional `source` and `manifest_sha256` query values |
+| `GET /api/v1/runs/{run_id}/paired-startup` | Requires the exact `manifest_sha256`. Optional `source` selects the primary or candidate root. |
 | `GET /api/v1/runs/{run_id}/paired-packets` | Requires the exact `manifest_sha256`. Optional `source` selects the evidence root. Optional `record` selects one PCAP record by its one-based number (1–512). |
 | `GET /api/v1/runs/{run_id}/network-corroboration` | Requires the exact `manifest_sha256` and takes optional `source`. Uses DNS capture scope from the retained paired admission. Returns verdicts and original event locators from the shared corroboration verifier. |
 | `GET /api/v1/runs/{run_id}/network-corroboration/syn-ack/raw` | Requires the exact `manifest_sha256` and takes optional `source`. Resolves the unique SYN-ACK from a verified transport handshake and returns its PCAP record in base64. The `event_id` field carries the fixed selector `syn-ack`. A missing or ambiguous packet returns 404. |
@@ -153,6 +155,17 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 The optional `source` query accepts `primary` or `candidate`. Choose the candidate root at service startup with `--candidate-root`. Service requests select these fixed sources by name. Strict comparison and replay preparation use the primary root. The service handles one connection at a time with bounded HTTP headers, body, response, and socket time. The topology validation route performs configuration validation in memory. Evidence verification follows the existing bundle and comparison budgets. Keep verified artifacts on trusted local storage because a filesystem read can outlast the socket deadline. Responses carry no-store and nosniff headers. [Controller replay](COMPARISON.md)
 
 Supply the comparison report's lowercase `manifest_sha256` when following its evidence references. The service checks the digest against the opened bundle before reading observations or raw bytes. A different digest returns HTTP 409, even if the run, event, and byte locator match the report.
+
+The `sealed-paired-startup` response identifies the run, manifest, source, deployment and world. The service verifies the bundle, reparses the simulator readiness frames and checks the index against them. It distinguishes four states.
+
+| Status | Retained evidence |
+| --- | --- |
+| `unavailable` | An incomplete run explicitly discloses missing startup evidence. Both index fields are null. |
+| `guest-only` | The index locates the link and service frames in the simulator console. |
+| `admitted` | The index also records host admission and the readiness digest. |
+| `qualified` | Version 4 admission includes the three control report references and ruleset digest. |
+
+`index_json` preserves the original ASCII bytes including the final newline. Hash that string as UTF-8 to compare it with `index_sha256`. A run without paired enrollment is incompatible. A corrupt index fails verification with HTTP 503. The response always sets `reports_verified`, `journals_verified` and `live_containment_verified` to false. Use the [startup verifier](INSTALL.md#verify-a-retained-paired-startup) with independent pins to check external reports and journals.
 
 The paired packet overview omits `raw_base64`. With `record=1`, the `records` array contains only the first packet and its `raw_base64` includes the 16-byte PCAP record header and original frame. A valid number beyond the retained count returns HTTP 404. The service requires the TAP scope sealed in the host admission. A missing scope or failed verification returns HTTP 503. For older runs with an independently recorded scope, use the [packet inspection CLI](COLLECTION.md#inspect-paired-packets).
 
@@ -187,6 +200,8 @@ Open **Evidence → Filesystem** to follow [file activity](#file-activity) acros
 **Follow path** matches the original spelling within the same collector and version. **Follow process** follows the selected start event, even if the PID is later reused. **Clear focus** restores the unfiltered records. **Load more files** adds up to 64 file operations in stored order. When the selected event is on a later page, load through that event to verify its identity before inspecting the focused history. The counters distinguish loaded operations from the run total. **Search loaded files** filters these operations by path, executable, PID, collector or event ID. Matching operations beyond the current batch appear once loaded.
 
 For a quiet Blackout run, open **Evidence → Filesystem**. A verified absence lists the file operations, source artifact and guest-clock interval, including the start and excluding the end. Use **Kind** to check one operation. The search field filters event text only. The finding applies to the reviewed process during its trace window. For incomplete runs, expand **Collection coverage** to see which operations the trace could establish.
+
+For a paired run, open **Evidence → Startup** to inspect the recorded controls before interpreting the timeline. **Evidence details** shows frame ranges, digests and the available clock information. **Original startup index (JSON)** displays the sealed record. The browser checks the selected source and manifest, rehashes the index and recomputes the recorded readiness digest when present. It preserves 64-bit namespace identifiers and timestamps. The displayed interval measures the gap between the final control and link inspection on the same monotonic clock. It cannot establish isolation during that interval.
 
 For paired runs with packet collection selected, open **Evidence → Packets**. The table includes all retained analysis TAP records, including TCP controls without normalized events. The arrows show direction between the analysis and simulator ports. Times are signed differences from the first retained host realtime timestamp, with nanosecond precision. Filtering by protocol preserves the original record numbers and time origin. **Show in capture** opens the exact packet behind a selected network event.
 

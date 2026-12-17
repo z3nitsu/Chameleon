@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { startupReport, type StartupReport } from './startupEvidence';
 import { validComparisonFindings } from './comparisonFindings';
 import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
 import { appendFilePage, FILE_PAGE_SIZE, type FileActivity, type FileActivityPage } from './fileActivity';
@@ -1999,6 +2000,20 @@ export class ResearchClient {
   inspectFixtureReceipt(runId: string, kind: FixtureReceiptKind, source: EvidenceSource, signal?: AbortSignal, manifestSha256?: string): Promise<RawInspection> {
     const parameters = query({ source, manifest_sha256: manifestSha256 });
     return this.request(`/runs/${encodeURIComponent(runId)}/fixture-receipts/${kind}/raw${parameters}`, signal);
+  }
+
+  async pairedStartup(runId: string, manifest: string, source: EvidenceSource, signal?: AbortSignal): Promise<StartupReport> {
+    const parameters = pinnedEvidenceQuery(runId, manifest, source);
+    const data = await this.boundedGet<unknown>(
+      `/runs/${runId}/paired-startup${parameters}`, 12 * 1024, 'paired startup', signal, decodeReport,
+    );
+    try {
+      return await startupReport(data, runId, manifest, source,
+        text => sha256Hex(new TextEncoder().encode(text), 'Cannot hash the startup evidence.', signal));
+    } catch {
+      signal?.throwIfAborted();
+      throw new ResearchError('response', 'The startup record does not match the selected evidence.');
+    }
   }
 
   async pairedPackets(runId: string, manifest: string, source: EvidenceSource, signal?: AbortSignal): Promise<PacketCapture> {

@@ -54,6 +54,54 @@ export async function checkReportPackets(page, session, { report, run, source, d
   await open.waitFor();
 }
 
+async function checkStartup(page, session, views, seed, directory, manifest, qualified) {
+  const matches = url => url.origin === session.origin && url.pathname === `/api/v1/runs/${seed.id}/paired-startup`;
+  const panel = page.getByRole('region', { name: 'Paired startup', exact: true });
+  const pins = panel.getByRole('list', { name: 'Recorded qualification sequence' });
+  const original = await readFile(join(directory, 'artifact-paired-simulator-startup-index.raw'), 'utf8');
+  let button = views.getByRole('button', { name: 'Startup', exact: true });
+  if (qualified) {
+    // Change a control pin and rehash the index without updating readiness.
+    await page.route(matches, async route => {
+      const report = await (await route.fetch()).json();
+      const pin = JSON.parse(report.index_json).host_admission.before_start.qualification.after_report_sha256;
+      report.index_json = report.index_json.replace(pin, '9'.repeat(64));
+      report.index_sha256 = sha256(report.index_json);
+      await route.fulfill({ json: report });
+    }, { times: 1 });
+    await button.click();
+    await panel.getByRole('alert').waitFor();
+    assert.equal(await pins.count(), 0);
+    button = panel.getByRole('button', { name: 'Retry startup inspection' });
+  }
+  const pending = page.waitForResponse(response => matches(new URL(response.url())));
+  await button.click();
+  const response = await pending;
+  assert.equal(response.status(), 200);
+  assert.equal(response.request().method(), 'GET');
+  assert.ok(await response.request().headerValue('authorization') === `Bearer ${session.bearer_token}`);
+  const params = new URL(response.url()).searchParams;
+  assert.equal(params.size, 2);
+  assert.equal(params.get('manifest_sha256'), manifest);
+  assert.equal(params.get('source'), 'primary');
+  const report = await response.json();
+  assert.equal(report.status, qualified ? 'qualified' : 'admitted');
+  assert.equal(report.index_json, original);
+  assert.equal(report.index_sha256, sha256(original));
+  for (const key of ['journals_verified', 'reports_verified', 'live_containment_verified']) assert.equal(report[key], false);
+  await panel.getByText('Evidence details', { exact: true }).click();
+  if (qualified) {
+    assert.equal(await pins.getByRole('listitem').count(), 3);
+    for (const digit of ['1', '2', '3']) await pins.getByText(digit.repeat(64), { exact: true }).waitFor();
+    await panel.getByText('79 ns', { exact: true }).waitFor();
+    await panel.getByText(String(2n ** 63n + 17n), { exact: true }).waitFor();
+  } else {
+    assert.equal(await pins.count(), 0);
+  }
+  await panel.getByText('Original startup index (JSON)', { exact: true }).click();
+  assert.equal(await panel.getByLabel('Sealed startup index').textContent(), original);
+}
+
 export async function checkPairedPackets(page, session, root, seed, { interrupted = false } = {}) {
   const directory = join(root, seed.id);
   const manifest = sha256(await readFile(join(directory, 'manifest.json')));
@@ -88,6 +136,7 @@ export async function checkPairedPackets(page, session, root, seed, { interrupte
   const evidence = page.getByRole('region', { name: 'Run evidence', exact: true });
   const views = evidence.getByRole('navigation', { name: 'Evidence views' });
   const packets = views.getByRole('button', { name: 'Packets', exact: true });
+  await checkStartup(page, session, views, seed, directory, manifest, !interrupted);
   const overview = await request(packets);
   assert.equal(overview.kernel_metadata_retained, true);
   assert.ok(overview.records.every(row => !('raw_base64' in row)));

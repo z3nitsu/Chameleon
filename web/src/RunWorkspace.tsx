@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { canonicalConfigJson, SYNTHETIC_COMPARISON_FIXTURE } from './api';
 import { hexDump, matchesAnchor, sameLocator, useLoad, visibleText, type EvidenceAnchor, type Request } from './runEvidence';
+import { PairedStartup } from './PairedStartup';
 import { PacketWorkspace } from './PacketWorkspace';
 import { FileActivityView, type FileFocus } from './FileActivityView';
 import { matchesFileEvent, validFileEvent } from './fileActivity';
@@ -334,6 +335,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const source = pin?.source;
   const [view, setView] = useState<View>('Timeline');
   const [fileFocus, setFileFocus] = useState<FileFocus>();
+  const [startup, setStartup] = useState(false);
   const [packets, setPackets] = useState<{ anchor?: RawReference } | undefined>(reportCapture ? {} : undefined);
   const [eventType, setEventType] = useState<EventKind | ''>('');
   const [collector, setCollector] = useState('');
@@ -424,7 +426,10 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const page = pageResult.phase === 'ready' ? pageResult.value : undefined;
   const packetCollectorSelected = reportCapture !== undefined || (page?.collectors.some(item => item.id === 'paired-enrollment')
     && page.collectors.some(item => item.id === 'host-pcap'));
-  const showPackets = Boolean(packets && packetCollectorSelected && manifestSha256);
+  const startupSelected = reportCapture !== undefined || (page?.collectors.some(item => item.id === 'paired-enrollment')
+    && page.collectors.some(item => item.id === 'paired-simulator-console'));
+  const showStartup = Boolean(startup && startupSelected && manifestSha256);
+  const showPackets = Boolean(!showStartup && packets && packetCollectorSelected && manifestSha256);
   const outcome = page?.outcome ?? run?.outcome;
   const cleanup = page?.cleanup ?? run?.cleanup;
   const evidence = page?.evidence_status ?? run?.evidence_status;
@@ -530,7 +535,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
         </button>
       </section>}
       <nav className="run-tab-list" aria-label="Evidence views">
-        {(Object.keys(views) as View[]).map(label => <button key={label} type="button" aria-pressed={!showPackets && view === label} onClick={() => {
+        {(Object.keys(views) as View[]).map(label => <button key={label} type="button" aria-pressed={!showStartup && !showPackets && view === label} onClick={() => {
+          setStartup(false);
           setPackets(undefined);
           if (label === 'Process tree' || view === 'Process tree' || label === 'Filesystem' || view === 'Filesystem') {
             setFileFocus(undefined);
@@ -544,9 +550,12 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
           if (eventType && !(views[label] as readonly string[]).includes(eventType)) { setEventType(''); setHistory([0]); }
         }}>{label}</button>)}
         {packetCollectorSelected && manifestSha256 &&
-          <button type="button" aria-pressed={showPackets} onClick={() => setPackets({})}>Packets</button>}
+          <button type="button" aria-pressed={showPackets} onClick={() => { setStartup(false); setPackets({}); }}>Packets</button>}
+        {startupSelected && manifestSha256 &&
+          <button type="button" aria-pressed={showStartup} onClick={() => setStartup(true)}>Startup</button>}
       </nav>
-      {showPackets && manifestSha256 ? <PacketWorkspace client={client} source={source ?? 'primary'} runId={runId}
+      {showStartup && manifestSha256 ? <PairedStartup client={client} source={source ?? 'primary'} runId={runId}
+        manifest={manifestSha256} /> : showPackets && manifestSha256 ? <PacketWorkspace client={client} source={source ?? 'primary'} runId={runId}
         manifest={manifestSha256} anchor={packets?.anchor} report={reportCapture} /> : <>
       {view !== 'Process tree' && <div className="toolbar run-toolbar">
         <label className="field">Kind<select value={eventType} onChange={event => { setEventType(event.target.value as EventKind | ''); changeFilter(); }}>
