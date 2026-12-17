@@ -510,6 +510,15 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         with self.assertRaises(ContainmentRejected):
             observer.paused_cleanup_report(spec, budget)
 
+    def test_time_namespace_collision_prevents_both_paused_starts(self):
+        net = self.lab.analysis.topology.namespace
+        self.clock = replace(self.clock, time_namespace_device=net.device, time_namespace_inode=net.inode)
+        record, report = self.session().qualify_paused()
+        self.assertIsNone(report)
+        self.assertEqual((record.outcome, record.cleanup, record.pending), (Outcome.REJECTED, CleanupStatus.VERIFIED, False))
+        self.assertFalse(any(operation in (Mutation.START_PAUSED, Mutation.RESUME) for _, operation in self.mutations))
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+
     def test_link_before_the_initial_clock_reading_refuses_both_paused_starts(self):
         stale = self.fixture.before.tap_channels.before.analysis.observed_at_ns
         self.clock_read.side_effect = [HostClockSample(self.clock, stale + 1)]

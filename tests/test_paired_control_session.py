@@ -152,6 +152,14 @@ class PairedControlSessionTests(unittest.TestCase):
         self.assertEqual(self.usages[-1], "idle_after")
         self.assertEqual(self.transfer.call_count, 16)
 
+    def test_time_namespace_collision_stops_before_any_attachment(self):
+        net = self.policy.namespace
+        self.identify.return_value = replace(self.clock, time_namespace_device=net.device, time_namespace_inode=net.inode)
+        self.assertIn("distinct time and network", self.invoke())
+        self.observe.assert_not_called()
+        self.attach.assert_not_called()
+        self.transfer.assert_not_called()
+
     def test_idle_inspection_failure_prevents_all_attachments(self):
         self.observe.side_effect = OSError()
         self.invoke()

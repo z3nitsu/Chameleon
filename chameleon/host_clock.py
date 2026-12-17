@@ -8,6 +8,7 @@ from time import monotonic_ns
 
 from .config import ConfigurationError
 from .host_link_identity import _boot_id, _calling_proc_thread, _open_directory, _open_proc_namespace, _require_procfs
+from .link_topology import NetworkNamespaceIdentity
 from .smoke_journal import _host_boot_id
 
 
@@ -25,6 +26,13 @@ class HostClock:
             self.time_namespace_device, self.time_namespace_inode,
         )):
             raise ValueError("Invalid host time namespace")
+
+    def require_link_scope(self, network: NetworkNamespaceIdentity) -> None:
+        """Require two distinct namespace objects from the same host boot."""
+        if self.boot_id != network.boot_id or (
+            self.time_namespace_device, self.time_namespace_inode
+        ) == (network.device, network.inode):
+            raise ConfigurationError("Expected distinct time and network namespaces on the enrolled boot")
 
     @classmethod
     def current(cls) -> "HostClock":

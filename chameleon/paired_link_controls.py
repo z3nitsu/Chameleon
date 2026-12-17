@@ -139,6 +139,7 @@ def verify_link_controls(
     clock = None
     if report["schema_version"] == 3:
         before = HostClockSample.decode(report["clock_before"], policy.namespace.boot_id)
+        before.clock.require_link_scope(policy.namespace)
         after = HostClockSample.decode(report["clock_after"], policy.namespace.boot_id)
         if before.clock != after.clock:
             raise ConfigurationError("The paired controls used different host clocks")

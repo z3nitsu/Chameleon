@@ -370,6 +370,10 @@ class PairedNetworkSmokeBackend:
         """Check both paused domains, TAPs, and writers under the caller's lease."""
         self.validate(spec, budget)
         clock = HostClockSample.current(self.lab.analysis.topology.namespace.boot_id)
+        try:
+            clock.clock.require_link_scope(self.lab.analysis.topology.namespace)
+        except ConfigurationError as exc:
+            raise ContainmentRejected("The paired host clock conflicts with the enrolled network namespace") from exc
         prepared = self._prepare_paired_start(spec, budget, clock=clock)
         observed = self._observe_prepared_pair(prepared, budget)
         before = prepared.before_start

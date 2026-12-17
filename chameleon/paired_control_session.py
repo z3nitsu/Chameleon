@@ -203,6 +203,7 @@ def _observe(
 def _collect(policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget) -> dict:
     with pin_network_namespace(expected=policy.namespace) as pinned:
         clock_before = HostClockSample.current(policy.namespace.boot_id)
+        clock_before.clock.require_link_scope(policy.namespace)
         first = _observe(policy, view, budget, False)
         if first.tap_channels.before.analysis.observed_at_ns < clock_before.observed_at_ns:
             raise ConfigurationError("The idle link observation predates the initial host clock sample")

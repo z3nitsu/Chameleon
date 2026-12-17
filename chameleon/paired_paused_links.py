@@ -158,6 +158,7 @@ def verify_paused_links(
         _require_host_continuity(paused, after)
         if clocked:
             start = HostClockSample.decode(report["clock_before"], policy.namespace.boot_id)
+            start.clock.require_link_scope(policy.namespace)
             finish = HostClockSample.decode(cleanup["clock_after"], policy.namespace.boot_id)
             if (
                 start.clock != finish.clock

@@ -322,6 +322,23 @@ class PairedPausedJournalTests(unittest.TestCase):
                     corroborate_journals=True, ruleset=self.ruleset, link_controls=invalid,
                 )
 
+    def test_consistent_clocks_cannot_identify_the_enrolled_network_namespace(self) -> None:
+        state = self.backup()
+        net = self.scenario.lab.analysis.topology.namespace
+        paused = deepcopy(self.observation)
+        before, after = self._transfer_report(after=False), self._transfer_report(after=True)
+        for device, inode in ((net.device + 1, net.inode), (net.device, net.inode + 1), (net.device, net.inode)):
+            for report in (before, paused, after):
+                end = report["cleanup"] if report is paused else report
+                for sample in (report["clock_before"], end["clock_after"]):
+                    sample["clock"].update(time_namespace_device=device, time_namespace_inode=inode)
+            pin = self.replace_report(state, paused)
+            check = self.refused if (device, inode) == (net.device, net.inode) else self.verified
+            with self.subTest(device=device, inode=inode, combined=False):
+                check(state, report_digest=pin, corroborate=False)
+            with self.subTest(device=device, inode=inode, combined=True):
+                check(state, report_digest=pin, ruleset=True, link_controls=self._transfer_files(before, after))
+
     def test_transfer_and_paused_clocks_must_agree_even_when_each_report_is_valid(self) -> None:
         state = self.backup()
         lab = self.scenario.lab

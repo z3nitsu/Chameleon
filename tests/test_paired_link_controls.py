@@ -158,6 +158,16 @@ class PairedLinkControlTests(unittest.TestCase):
             self.assertEqual(retained["finished_ns"], after["observed_at_ns"] - 1)
             self.refuse(old | {"clock_before": before, "clock_after": after})
 
+    def test_clock_cannot_identify_the_enrolled_network_namespace(self):
+        report, *_ = control_report(version=3)
+        net = self.policy.namespace
+        for device, inode in ((net.device + 1, net.inode), (net.device, net.inode + 1), (net.device, net.inode)):
+            with self.subTest(device=device, inode=inode):
+                for edge in ("clock_before", "clock_after"):
+                    report[edge]["clock"].update(time_namespace_device=device, time_namespace_inode=inode)
+                check = self.refuse if (device, inode) == (net.device, net.inode) else self.verify
+                check(report)
+
     def test_clock_encloses_every_observation_and_its_full_duration_is_bounded(self):
         report, *_ = control_report(version=3)
         before, after = report["clock_before"], report["clock_after"]

@@ -13,6 +13,7 @@ from uuid import UUID
 
 from chameleon.config import ConfigurationError
 from chameleon.host_clock import HostClock, HostClockSample
+from chameleon.link_topology import NetworkNamespaceIdentity
 
 
 _BOOT = "67fd485e-e51e-498d-babe-67303dc02d58"
@@ -29,7 +30,13 @@ class HostClockTests(unittest.TestCase):
     def test_host_clock_matches_an_independent_process_in_the_same_namespace(self):
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text("ascii").strip()
         namespace = Path("/proc/thread-self/ns/time").stat()
+        network = Path("/proc/thread-self/ns/net").stat()
         first = HostClockSample.current(boot_id)
+        first.clock.require_link_scope(NetworkNamespaceIdentity(boot_id=boot_id, device=network.st_dev, inode=network.st_ino))
+        with self.assertRaises(ConfigurationError):
+            first.clock.require_link_scope(NetworkNamespaceIdentity(
+                boot_id=boot_id, device=namespace.st_dev, inode=namespace.st_ino,
+            ))
         code = """
 import json, sys
 from dataclasses import asdict
