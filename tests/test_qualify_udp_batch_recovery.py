@@ -3,6 +3,7 @@
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -23,6 +24,7 @@ from chameleon.qemu_monitor import QmpMonitorError, open_qmp_monitor
 from chameleon.qemu_native_launcher import NativeQemuEthernetBatch
 from chameleon.qemu_udp_probe_batch_config import _batch_configuration
 from tools import qualify_udp_batch_recovery as qualification
+from tools.verify_udp_batch_recovery import _read_cut as read_saved_cut
 from tools.udp_batch_recovery_journal import decode_resume_cut, observe_resume_cut, verify_retired_resume_cut
 from test_qemu_batch_journal import _GUARD, BOOT, DEPLOYMENT, NEXT_RUN, RUN
 import test_qemu_monitor as qmp_fixture
@@ -351,6 +353,10 @@ class UdpBatchRecoveryQualificationTests(unittest.TestCase):
         self.assertEqual(retained.namespace, self.config.namespace)
         self.assertEqual(retained.enrollment_sha256, self.job.enrollment_sha256)
         self.assertEqual(retained, self.cut)
+        saved = self.path.with_suffix(".json")
+        raw = stdout.getvalue().encode()
+        saved.write_bytes(raw)
+        self.assertEqual(read_saved_cut(saved, sha256(raw).hexdigest()), retained)
         self.assertEqual([call.args[0] for call in absence.call_args_list], [member.guard for member in retained.members])
         rescue.assert_not_called()
         self.assertEqual(provider.stop_verified.call_count, len(self.config.state.members) - 1)

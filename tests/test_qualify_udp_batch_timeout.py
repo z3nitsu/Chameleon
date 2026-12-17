@@ -3,6 +3,7 @@
 
 from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -26,6 +27,7 @@ from chameleon.qemu_native_launcher import NativeQemuEthernetBatch
 from chameleon.qemu_udp_probe_batch_config import _batch_configuration
 from tools import qualify_udp_batch_recovery as recovery, qualify_udp_batch_timeout as qualification
 from tools.qualify_udp_batch_recovery import _Job
+from tools.verify_udp_batch_recovery import _read_cut as read_saved_cut
 from tools.udp_batch_recovery_journal import decode_resume_cut, observe_resume_cut, verify_retired_resume_cut
 from test_qemu_batch_journal import _GUARD, BOOT, DEPLOYMENT, RUN
 import test_qemu_monitor as qmp_fixture
@@ -217,6 +219,10 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         self.assertEqual(retained.namespace, self.config.namespace)
         self.assertEqual(retained.enrollment_sha256, self.job.enrollment_sha256)
         self.assertEqual(retained, self.cut)
+        saved = self.path.with_suffix(".json")
+        raw = json.dumps(report, indent=2, sort_keys=True).encode()
+        saved.write_bytes(raw)
+        self.assertEqual(read_saved_cut(saved, sha256(raw).hexdigest()), retained)
         verify_retired_resume_cut(self.journal, retained, **self.pins)
         self.assertEqual(self.journal.native_namespace(RUN), self.config.namespace)
         self.sleep.assert_called()

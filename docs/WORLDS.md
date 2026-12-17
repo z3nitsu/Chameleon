@@ -470,7 +470,20 @@ This run waits for the original execution deadline after the first receiver's re
 
 Both tools record a version 2 `resume_cut` that binds the exact UDP enrollment digest and network namespace to the first receiver, original roster and guard observations. Record the report SHA-256 independently. The nested `resume_cut_sha256` covers only the canonical observation. The timeout records `acknowledged: true`. For a controller crash, the resume intent is still pending in SQLite.
 
-To recheck a retained observation, pass `canonical_json(report["resume_cut"])` and the pinned `resume_cut_sha256` to `decode_resume_cut` in `tools.udp_batch_recovery_journal`. Under the original protected state lease, call `verify_retired_resume_cut(journal, cut, namespace=config.namespace, enrollment_sha256=digest)` with the digest computed from the original protected configuration by `udp_paused_enrollment_sha256`. Verification reads the retired roster, namespace and guard receipts in one transaction. A fresh process absence check still depends on the kernel and the enrolled scope.
+#### Verify a saved UDP recovery report
+
+Save the complete JSON output of either successful qualification in a private file. At collection time, record its SHA-256 separately from the file. Preserve the exact bytes, including the final newline. Use the original protected batch enrollment and the independent file digest on the enrolled Linux account. Run from the source checkout with no active run.
+
+```sh
+python -m tools.verify_udp_batch_recovery --lab "$BATCH_LAB" \
+  --report "$REPORT" --report-sha256 "$REPORT_SHA256" --operator-authorized
+```
+
+The [verifier](../tools/verify_udp_batch_recovery.py) checks the full file pin, the canonical version 2 observation and the selected receiver. It matches the original enrollment, namespace, retired members, process generations and guard receipts against the idle journal. It also checks the ordering and allowed cleanup budget of recorded timeout timestamps. A pending resume indicates the controller crash case. An acknowledged resume indicates the deadline case.
+
+A successful check returns `ok: true` and `live_checks_performed: false`. It uses the private state lease without rollback and never opens the provider or enters the guest network. It cannot independently repeat past process absence checks or establish that a controller died. Those claims rely on the original qualification. A fresh digest calculated from an untrusted copy cannot establish provenance.
+
+To recheck a retained observation from Python, pass `canonical_json(report["resume_cut"])` and the pinned `resume_cut_sha256` to `decode_resume_cut` in `tools.udp_batch_recovery_journal`. Under the original protected state lease, call `verify_retired_resume_cut(journal, cut, namespace=config.namespace, enrollment_sha256=digest)` with the digest computed from the original protected configuration by `udp_paused_enrollment_sha256`. Verification reads the retired roster, namespace and guard receipts in one transaction. A fresh process absence check still depends on the kernel and the enrolled scope.
 
 Version 1 observations preserve the earlier digest. For historical roster and guard checks only, omit both keyword arguments when verifying version 1. Those observations cannot establish the exact enrollment or namespace.
 

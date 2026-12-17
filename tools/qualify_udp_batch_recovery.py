@@ -36,6 +36,7 @@ from tools.udp_batch_recovery_journal import UdpBatchResumeCut, observe_resume_c
 
 
 _SCOPE = "native-udp-batch-controller-process-death"
+_FAULT = "owned-controller-sigkill-after-qmp-resume-ack-before-journal-ack"
 _MAX_SECONDS = 120
 _CUT_SECONDS = 10
 _REAP_SECONDS = 5
@@ -263,7 +264,7 @@ def qualify(
 
     return {
         "ok": True, "scope": _SCOPE, "run_id": job.run_id, "deployment_sha256": cut.deployment_sha256,
-        "fault": "owned-controller-sigkill-after-qmp-resume-ack-before-journal-ack",
+        "fault": _FAULT,
         "resume_cut": cut.to_dict(), "resume_cut_sha256": cut.sha256, "resumed_receiver": cut.first_receiver.instance_id,
         "member_count": len(cut.members), "retired": True, "idempotent_recovery": True, "packet_published": False,
         "original_process_absence_verified": True,
