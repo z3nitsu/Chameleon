@@ -48,7 +48,7 @@ class PairedRunJournalTests(unittest.TestCase):
     def open(self):
         return PairedRunJournal(
             self.path, deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.simulator,
-            provider_pid=self.pair.provider.endpoint.pid,
+            provider_generation=(self.pair.provider.endpoint.pid, self.pair.provider.endpoint.start_ticks),
         )
 
     def acknowledge(self, role, operation, *, gate=True):
@@ -128,22 +128,22 @@ class PairedRunJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "different deployment or role"):
             PairedRunJournal(
                 self.path, deployment_sha256=DEPLOYMENT, analysis=self.simulator, simulator=self.analysis,
-                provider_pid=self.pair.provider.endpoint.pid,
+                provider_generation=(self.pair.provider.endpoint.pid, self.pair.provider.endpoint.start_ticks),
             )
         with self.assertRaisesRegex(RecoveryRequired, "different deployment or role"):
             PairedRunJournal(
                 self.path, deployment_sha256="e" * 64, analysis=self.analysis, simulator=self.simulator,
-                provider_pid=self.pair.provider.endpoint.pid,
+                provider_generation=(self.pair.provider.endpoint.pid, self.pair.provider.endpoint.start_ticks),
             )
         with self.assertRaisesRegex(ValueError, "distinct typed"):
             PairedRunJournal(
                 self.path, deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.analysis,
-                provider_pid=self.pair.provider.endpoint.pid,
+                provider_generation=(self.pair.provider.endpoint.pid, self.pair.provider.endpoint.start_ticks),
             )
         with self.assertRaisesRegex(ValueError, "distinct private"):
             PairedRunJournal(
                 self.root / "analysis.sqlite3", deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.simulator,
-                provider_pid=self.pair.provider.endpoint.pid,
+                provider_generation=(self.pair.provider.endpoint.pid, self.pair.provider.endpoint.start_ticks),
             )
 
     def test_named_pending_rpc_quarantines_other_role_without_settling_it(self):
@@ -177,6 +177,36 @@ class PairedRunJournalTests(unittest.TestCase):
         different = replace(self.pair.provider, config=replace(self.pair.provider.config, config_sha256="f" * 64))
         with self.assertRaisesRegex(RecoveryRequired, "cleanup provider"):
             self.open().verify_cleanup_observations(self.run_id, provider=different, link=self.pair.after)
+
+    def test_simulator_start_requires_a_pinned_analysis_generation_after_the_provider(self):
+        self.restore()
+        self.journal.record_before_start(self.record)
+        self.define()
+        self.acknowledge(ANALYSIS, Mutation.START_PAUSED)
+        with self.assertRaisesRegex(RecoveryRequired, "analysis generation"):
+            self.journal.require_mutation(SIMULATOR, self.run_id, Mutation.START_PAUSED)
+        paused = self.pair.a_paused
+        ticks = self.pair.provider.endpoint.start_ticks - 1
+        self.analysis.pin_process(self.run_id, ProcessGeneration(paused.active.active_id, paused.qemu.pid, ticks))
+        with self.assertRaisesRegex(RecoveryRequired, "analysis generation"):
+            self.journal.require_mutation(SIMULATOR, self.run_id, Mutation.START_PAUSED)
+        self.journal.require_mutation(ANALYSIS, self.run_id, Mutation.STOP)
+
+    def test_provider_generation_requires_exact_bounded_integers(self):
+        for invalid in (None, (2,), (2, True), (True, 2), (1, 2), (2, 0), (2, 2**64), (2**31, 2)):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "daemon PID and start ticks"):
+                PairedRunJournal(
+                    self.path, deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.simulator,
+                    provider_generation=invalid,
+                )
+
+    def test_simulator_start_requires_the_acknowledged_analysis_start(self):
+        self.restore()
+        self.journal.record_before_start(self.record)
+        self.define()
+        with self.assertRaisesRegex(RecoveryRequired, "startup"):
+            self.journal.require_mutation(SIMULATOR, self.run_id, Mutation.START_PAUSED)
+        self.pause()
 
     def test_real_readiness_bytes_unlock_analysis_and_survive_reopen(self):
         self.prepare()
@@ -261,7 +291,8 @@ class PairedRunJournalTests(unittest.TestCase):
         self.acknowledge(SIMULATOR, Mutation.RESUME)
         self.retain()
         with closing(sqlite3.connect(self.root / "analysis.sqlite3")) as db, db:
-            db.execute("UPDATE enrollments SET start_ticks = '9999'")
+            # Keep the launch order plausible so the original digest has to reject the replacement.
+            db.execute("UPDATE enrollments SET start_ticks = ?", (str(self.pair.a_paused.qemu.start_ticks - 1),))
         with self.assertRaisesRegex(RecoveryRequired, "pinned role identities"):
             self.readiness(journal=self.open())
 

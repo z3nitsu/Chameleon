@@ -201,7 +201,8 @@ def _corroborate(
             }
 
         _require_role_identities(
-            *identities, provider_pid=logs.provider.daemon.pid, blank_definitions=lab.blank_definitions,
+            *identities, provider_generation=(logs.provider.daemon.pid, logs.provider.daemon.start_ticks),
+            blank_definitions=lab.blank_definitions,
         )
         link, service = startup.readiness.link, startup.readiness.service
         ready = PairedSimulatorReady(

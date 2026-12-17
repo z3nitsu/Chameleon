@@ -162,10 +162,15 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
             )
             process = paused.qemu
             arguments = replace(process.link.arguments, domain_xml_sha256=projection.domain_xml_sha256)
-            tick_delta = 0 if role is reused_generation else 100
+            # A reused simulator still requires an earlier or simultaneous analysis start.
+            simultaneous = reused_generation is fixture.SIMULATOR and role is fixture.ANALYSIS
+            tick_delta = 0 if role is reused_generation or simultaneous else 100
+            pid_delta = 1000 if simultaneous else 0
             runtime = replace(
-                process, start_ticks=process.start_ticks + tick_delta, link=replace(process.link, arguments=arguments),
-                threads=tuple(replace(thread, start_ticks=thread.start_ticks + tick_delta) for thread in process.threads),
+                process, pid=process.pid + pid_delta, start_ticks=process.start_ticks + tick_delta,
+                link=replace(process.link, arguments=arguments),
+                threads=tuple(replace(thread, tid=thread.tid + pid_delta, start_ticks=thread.start_ticks + tick_delta)
+                              for thread in process.threads),
             )
             serial, diagnostics = scenario.writers[role]
             serial = replace(serial, run_id=run_id, runtime=runtime, output=enrolled.output_identity)

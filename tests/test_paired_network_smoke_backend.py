@@ -344,7 +344,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         journal = PairedRunJournal(
             self.root / session._PAIRED_RUN_DB, deployment_sha256=self.lab.sha256,
             analysis=self.roles[ANALYSIS].journal, simulator=self.roles[SIMULATOR].journal,
-            provider_pid=self.lab.analysis.log.provider.daemon.pid,
+            provider_generation=(self.lab.analysis.log.provider.daemon.pid, self.lab.analysis.log.provider.daemon.start_ticks),
         )
         before = journal.before_start(self.run_id)
         ready = journal.simulator_readiness(self.run_id, boot=self.lab.simulator.simulator_boot,
@@ -369,8 +369,10 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         a, s = self.lab.analysis, self.lab.simulator
         analysis = SmokeJournal(self.root / "qualify-analysis.sqlite3", deployment_sha256=a.sha256)
         simulator = SmokeJournal(self.root / "qualify-simulator.sqlite3", deployment_sha256=s.sha256)
-        journal = PairedRunJournal(self.root / "qualify-pair.sqlite3", deployment_sha256=self.lab.sha256,
-                                   analysis=analysis, simulator=simulator, provider_pid=a.log.provider.daemon.pid)
+        journal = PairedRunJournal(
+            self.root / "qualify-pair.sqlite3", deployment_sha256=self.lab.sha256, analysis=analysis, simulator=simulator,
+            provider_generation=(a.log.provider.daemon.pid, a.log.provider.daemon.start_ticks),
+        )
         evidence = Mock(spec=NetworkSmokeEvidenceStore)
         controller_backend = backend.PairedNetworkSmokeBackend(
             self.lab, self.role_control(a, analysis, operator_authorized=True, require_mutation=journal.require_mutation),
@@ -620,6 +622,9 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
 
     def test_simulator_resume_refuses_provider_pid_in_role_journal_and_still_resets(self):
         self._refuse_simulator_identity("pid", self.lab.analysis.log.provider.daemon.pid)
+
+    def test_simulator_resume_refuses_a_reversed_start_in_the_journal_and_still_resets(self):
+        self._refuse_simulator_identity("start_ticks", str(self.logs.analysis_serial.runtime.start_ticks - 1))
 
     def _refuse_simulator_identity(self, column, value):
         def change_identity(*args, **kwargs):
@@ -1281,7 +1286,7 @@ class PairedStartupJournalTests(unittest.TestCase):
         journal = PairedRunJournal(
             self.state / session._PAIRED_RUN_DB, deployment_sha256=self.lab.sha256,
             analysis=self.pair.roles[ANALYSIS].journal, simulator=self.pair.roles[SIMULATOR].journal,
-            provider_pid=self.lab.analysis.log.provider.daemon.pid,
+            provider_generation=(self.lab.analysis.log.provider.daemon.pid, self.lab.analysis.log.provider.daemon.start_ticks),
         )
         ready = journal.simulator_readiness(self.run_id, boot=self.lab.simulator.simulator_boot,
                                            peer=self.lab.simulator.peer_enrollment)

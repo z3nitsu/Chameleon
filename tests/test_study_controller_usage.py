@@ -320,10 +320,10 @@ class StudyControllerUsageTests(_PublicationStudy):
             for index, name in enumerate(("blackout", "blackout", *fixture.WORLD_NAMES), 9):
                 self.command_offset = shift = index * 10_000
                 # A PID can be reused after a previous guest has retired.
-                first = (102 if reuse and index == 15 else 100, index * 2)
+                first = (102, 18) if reuse and index == 15 else (100, index * 2)
                 second = (100, 18) if reuse and index == 15 else (101, index * 2 + 1)
                 if last_start is not None and index == 15:
-                    second = (103, last_start)
+                    first = (103, last_start)
                 analysis = tuple((shift + t, fixture.observation(pid=first[0], start=first[1])) for t in (110, 210))
                 simulator = tuple((shift + t, fixture.observation(pid=second[0], start=second[1])) for t in (120, 220))
                 bundle = self.study.seal(
@@ -365,12 +365,12 @@ class StudyControllerUsageTests(_PublicationStudy):
             self.assertEqual((code, err), (0, ""))
             self.assertNotIn("guest_generations_met", json.loads(out))
 
-    def test_later_simulator_cannot_predate_an_earlier_publication(self):
+    def test_later_analysis_cannot_predate_an_earlier_publication(self):
         self._measured_study(last_start=28)
         ids = [run_id for run_id, _, _ in self._selected()]
         self.assertEqual(self._generation_review(False)["reversed_starts"], [[
             {"experiment_id": ids[-2], "role": "simulator"},
-            {"experiment_id": ids[-1], "role": "simulator"},
+            {"experiment_id": ids[-1], "role": "analysis"},
         ]])
         self._set_clock(ids[-1], pid_inode=54322)
         self.assertEqual(self._generation_review(None)["reversed_starts"], [])

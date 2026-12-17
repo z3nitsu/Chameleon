@@ -824,6 +824,31 @@ class PairedPausedJournalTests(unittest.TestCase):
         }
         return legacy
 
+    def test_complete_link_controls_cannot_override_impossible_role_start_times(self) -> None:
+        options = {
+            "ruleset": True, "require_transfer_clock": True, "require_quiet_link": True, "require_stable_framing": True,
+            "link_controls": self._transfer_files(self._transfer_report(after=False), self._transfer_report(after=True)),
+        }
+        daemon = self.scenario.lab.analysis.log.provider.daemon
+        analysis = self.identities["analysis"].process
+        for role, journal, ticks in (
+            ("analysis", _ANALYSIS_DB, daemon.start_ticks - 1),
+            ("simulator", _SIMULATOR_DB, analysis.start_ticks - 1),
+            ("analysis", _ANALYSIS_DB, daemon.start_ticks),
+        ):
+            with self.subTest(role=role, ticks=ticks):
+                state = self.backup()
+                self.change(state, journal, "UPDATE enrollments SET start_ticks = ? WHERE run_id = ?", str(ticks))
+                original = self.identities[role]
+                changed = replace(original, process=replace(original.process, start_ticks=ticks))
+                report = deepcopy(self.observation)
+                report["roles"][role]["identity_sha256"] = sha256(canonical_json(asdict(changed))).hexdigest()
+                pin = self.replace_report(state, report)
+                if ticks == daemon.start_ticks:
+                    self.verified(state, report_digest=pin, **options)
+                else:
+                    self.assertIn("start order", self.refused(state, report_digest=pin, **options))
+
     def test_paused_guests_cannot_share_the_enrolled_provider_pid_even_when_repinned(self) -> None:
         daemon = self.scenario.lab.analysis.log.provider.daemon
         options = {

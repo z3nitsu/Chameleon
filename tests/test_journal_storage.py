@@ -47,7 +47,10 @@ class JournalStorageTests(unittest.TestCase):
     def _paired(self):
         analysis = SmokeJournal(self.state / _ANALYSIS_DB, deployment_sha256="a" * 64)
         simulator = SmokeJournal(self.state / _SIMULATOR_DB, deployment_sha256="b" * 64)
-        PairedRunJournal(self.state / _PAIRED_RUN_DB, deployment_sha256=PIN, analysis=analysis, simulator=simulator, provider_pid=101)
+        PairedRunJournal(
+            self.state / _PAIRED_RUN_DB, deployment_sha256=PIN,
+            analysis=analysis, simulator=simulator, provider_generation=(101, 123),
+        )
         return analysis, simulator
 
     def _measure(self):

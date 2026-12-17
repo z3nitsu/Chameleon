@@ -327,8 +327,15 @@ def read_paused_role_journal(
     return identity, history
 
 
+def require_paired_start_order(analysis_ticks: int, simulator_ticks: int, *, provider_ticks: int | None) -> None:
+    """The enrolled provider starts analysis paused before preparing the simulator."""
+    # Distinct processes can start during the same kernel clock tick.
+    if analysis_ticks > simulator_ticks or (provider_ticks is not None and provider_ticks > analysis_ticks):
+        raise ValueError("Process generations contradict the paired provider and guest start order")
+
+
 def _require_role_identities(
-    analysis: SmokeRunIdentity, simulator: SmokeRunIdentity, *, provider_pid: int | None = None,
+    analysis: SmokeRunIdentity, simulator: SmokeRunIdentity, *, provider_generation: tuple[int, int] | None = None,
     blank_definitions: tuple[str, ...] = (),
 ) -> None:
     """Reject contradictory simultaneous identities even if their individual digests match."""
@@ -339,7 +346,7 @@ def _require_role_identities(
             or identity.output.device != identity.directory.device or type(identity.definition_sha256) is not str
         ):
             raise ValueError("Paired startup requires two pinned role generations")
-        if identity.process.pid == provider_pid:
+        if provider_generation is not None and identity.process.pid == provider_generation[0]:
             raise ValueError("A paired QEMU process cannot share the enrolled provider daemon PID")
         if _digest(identity.definition_sha256) in blank_definitions:
             raise ValueError("A paired fixture definition matches an enrolled blank domain")
@@ -351,6 +358,10 @@ def _require_role_identities(
         or analysis.output == simulator.output or analysis.output in directories or simulator.output in directories
     ):
         raise ValueError("Paired startup requires distinct role processes and console files")
+    require_paired_start_order(
+        analysis.process.start_ticks, simulator.process.start_ticks,
+        provider_ticks=provider_generation[1] if provider_generation is not None else None,
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -422,11 +433,15 @@ class PairedRunJournal:
 
     def __init__(
         self, path: Path, *, deployment_sha256: str, analysis: SmokeJournal, simulator: SmokeJournal,
-        provider_pid: int, blank_definitions: tuple[str, str] | None = None,
+        provider_generation: tuple[int, int], blank_definitions: tuple[str, str] | None = None,
     ) -> None:
-        if type(provider_pid) is not int or not 1 < provider_pid < 2**31:
-            raise ValueError("Paired startup requires the enrolled provider daemon PID")
-        self._provider_pid = provider_pid
+        if (
+            type(provider_generation) is not tuple or len(provider_generation) != 2
+            or type(provider_generation[0]) is not int or not 1 < provider_generation[0] < 2**31
+            or type(provider_generation[1]) is not int or not 0 < provider_generation[1] < 2**64
+        ):
+            raise ValueError("Paired startup requires the enrolled provider daemon PID and start ticks")
+        self._provider_generation = provider_generation
         if blank_definitions is not None and (type(blank_definitions) is not tuple or len(blank_definitions) != 2):
             raise ValueError("Expected both enrolled blank definitions")
         self._blank_definitions = tuple(_digest(pin) for pin in (blank_definitions or ()))
@@ -495,7 +510,7 @@ class PairedRunJournal:
             raise RecoveryRequired("The paired run lacks two locally pinned role generations")
         try:
             _require_role_identities(
-                analysis, simulator, provider_pid=self._provider_pid, blank_definitions=self._blank_definitions,
+                analysis, simulator, provider_generation=self._provider_generation, blank_definitions=self._blank_definitions,
             )
         except ValueError as exc:
             raise RecoveryRequired(str(exc)) from exc
@@ -566,11 +581,22 @@ class PairedRunJournal:
         analysis, simulator = self._phases(run_id)
         if operation is Mutation.START_PAUSED:
             if role is LinkRole.ANALYSIS:
-                eligible = analysis == _ANALYSIS_PAUSED[:2] and simulator in (_SIMULATOR_PAUSED[:1], _SIMULATOR_PAUSED[:2], _SIMULATOR_PAUSED)
+                eligible = analysis == _ANALYSIS_PAUSED[:2] and simulator in (_SIMULATOR_PAUSED[:1], _SIMULATOR_PAUSED[:2])
             else:
-                eligible = simulator == _SIMULATOR_PAUSED[:2] and analysis in (_ANALYSIS_PAUSED[:1], _ANALYSIS_PAUSED[:2], _ANALYSIS_PAUSED)
+                eligible = simulator == _SIMULATOR_PAUSED[:2] and analysis == _ANALYSIS_PAUSED
             if not eligible:
                 raise RecoveryRequired("Paired startup requires the proper restored, defined and never resumed roles")
+            if role is LinkRole.SIMULATOR:
+                try:
+                    identity = self._analysis.identity(run_id)
+                except (sqlite3.Error, TypeError, ValueError) as exc:
+                    raise RecoveryRequired("Could not verify the paused analysis generation") from exc
+                provider_pid, provider_ticks = self._provider_generation
+                if (
+                    identity is None or identity.process is None or identity.process.pid == provider_pid
+                    or identity.process.start_ticks < provider_ticks
+                ):
+                    raise RecoveryRequired("Simulator startup requires a pinned analysis generation from this provider")
             return
         expected_simulator = _SIMULATOR_RUNNING if role is LinkRole.ANALYSIS else _SIMULATOR_PAUSED
         if analysis != _ANALYSIS_PAUSED or simulator != expected_simulator:

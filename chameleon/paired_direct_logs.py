@@ -14,6 +14,7 @@ from .network_smoke_direct_logs import (
     inspect_network_smoke_direct_provider,
 )
 from .network_smoke_paired_observation import PausedPairedNetworkSmokeFacts
+from .paired_run_journal import require_paired_start_order
 from .qemu_console_attachment import (
     DirectConsoleAttachment, PairedNetworkSmokeDirectConsoleAttachment, inspect_network_smoke_paired_direct_console,
     inspect_paired_direct_console,
@@ -117,8 +118,16 @@ def inspect_paired_direct_logs(
         or topology.namespace.boot_id != policy.provider.logs.serial.host_boot_id
     ):
         raise PairedDirectLogError("Paired log inspection requires distinct same-run roles and native TAP observations")
-    if provider.endpoint.pid != policy.provider.daemon.pid or provider.endpoint.pid in (analysis.qemu.pid, simulator.qemu.pid):
+    daemon = policy.provider.daemon
+    if (
+        (provider.endpoint.pid, provider.endpoint.start_ticks) != (daemon.pid, daemon.start_ticks)
+        or daemon.pid in (analysis.qemu.pid, simulator.qemu.pid)
+    ):
         raise PairedDirectLogError("The enrolled provider daemon must be distinct from both paused QEMU processes")
+    try:
+        require_paired_start_order(analysis.qemu.start_ticks, simulator.qemu.start_ticks, provider_ticks=daemon.start_ticks)
+    except ValueError as exc:
+        raise PairedDirectLogError(str(exc)) from exc
     for paused, role, ifindex in (
         (analysis, topology.link.analysis, topology.analysis_ifindex),
         (simulator, topology.link.simulator, topology.simulator_ifindex),

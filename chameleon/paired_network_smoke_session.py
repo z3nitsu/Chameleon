@@ -221,9 +221,10 @@ class PairedNetworkSmokeSession:
 
             analysis_journal = SmokeJournal(state / _ANALYSIS_DB, deployment_sha256=lab.analysis.sha256)
             simulator_journal = SmokeJournal(state / _SIMULATOR_DB, deployment_sha256=lab.simulator.sha256)
+            daemon = lab.analysis.log.provider.daemon
             journal = PairedRunJournal(
                 state / _PAIRED_RUN_DB, deployment_sha256=lab.sha256, analysis=analysis_journal,
-                simulator=simulator_journal, provider_pid=lab.analysis.log.provider.daemon.pid,
+                simulator=simulator_journal, provider_generation=(daemon.pid, daemon.start_ticks),
                 blank_definitions=lab.blank_definitions,
             )
 

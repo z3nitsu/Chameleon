@@ -354,7 +354,7 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
 
         roles = wire["role_identities"]
         analysis = roles["analysis"]
-        changed = analysis | {"process": analysis["process"] | {"start_ticks": 203}}
+        changed = analysis | {"process": analysis["process"] | {"start_ticks": 199}}
         with self.assertRaisesRegex(EvidenceError, "role identity differs from its recorded digest"):
             PairedHostAdmission.from_mapping(wire | {"role_identities": roles | {"analysis": changed}})
 
