@@ -148,7 +148,9 @@ def _sample(
         )
     ):
         raise ConfigurationError("The enrolled bridge or TAP configuration changed during the controls")
-    require_paired_link_inventory(links, deadline=budget.deadline)
+    require_paired_link_inventory(
+        links, deadline=budget.deadline, idle_samples={device.name: (mac, counts) for device, mac, counts in records},
+    )
     inspect_packet_socket_absence(pinned, expected=policy.namespace)
     if read_nftables_generation(policy, namespace=pinned, operator_authorized=True) != generation:
         raise ConfigurationError("The firewall generation changed during the controls")

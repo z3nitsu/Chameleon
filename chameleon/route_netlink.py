@@ -508,13 +508,22 @@ def _paired_ethernet_identity(
     return identity
 
 
-def require_paired_link_inventory(links: tuple[LinkIdentity, ...], *, deadline: float | None = None) -> None:
-    """Require the current namespace to contain only loopback and the exact observed pair link."""
+def require_paired_link_inventory(
+    links: tuple[LinkIdentity, ...], *, deadline: float | None = None,
+    idle_samples: dict[str, tuple[str, LinkCounters]] | None = None,
+) -> None:
+    """Check the complete enrolled inventory and optionally corroborate quiet transfer boundaries.
+
+    Only the exclusive, guest-free controls expect unchanged addresses and
+    counters between individual queries and the subsequent namespace dump.
+    """
     if type(links) is not tuple or len(links) != 3 or any(type(link) is not LinkIdentity for link in links):
         raise RouteNetlinkError("The paired namespace inventory requires the observed bridge and both TAPs.")
     expected = {link.name: link for link in links}
     if len(expected) != 3 or "lo" in expected or len({link.ifindex for link in links}) != 3:
         raise RouteNetlinkError("The paired namespace inventory requires distinct enrolled link identities.")
+    if idle_samples is not None and (type(idle_samples) is not dict or idle_samples.keys() != expected.keys()):
+        raise RouteNetlinkError("Idle measurements must cover exactly the bridge and both TAPs.")
 
     records = _dump(_RTM_GETLINK, _LINK_DUMP_REQUEST, _RTM_NEWLINK, deadline=deadline)
     if len(records) != 4:
@@ -532,6 +541,8 @@ def require_paired_link_inventory(links: tuple[LinkIdentity, ...], *, deadline: 
                 raise RouteNetlinkError("The paired namespace loopback has unexpected identity or XDP state.")
         elif not _is_ethernet(payload) or expected.get(link.name) != link:
             raise RouteNetlinkError("The paired namespace inventory differs from the observed bridge and TAPs.")
+        elif idle_samples is not None and _ethernet_sample(payload) != idle_samples[link.name]:
+            raise RouteNetlinkError("A host MAC or link counter changed during the paired control sample.")
 
 
 def require_loopback_only(*, deadline: float | None = None) -> None:
@@ -604,8 +615,13 @@ def inspect_ethernet_counters(
     identity, payload = _enrolled_link_reply(ifindex, expected_name, paired=paired)
     if not _is_ethernet(payload) or identity.tun_mode == "tun":
         raise RouteNetlinkError("The enrolled link must be a non-loopback Ethernet interface.")
+    address, counters = _ethernet_sample(payload)
+    return identity, address, counters
+
+
+def _ethernet_sample(payload: bytes) -> tuple[str, LinkCounters]:
     attributes = _attributes(memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_ADDRESS, _IFLA_STATS64))
     address = attributes.get(_IFLA_ADDRESS)
     if address is None or len(address) != 6 or address[0] & 1 or not any(address):
         raise RouteNetlinkError("Linux did not report a nonzero unicast Ethernet address.")
-    return identity, address.hex(":"), _link_counters(attributes.get(_IFLA_STATS64))
+    return address.hex(":"), _link_counters(attributes.get(_IFLA_STATS64))

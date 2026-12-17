@@ -15,8 +15,10 @@ from chameleon.route_netlink import (
     LinkCounters,
     LinkIdentity,
     RouteNetlinkError,
+    _attributes,
     _bridge_member_payloads,
     _dump,
+    _link_counters,
     _link_identity,
     _read_link,
     dump_bridge_members,
@@ -590,6 +592,13 @@ class SyntheticLinkTests(unittest.TestCase):
         self.client.sendto.assert_called_once_with(request, (0, 0))
         self.client.recvmsg.assert_has_calls([call(MAX_REPLY), call(MAX_REPLY)])
 
+    def test_paired_inventory_requires_a_complete_idle_measurement_roster_before_io(self) -> None:
+        expected, _ = paired_namespace_rows()
+        for samples in ({}, {"lo": ()}, [], False):
+            with self.subTest(samples=samples), self.assertRaisesRegex(RouteNetlinkError, "Idle measurements"):
+                require_paired_link_inventory(expected, idle_samples=samples)
+        self.socket_factory.assert_not_called()
+
     def test_paired_inventory_rechecks_tap_settings_outside_the_identity_projection(self) -> None:
         expected, rows = paired_namespace_rows()
         for position in (2, 3):
@@ -771,6 +780,24 @@ class NativeLinuxLinkTests(unittest.TestCase):
             with self.subTest(counter=name):
                 self.assertLessEqual(lower, getattr(counters, name))
                 self.assertLessEqual(getattr(counters, name), after[name])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE")
+    def test_namespace_dump_supplies_loopback_counters_between_direct_samples(self) -> None:
+        with pin_network_namespace() as pinned:
+            index = socket.if_nametoindex("lo")
+            _, first = inspect_link_counters(index, expected_name="lo")
+            rows = _dump(18, bytes(IFINFO.size), 16)
+            row, = (payload for payload in rows if IFINFO.unpack_from(payload)[3] == index)
+            self.assertEqual(_link_identity(row).name, "lo")
+            attrs = _attributes(memoryview(row)[IFINFO.size:], scalars=(1, 23))
+            self.assertEqual(len(attrs[1]), 6)
+            observed = _link_counters(attrs[23])
+            _, last = inspect_link_counters(index, expected_name="lo")
+            pinned.recheck()
+        for name in LinkCounters.__slots__:
+            with self.subTest(counter=name):
+                self.assertLessEqual(getattr(first, name), getattr(observed, name))
+                self.assertLessEqual(getattr(observed, name), getattr(last, name))
 
     @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE")
     def test_reads_only_current_namespace_loopback_by_ifindex(self) -> None:

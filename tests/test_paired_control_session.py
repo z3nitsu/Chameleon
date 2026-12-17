@@ -14,11 +14,13 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
 
-from chameleon import host_clock, paired_control_session as session
+from chameleon import host_clock, paired_control_session as session, route_netlink
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
 from chameleon.paired_paused_links import _read_link
-from chameleon.route_netlink import LinkCounters, LinkIdentity
+from chameleon.route_netlink import LinkCounters, LinkIdentity, RouteNetlinkError
+from test_link_bridge_state import ONE_TX_QUEUE, TAP_FIELDS, XDP_DETACHED, info_link
+from test_route_netlink import HEADER, attribute, loopback
 from test_paired_link_controls import control_report
 
 
@@ -265,7 +267,10 @@ class CounterSampleTests(unittest.TestCase):
         self.assertEqual(macs, self.hosts)
         self.assertTrue(all(item.kwargs.get("paired") is True for item in self.read.call_args_list))
         self.assertEqual((bridge["rx_packets"], taps["analysis"]["rx_packets"], taps["simulator"]["rx_packets"]), (0, 1, 2))
-        self.inventory.assert_called_once_with(tuple(record[0] for record in self.records), deadline=100.0)
+        self.inventory.assert_called_once_with(
+            tuple(record[0] for record in self.records), deadline=100.0,
+            idle_samples={link.name: (mac, counts) for link, mac, counts in self.records},
+        )
         self.sockets.assert_called_once_with(self.pinned, expected=self.policy.namespace)
         self.gen.assert_called_once_with(self.policy, namespace=self.pinned, operator_authorized=True)
         self.assertEqual(self.pinned.recheck.call_count, 2)
@@ -288,6 +293,54 @@ class CounterSampleTests(unittest.TestCase):
         self.gen.return_value = 22
         with self.assertRaises(ConfigurationError):
             self.sample()
+
+
+class PairedCounterInventoryTests(unittest.TestCase):
+    """Compare direct replies with an independently ordered namespace dump."""
+
+    def setUp(self):
+        report, self.policy, _, _ = control_report()
+        self.macs = report["host_macs"]
+        self.loop = loopback(XDP_DETACHED)[HEADER.size:]
+        master = attribute(10, pack("=I", 10))
+        tun = attribute(1, b"tun\0") + attribute(2, TAP_FIELDS)
+        self.links = (
+            info_link(10, "chpaired0", attribute(1, b"bridge\0")) + ONE_TX_QUEUE,
+            info_link(11, "chana0", tun, master=master) + ONE_TX_QUEUE,
+            info_link(12, "chsim0", tun, master=master) + ONE_TX_QUEUE,
+        )
+        self.rows = [
+            link + attribute(1, bytes.fromhex(self.macs[role].replace(":", ""))) + attribute(23, pack("=25Q", *range(i, i + 25)))
+            for i, (link, role) in enumerate(zip(self.links, ("bridge", "analysis", "simulator"), strict=True))
+        ]
+        self.enterContext(patch.object(route_netlink, "_read_link", side_effect=lambda index: self.rows[index - 10]))
+        self.dump = self.enterContext(patch.object(route_netlink, "_dump"))
+        self.sockets = self.enterContext(patch.object(session, "inspect_packet_socket_absence"))
+        self.enterContext(patch.object(session, "read_nftables_generation", return_value=21))
+
+    def sample(self, rows):
+        self.dump.return_value = (rows[2], self.loop, rows[0], rows[1])
+        return session._sample(self.policy, Mock(), 21, Mock(deadline=100.0))
+
+    def test_unordered_matching_observations_pass(self):
+        macs, taps, bridge = self.sample(self.rows)
+        self.assertEqual(macs, self.macs)
+        self.assertEqual((bridge["rx_packets"], taps["analysis"]["rx_packets"], taps["simulator"]["rx_packets"]), (0, 1, 2))
+
+    def test_changed_or_incomplete_inventory_disqualifies_the_sample(self):
+        for position, link in enumerate(self.links):
+            mac = attribute(1, bytes.fromhex(self.macs[("bridge", "analysis", "simulator")[position]].replace(":", "")))
+            stats = attribute(23, pack("=25Q", *range(position, position + 25)))
+            for name, attrs in (
+                ("MAC", attribute(1, bytes.fromhex("02000000abcd")) + stats),
+                ("missing MAC", stats), ("missing stats", mac), ("duplicate stats", mac + stats + stats),
+                ("traffic", mac + attribute(23, pack("=25Q", *range(position, position + 7), 42, *range(8, 25)))),
+            ):
+                changed = self.rows.copy()
+                changed[position] = link + attrs
+                with self.subTest(position=position, field=name), self.assertRaises(RouteNetlinkError):
+                    self.sample(changed)
+        self.sockets.assert_not_called()
 
 
 class NativeAdapterTests(unittest.TestCase):
