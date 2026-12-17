@@ -83,6 +83,17 @@ class QuotaPairTests(unittest.TestCase):
         with self.assertRaisesRegex(BlackoutJournalError, "distinct QEMU generations"):
             self._digest(self._facts(recovered.run_id, "recovered"))
 
+    def test_second_generation_must_follow_the_baseline_even_with_a_different_pid(self):
+        recovered = self._recover()
+        process = self.baseline.identity.process
+        self.case._write(self.case.mutations_path, "UPDATE enrollments SET pid=?, start_ticks=? WHERE run_id=?",
+                         process.pid + 1, str(process.start_ticks - 1), recovered.run_id)
+        with self.assertRaisesRegex(BlackoutJournalError, "distinct QEMU generations"):
+            self._digest(self._facts(recovered.run_id, "recovered"))
+        self.case._write(self.case.mutations_path, "UPDATE enrollments SET start_ticks=? WHERE run_id=?",
+                         str(process.start_ticks), recovered.run_id)
+        self.assertRegex(self._digest(self._facts(recovered.run_id, "recovered")), r"^[0-9a-f]{64}$")
+
     def test_additional_completed_run_prevents_dispatch_and_pair_verification(self):
         self.scenario.provider.next_generation()
         self._controller().run(self.case.spec)

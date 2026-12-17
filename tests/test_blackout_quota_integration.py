@@ -305,8 +305,14 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertTrue(evidence.EvidenceBundle.open(self.root, run_id).verify())
 
     def test_reused_generation_skips_pressure_but_preserves_publication(self):
-        self.provider.qemu = self.first_process
-        self.provider.generation = replace(self.provider.generation, start_ticks=self.first_process.start_ticks)
+        self._reject_unordered_start(self.first_process.start_ticks)
+
+    def test_reversed_generation_skips_pressure_but_preserves_publication(self):
+        self._reject_unordered_start(self.first_process.start_ticks - 1)
+
+    def _reject_unordered_start(self, ticks):
+        self.provider.qemu = replace(self.first_process, start_ticks=ticks)
+        self.provider.generation = replace(self.provider.generation, start_ticks=ticks)
         self.volume.exhausted = Mock(side_effect=AssertionError("ambiguous second boot"))
         with self.assertRaisesRegex(QualificationError, "distinct QEMU generations"):
             self._qualify()

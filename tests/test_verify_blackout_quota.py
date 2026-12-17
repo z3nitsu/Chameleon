@@ -61,7 +61,7 @@ class QuotaArchiveVolumeTests(unittest.TestCase):
         # manifest pins and journal digest. Restore the check before archive readback.
         with (
             patch("test_smoke_control._ScriptedProvider.next_generation"),
-            patch.object(journal.BlackoutQuotaFacts, "distinct_generation_from", return_value=True),
+            patch.object(journal.BlackoutQuotaFacts, "follows_generation", return_value=True),
         ):
             case, report = prepare_trial(self)
         self.assertTrue(report["ok"])

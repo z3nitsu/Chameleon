@@ -102,7 +102,7 @@ class _Session:
             verify_inventory(root, first.record.run_id, current=record.run_id)
             starting = self.observe(record, "publishing")
             self.check_baseline(first)
-            if not starting.journals.distinct_generation_from(first.journals):
+            if not starting.journals.follows_generation(first.journals):
                 # Preserve ordinary publication when the controls cannot establish a second boot.
                 yield
                 return
@@ -131,8 +131,8 @@ class _Session:
                 "run", lab_path=self.job.lab_path, state_path=self.job.state, world_path=self.job.world_path,
                 control_factory=factory, publication_scope=pressure, qualification_cancellation=self.cancellation,
             )
-            if starting is not None and not starting.journals.distinct_generation_from(first.journals):
-                raise QualificationError("Blackout quota controls require distinct QEMU generations on one host boot")
+            if starting is not None and not starting.journals.follows_generation(first.journals):
+                raise QualificationError("Blackout quota controls require distinct QEMU generations in launch order on one host boot")
             if (
                 starting is None or allocation is None or publication_errno != errno.ENOSPC
                 or baseline is None or staged is None or filled is None
