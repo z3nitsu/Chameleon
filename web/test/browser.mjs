@@ -2023,6 +2023,40 @@ try {
   await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
   for (const anchor of lateAnchors) assert.equal(await anchorRow(anchor).count(), 0);
 
+  const graphToggle = comparison.getByRole('button', { name: 'Evidence graph', exact: true });
+  const graphView = comparison.getByRole('region', { name: 'Finding evidence graph' });
+  const graphBranch = role => graphView.getByRole('region', { name: role + ' evidence' });
+  await findings.getByRole('button').filter({ hasText: '"phase":"timeline-padding"' }).click();
+  await graphToggle.click();
+  const selectedAnchors = lateAnchors.map((anchor, index) => ({
+    ...anchor, eventId: 'timeline-padding-00' + (1 - index), timestamp: index ? '9007199254741994' : '9007199254740995',
+  }));
+  await graphBranch('Baseline').getByRole('button', { name: 'Event 2' }).click();
+  for (const anchor of selectedAnchors) {
+    const branch = graphBranch(anchor.role);
+    await branch.getByText(anchor.eventId, { exact: true }).waitFor();
+    await branch.getByText(new RegExp(anchor.timestamp + ' · late-test-clock')).waitFor();
+    await branch.getByText(/more omitted from the report/).waitFor();
+  }
+  if (process.env.CHAMELEON_GRAPH_SCREENSHOT) {
+    await graphView.screenshot({ path: process.env.CHAMELEON_GRAPH_SCREENSHOT });
+  }
+  const graphRequests = selectedAnchors.map(anchor => eventWindow(anchor));
+  await graphView.getByRole('button', { name: 'Compare selected events' }).click();
+  for (const [index, response] of (await Promise.all(graphRequests)).entries()) {
+    assert.equal(response.status(), 200);
+    const { role, runId, eventId } = selectedAnchors[index];
+    assert.equal(new URL(response.url()).searchParams.get('manifest_sha256'), strictPins.get(runId));
+    await laneEvent(role, eventId).getByText('Anchor', { exact: true }).waitFor();
+  }
+  await runStart.click();
+  await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
+  await findings.getByRole('button').filter({ hasText: '"phase":"single-finding-focus"' }).click();
+  await graphBranch('Baseline').getByText('late-baseline-only-anchor', { exact: true }).waitFor();
+  assert.equal(await graphBranch('Candidate').getByRole('button', { name: /Inspect/ }).count(), 0);
+  await graphView.getByRole('button', { name: 'View selected event timeline' }).waitFor();
+  await graphToggle.click();
+
   await findings.getByRole('button').filter({ hasText: '"phase":"finding-focus"' }).click();
   const windowsPending = lateAnchors.map(anchor => eventWindow(anchor));
   await focusTimeline.click();
@@ -2984,6 +3018,32 @@ try {
   await verifiedSavedReport(await submitSavedReport('comparison.json', demoReport), demoReport, 'strict', 'primary');
   await comparison.locator('p').filter({ hasText: 'Synthetic demo · No VM ran.' }).waitFor();
   await comparison.getByRole('list', { name: 'Reported findings' }).getByRole('button').filter({ hasText: '503' }).click();
+  await graphToggle.click();
+  const demoGraphReport = JSON.parse(demoReport);
+  const demoFinding = demoGraphReport.findings.find(finding => finding.normalized.status_code === 503);
+  const graphRuns = role => graphBranch(role).getByRole('group', { name: role + ' runs' }).getByRole('button');
+  assert.equal(await graphRuns('Baseline').count(), 3);
+  assert.equal(await graphRuns('Candidate').count(), 2);
+  await graphBranch('Baseline').getByText('B1 · Observed absence', { exact: true }).waitFor();
+  assert.equal(await graphBranch('Baseline').getByRole('button', { name: /Inspect/ }).count(), 0);
+  await graphRuns('Candidate').nth(1).click();
+  const selectedDemo = demoGraphReport.candidate.runs[1];
+  const demoReference = demoFinding.candidate.runs[1].references[0];
+  await graphBranch('Candidate').getByText(selectedDemo.experiment_id, { exact: true }).waitFor();
+  await graphBranch('Candidate').getByText('Manifest SHA-256').click();
+  await graphBranch('Candidate').getByText(selectedDemo.manifest_sha256, { exact: true }).waitFor();
+  await page.setViewportSize({ width: 390, height: 850 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'The finding evidence graph overflowed the mobile viewport.');
+  const graphRaw = page.waitForResponse(response =>
+    new URL(response.url()).pathname === `/api/v1/runs/${selectedDemo.experiment_id}/events/${demoReference.event_id}/raw`);
+  await graphBranch('Candidate').getByRole('button', { name: /Inspect candidate bytes/ }).click();
+  const graphResponse = await graphRaw;
+  assert.equal(graphResponse.status(), 200);
+  assert.equal(new URL(graphResponse.url()).searchParams.get('manifest_sha256'), selectedDemo.manifest_sha256);
+  await demoNotice.waitFor();
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  await graphToggle.click();
   const { experiment_id: demoId, event_id: eventId } = receipt.inspect;
   const originalResponse = page.waitForResponse(response =>
     new URL(response.url()).pathname === `/api/v1/runs/${demoId}/events/${eventId}/raw`);

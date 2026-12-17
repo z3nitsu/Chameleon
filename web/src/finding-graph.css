@@ -1,0 +1,142 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.button.finding-toggle[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: currentColor;
+  background: var(--compare-selected);
+}
+
+.finding-graph {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+
+.finding-root, .finding-node, .finding-cohort {
+  position: relative;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--panel);
+}
+
+.finding-root {
+  display: grid;
+  width: fit-content;
+  max-width: 100%;
+  margin: auto;
+  text-align: center;
+  color: white;
+  background: #403b34;
+  border-color: #403b34;
+}
+
+.finding-root strong::first-letter { text-transform: uppercase; }
+.finding-root .mono, .finding-graph code { font-size: 12px; }
+.finding-graph code { display: block; margin-top: 4px; }
+
+.finding-branches {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 32px;
+}
+
+.finding-root::after, .finding-branches::before, .finding-node::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+}
+
+.finding-root::after {
+  left: 50%;
+  top: 100%;
+  height: 17px;
+  border-left: 2px solid var(--line-strong);
+}
+
+.finding-branches::before {
+  inset: -16px calc(25% - 4px) auto;
+  height: 16px;
+  border: 2px solid var(--line-strong);
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+}
+
+.finding-baseline { --lane: var(--compare-baseline); }
+.finding-candidate { --lane: var(--compare-candidate); }
+.finding-cohort { border-top: 3px solid var(--lane); }
+
+.finding-cohort h5, .finding-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 14px;
+}
+
+.finding-cohort h5 span { font-size: 12px; font-weight: 500; }
+.finding-runs, .finding-events { display: flex; flex-wrap: wrap; gap: 6px; }
+.finding-runs { margin-top: 8px; }
+.finding-run, .finding-events button {
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  padding: 5px 9px;
+  font-size: 13px;
+  color: inherit;
+  background: var(--surface);
+}
+
+.finding-run strong { margin-inline-start: 8px; }
+.finding-observed strong { color: var(--positive); }
+.finding-indeterminate strong { color: var(--warning); }
+.finding-run:hover, .finding-events button:hover, .finding-artifact:hover { border-color: var(--lane); }
+.finding-branch button[aria-pressed="true"] {
+  background: var(--compare-muted-surface);
+  border-color: var(--lane);
+  box-shadow: inset 0 0 0 1px var(--lane);
+}
+
+.finding-node { margin-top: 16px; }
+.finding-node::before {
+  left: 50%;
+  bottom: 100%;
+  height: 17px;
+  border-left: 2px solid var(--lane);
+}
+
+.finding-node summary { cursor: pointer; color: var(--accent); }
+.finding-node details, .finding-node p { margin-top: 5px; font-size: 13px; }
+.finding-artifact {
+  width: 100%;
+  color: inherit;
+  background: var(--compare-muted-surface);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.finding-artifact strong { color: var(--accent); }
+.finding-actions { margin-top: 16px; }
+
+@container (max-width: 490px) {
+  .finding-branches {
+    grid-template-columns: minmax(0, 1fr);
+    margin-top: 16px;
+    padding-left: 14px;
+  }
+  .finding-branches::before {
+    inset: 0 auto 0 0;
+    height: auto;
+    border: 0;
+    border-left: 2px solid var(--line-strong);
+    border-radius: 0;
+  }
+  .finding-cohort::before {
+    content: "";
+    position: absolute;
+    left: -15px;
+    top: -3px;
+    width: 15px;
+    border-top: 3px solid var(--lane);
+  }
+}

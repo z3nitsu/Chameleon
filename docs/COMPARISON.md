@@ -50,7 +50,7 @@ The first command writes five sealed bundles and a saved report, then verifies t
 | Cache file | Created in one window | Absent in both windows | A baseline-only finding can vary between unchanged trials. |
 | Temporary file deletion | Recorded in every window | One observed absence and one unavailable trace | The result is **Indeterminate**. Required coverage is complete, while deletion telemetry is optional in this example. |
 
-In the [browser workspace](RESEARCH.md#browser-workspace), serve `comparison-demo/evidence` and open `comparison-demo/comparison.json` under **Compare → Saved report**. Leave the candidate source at its default. Select the 503 finding and follow **response** to the original JSON line. Select **UTF-8** to read it. Every line includes `"synthetic":true`.
+In the [browser workspace](RESEARCH.md#browser-workspace), serve `comparison-demo/evidence` and open `comparison-demo/comparison.json` under **Compare → Saved report**. Leave the candidate source at its default. Select the 503 finding and open **Evidence graph**. The three baseline runs have observed absences for that response. Both candidate runs have a reference. Choose **C2** and **Inspect raw bytes** to open the second candidate's original JSON line. Select **UTF-8** to read it. Every line includes `"synthetic":true`.
 
 For a CLI inspection, substitute the three fields from the printed `inspect` selection.
 

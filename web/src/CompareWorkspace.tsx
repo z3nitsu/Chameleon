@@ -9,6 +9,7 @@ import type {
 import "./compare-workspace.css";
 import { FixtureProfileResults } from "./FixtureProfileResults";
 import type { PinnedEvidenceSelection } from "./RunWorkspace";
+import { FindingEvidenceGraph, findingTimeline } from "./FindingEvidenceGraph";
 import { RunTimelines, type TimelineFocus } from "./RunTimelines";
 
 interface CompareWorkspaceProps {
@@ -452,16 +453,6 @@ function BrokerMeasurements({ report, onEvidence }: { report: ComparisonReport; 
   );
 }
 
-function findingTimeline(finding: Finding): TimelineFocus | null {
-  const baseline = finding.baseline.runs.find((run) => run.references.length > 0)?.references[0];
-  const candidate = finding.candidate.runs.find((run) => run.references.length > 0)?.references[0];
-  const source = { collector_id: finding.collector_id, event_type: finding.event_type };
-  return baseline || candidate ? {
-    baseline: baseline && { ...baseline, ...source },
-    candidate: candidate && { ...candidate, ...source },
-  } : null;
-}
-
 function selectedRuns(group: WorldGroup | undefined, draft: Draft) {
   return group?.runs.filter((run) => draft.runs.some((selected) =>
     selected.experiment_id === run.experiment_id && selected.manifest_sha256 === run.manifest_sha256
@@ -484,6 +475,7 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
   onExport: () => void;
 }) {
   const [classification, setClassification] = useState("all");
+  const [graph, setGraph] = useState(false);
   const [findingIndex, setFindingIndex] = useState<number | null>(null);
   const [scopeIndex, setScopeIndex] = useState(0);
   const [timelineFocus, setTimelineFocus] = useState<TimelineFocus | null>(null);
@@ -497,7 +489,7 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
     ({ finding }) => classification === "all" || finding.classification === classification
   );
   const active = filtered.find(({ index }) => index === findingIndex) ?? filtered[0];
-  const focusForFinding = active ? findingTimeline(active.finding) : null;
+  const focusForFinding = active ? findingTimeline(report, active.finding) : null;
   const scope = report.scopes[scopeIndex];
   const matched = scope?.matched_controller_window_us;
   const resourceValue = (value: number | string) =>
@@ -575,15 +567,24 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
             <div className="inspector compare-finding-detail">
               <div className="section-head">
                 <h4>{findingText(active.finding.classification)}</h4>
-                {focusForFinding && <button type="button" className="button" aria-controls="comparison-run-timelines"
-                  onClick={() => showTimeline(focusForFinding)}>
-                  View finding timeline
-                </button>}
+                <div className="toolbar">
+                  <button type="button" className="button finding-toggle" aria-pressed={graph}
+                    onClick={() => setGraph(!graph)}>Evidence graph</button>
+                  {!graph && focusForFinding && <button type="button" className="button" aria-controls="comparison-run-timelines"
+                    onClick={() => showTimeline(focusForFinding)}>
+                    View finding timeline
+                  </button>}
+                </div>
               </div>
               <pre className="mono compare-normalized">{JSON.stringify(active.finding.normalized, null, 2)}</pre>
-              <div className="compare-two-columns">
-                {ROLES.map((role) => <CohortFinding key={role} role={role} cohort={active.finding[role]} onEvidence={evidenceFor(active.finding)} />)}
-              </div>
+              {graph ? (
+                <FindingEvidenceGraph key={active.index} report={report} finding={active.finding}
+                  onEvidence={evidenceFor(active.finding)} onTimeline={showTimeline} reasonText={reasonText} />
+              ) : (
+                <div className="compare-two-columns">
+                  {ROLES.map((role) => <CohortFinding key={role} role={role} cohort={active.finding[role]} onEvidence={evidenceFor(active.finding)} />)}
+                </div>
+              )}
             </div>
           </div>
         ) : <p className="empty">{report.findings.length ? "No retained findings match this filter." : "No normalized findings were retained in this report."}</p>}
