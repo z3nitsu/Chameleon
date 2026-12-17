@@ -68,6 +68,30 @@ class DeviceRefusalCliTests(unittest.TestCase):
                     self.assertEqual((code, out), (2, ""))
             capture.assert_not_called()
 
+    def test_parser_errors_omit_private_arguments_at_every_level(self):
+        render = [
+            "paired", "render-device-refusal", "--baseline", self.baseline, "--refusal-endpoint", self.endpoint,
+        ]
+        for args in (
+            [*render, "--case", "clean", "--shrae", SHARE],
+            [*render, "--case", self.baseline],
+            [*render, "--case", "clean", "--operator-authorized", "--receipt", self.receipt],
+            ["paired", "check-device-refusal", *self.arguments(), "--shrae=" + SHARE],
+            ["paired", "check-device-refusal", *self.arguments({"--case": SOCKET})],
+            ["evidence", "verify-device-refusals", "--receipt", self.receipt, PIN, self.baseline],
+            ["paired", "prepare-baseline", "--owner-uid", self.endpoint],
+            ["paired", "render-baseline", "--memory-mib", PIN],
+        ):
+            with (
+                self.subTest(command=args[:2]), redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err,
+                self.assertRaises(SystemExit) as error,
+            ):
+                main(args)
+            self.assertEqual((error.exception.code, out.getvalue()), (2, ""))
+            self.assertIn("usage:", err.getvalue())
+            for private in ("private-", SOCKET, PIN):
+                self.assertNotIn(private, err.getvalue())
+
     def test_dispatches_one_exact_case_and_only_prints_the_summary(self):
         for case in ("clean", "disabled-nic", "read-only-share"):
             share = SHARE if case == "read-only-share" else None

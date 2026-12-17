@@ -7,7 +7,7 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 
 from .config import ConfigurationError, read_json_object
 from .worlds import DEFAULT_TIMEOUT_SECONDS, load_world
@@ -55,8 +55,25 @@ def _required_leaf_memory(values: list[str] | None) -> int | None:
     return int(value)
 
 
+class _PrivateArgumentParser(argparse.ArgumentParser):
+    """Keep raw argument values out of syntax diagnostics for private enrollments."""
+
+    def error(self, message: str) -> Never:
+        super().error("Invalid arguments. Use --help to review the required options.")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m chameleon")
+    if argv is None:
+        argv = sys.argv[1:]
+    # argparse can report unknown options at the root and invalid values in
+    # subparsers. Use the same diagnostic policy throughout this invocation.
+    private = tuple(argv[:2]) in {
+        ("paired", "render-baseline"), ("paired", "prepare-baseline"),
+        ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
+        ("evidence", "verify-device-refusals"),
+    }
+    parser_type = _PrivateArgumentParser if private else argparse.ArgumentParser
+    parser = parser_type(prog="python -m chameleon")
     commands = parser.add_subparsers(dest="command", required=True)
 
     demo = commands.add_parser("demo", help="Create synthetic teaching data without running a guest")
