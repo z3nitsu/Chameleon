@@ -36,6 +36,36 @@ These [recorded windows](COMPARISON.md#measure-recorded-study-duration) come fro
 
 Each selection included six paired runs. The two QEMU sample intervals overlapped by 2.257 to 5.425 seconds in the original and 2.257 to 4.501 seconds in the follow-up. These are discrete host observations with independently verified process identities. The three shared Blackout controls had no resource samples. With [`--require-resource-intervals`](COMPARISON.md#include-resource-observations-in-a-repeatability-study), both studies report those same three missing analysis roles and exit 1. The 12 paired role intervals in each study pass. The follow-up still reports `recorded_outcomes_met: true`. Neither study measures whole-deployment peak memory.
 
+## Measured five-world study
+
+A separate seven-run study at `64b84d3` checked the cost of running and recording the same fixture. It used three fresh Blackout controls and one fresh run per connected world. Slow Internet used the permanent-neighbor deployment. This selection cannot explain the two earlier timeouts or estimate variability within a connected world.
+
+The controller ran in a disconnected Ubuntu 26.04 VM with two vCPUs, 3 GiB of RAM and 2 GiB of temporary encrypted swap. Linux 7.0.0-44, QEMU 10.2.1, libvirt 12.0.0 and Python 3.14.4 hosted the nested KVM runs. The controller used the same 60-second execution limit for every world. All four connected pairs passed [strict paused admission](INSTALL.md#match-host-controls-to-paused-admission) before execution. Each first paused cycle changed the simulator TAP framing from 24 to 10 bytes. Fresh cycles passed with stable framing.
+
+| World | Runs | DNS | HTTP | Controller elapsed (s) | Controller CPU (s) | Analysis RSS (MiB) | Simulator RSS (MiB) | Evidence (KiB) |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Blackout | 3 | Unavailable | Unavailable | 24.419 | 2.506 | 263.8 | No simulator | 656 |
+| Ghost Internet | 1 | Address | 200 | 19.508 | 3.961 | 265.4 | 397.9 | 308 |
+| Broken Internet | 1 | NXDOMAIN | 503 | 19.896 | 4.144 | 267.6 | 398.0 | 308 |
+| Slow Internet | 1 | Address | 200 | 21.419 | 4.078 | 267.3 | 395.9 | 308 |
+| Custom | 1 | Disabled | 503 | 20.038 | 3.987 | 267.3 | 277.4 | 304 |
+
+Time and storage are totals per row. The evidence column includes sealed bundles, retained publication inputs and directory allocation. Across the five deployments, journal allocation grew separately by 68 KiB over seven new reservations and 91 lifecycle events. The measured idle disk and boot file allocations were unchanged. These endpoints cannot establish peak storage.
+
+RSS shows the largest observed resident set size per QEMU role. The 39 samples cover 11 admission-bound process intervals. The largest controller lifetime RSS was 51,318,784 bytes. The samples can miss peaks, and maxima from different processes need not coincide. The [capped workload measurements](VALIDATION.md#development-verification) use separate cgroups and a different guest roster.
+
+The version 10 report verified all five protocol outcomes, 11 distinct guest generations and positive gaps for all 21 command pairs through publication. Windows reproduced the protocol, identity, timing and journal checks from the archived inputs. The original Linux deployment supplied the filesystem allocation measurements.
+
+A [strict comparison](#check-the-filesystem-control) of the first two Blackout controls with the third classified all six findings as observed in both cohorts. Four fixture-profile reports compared Ghost with each other world. All five reports passed `verify-report`. The CLI returned the original bytes for 18 trace references, seven fixture replies, six packet references and eight HTTP log references. Multiple events can refer to one log row.
+
+### Repeat the measurements
+
+1. Finish admission and any recovery before measuring a deployment. Record its [idle storage](COLLECTION.md#measure-idle-guest-storage) and [journal storage](COLLECTION.md#measure-managed-journal-storage) before the first selected run and after the last publication. Include every reservation between the journal readings.
+2. Use `--measure-controller --capture-resources` on each run and add `--capture-dns --capture-tcp --capture-http` on the connected pairs. Preserve each complete stdout file and digest. Check every manifest independently. A failed attempt remains part of the journal. Start a fresh measurement interval if a new selection is needed.
+3. [Prepare a plan](COMPARISON.md#verify-recorded-repeatability-across-worlds) from the seven IDs and verify the manifest digests. Add [controller reports](COMPARISON.md#compare-controller-usage-across-worlds), [idle storage](COMPARISON.md#verify-idle-guest-storage-around-a-study) and [journal pairs](COMPARISON.md#verify-journal-storage-across-a-study) to the verifier. Use `--require-separated-commands --require-resource-intervals --include-timing --include-spool --canonical`. Require exit zero and check all four decisions on protocol outcomes, guest generations, resource intervals and command separation.
+
+The original plan SHA-256 was `757d77cd10d6162b9ecd89bad9c9bcf889916bc89f89156ddec7788aae67ad31`. The full Linux report SHA-256 was `c8789fc396c44cba042629de7467ab7c07452eaebcbf79159ddf662012607631`. These identify the retained private records. New experiments generate different IDs and digests.
+
 ## What the evidence can establish
 
 The recorded Slow Internet policy specified 150 ms simulator egress delay, 5% packet loss and seed 1. The TAP intervals measure time between two observations at one interface. They do not measure loss rate. Neither transport capture recorded ARP, and TCP setup timing was ambiguous in both permanent-neighbor runs.
