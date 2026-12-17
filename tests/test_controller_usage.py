@@ -32,7 +32,7 @@ class ControllerUsageTests(unittest.TestCase):
         self.lab.prepare()
         self.path = Path(self.enterContext(TemporaryDirectory())).resolve() / "run.json"
 
-    def measure(self, *, publications=1, pending=False, failed=False, clock=None):
+    def measure(self, *, publications=1, pending=False, failed=False, clock=None, pid_namespace=None):
         record = self.lab.terminal(outcome=Outcome.FAILED if failed else Outcome.COMPLETED)
         final = replace(record, pending=pending, publication_pending=pending)
         result = _managed_record_result(
@@ -44,7 +44,7 @@ class ControllerUsageTests(unittest.TestCase):
                 self.lab.store.publish(record)
             return result
 
-        samples = [replace(point, clock=clock) for point in (_START, _END)]
+        samples = [replace(point, clock=clock, pid_namespace=pid_namespace) for point in (_START, _END)]
         with patch.object(usage, "_sample", side_effect=samples):
             code, response = usage.measure_controller(dispatch)
         self.assertEqual(code, result[0])
@@ -115,6 +115,52 @@ class ControllerUsageTests(unittest.TestCase):
                 else:
                     end["clock"][f"time_namespace_{edit}"] += 1
                 self.verify(self.save(changed))
+
+    def test_pid_namespace_requires_both_endpoints_and_distinct_time_identity(self):
+        pid = usage.PidNamespace(4, 12346)
+        original = self.measure(clock=_CLOCK, pid_namespace=pid)
+        result = self.verify(self.save(original))["controller_usage"]
+        self.assertEqual(result["schema_version"], 3)
+        for side in ("start", "end"):
+            self.assertEqual(result[side]["pid_namespace"], {"device": 4, "inode": 12346})
+        for entry in (
+            None, {}, {"device": 4, "inode": 12345}, {"device": True, "inode": 1},
+            {"device": 4, "inode": 1 << 64}, {"inode": 1, "device": 0}, {"device": 1, "inode": 1, "pid": 3},
+        ):
+            with self.subTest(entry=entry), self.assertRaises(ConfigurationError):
+                row = deepcopy(original)
+                for side in ("start", "end"):
+                    row["controller_usage"][side]["pid_namespace"] = entry
+                self.verify(self.save(row))
+        for key in ("clock", "pid_namespace", "version", "changed"):
+            with self.subTest(key=key), self.assertRaises(ConfigurationError):
+                row = deepcopy(original)
+                counters = row["controller_usage"]
+                if key == "version":
+                    counters["schema_version"] = 2
+                elif key == "changed":
+                    counters["end"]["pid_namespace"]["inode"] += 1
+                else:
+                    del counters["start"][key]
+                self.verify(self.save(row))
+
+    def test_changed_pid_view_preserves_result_without_redispatch(self):
+        calls = []
+        samples = (
+            replace(_START, clock=_CLOCK, pid_namespace=usage.PidNamespace(4, 12346)),
+            replace(_END, clock=_CLOCK, pid_namespace=usage.PidNamespace(4, 12347)),
+        )
+
+        def dispatch():
+            calls.append(1)
+            return 1, {"ok": False}
+
+        with patch.object(usage, "_sample", side_effect=samples):
+            code, result = usage.measure_controller(dispatch)
+        self.assertEqual((code, calls), (1, [1]))
+        self.assertEqual(result, {"ok": False, "controller_usage": {
+            "schema_version": 3, "scope": "linux-controller-process", "status": "unavailable",
+        }})
 
     def test_clock_change_preserves_the_acknowledged_result_without_redispatch(self):
         samples = (

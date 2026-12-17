@@ -15,9 +15,11 @@ from chameleon.controller import Outcome
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import canonical_json
 from chameleon.events import Event
+from chameleon.host_link_identity import pin_network_namespace
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
 from chameleon.smoke_cli import _managed_record_result
 from chameleon.world_repeatability_plan import decode_world_repeatability_plan
+import test_paired_dns_capture_evidence as dns_fixture
 import test_resource_qualification as resources
 import test_world_repeatability_integration as fixture
 
@@ -81,6 +83,15 @@ class _PublicationStudy(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux", "requires Linux process counters and time namespace")
 class LinuxControllerStudyTests(_PublicationStudy):
     real_counters = True
+
+    def setUp(self):
+        # Align the synthetic DNS observations with the real controller's boot.
+        namespace = self.enterContext(pin_network_namespace()).identity
+        self.enterContext(patch.object(fixture, "_SCOPE", (namespace, fixture._SCOPE[1])))
+        for field in ("BEFORE", "AFTER", "CLOSED"):
+            observation = replace(getattr(dns_fixture, field), namespace=namespace)
+            self.enterContext(patch.object(dns_fixture, field, observation))
+        super().setUp()
 
     def test_sequential_publications_share_the_host_clock_and_have_positive_gaps(self):
         rows = self._selected()
@@ -188,13 +199,17 @@ class StudyControllerUsageTests(_PublicationStudy):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("spool file changed", json.loads(err)["error"])
 
-    def _set_clock(self, run_id, *, boot=fixture._SCOPE[0].boot_id, inode=12345, shift=0):
+    def _set_clock(self, run_id, *, boot=fixture._SCOPE[0].boot_id, inode=12345, pid_inode=None, shift=0):
         path, _ = self.pins[run_id]
         report = json.loads(path.read_bytes())
         counters = report["controller_usage"]
-        counters["schema_version"] = 2
+        counters["schema_version"] = 2 if pid_inode is None else 3
         for side in ("start", "end"):
             counters[side]["clock"] = {"boot_id": boot, "time_namespace_device": 4, "time_namespace_inode": inode}
+            if pid_inode is None:
+                counters[side].pop("pid_namespace", None)
+            else:
+                counters[side]["pid_namespace"] = {"device": 4, "inode": pid_inode}
             for key in ("before_ns", "after_ns"):
                 counters[side][key] += shift
         raw = json.dumps(report).encode()
@@ -315,6 +330,34 @@ class StudyControllerUsageTests(_PublicationStudy):
         self.assertIs(complete["resource_intervals_met"], True)
         self.assertIs(complete["command_separation_met"], True)
         self.assertEqual(complete["resource_interval_issues"], [])
+
+    def test_legacy_dns_scope_rejects_an_unrelated_shared_controller_boot(self):
+        for index, (run_id, *_) in enumerate(self._selected()):
+            self._set_clock(run_id, boot="abcdefff-2222-4333-8444-555555555555", shift=index * 10_000)
+        code, out, err = self._review(self._selected(), "--require-separated-commands")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("enrolled boot", json.loads(err)["error"])
+
+    def test_legacy_dns_scope_must_differ_from_controller_namespaces(self):
+        run_id = self.study.bundles["ghost-internet"][0].manifest.run.experiment_id
+        self._set_clock(run_id, pid_inode=54321)
+        self.assertEqual(self._review(self._selected())[0], 0)
+        for field, message in (("inode", "time and network"), ("pid_inode", "PID and network")):
+            with self.subTest(field=field):
+                self._set_clock(run_id, **{field: fixture._SCOPE[0].inode})
+                code, out, err = self._review(self._selected())
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(message, json.loads(err)["error"])
+
+    def test_admitted_capture_scope_must_differ_from_controller_namespaces(self):
+        bundle = self._measured_pair()
+        run_id = bundle.manifest.run.experiment_id
+        self.assertTrue(self._verify_pair(bundle, *self._set_clock(run_id, pid_inode=54321))["ok"])
+        for field, message in (("inode", "time and network"), ("pid_inode", "PID and network")):
+            with self.subTest(field=field):
+                changed = self._set_clock(run_id, **{field: fixture._SCOPE[0].inode})
+                with self.assertRaisesRegex(ConfigurationError, message):
+                    self._verify_pair(bundle, *changed)
 
     def test_paired_admission_checks_the_saved_boot_even_with_a_new_controller_digest(self):
         bundle = self._measured_pair()

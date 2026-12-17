@@ -181,7 +181,7 @@ For a managed Linux experiment, append `--measure-controller` to `blackout run`,
 
 The measurement brackets dispatch through enrollment, any replay source checks, execution, cleanup, publication and the controller's journal acknowledgement. It excludes argument parsing and final JSON output. A controller error can end the operation earlier. A run and its replay each need their own report and manifest pin.
 
-Version 2 of `controller_usage` records the Linux boot ID and the device and inode of the calling thread's time namespace in both samples. The controller needs access to its own process directories on procfs, the time namespace and the kernel boot ID. An unreadable first clock prevents dispatch. A changed or unreadable final clock leaves the measurement unavailable. Treat these host identifiers and the report as private lab data.
+Version 3 of `controller_usage` records the Linux boot ID and the device and inode of the calling thread's time and PID namespaces in both samples. The controller needs access to its own process directories on procfs, both namespace descriptors and the kernel boot ID. An unreadable initial identity prevents dispatch. A changed or unreadable final identity leaves the measurement unavailable. Treat these host identifiers and the report as private lab data.
 
 Read `controller_usage.status` alongside the normal command exit code, `status` and `record`.
 
@@ -203,7 +203,7 @@ chameleon evidence verify-controller-usage "$EVIDENCE_ROOT" "$RUN_ID" \
   --report "$REPORT" --report-sha256 "$REPORT_SHA256"
 ```
 
-The verifier checks that the two clock identities agree. When sealed paired startup includes a host admission, its boot ID must also match. An older version 1 measurement can still verify its own counters. It lacks the identity needed to compare monotonic time across commands.
+The verifier checks that both readings identify the same clock and PID namespace. A sealed paired host admission and any DNS scope pinned in a study must agree with the controller boot. The time, PID and network namespaces must have distinct identities. Version 2 measurements lack the PID namespace but still support clock comparisons. Version 1 measurements can verify their own counters only.
 
 Each sample keeps the two host monotonic timestamps surrounding the reads. `elapsed_ns` runs from the end of the first sample to the start of the second. `cpu_delta_ns` subtracts the two [process CPU clock](https://man7.org/linux/man-pages/man3/clock_gettime.3.html) readings across all controller threads. Its interval includes some sampling overhead. CPU time can exceed elapsed time with concurrent threads.
 

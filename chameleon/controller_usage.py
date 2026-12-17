@@ -17,9 +17,11 @@ from .controller import CleanupStatus, EvidenceStatus, Outcome, _require_lab_id
 from .evidence import EvidenceBundle, _read_regular
 from .evidence_manifest import EvidenceManifest, canonical_json, experiment_id
 from .fixture_receipts import FixtureId
-from .host_clock import HostClock as ControllerClock
+from .host_clock import HostClock as ControllerClock, PidNamespace
+from .link_topology import NetworkNamespaceIdentity
 from .managed_evidence import observe_publications
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS
+from .paired_host_admission import PairedHostAdmission
 from .paired_network_smoke_evidence import (
     PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX, read_paired_host_admission, read_paired_network_smoke_provenance,
 )
@@ -40,6 +42,7 @@ class Sample:
     max_rss_kib: int
     after_ns: int
     clock: ControllerClock | None = None
+    pid_namespace: PidNamespace | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -51,8 +54,23 @@ class Sample:
         ):
             raise ValueError("Invalid controller counter sample")
 
+        if self.pid_namespace is not None and (
+            type(self.pid_namespace) is not PidNamespace or self.clock is None
+            or (self.pid_namespace.device, self.pid_namespace.inode)
+            == (self.clock.time_namespace_device, self.clock.time_namespace_inode)
+        ):
+            raise ValueError("Expected distinct controller PID and time namespaces")
+
+    @property
+    def version(self) -> int:
+        if self.pid_namespace is not None:
+            return 3
+        return 2 if self.clock is not None else 1
+
     def to_dict(self) -> dict[str, object]:
         result = asdict(self)
+        if self.pid_namespace is None:
+            del result["pid_namespace"]
         if self.clock is None:
             del result["clock"]  # Version 1 has no clock identity.
         return result
@@ -64,9 +82,12 @@ class Sample:
             raise ValueError("Invalid controller sample")
         if value.keys() == fields:
             return cls(**value)
-        if value.keys() != fields | {"clock"} or type(value["clock"]) is not dict:
+        if value.keys() not in (fields | {"clock"}, fields | {"clock", "pid_namespace"}):
             raise ValueError("Invalid controller sample fields")
-        return cls(**{**value, "clock": ControllerClock.decode(value["clock"])})
+        decoded = {**value, "clock": ControllerClock.decode(value["clock"])}
+        if "pid_namespace" in value:
+            decoded["pid_namespace"] = PidNamespace.decode(value["pid_namespace"])
+        return cls(**decoded)
 
 
 def _sample() -> Sample:
@@ -76,18 +97,21 @@ def _sample() -> Sample:
 
     before = time.monotonic_ns()
     clock = ControllerClock.current()
+    pid_namespace = PidNamespace.current()
     cpu = time.clock_gettime_ns(time.CLOCK_PROCESS_CPUTIME_ID)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return Sample(before, cpu, peak, time.monotonic_ns(), clock)
+    return Sample(before, cpu, peak, time.monotonic_ns(), clock, pid_namespace)
 
 
 def _counters(start: Sample, end: Sample) -> dict[str, object]:
     if start.clock != end.clock:
         raise ValueError("Controller measurements use different host clocks")
+    if start.pid_namespace != end.pid_namespace:
+        raise ValueError("Controller measurements use different PID namespaces")
     if end.before_ns < start.after_ns or end.cpu_ns < start.cpu_ns or end.max_rss_kib < start.max_rss_kib:
         raise ValueError("Controller measurements moved backwards")
     return {
-        "schema_version": 2 if start.clock is not None else 1, "scope": _SCOPE,
+        "schema_version": start.version, "scope": _SCOPE,
         "start": start.to_dict(), "end": end.to_dict(),
         "elapsed_ns": end.before_ns - start.after_ns,
         "cpu_delta_ns": end.cpu_ns - start.cpu_ns,
@@ -169,8 +193,7 @@ def measure_controller(command: Callable[[], CommandResult]) -> CommandResult:
                 raise ValueError("Controller process changed")
             counters = _counters(start, end)
         except (ImportError, AttributeError, OSError, ValueError, OverflowError):
-            version = 2 if start.clock is not None else 1
-            return code, {**output, "controller_usage": {"schema_version": version, "scope": _SCOPE, "status": "unavailable"}}
+            return code, {**output, "controller_usage": {"schema_version": start.version, "scope": _SCOPE, "status": "unavailable"}}
 
     usage = {**counters, "status": "unbound"}
     if len(published) == 1:
@@ -218,22 +241,37 @@ def read_controller_usage(manifest: EvidenceManifest, report: ControllerReportPi
         raise ConfigurationError("Invalid controller measurement") from exc
 
 
-def admitted_host_boot(bundle: EvidenceBundle) -> str | None:
-    """Read the boot identity if the sealed paired startup carries a host admission."""
+def _host_admission(bundle: EvidenceBundle) -> PairedHostAdmission | None:
     if not any(record.artifact_id in (PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX) for record in bundle.manifest.artifacts):
         return None
     provenance = read_paired_network_smoke_provenance(bundle)
-    admission = read_paired_host_admission(bundle, provenance)
+    return read_paired_host_admission(bundle, provenance)
+
+
+def admitted_host_boot(bundle: EvidenceBundle) -> str | None:
+    """Read the boot identity if the sealed paired startup carries a host admission."""
+    admission = _host_admission(bundle)
     return admission.before_start.host_boot_id if admission is not None else None
 
 
-def verify_controller_boot(bundle: EvidenceBundle, usage: dict[str, Any]) -> None:
-    """Cross-check a verified v2 clock when sealed paired startup includes a host admission."""
+def verify_controller_boot(
+    bundle: EvidenceBundle, usage: dict[str, Any], *, dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
+) -> None:
+    """Match controller namespaces to sealed startup and independently pinned DNS evidence."""
     if usage["schema_version"] == 1:
         return
-    boot = admitted_host_boot(bundle)
-    if boot is not None and boot != usage["start"]["clock"]["boot_id"]:
+    clock = ControllerClock.decode(usage["start"]["clock"])
+    pid = PidNamespace.decode(usage["start"]["pid_namespace"]) if usage["schema_version"] == 3 else None
+    admission = _host_admission(bundle)
+    if admission is not None and admission.before_start.host_boot_id != clock.boot_id:
         raise ConfigurationError("The controller clock differs from the admitted host boot")
+    for scope in (dns_scope, admission.capture_scope if admission is not None else None):
+        if scope is None:
+            continue
+        network, _ = scope
+        clock.require_link_scope(network)
+        if pid is not None and (pid.device, pid.inode) == (network.device, network.inode):
+            raise ConfigurationError("Expected distinct PID and network namespaces on the enrolled boot")
 
 
 def verify_controller_usage(

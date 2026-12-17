@@ -9,6 +9,7 @@ from itertools import combinations, pairwise
 from typing import Any, Self
 
 from .evidence_manifest import EvidenceManifest
+from .host_clock import PidNamespace
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .resource_qualification import qemu_sample_windows
 from .world_repeatability_plan import _MAX_RUNS
@@ -98,12 +99,16 @@ def summarize_controller_windows(measurements: Iterable[dict[str, Any]]) -> dict
             continue
         clock = start.get("clock")
         if (
-            row["schema_version"] != 2 or type(clock) is not dict
+            row["schema_version"] not in (2, 3) or type(clock) is not dict
             or clock.keys() != {"boot_id", "time_namespace_device", "time_namespace_inode"}
             or clock != end.get("clock")
         ):
             raise ValueError("Controller timing requires a consistent clock identity")
         key = (clock["boot_id"], clock["time_namespace_device"], clock["time_namespace_inode"])
+        if row["schema_version"] == 3:
+            pid = PidNamespace.decode(start.get("pid_namespace"))
+            if pid != PidNamespace.decode(end.get("pid_namespace")) or (pid.device, pid.inode) == key[1:]:
+                raise ValueError("Controller timing requires a consistent, distinct PID namespace")
         groups.setdefault(key, []).append(window)
 
     count = len(seen)

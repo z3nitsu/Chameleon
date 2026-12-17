@@ -53,6 +53,35 @@ class HostClock:
 
 
 @dataclass(frozen=True, slots=True)
+class PidNamespace:
+    """Linux PID namespace in which the controller reads guest process identifiers."""
+
+    device: int
+    inode: int
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not int or not 0 < value < 2**64 for value in (self.device, self.inode)):
+            raise ValueError("Invalid host PID namespace")
+
+    @classmethod
+    def current(cls) -> "PidNamespace":
+        if sys.platform != "linux":
+            raise OSError("PID namespace inspection requires Linux")
+        with ExitStack() as stack:
+            proc = _open_directory(stack, "/proc")
+            _require_procfs(proc)
+            thread = _calling_proc_thread(proc, stack)
+            _, identity = _open_proc_namespace(proc, thread, "pid", stack)
+            return cls(*identity)
+
+    @classmethod
+    def decode(cls, value: object) -> "PidNamespace":
+        if type(value) is not dict or value.keys() != {"device", "inode"}:
+            raise ValueError("Invalid host PID namespace fields")
+        return cls(**value)
+
+
+@dataclass(frozen=True, slots=True)
 class HostClockSample:
     """A point on the calling thread's clock, checked against the enrollment."""
 

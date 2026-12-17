@@ -216,12 +216,16 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigurationError, "unavailable before dispatch"):
                 controller_usage.measure_controller(dispatch)
         self.assertFalse(calls)
+        with patch.object(controller_usage.PidNamespace, "current", side_effect=OSError):
+            with self.assertRaisesRegex(ConfigurationError, "unavailable before dispatch"):
+                controller_usage.measure_controller(dispatch)
+        self.assertFalse(calls)
         clock = controller_usage.ControllerClock.current()
         with patch.object(controller_usage.ControllerClock, "current", side_effect=[clock, OSError]):
             code, result = controller_usage.measure_controller(dispatch)
         self.assertEqual(calls, [True])
         self.assertEqual(result.pop("controller_usage"), {
-            "schema_version": 2, "scope": "linux-controller-process", "status": "unavailable",
+            "schema_version": 3, "scope": "linux-controller-process", "status": "unavailable",
         })
         self.assertEqual((code, result), (1, {"ok": False, "status": "failed"}))
 
@@ -236,7 +240,8 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
         observed, = [event.observed_at.timestamp for event in events if event.event_type is EventType.RESOURCE_SAMPLE]
         report = json.loads((self.reports / f"{manifest.run.experiment_id}.json").read_bytes())
         counters = report["controller_usage"]
-        self.assertEqual(counters["schema_version"], 2)
+        self.assertEqual(counters["schema_version"], 3)
+        pid = Path("/proc/thread-self/ns/pid").stat()
         namespace = Path("/proc/thread-self/ns/time").stat()
         observed_clock = {
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text("ascii").strip(),
@@ -245,5 +250,6 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
         }
         for side in ("start", "end"):
             self.assertEqual(counters[side]["clock"], observed_clock)
+            self.assertEqual(counters[side]["pid_namespace"], {"device": pid.st_dev, "inode": pid.st_ino})
         self.assertLessEqual(counters["start"]["after_ns"], observed)
         self.assertLessEqual(observed, counters["end"]["before_ns"])

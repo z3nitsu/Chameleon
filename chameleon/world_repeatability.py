@@ -311,7 +311,7 @@ def _review_world(
             saved = controller_reports[pin.experiment_id]
             try:
                 usage = read_controller_usage(bundle.manifest, saved)
-                verify_controller_boot(bundle, usage)
+                verify_controller_boot(bundle, usage, dns_scope=pin.dns_scope)
             except ValueError as exc:
                 raise WorldRepeatabilityError(f"Invalid controller report for {pin.experiment_id}: {exc}") from exc
             report["controller_usage"] = {**usage, "report_sha256": saved.sha256}
@@ -560,7 +560,7 @@ def _journal_summary(
         identities.update(members)
         for run in cast(list[dict[str, Any]], result["runs"]):
             usage = run.get("controller_usage")
-            if usage is not None and usage["schema_version"] == 2:
+            if usage is not None and usage["schema_version"] in (2, 3):
                 controller_boot = usage["start"]["clock"]["boot_id"]
                 if sha256(controller_boot.encode("ascii")).hexdigest() != boot:
                     raise WorldRepeatabilityError(f"{name} journals and controller measurements require the same boot")
@@ -709,7 +709,7 @@ def verify_world_repeatability(
             "Controller readings exclude children, providers and guests.",
         )
         version = 7
-        if any(usage["schema_version"] == 2 for usage in measurements):
+        if any(usage["schema_version"] in (2, 3) for usage in measurements):
             windows_summary = summarize_controller_windows(measurements)
             if journals:
                 _check_journal_command_order(cohorts, windows_summary)

@@ -306,7 +306,7 @@ chameleon evidence verify-world-repeatability "$PLAN" --plan-sha256 "$PLAN_SHA25
   --controller-report "$CUSTOM_RUN" "$CUSTOM_REPORT" "$CUSTOM_SHA256"
 ```
 
-A selection containing any version 2 controller measurement produces a version 8 study. A selection of only version 1 measurements still produces version 7. The portable study plan remains unchanged. Every run's `controller_usage` includes the original readings, the recomputed summary, the report digest and the sealed manifest digest. A missing, duplicate, extra, unbound or mismatched report prevents a result. For earlier studies without these files, omit all `--controller-report` arguments. The verifier cannot reconstruct past controller counters from a bundle.
+A selection containing any version 2 or 3 controller measurement produces a version 8 study. A selection of only version 1 measurements still produces version 7. The portable study plan remains unchanged. Every run's `controller_usage` includes the original readings, the recomputed summary, the report digest and the sealed manifest digest. A missing, duplicate, extra, unbound or mismatched report prevents a result. For earlier studies without these files, omit all `--controller-report` arguments. The verifier cannot reconstruct past controller counters from a bundle.
 
 The study and each world have a `controller_usage_summary` covering all selected commands, including unmet protocol outcomes. `sum_cpu_delta_ns` adds their CPU usage. `sum_elapsed_ns` adds the measured durations through publication. Concurrent operations can contribute the same wall time more than once. `max_lifetime_peak_rss_bytes` is the largest process high-water mark and `peak_rss_runs` lists all runs tied for it. A high-water mark may predate the measured command. Guest memory, child processes and external providers are outside this scope.
 
@@ -387,7 +387,7 @@ done
 chameleon evidence verify-world-repeatability "$PLAN" --plan-sha256 "$PLAN_SHA256" "${args[@]}"
 ```
 
-The version 9 report keeps each pinned comparison in `worlds[].journal_storage`. The first read must finish before the earliest selected start and the second must begin after the latest selected end. Check `run_window_utc` for those bounds. The verifier matches each deployment binding and profile. It checks the recorded boot against any supplied DNS scope, sealed paired admission and version 2 controller measurement.
+The version 9 report keeps each pinned comparison in `worlds[].journal_storage`. The first read must finish before the earliest selected start and the second must begin after the latest selected end. Check `run_window_utc` for those bounds. The verifier matches each deployment binding and profile. It checks the recorded boot against any supplied DNS scope, sealed paired admission and version 2 or 3 controller measurement.
 
 The change in run count must equal the number of selected experiments. The verifier extends the first reservation digest with the selected IDs in order of UTC start and requires the final digest to match. Tied starts within one deployment prevent a result. When [controller measurements](#compare-controller-usage-across-worlds) prove a different order on the same clock, the verifier rejects the study. Overlapping or incomparable readings cannot establish a reversal.
 
