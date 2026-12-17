@@ -50,7 +50,7 @@ from .udp_peer_probe_batch_packet import (
 from .udp_peer_probe_files import _read_file
 from .udp_peer_probe_packet import _SCOPE as _SINGLE_UDP_PROBE_SCOPE
 from .udp_peer_probe_packet import _COMPLETE, _VerifiedUdpProbePacket, _read_verified_udp_probe_packet
-from .world_repeatability import verify_world_repeatability
+from .world_repeatability import study_requirements_met, verify_world_repeatability
 from .world_repeatability_plan import decode_world_repeatability_plan
 from .worlds import WorldPlan, validate_world
 
@@ -965,8 +965,11 @@ class ResearchAPI:
 
     def verify_world_study(
         self, raw: bytes, *, plan_sha256: str, connected_source: str = "primary",
+        require_resource_intervals: bool = False,
     ) -> dict[str, object]:
         """Verify a pinned five-world plan against enrolled evidence, keeping Blackout on primary."""
+        if type(require_resource_intervals) is not bool:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Expected a boolean resource interval requirement.")
         connected = self._source(connected_source)
         if type(plan_sha256) is not str or _SHA256.fullmatch(plan_sha256) is None:
             raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid world study plan digest.")
@@ -988,13 +991,19 @@ class ResearchAPI:
                 root.require_run(run.experiment_id)
             roots[world.name] = root.path
         try:
-            report = verify_world_repeatability(plan, roots, include_resources=True, include_timing=True)
+            report = verify_world_repeatability(
+                plan, roots, include_resources=True, include_timing=True,
+                require_resource_intervals=require_resource_intervals,
+            )
         except (OSError, ValueError):
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "World study evidence could not be verified.") from None
         self._primary.check()
         if connected is not self._primary:
             connected.check()
-        return {"ok": report["recorded_outcomes_met"], **report}
+        met = study_requirements_met(
+            report, require_resource_intervals=require_resource_intervals, require_separated_commands=False,
+        )
+        return {"ok": met, **report}
 
     def verify_saved_report(self, raw: bytes, *, candidate_source: str | None = None) -> dict[str, object]:
         """Reopen a saved comparison against only the service's enrolled evidence roots."""

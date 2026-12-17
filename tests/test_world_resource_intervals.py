@@ -17,6 +17,16 @@ _ANALYSIS = _samples(100, 100, 101)
 _SIMULATOR = _samples(101, 200, 300)
 
 
+def populate_measured_study(study):
+    study.bundles["blackout"] = [
+        study.seal("blackout", i, resource_samples=_ANALYSIS) for i in range(8, 11)
+    ]
+    for i, name in enumerate(fixture.WORLD_NAMES[1:], 11):
+        study.bundles[name] = [
+            study.seal(name, i, retain_host_admission=True, resource_samples=(_ANALYSIS, _SIMULATOR))
+        ]
+
+
 class WorldResourceIntervalTests(unittest.TestCase):
     def setUp(self):
         self.study = fixture.WorldRepeatabilityIntegrationTests()
@@ -55,17 +65,8 @@ class WorldResourceIntervalTests(unittest.TestCase):
             + [(i, role, "not-selected") for i in range(4, 8) for role in ("analysis", "simulator")]
         )
 
-    def _measured_study(self):
-        self.study.bundles["blackout"] = [
-            self.study.seal("blackout", i, resource_samples=_ANALYSIS) for i in range(8, 11)
-        ]
-        for i, name in enumerate(fixture.WORLD_NAMES[1:], 11):
-            self.study.bundles[name] = [
-                self.study.seal(name, i, retain_host_admission=True, resource_samples=(_ANALYSIS, _SIMULATOR))
-            ]
-
     def test_positive_individual_spans_allow_zero_cpu_delta_and_disjoint_paired_windows(self):
-        self._measured_study()
+        populate_measured_study(self.study)
         worlds = self._review([])
         for name, runs in worlds.items():
             for run in runs:
@@ -84,7 +85,7 @@ class WorldResourceIntervalTests(unittest.TestCase):
         self._review([], outcomes=False)
 
     def test_single_samples_missing_peers_and_unbound_generations_are_reported_per_run(self):
-        self._measured_study()
+        populate_measured_study(self.study)
         seal = self.study.seal
         self.study.bundles["blackout"][1:] = [
             seal("blackout", 15, resource_samples=_ANALYSIS[:1]), seal("blackout", 16, resource_samples=()),

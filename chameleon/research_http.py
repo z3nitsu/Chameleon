@@ -394,13 +394,17 @@ class _ResearchHandler(BaseRequestHandler):
 
         if path == _WORLD_STUDY_VERIFY:
             _method(method, b"POST")
-            values = _query(query, ("plan_sha256", "connected_source"))
+            values = _query(query, ("plan_sha256", "connected_source", "require_resource_intervals"))
+            intervals = values.get("require_resource_intervals")
+            if intervals is not None and intervals != "true":
+                raise _invalid("Set require_resource_intervals to true or omit it.")
             if "plan_sha256" not in values:
                 raise _invalid("A world study plan digest is required.")
             length = self._body_length(headers, maximum=MAX_CONFIG_BYTES)
             raw = self._json_bytes(headers, prefix, length, deadline)
             return api.verify_world_study(
                 raw, plan_sha256=values["plan_sha256"], connected_source=values.get("connected_source", "primary"),
+                require_resource_intervals=intervals == "true",
             )
 
         if path == _NETWORK_VALIDATE:

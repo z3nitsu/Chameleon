@@ -12,6 +12,7 @@ from chameleon.world_repeatability import verify_world_repeatability
 from chameleon.world_repeatability_plan import decode_world_repeatability_plan
 import test_research_http as http_fixture
 import test_world_repeatability_integration as study_fixture
+from test_world_resource_intervals import populate_measured_study
 
 
 _VERIFY = "/api/v1/studies/worlds/verify"
@@ -92,11 +93,39 @@ class ResearchWorldStudyTests(unittest.TestCase):
     def test_split_study_returns_complete_unmet_report(self):
         self._assert_cli_parity(split=True, met=False)
 
+    def _assert_interval_parity(self, *, measured):
+        if measured:
+            populate_measured_study(self.fixture)
+            self._select_plan()
+        roots = self._place_runs(self.candidate)
+        self.fixture.plan_path.write_bytes(self.raw)
+        code, output, errors = self.fixture._verify_prepared(
+            roots, "--plan-sha256", self.digest, "--require-resource-intervals", "--include-timing",
+        )
+        self.assertEqual((code, errors), (0 if measured else 1, ""))
+        expected = json.loads(output)
+        self.assertIs(expected["recorded_outcomes_met"], True)
+        self.assertIs(expected["resource_intervals_met"], measured)
+        self.assertIs(expected["ok"], measured)
+        self.assertEqual(len(expected["resource_interval_issues"]), 0 if measured else 11)
+        status, _, actual = self._post(self.split_target + "&require_resource_intervals=true", self.raw)
+        self.assertEqual((status, actual), (200, expected))
+
+    def test_every_selected_role_has_a_measured_interval(self):
+        self._assert_interval_parity(measured=True)
+
+    def test_unmet_interval_requirement_preserves_matched_protocols_and_all_issues(self):
+        self._assert_interval_parity(measured=False)
+
     def test_plan_and_pin_validation_precede_any_evidence_access(self):
         duplicate = self.raw.replace(b'"runs":', b'"runs": [], "runs":', 1)
         extra = json.dumps({**self.plan, "root": "/private/path"}).encode()
         invalid = (duplicate, extra, b"\xff", b"[", b"[]", b'{"private":0,"private":1}', self.raw + b"{}")
         with patch("chameleon.research_api._EvidenceRoot.check") as check, patch.object(EvidenceBundle, "open") as opened:
+            for flag in (1, None, "true"):
+                with self.subTest(flag=flag), self.assertRaises(ResearchAPIError) as raised:
+                    self.api.verify_world_study(self.raw, plan_sha256=self.digest, require_resource_intervals=flag)
+                self.assertIs(raised.exception.problem, ResearchProblem.INVALID_REQUEST)
             for raw in invalid:
                 with self.subTest(raw=raw[:32]):
                     result = self._post(self.target, raw)
@@ -129,6 +158,8 @@ class ResearchWorldStudyTests(unittest.TestCase):
             self.http.assert_error(self._post(self.target, self.raw.ljust(MAX_CONFIG_BYTES + 1)), 413, "limit_exceeded")
             for target in (
                 _VERIFY, _VERIFY + "?connected_source=primary", _VERIFY + "?plan_sha256=123",
+                self.target + "&require_resource_intervals=1", self.target + "&require_resource_intervals=false",
+                self.target + "&require_resource_intervals=true&require_resource_intervals=true",
                 self.target + "&root=alternate", self.target + "&connected_source=other",
                 self.target + "&plan_sha256=" + self.digest, self.split_target + "&connected_source=primary",
             ):

@@ -585,6 +585,17 @@ def _require_canonical_plan(plan: WorldRepeatabilityPlan) -> None:
         raise WorldRepeatabilityError("The repeatability plan selection or digest differs from its canonical form")
 
 
+def study_requirements_met(
+    report: Mapping[str, object], *, require_resource_intervals: bool, require_separated_commands: bool,
+) -> bool:
+    """Apply the requested checks to a freshly verified study, including unknown verdicts."""
+    return (
+        report["recorded_outcomes_met"] is True
+        and (not require_resource_intervals or report.get("resource_intervals_met") is True)
+        and (not require_separated_commands or report.get("command_separation_met") is True)
+    )
+
+
 def verify_world_repeatability(
     plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False, include_storage: bool = False,
     include_spool: bool = False, idle_storage: Mapping[str, StorageReportPair] | None = None,

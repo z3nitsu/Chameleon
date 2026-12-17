@@ -1466,11 +1466,12 @@ def main(argv: list[str] | None = None) -> int:
                     require_separated_commands=args.require_separated_commands,
                     require_resource_intervals=args.require_resource_intervals,
                 )
-                met = output["recorded_outcomes_met"] is True
-                if args.require_separated_commands:
-                    met = met and output["command_separation_met"] is True
-                if args.require_resource_intervals:
-                    met = met and output["resource_intervals_met"] is True
+                from .world_repeatability import study_requirements_met
+
+                met = study_requirements_met(
+                    output, require_resource_intervals=args.require_resource_intervals,
+                    require_separated_commands=args.require_separated_commands,
+                )
                 report = {"ok": met, **output}
                 if args.canonical:
                     _write_canonical_json(report)
