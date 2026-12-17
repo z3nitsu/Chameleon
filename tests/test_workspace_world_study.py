@@ -37,8 +37,8 @@ class WorkspaceWorldStudyTests(unittest.TestCase):
 
     def test_seeded_plans_reproduce_cli_reports_and_evidence_locators(self):
         completed = subprocess.run(
-            [sys.executable, "-B", seed.__file__, self.primary, self.candidate],
-            cwd=self.root, env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
+            [sys.executable, "-I", "-B", seed.__file__, self.primary, self.candidate],
+            cwd=self.root,
             capture_output=True, timeout=30,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)

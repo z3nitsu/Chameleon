@@ -8,7 +8,9 @@ import shutil
 import sys
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    # Isolated Python omits the script directory, including sibling fixtures.
+    fixtures = Path(__file__).resolve().parent
+    sys.path[:0] = [str(fixtures.parent), str(fixtures)]
 
 from chameleon.evidence_manifest import canonical_json
 from chameleon.world_repeatability import verify_world_repeatability
