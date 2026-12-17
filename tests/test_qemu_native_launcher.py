@@ -843,6 +843,34 @@ class NativeQemuLauncherTests(unittest.TestCase):
         provider.start_paused.assert_not_called()
         provider.resume.assert_not_called()
 
+    def test_repeat_recovery_rechecks_the_finished_namespace_without_repeating_stops(self):
+        self.journal.reserve(RUN, NAMESPACE.boot_id, native_guard_required=True, native_namespace=NAMESPACE)
+        for state in self.journal.states(RUN):
+            self.journal.mark_retired(state)
+        self.journal.finish(RUN, native_namespace=NAMESPACE)
+        foreign = PinnedNetworkNamespace(_PROC_ROOT, 41, replace(NAMESPACE, inode=NAMESPACE.inode + 1))
+        provider = Mock()
+        with (
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            patch.object(foreign, "recheck"),
+        ):
+            original = self.journal_path.read_bytes()
+            with self.open_batch(recover=True, namespace=foreign) as recovery:
+                with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+                    recovery.stop(budget=self.budget)
+            with self.open_batch(recover=True) as recovery:
+                recovery.stop(budget=self.budget)
+                self.assertEqual(self.journal_path.read_bytes(), original)
+                with closing(sqlite3.connect(self.journal_path)) as db, db:
+                    db.execute("DELETE FROM batch_native_network_namespaces WHERE run_id = ?", (RUN,))
+                damaged = self.journal_path.read_bytes()
+                with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+                    recovery.stop(budget=self.budget)
+                self.assertEqual(self.journal_path.read_bytes(), damaged)
+        provider.read_boot_id.assert_not_called()
+        provider.stop_verified.assert_not_called()
+        self.loopback_inventory.assert_not_called()
+
     def test_failed_post_retirement_inventory_keeps_run_active_until_recovery(self):
         owners = self.journal.reserve(RUN, NAMESPACE.boot_id, paused_only=True, enrollment_sha256="e" * 64)
         for pid, owner in enumerate(owners, 400):

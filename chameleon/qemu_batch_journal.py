@@ -1415,6 +1415,19 @@ class QemuBatchJournal:
                 raise RecoveryRequired(f"The stored {kind} packet publication differs from its original guest generations or enrollment")
             return manifest, device, inode
 
+    def require_finished_run(self, run_id: str, *, native_namespace: NetworkNamespaceIdentity | None = None) -> None:
+        """Verify a repeated cleanup without writing the journal or reissuing a stop."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        if native_namespace is not None and type(native_namespace) is not NetworkNamespaceIdentity:
+            raise ValueError("Native QEMU cleanup requires an exact network namespace identity")
+        with self._database() as db:
+            finished, states = self._states(db, run_id)
+            if not finished or self._active_run(db) is not None or any(state.pending is not None for state in states):
+                raise RecoveryRequired("QEMU Ethernet cleanup requires the original finished run and idle journal")
+            self._require_native_namespace(
+                db, run_id, states[0].owner.boot_id, native_namespace, allow_unscoped_cleanup=True,
+            )
+
     def finish(
         self, run_id: str, *, paused_report: tuple[bytes, str] | None = None,
         native_namespace: NetworkNamespaceIdentity | None = None,

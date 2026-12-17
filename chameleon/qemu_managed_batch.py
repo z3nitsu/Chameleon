@@ -348,6 +348,9 @@ class ManagedQemuEthernetBatch:
         """Retire independently pinned guests and keep unresolved claims active."""
         self._retire(budget=budget)
 
+    def _verify_finished_run(self, budget: Budget) -> None:
+        self._journal.require_finished_run(budget.run_id)
+
     def _verify_retired_environment(self, budget: Budget) -> NetworkNamespaceIdentity | None:
         """Check provider-specific containment after all guest retirement is acknowledged."""
         return None
@@ -358,8 +361,9 @@ class ManagedQemuEthernetBatch:
         budget.check()
         active = self._journal.active_run_id()
         if active is None:
-            if paused_report is not None or any(state.phase is not BatchPhase.RETIRED for state in self._journal.states(budget.run_id)):
+            if paused_report is not None:
                 raise RecoveryRequired("QEMU Ethernet cleanup requires the original enrolled run")
+            self._verify_finished_run(budget)
             return
         if active != budget.run_id:
             raise RecoveryRequired("Recovery requires the original QEMU Ethernet batch run ID")

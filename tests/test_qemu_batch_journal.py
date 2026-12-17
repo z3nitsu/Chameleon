@@ -820,6 +820,12 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "original reserved network namespace"):
             reopened.finish(RUN, native_namespace=foreign)
         reopened.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+        reopened.require_finished_run(RUN, native_namespace=NATIVE_NAMESPACE)
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+            reopened.require_finished_run(RUN)
+        reopened.reserve(NEXT_RUN, BOOT)
+        with self.assertRaisesRegex(RecoveryRequired, "idle journal"):
+            reopened.require_finished_run(RUN, native_namespace=NATIVE_NAMESPACE)
 
     def test_scoped_start_checks_the_namespace_without_consuming_a_mismatched_claim(self):
         journal = self.open()

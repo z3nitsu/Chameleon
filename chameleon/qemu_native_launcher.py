@@ -187,6 +187,19 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
         with self._prepare_launch(self._namespace, budget):
             budget.check()
 
+    def _verify_finished_run(self, budget: Budget) -> None:
+        if not self._active:
+            raise RecoveryRequired("Native QEMU retirement requires its original state lease")
+        try:
+            self._lease.recheck()
+            self._namespace.recheck()
+            self._journal.require_finished_run(budget.run_id, native_namespace=self._namespace.identity)
+            self._namespace.recheck()
+            self._lease.recheck()
+        except (OSError, ValueError) as exc:
+            raise RecoveryRequired("Native QEMU cleanup requires the original namespace and state lease") from exc
+        budget.check()
+
     def _verify_retired_environment(self, budget: Budget) -> NetworkNamespaceIdentity:
         budget.check()
         if not self._active:
