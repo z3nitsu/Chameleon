@@ -183,7 +183,9 @@ def resume_udp_probe_publication_command(
             budget.check()
             enrollment_sha256 = _enrollment_sha256(config)
             with open_native_qemu_state(config.state, operator_authorized=True) as lease:
-                receipt = lease.journal.udp_probe_packet_publication(run_id, enrollment_sha256=enrollment_sha256)
+                receipt = lease.journal.udp_probe_packet_publication(
+                    run_id, enrollment_sha256=enrollment_sha256, native_namespace=config.namespace,
+                )
                 if receipt is None:
                     raise RecoveryRequired("The original UDP probe has no durable publication receipt")
                 manifest_sha256, device, inode = receipt

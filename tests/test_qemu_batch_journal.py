@@ -205,9 +205,15 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "start ticks"):
             journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64)
 
-    def guarded_roster(self, *, paused_only=False, repeated=False, reverse=False, other_namespace=None, network=None, marked=True):
-        journal = self.open()
-        owners = journal.reserve(RUN, BOOT, native_guard_required=marked, paused_only=paused_only, native_namespace=network)
+    def guarded_roster(
+        self, *, paused_only=False, repeated=False, reverse=False, other_namespace=None, network=None, marked=True,
+        members=ROSTER, enrollment_sha256=None,
+    ):
+        journal = self.open(members=members)
+        owners = journal.reserve(
+            RUN, BOOT, native_guard_required=marked, paused_only=paused_only, native_namespace=network,
+            enrollment_sha256=enrollment_sha256,
+        )
         roster = []
         for index, owner in enumerate(owners):
             intent = journal.begin(owner, START)
@@ -233,10 +239,12 @@ class QemuBatchJournalTests(unittest.TestCase):
         journal.require_native_admission(RUN, tuple(reversed(roster)), native_namespace=NATIVE_NAMESPACE)
         with self.assertRaisesRegex(RecoveryRequired, "settled paused roster"):
             journal.require_native_admission(RUN, roster[:-1], native_namespace=NATIVE_NAMESPACE)
-        journal.acknowledge(journal.begin(roster[0][0], RESUME))
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+            journal.begin(roster[0][0], RESUME)
+        journal.acknowledge(journal.begin(roster[0][0], RESUME, native_namespace=NATIVE_NAMESPACE))
         self.remove_guard(roster[-1][0])
         with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
-            journal.begin(roster[1][0], RESUME)
+            journal.begin(roster[1][0], RESUME, native_namespace=NATIVE_NAMESPACE)
         self.assertTrue(all(state.pending is None for state in journal.states(RUN)))
 
     def test_native_admission_and_resume_require_the_namespace_even_after_row_loss(self):
@@ -285,7 +293,7 @@ class QemuBatchJournalTests(unittest.TestCase):
                                            inode=_GUARD.time_namespace_inode)
         roster = self.guarded_roster(network=network)
         with self.assertRaisesRegex(RecoveryRequired, "distinct from the network namespace"):
-            self.open(existing_only=True).begin(roster[0][0], RESUME)
+            self.open(existing_only=True).begin(roster[0][0], RESUME, native_namespace=network)
 
     def test_unmarked_guarded_launch_still_requires_a_complete_roster(self):
         roster = self.guarded_roster(marked=False)
@@ -326,25 +334,82 @@ class QemuBatchJournalTests(unittest.TestCase):
         encoded = encode_paused_report(self.paused_report())
         journal.finish(RUN, paused_report=encoded)
         self.assertEqual(journal.paused_report(RUN), (self.paused_report(), encoded[1]))
+        self.assertEqual(journal.paused_report(RUN, native_namespace=NATIVE_NAMESPACE), (self.paused_report(), encoded[1]))
         self.remove_guard(roster[-1][0])
         with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
             journal.paused_report(RUN)
 
-    def test_native_publication_rechecks_guards_on_write_and_readback(self):
-        roster = self.guarded_roster()
+    def set_reserved_namespace(self, network):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM batch_native_network_namespaces WHERE run_id = ?", (RUN,))
+            if network is not None:
+                db.execute("INSERT INTO batch_native_network_namespaces VALUES (?, 1, ?, ?)",
+                           (RUN, str(network.device), str(network.inode)))
+
+    def test_native_paused_readback_rechecks_reserved_namespace(self):
+        roster = self.guarded_roster(network=NATIVE_NAMESPACE, paused_only=True, enrollment_sha256=ENROLLMENT)
         journal = self.open(existing_only=True)
         for owner, _ in roster:
-            journal.acknowledge(journal.begin(owner, RESUME))
+            journal.acknowledge(journal.begin(owner, STOP))
+        report = self.paused_report(version=2, enrollment_sha256=ENROLLMENT)
+        encoded = encode_paused_report(report)
+        journal.finish(RUN, paused_report=encoded, native_namespace=NATIVE_NAMESPACE)
+        self.assertEqual(journal.paused_report(RUN, native_namespace=NATIVE_NAMESPACE), (report, encoded[1]))
+        for network in (replace(NATIVE_NAMESPACE, inode=1), None):
+            with self.subTest(network=network):
+                self.set_reserved_namespace(network)
+                with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+                    journal.paused_report(RUN, native_namespace=NATIVE_NAMESPACE)
+
+    def test_native_packet_publication_rechecks_reserved_namespace_on_write_retry_and_readback(self):
+        members = (SERVICE, INGRESS)
+        roster = self.guarded_roster(network=NATIVE_NAMESPACE, members=members)
+        journal = self.open(members=members, existing_only=True)
+        for owner, _ in roster:
+            journal.acknowledge(journal.begin(owner, RESUME, native_namespace=NATIVE_NAMESPACE))
         for owner, _ in roster:
             journal.acknowledge(journal.begin(owner, STOP))
-        journal.finish(RUN)
+        journal.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+        scope = dict(enrollment_sha256=ENROLLMENT, native_namespace=NATIVE_NAMESPACE)
+        binding = dict(manifest_sha256="f" * 64, directory_device=0, directory_inode=22, generations=roster)
+        for record, read in (
+            (journal.record_dns_packet_publication, journal.dns_packet_publication),
+            (journal.record_isolation_packet_publication, journal.isolation_packet_publication),
+            (journal.record_udp_batch_packet_publication, journal.udp_batch_packet_publication),
+            (journal.record_udp_probe_packet_publication, journal.udp_probe_packet_publication),
+        ):
+            for retry in (False, True):
+                for network in (replace(NATIVE_NAMESPACE, inode=1), None):
+                    with self.subTest(kind=read.__name__, retry=retry, network=network):
+                        self.set_reserved_namespace(network)
+                        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+                            record(RUN, **scope, **binding)
+                        if retry:
+                            with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+                                read(RUN, **scope)
+                self.set_reserved_namespace(NATIVE_NAMESPACE)
+                if not retry:
+                    self.assertIsNone(read(RUN, **scope))
+                record(RUN, **scope, **binding)
+                self.assertIsNotNone(read(RUN, **scope))
+
+    def test_native_publication_rechecks_guards_on_write_and_readback(self):
+        roster = self.guarded_roster(network=NATIVE_NAMESPACE)
+        journal = self.open(existing_only=True)
+        for owner, _ in roster:
+            journal.acknowledge(journal.begin(owner, RESUME, native_namespace=NATIVE_NAMESPACE))
+        for owner, _ in roster:
+            journal.acknowledge(journal.begin(owner, STOP))
+        journal.finish(RUN, native_namespace=NATIVE_NAMESPACE)
         options = dict(manifest_sha256="f" * 64, directory_device=0, directory_inode=22,
-                       generations=roster, enrollment_sha256=ENROLLMENT)
+                       generations=roster, enrollment_sha256=ENROLLMENT, native_namespace=NATIVE_NAMESPACE)
         journal.record_dns_packet_publication(RUN, **options)
-        self.assertIsNotNone(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
+        self.assertIsNotNone(journal.dns_packet_publication(
+            RUN, enrollment_sha256=ENROLLMENT, native_namespace=NATIVE_NAMESPACE,
+        ))
         self.remove_guard(roster[-1][0])
         with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
-            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, native_namespace=NATIVE_NAMESPACE)
         with self.assertRaisesRegex(RecoveryRequired, "guard receipt"):
             journal.record_dns_packet_publication(RUN, **options)
 
@@ -400,6 +465,9 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "legacy DNS packet manifest SHA-256"):
             journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="F" * 64)
         self.assertEqual(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64), expected)
+        self.assertEqual(journal.dns_packet_publication(
+            RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64, native_namespace=NATIVE_NAMESPACE,
+        ), expected)
         with self.assertRaisesRegex(RecoveryRequired, "legacy DNS packet publication is already bound"):
             journal.record_dns_packet_publication(
                 RUN, manifest_sha256="f" * 64, directory_device=0, directory_inode=22, generations=generations,

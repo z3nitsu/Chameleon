@@ -360,7 +360,7 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
         self.assertEqual(digest, sha256(canonical_json(report)).hexdigest())
         with open_native_qemu_state(self.state, operator_authorized=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
-            self.assertEqual(lease.journal.paused_report(RUN), (report, digest))
+            self.assertEqual(lease.journal.paused_report(RUN, native_namespace=self.namespace.identity), (report, digest))
             states = lease.journal.states(RUN)
             self.assertCountEqual((entry.owner.member for entry in states), self.members)
             self.assertTrue(all(entry.phase is BatchPhase.RETIRED and entry.pending is None for entry in states))
@@ -393,7 +393,7 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
             pending, = (entry.pending for entry in lease.journal.states(RUN) if entry.pending is not None)
             self.assertIs(pending.operation, BatchOperation.STOP)
             with self.assertRaisesRegex(RecoveryRequired, "original finished run"):
-                lease.journal.paused_report(RUN)
+                lease.journal.paused_report(RUN, native_namespace=self.namespace.identity)
 
         study.recover_native_dns_frontend_study(
             self.state, self.groups, policy=self.policy, namespace=self.namespace,
@@ -402,7 +402,7 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
         self.provider.prove_retired.assert_called_once()
         with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
-            self.assertIsNone(lease.journal.paused_report(RUN))
+            self.assertIsNone(lease.journal.paused_report(RUN, native_namespace=self.namespace.identity))
         self.assert_paused_readback(code=1, expected={"ok": False, "status": "no-paused-report"})
 
     def test_managed_study_retains_distinct_dns_responses_in_two_overlapping_environments(self):
@@ -558,7 +558,9 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
         self.provider.prove_retired.assert_not_called()
         with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
-            self.assertIsNone(lease.journal.dns_packet_publication(RUN, enrollment_sha256=self._enrollment_sha256()))
+            self.assertIsNone(lease.journal.dns_packet_publication(
+                RUN, enrollment_sha256=self._enrollment_sha256(), native_namespace=self.namespace.identity,
+            ))
 
     def test_console_alias_blocks_provider_entry(self):
         left, right = self.groups
@@ -741,7 +743,9 @@ class NativeDnsFrontendSegmentIntegrationTests(_DnsFrontendFixture, unittest.Tes
         with open_native_qemu_state(self.state, operator_authorized=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
             self.assertTrue(all(entry.phase is BatchPhase.RETIRED for entry in lease.journal.states(RUN)))
-            self.assertEqual(lease.journal.dns_packet_publication(RUN, enrollment_sha256=enrollment), expected_binding)
+            self.assertEqual(lease.journal.dns_packet_publication(
+                RUN, enrollment_sha256=enrollment, native_namespace=self.namespace.identity,
+            ), expected_binding)
         retained = {path.name: path.read_bytes() for path in directory.iterdir()}
         self.assertEqual({name: retained[name] for name in original_traces}, original_traces)
         self.assertEqual(set(original_traces), {"alpha.broker.bin", "beta.broker.bin"})
@@ -757,13 +761,16 @@ class NativeDnsFrontendSegmentIntegrationTests(_DnsFrontendFixture, unittest.Tes
                 code, refused = self._resume_publication(packet_root, config=changed)
                 resume.assert_not_called()
                 self.assertEqual((code, refused["ok"], refused["run_id"]), (1, False, RUN))
-                self.assertIn("original guest generations or enrollment", refused["error"])
+                reason = "reserved network namespace" if label == "namespace" else "original guest generations or enrollment"
+                self.assertIn(reason, refused["error"])
                 self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, retained)
                 self.assertEqual(pending.stat().st_ino, marker_stat.st_ino)
 
         def retry(root=packet_root):
             with open_native_qemu_state(self.state, operator_authorized=True) as lease:
-                binding = lease.journal.dns_packet_publication(RUN, enrollment_sha256=enrollment)
+                binding = lease.journal.dns_packet_publication(
+                    RUN, enrollment_sha256=enrollment, native_namespace=self.namespace.identity,
+                )
                 self.assertEqual(binding, expected_binding)
                 return resume_dns_frontend_study_packet(
                     root, owner_uid=self.policy.uid, run_id=RUN, manifest_sha256=binding.manifest_sha256,
@@ -880,7 +887,9 @@ class NativeDnsFrontendSegmentIntegrationTests(_DnsFrontendFixture, unittest.Tes
         self.assertFalse((directory / "complete.json").exists())
         with open_native_qemu_state(self.state, operator_authorized=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
-            binding = lease.journal.dns_packet_publication(RUN, enrollment_sha256=self._enrollment_sha256())
+            binding = lease.journal.dns_packet_publication(
+                RUN, enrollment_sha256=self._enrollment_sha256(), native_namespace=self.namespace.identity,
+            )
             self.assertIsNotNone(binding)
             self.assertEqual(binding.enrollment_verification, "exact-enrollment")
         code, report = self._resume_publication(packet_root)

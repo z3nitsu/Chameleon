@@ -23,11 +23,13 @@ from chameleon.paused_report import encode_paused_report
 from chameleon.qemu_batch_journal import (
     NATIVE_PAUSED_REPORT_SCOPE, BatchGeneration, BatchMember, BatchOperation, QemuBatchJournal,
 )
+from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.qemu_managed_batch import QemuPausedStartFailure, QemuPausedStartStage
 from chameleon.qemu_native_state import create_native_qemu_state, open_native_qemu_state
 from chameleon.qemu_udp_peer_batch import udp_paused_enrollment_sha256
 from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun
 from chameleon.qemu_udp_probe_batch_config import _batch_configuration
+from native_journal_fixture import record_guarded_start
 from test_qemu_udp_probe_batch_config import batch_document
 from test_qemu_udp_probe_config import _firmware_document
 
@@ -290,7 +292,9 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
                 self.config.state, self.config.pairs, policy=self.config.policy, namespace=self.config.namespace,
             )
             state.assert_called_once_with(self.config.state, operator_authorized=True)
-            lease.journal.udp_batch_packet_publication.assert_called_once_with(_RUN, enrollment_sha256=enrollment)
+            lease.journal.udp_batch_packet_publication.assert_called_once_with(
+                _RUN, enrollment_sha256=enrollment, native_namespace=self.config.namespace,
+            )
             resume.assert_called_once_with(
                 Path("retained").absolute(), owner_uid=self.config.policy.uid, run_id=_RUN, manifest_sha256=pin,
                 directory_device=24, directory_inode=32, budget=Budget(_RUN, 208.0, self.cancellation),
@@ -372,6 +376,7 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         ) for index, (instance, machine) in enumerate(roster))
         deployment = "d" * 64
         boot = "a35cf345-23f7-4bf5-a902-98211777bb41"
+        self.config.namespace = NetworkNamespaceIdentity(boot_id=boot, device=4, inode=500)
         native = (sys.platform == "linux" and hasattr(os, "getresuid") and os.getuid() > 0
                   and os.getresuid() == (os.getuid(),) * 3)
         parent = Path(self.enterContext(TemporaryDirectory(dir="/tmp" if native else None))).resolve(strict=True)
@@ -457,10 +462,12 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         deployment = config.state.deployment_sha256
         members = config.state.members
         journal = QemuBatchJournal(path, deployment_sha256=deployment, members=members)
-        owners = journal.reserve(_RUN, config.namespace.boot_id, paused_only=True, enrollment_sha256=enrollment)
+        owners = journal.reserve(
+            _RUN, config.namespace.boot_id, paused_only=True, enrollment_sha256=enrollment,
+            native_guard_required=True, native_namespace=config.namespace,
+        )
         for pid, owner in enumerate(owners, 100):
-            start = journal.begin(owner, BatchOperation.START_PAUSED)
-            journal.acknowledge(start, generation=BatchGeneration(pid, 44, "b" * 64))
+            record_guarded_start(journal, owner, BatchGeneration(pid, 44, owner.launch_id * 2), config.namespace)
         for owner in owners:
             journal.acknowledge(journal.begin(owner, BatchOperation.STOP))
         report = {
@@ -472,7 +479,7 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
             } for pair in config.pairs],
         }
         payload, digest = encode_paused_report(report)
-        journal.finish(_RUN, paused_report=(payload, digest))
+        journal.finish(_RUN, paused_report=(payload, digest), native_namespace=config.namespace)
         original = path.read_bytes()
 
         def open_state(state, *, operator_authorized):
@@ -493,7 +500,6 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
             alternatives = (
                 replace(config, policy=replace(config.policy, firmware=changed_firmware)),
                 replace(config, policy=replace(config.policy, firmware=None)),
-                replace(config, namespace=replace(config.namespace, inode=config.namespace.inode + 1)),
                 replace(config, pairs=(replace(first, sender=changed_sender), *remaining)),
             )
             for changed in alternatives:
@@ -503,6 +509,10 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
                     "ok": False, "scope": _PAUSED_SCOPE, "run_id": _RUN,
                     "error": "The paused report differs from the exact enrolled native configuration",
                 }))
+            self.load.return_value = replace(config, namespace=replace(config.namespace, inode=config.namespace.inode + 1))
+            code, refusal = self.command(_SHOW_PAUSED_ACTION, _RUN, *_ARGS)
+            self.assertEqual(code, 1)
+            self.assertIn("reserved network namespace", refusal["error"])
         self.assertEqual(path.read_bytes(), original)
         for operation in (self.pin, self.check, self.recover_batch, self.pause_batch, self.run_batch, self.open_packet, self.publish):
             operation.assert_not_called()

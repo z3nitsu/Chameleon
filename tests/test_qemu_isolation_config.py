@@ -321,7 +321,9 @@ class NativeIsolationCliTests(unittest.TestCase):
             self.assertEqual((code, report), (0, {"ok": True, "manifest_sha256": pin}))
             digest.assert_called_once_with(self.config.state, self.config.groups, self.config.policy, self.config.namespace)
             open_state.assert_called_once_with(self.config.state, operator_authorized=True)
-            lease.journal.isolation_packet_publication.assert_called_once_with(_ACTIVE, enrollment_sha256=enrollment)
+            lease.journal.isolation_packet_publication.assert_called_once_with(
+                _ACTIVE, enrollment_sha256=enrollment, native_namespace=self.config.namespace,
+            )
             options = resume.call_args.kwargs
             self.assertEqual(resume.call_args.args, (_OUTPUT.absolute(),))
             self.assertEqual((options["owner_uid"], options["run_id"], options["manifest_sha256"],
@@ -426,7 +428,12 @@ class NativeIsolationCliTests(unittest.TestCase):
         instances = [{"instance_id": fixture.binding.instance_id, "environment_sha256": fixture.binding.plan.sha256,
                       "machine_ids": ["receiver", "sender", "witness"]} for fixture in isolation_fixture()]
         observation = {"version": 2, "instances": instances, "enrollment_sha256": expected}
-        journal = SimpleNamespace(paused_report=lambda run_id: (observation, "b" * 64) if run_id == _ACTIVE else None)
+
+        def paused_report(run_id, *, native_namespace):
+            self.assertEqual(native_namespace, self.load.return_value.namespace)
+            return (observation, "b" * 64) if run_id == _ACTIVE else None
+
+        journal = SimpleNamespace(paused_report=paused_report)
 
         with patch("chameleon.qemu_isolation_cli.open_native_qemu_state", return_value=nullcontext(SimpleNamespace(journal=journal))) as opened:
             self.load.return_value = selected

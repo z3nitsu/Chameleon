@@ -240,7 +240,7 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
 
     def test_deadline_hook_refuses_pending_acknowledgement_and_a_different_receiver(self):
         owner, _ = self.record_paused_roster()
-        pending = self.journal.begin(owner, BatchOperation.RESUME)
+        pending = self.journal.begin(owner, BatchOperation.RESUME, native_namespace=self.namespace.identity)
         budget = Budget(RUN, 101.0, self.cancellation)
         with self.assertRaisesRegex(RecoveryRequired, "expected first receiver phase"):
             qualification._expire_after_resume(self.batch, self.first_port, budget, job=self.job)
@@ -254,7 +254,9 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
 
     def test_user_cancellation_during_wait_does_not_become_a_deadline_cut(self):
         owner, _ = self.record_paused_roster()
-        self.journal.acknowledge(self.journal.begin(owner, BatchOperation.RESUME))
+        self.journal.acknowledge(self.journal.begin(
+            owner, BatchOperation.RESUME, native_namespace=self.namespace.identity,
+        ))
         cut = self.observe_cut()
         self.sleep.side_effect = lambda _seconds: self.cancellation.set()
         with self.assertRaises(RunCancelled):

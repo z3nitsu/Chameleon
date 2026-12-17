@@ -419,8 +419,10 @@ class NativeIsolationStudyTests(unittest.TestCase):
             enrollment = study.isolation_paused_enrollment_sha256(self.state, self.groups, self.policy, self.namespace.identity)
             with open_native_qemu_state(self.state, operator_authorized=True) as lease:
                 info = directory.stat()
-                self.assertEqual(lease.journal.isolation_packet_publication(RUN, enrollment_sha256=enrollment),
-                                 (manifest, info.st_dev, info.st_ino))
+                receipt = lease.journal.isolation_packet_publication(
+                    RUN, enrollment_sha256=enrollment, native_namespace=self.namespace.identity,
+                )
+                self.assertEqual(receipt, (manifest, info.st_dev, info.st_ino))
 
             self.provider.reset_mock()
             with patch.object(cli, "pin_network_namespace", side_effect=AssertionError("Publication reopened network scope")):
@@ -608,7 +610,7 @@ class NativeIsolationStudyTests(unittest.TestCase):
         })
         self.assertEqual(digest, sha256(canonical_json(report)).hexdigest())
         with open_native_qemu_state(self.state, operator_authorized=True) as lease:
-            retained, retained_digest = lease.journal.paused_report(RUN)
+            retained, retained_digest = lease.journal.paused_report(RUN, native_namespace=self.namespace.identity)
         self.assertEqual((retained, retained_digest), (report, digest))
         self.assertEqual(verify_native_paused_enrollment(retained, expected), "exact-enrollment")
         changed_policy = replace(self.policy, executable_sha256="8" * 64)
@@ -637,7 +639,7 @@ class NativeIsolationStudyTests(unittest.TestCase):
             self.assertIs(unresolved.pending.operation, BatchOperation.STOP)
             self.assertEqual(unresolved.generation, self.children[unresolved.owner].identity.generation)
             with self.assertRaisesRegex(RecoveryRequired, "original finished run"):
-                lease.journal.paused_report(RUN)
+                lease.journal.paused_report(RUN, native_namespace=self.namespace.identity)
 
 
 if __name__ == "__main__":

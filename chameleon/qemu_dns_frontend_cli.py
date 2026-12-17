@@ -140,6 +140,7 @@ def resume_dns_frontend_study_publication_command(
             with open_native_qemu_state(config.state, operator_authorized=True) as lease:
                 receipt = lease.journal.dns_packet_publication(
                     run_id, enrollment_sha256=enrollment_sha256, legacy_manifest_sha256=legacy_manifest_sha256,
+                    native_namespace=config.namespace,
                 )
                 if receipt is None:
                     raise RecoveryRequired("The original DNS study has no durable publication receipt")
@@ -193,7 +194,7 @@ def show_dns_frontend_study_paused_command(
     summary = {"scope": _PAUSED_SCOPE, "run_id": run_id}
     try:
         with open_native_qemu_state(config.state, operator_authorized=True) as lease:
-            retained = lease.journal.paused_report(run_id)
+            retained = lease.journal.paused_report(run_id, native_namespace=config.namespace)
         if retained is None:
             return 1, {**summary, "ok": False, "status": "no-paused-report"}
         report, digest = retained

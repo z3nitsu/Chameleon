@@ -19,16 +19,15 @@ from chameleon.config import read_json_object
 from chameleon.console_capture import ActiveConsolePrefix, LogIdentity
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
-from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentBindings
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet import EthernetPort
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.probe_profile import UDP_PEER_PROBE_KERNEL_COMMAND_LINE
-from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchOwner, BatchPhase
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner, BatchPhase
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
-from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
 from chameleon.qemu_native_launcher import NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
 from chameleon.qemu_native_state import NativeQemuStateEnrollment, create_native_qemu_state, open_native_qemu_state
 from chameleon.qemu_udp_peer_qualification import (
@@ -43,6 +42,7 @@ from chameleon.udp_peer_probe_enrollment import (
     enrolled_udp_payload,
 )
 from chameleon.virtualization import LabBinding
+from native_journal_fixture import start_scripted_roster
 from test_boot_artifacts import UID, policy as boot_policy
 from test_qemu_batch_journal import DEPLOYMENT, RUN
 from test_qemu_dns_environment import EXECUTABLE, NAMESPACE
@@ -349,29 +349,26 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
         self.state = create_native_qemu_state(
             PurePosixPath(root / "state"), deployment_sha256=DEPLOYMENT, members=self.state.members, operator_authorized=True,
         )
-        config = NativeUdpProbeConfiguration(self.state, self.environment, self.sender, self.receiver, self.policy, NAMESPACE)
+        self.namespace = self.enterContext(pin_network_namespace())
+        network = self.namespace.identity
+        self.enterContext(patch("chameleon.qemu_native_launcher.require_loopback_only"))
+        config = NativeUdpProbeConfiguration(self.state, self.environment, self.sender, self.receiver, self.policy, network)
         provider = Mock()
-        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        provider.read_boot_id.return_value = network.boot_id
         provider.stop_verified.return_value = True
 
         with open_native_qemu_state(self.state, operator_authorized=True) as lease, ExitStack() as files:
             journal = lease.journal
             self.batch.active_run_id.side_effect = journal.active_run_id
             environments = (self.environment,)
-            managed = ManagedQemuEthernetBatch(journal, provider, environments)
             native = NativeQemuEthernetBatch(
                 lease, provider, environments, self.namespace, {}, policy=self.policy,
                 prepare_inputs=lambda _: nullcontext(), recovery_only=False,
             )
 
             def serve(*args, **kwargs):
-                owners = {owner.member: owner for owner in journal.reserve(RUN, NAMESPACE.boot_id)}
-                self.exits = tuple(replace(entry, owner=owners[entry.owner.member]) for entry in self.exits)
+                self.exits = start_scripted_roster(journal, RUN, network, self.exits)
                 self.owners = tuple(entry.owner for entry in self.exits)
-                for entry in self.exits:
-                    journal.acknowledge(journal.begin(entry.owner, BatchOperation.START_PAUSED), generation=entry.generation)
-                for entry in self.exits:
-                    journal.acknowledge(journal.begin(entry.owner, BatchOperation.RESUME))
                 return self.serve(*args, **kwargs)
 
             def observe_exits(*, budget):
@@ -396,7 +393,7 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
 
             self.batch.serve.side_effect = serve
             self.batch.require_clean_exits.side_effect = observe_exits
-            self.batch.stop.side_effect = managed.stop
+            self.batch.stop.side_effect = native.stop
             self.batch.record_udp_probe_packet_publication.side_effect = native.record_udp_probe_packet_publication
             with (
                 patch.object(udp_peer_probe_packet, "_install_completion_marker", side_effect=OSError(ENOSPC, "scripted rename")),

@@ -22,7 +22,7 @@ from chameleon.config import read_json_object
 from chameleon.console_capture import ActiveConsolePrefix, LogIdentity
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
-from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentBindings
 from chameleon.network_dns_port import DnsEthernetSession
 from chameleon.network_environment import validate_network_environment
@@ -56,6 +56,7 @@ from chameleon.udp_peer_probe_packet import open_udp_probe_packet_output
 from chameleon.unix_stream_diag import UnixSocketIdentity
 from chameleon.unix_stream_peer import UnixStreamPair
 from cgroup_fixtures import memory_sample
+from native_journal_fixture import start_scripted_roster
 from test_boot_artifacts import UID, policy as boot_policy
 from test_network_dns_port import frame_with_length, recv_exact
 from test_qemu_batch_journal import DEPLOYMENT, RUN
@@ -412,21 +413,18 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.state = create_native_qemu_state(
             PurePosixPath(root / "state"), deployment_sha256=DEPLOYMENT, members=self.state.members, operator_authorized=True,
         )
-        config = NativeUdpProbeBatchConfiguration(self.state, self.policy, NAMESPACE, self.pairs)
+        self.namespace = self.enterContext(pin_network_namespace())
+        network = self.namespace.identity
+        self.enterContext(patch("chameleon.qemu_native_launcher.require_loopback_only"))
+        config = NativeUdpProbeBatchConfiguration(self.state, self.policy, network, self.pairs)
         environments = tuple(pair.environment for pair in self.pairs)
         self.batch.serve.side_effect = self.serve_private_broker
         provider = Mock()
-        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        provider.read_boot_id.return_value = network.boot_id
         provider.stop_verified.return_value = True
         with open_native_qemu_state(self.state, operator_authorized=True) as lease, ExitStack() as packet:
             journal = lease.journal
-            owners = {owner.member: owner for owner in journal.reserve(RUN, NAMESPACE.boot_id)}
-            self.exits = tuple(replace(entry, owner=owners[entry.owner.member]) for entry in self.exits)
-            for entry in self.exits:
-                journal.acknowledge(journal.begin(entry.owner, BatchOperation.START_PAUSED), generation=entry.generation)
-            for entry in self.exits:
-                journal.acknowledge(journal.begin(entry.owner, BatchOperation.RESUME))
-            managed = ManagedQemuEthernetBatch(journal, provider, environments)
+            self.exits = start_scripted_roster(journal, RUN, network, self.exits)
             native = NativeQemuEthernetBatch(
                 lease, provider, environments, self.namespace, {}, policy=self.policy, prepare_inputs=lambda _: nullcontext(),
                 recovery_only=False,
@@ -438,7 +436,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
                 return exits
 
             def stop(*, budget):
-                managed.stop(budget=budget)
+                native.stop(budget=budget)
                 self.stop(budget=budget)
 
             output = None

@@ -146,7 +146,9 @@ def resume_isolation_study_publication_command(
             budget.check()
             enrollment_sha256 = _enrollment_sha256(config)
             with open_native_qemu_state(config.state, operator_authorized=True) as lease:
-                receipt = lease.journal.isolation_packet_publication(run_id, enrollment_sha256=enrollment_sha256)
+                receipt = lease.journal.isolation_packet_publication(
+                    run_id, enrollment_sha256=enrollment_sha256, native_namespace=config.namespace,
+                )
                 if receipt is None:
                     raise RecoveryRequired("The original isolation study has no durable publication receipt")
                 manifest_sha256, device, inode = receipt
@@ -195,7 +197,7 @@ def show_isolation_study_paused_command(*, lab: Path, run_id: str, operator_auth
     summary = {"scope": _PAUSED_SCOPE, "run_id": run_id}
     try:
         with open_native_qemu_state(config.state, operator_authorized=True) as lease:
-            retained = lease.journal.paused_report(run_id)
+            retained = lease.journal.paused_report(run_id, native_namespace=config.namespace)
         if retained is None:
             return 1, {**summary, "ok": False, "status": "no-paused-report"}
         observation, digest = retained

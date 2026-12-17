@@ -806,23 +806,30 @@ class QemuBatchJournal:
 
     def _require_native_roster(
         self, db: sqlite3.Connection, states: tuple[BatchMemberState, ...], *, expected: NetworkNamespaceIdentity | None = None,
+        receipt: Literal["exact", "legacy"] | None = None,
     ) -> None:
         """Recheck positive claims without making cleanup depend on a successful launch."""
-        if self._verify_native_guards(db, states, expected=expected):
+        if self._verify_native_guards(db, states, expected=expected, receipt=receipt):
             self._verified_generations(states, "Native QEMU admission")
 
     def _verify_native_guards(
         self, db: sqlite3.Connection, states: tuple[BatchMemberState, ...], *, expected: NetworkNamespaceIdentity | None = None,
+        receipt: Literal["exact", "legacy"] | None = None,
     ) -> bool:
         owner = states[0].owner
         network = self._native_namespace(db, owner.run_id, owner.boot_id)
-        if expected is not None and network != expected:
-            raise RecoveryRequired("Native admission requires the original reserved network namespace")
+        # Historical plan-only and manifest-pinned receipts may predate namespace reservations.
+        if expected is not None and type(expected) is not NetworkNamespaceIdentity:
+            raise ValueError("Native verification requires an exact network namespace identity")
+        if network != expected and not (receipt == "legacy" and network is None):
+            raise RecoveryRequired("Native verification requires the original reserved network namespace")
         marked = self._native_reservation(db, owner.run_id)
         # Guarded dispatch also exists in journals that predate native reservation markers.
         guards = tuple(self._native_guard_dispatch(db, state) for state in states)
         if not marked and not any(guards):
             return False
+        if receipt == "exact" and network is None:
+            raise RecoveryRequired("Native verification requires the original reserved network namespace")
         identities = [guard.identity for guard in guards if guard is not None and guard.identity is not None]
         if len(identities) != len(states):
             raise RecoveryRequired("Native QEMU requires every original native guard receipt")
@@ -1068,7 +1075,9 @@ class QemuBatchJournal:
             raise RecoveryRequired("The stored QEMU paused qualification report is invalid")
         return row[0], row[1]
 
-    def paused_report(self, run_id: str) -> tuple[dict[str, object], str] | None:
+    def paused_report(
+        self, run_id: str, *, native_namespace: NetworkNamespaceIdentity | None = None,
+    ) -> tuple[dict[str, object], str] | None:
         """Verify a retained report from a finished paused-only run, if present."""
         _require_format(run_id, _HEX_ID, "run ID")
         with self._database() as db:
@@ -1081,7 +1090,9 @@ class QemuBatchJournal:
                 raise RecoveryRequired("A QEMU paused enrollment lacks its original paused-only reservation")
             if marker is None or not marker["has_report"]:
                 return None
-            self._require_native_roster(db, states)
+            self._require_native_roster(
+                db, states, expected=native_namespace, receipt="legacy" if enrollment_sha256 is None else "exact",
+            )
             payload, digest = self._stored_paused_report(db, run_id)
             report = self._verify_paused_report(run_id, payload, digest, enrollment_sha256=enrollment_sha256)
             return report, digest
@@ -1102,7 +1113,8 @@ class QemuBatchJournal:
         return True
 
     def _require_packet_publication_run(
-        self, db: sqlite3.Connection, run_id: str, kind: _PacketKind,
+        self, db: sqlite3.Connection, run_id: str, kind: _PacketKind, *,
+        native_namespace: NetworkNamespaceIdentity | None, legacy: bool = False,
     ) -> tuple[BatchMemberState, ...]:
         if self._active_run(db) is not None:
             raise RecoveryRequired(f"{kind} packet publication requires an idle QEMU batch journal")
@@ -1114,7 +1126,7 @@ class QemuBatchJournal:
             raise RecoveryRequired(f"{kind} packet publication requires the original finished run without a paused-only reservation")
         if kind == "UDP probe" and len(states) != 2:
             raise RecoveryRequired("UDP probe packet publication requires exactly two retired guests")
-        self._verify_native_guards(db, states)
+        self._verify_native_guards(db, states, expected=native_namespace, receipt="legacy" if legacy else "exact")
         return states
 
     @staticmethod
@@ -1185,50 +1197,59 @@ class QemuBatchJournal:
     def record_dns_packet_publication(
         self, run_id: str, *, manifest_sha256: str, directory_device: int, directory_inode: int,
         generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str,
+        native_namespace: NetworkNamespaceIdentity | None = None,
     ) -> None:
         """Bind one exact DNS packet to the retired guests and reviewed enrollment under the held lease."""
         _require_format(enrollment_sha256, _SHA256, "DNS enrollment digest")
         self._record_packet_publication(
             run_id, kind="DNS", manifest_sha256=manifest_sha256, directory_device=directory_device,
             directory_inode=directory_inode, generations=generations, enrollment_sha256=enrollment_sha256,
+            native_namespace=native_namespace,
         )
 
     def record_isolation_packet_publication(
         self, run_id: str, *, manifest_sha256: str, directory_device: int, directory_inode: int,
         generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str,
+        native_namespace: NetworkNamespaceIdentity | None = None,
     ) -> None:
         """Bind the exact isolation packet, retired roster and reviewed enrollment under the held lease."""
         _require_format(enrollment_sha256, _SHA256, "isolation enrollment digest")
         self._record_packet_publication(
             run_id, kind="isolation", manifest_sha256=manifest_sha256, directory_device=directory_device,
             directory_inode=directory_inode, generations=generations, enrollment_sha256=enrollment_sha256,
+            native_namespace=native_namespace,
         )
 
     def record_udp_batch_packet_publication(
         self, run_id: str, *, manifest_sha256: str, directory_device: int, directory_inode: int,
         generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str,
+        native_namespace: NetworkNamespaceIdentity | None = None,
     ) -> None:
         """Bind the exact UDP batch packet, retired roster and reviewed enrollment under the held lease."""
         _require_format(enrollment_sha256, _SHA256, "UDP batch enrollment digest")
         self._record_packet_publication(
             run_id, kind="UDP batch", manifest_sha256=manifest_sha256, directory_device=directory_device,
             directory_inode=directory_inode, generations=generations, enrollment_sha256=enrollment_sha256,
+            native_namespace=native_namespace,
         )
 
     def record_udp_probe_packet_publication(
         self, run_id: str, *, manifest_sha256: str, directory_device: int, directory_inode: int,
         generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str,
+        native_namespace: NetworkNamespaceIdentity | None = None,
     ) -> None:
         """Bind the exact single UDP probe packet, retired pair and reviewed enrollment under the held lease."""
         _require_format(enrollment_sha256, _SHA256, "UDP probe enrollment digest")
         self._record_packet_publication(
             run_id, kind="UDP probe", manifest_sha256=manifest_sha256, directory_device=directory_device,
             directory_inode=directory_inode, generations=generations, enrollment_sha256=enrollment_sha256,
+            native_namespace=native_namespace,
         )
 
     def _record_packet_publication(
         self, run_id: str, *, kind: _PacketKind, manifest_sha256: str, directory_device: int, directory_inode: int,
         generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str,
+        native_namespace: NetworkNamespaceIdentity | None,
     ) -> None:
         _require_format(run_id, _HEX_ID, "run ID")
         _require_format(manifest_sha256, _SHA256, f"{kind} packet manifest SHA-256")
@@ -1246,7 +1267,7 @@ class QemuBatchJournal:
         table = _PACKET_PUBLICATION_TABLES[kind]
         protocol = 2 if kind == "DNS" else 1
         with self._database(write=True) as db:
-            states = self._require_packet_publication_run(db, run_id, kind)
+            states = self._require_packet_publication_run(db, run_id, kind, native_namespace=native_namespace)
             expected = self._verified_generations(states, f"{kind} packet publication")
             if set(generations) != set(expected):
                 raise RecoveryRequired(f"The {kind} packet guest generations differ from the original finished run")
@@ -1268,6 +1289,7 @@ class QemuBatchJournal:
 
     def dns_packet_publication(
         self, run_id: str, *, enrollment_sha256: str, legacy_manifest_sha256: str | None = None,
+        native_namespace: NetworkNamespaceIdentity | None = None,
     ) -> DnsPacketPublicationReceipt | None:
         """Verify the exact enrollment, or a legacy receipt using its explicit manifest pin."""
         _require_format(run_id, _HEX_ID, "run ID")
@@ -1276,11 +1298,13 @@ class QemuBatchJournal:
             _require_format(legacy_manifest_sha256, _SHA256, "legacy DNS packet manifest SHA-256")
         bound_table, legacy_table = _PACKET_PUBLICATION_TABLES["DNS"], _LEGACY_DNS_PACKET_PUBLICATIONS
         with self._database() as db:
-            states = self._require_packet_publication_run(db, run_id, "DNS")
             bound = self._has_dns_packet_publication(db, run_id, bound_table, protocol=2)
             legacy = self._has_dns_packet_publication(db, run_id, legacy_table, protocol=1)
             if bound and legacy:
                 raise RecoveryRequired("The run has conflicting DNS packet publication receipts")
+            states = self._require_packet_publication_run(
+                db, run_id, "DNS", native_namespace=native_namespace, legacy=legacy,
+            )
             if not bound and not legacy:
                 return None
             if legacy:
@@ -1306,28 +1330,40 @@ class QemuBatchJournal:
                 raise RecoveryRequired("The legacy DNS packet manifest differs from its explicit SHA-256 pin")
             return DnsPacketPublicationReceipt(manifest, device, inode, verification)
 
-    def isolation_packet_publication(self, run_id: str, *, enrollment_sha256: str) -> tuple[str, int, int] | None:
+    def isolation_packet_publication(
+        self, run_id: str, *, enrollment_sha256: str, native_namespace: NetworkNamespaceIdentity | None = None,
+    ) -> tuple[str, int, int] | None:
         """Read a retained isolation binding for the exact reviewed enrollment without changing state."""
         _require_format(enrollment_sha256, _SHA256, "isolation enrollment digest")
-        return self._packet_publication(run_id, kind="isolation", enrollment_sha256=enrollment_sha256)
+        return self._packet_publication(
+            run_id, kind="isolation", enrollment_sha256=enrollment_sha256, native_namespace=native_namespace,
+        )
 
-    def udp_batch_packet_publication(self, run_id: str, *, enrollment_sha256: str) -> tuple[str, int, int] | None:
+    def udp_batch_packet_publication(
+        self, run_id: str, *, enrollment_sha256: str, native_namespace: NetworkNamespaceIdentity | None = None,
+    ) -> tuple[str, int, int] | None:
         """Read a retained UDP batch binding for the exact reviewed enrollment without changing state."""
         _require_format(enrollment_sha256, _SHA256, "UDP batch enrollment digest")
-        return self._packet_publication(run_id, kind="UDP batch", enrollment_sha256=enrollment_sha256)
+        return self._packet_publication(
+            run_id, kind="UDP batch", enrollment_sha256=enrollment_sha256, native_namespace=native_namespace,
+        )
 
-    def udp_probe_packet_publication(self, run_id: str, *, enrollment_sha256: str) -> tuple[str, int, int] | None:
+    def udp_probe_packet_publication(
+        self, run_id: str, *, enrollment_sha256: str, native_namespace: NetworkNamespaceIdentity | None = None,
+    ) -> tuple[str, int, int] | None:
         """Read a retained single UDP probe binding for the exact reviewed enrollment without changing state."""
         _require_format(enrollment_sha256, _SHA256, "UDP probe enrollment digest")
-        return self._packet_publication(run_id, kind="UDP probe", enrollment_sha256=enrollment_sha256)
+        return self._packet_publication(
+            run_id, kind="UDP probe", enrollment_sha256=enrollment_sha256, native_namespace=native_namespace,
+        )
 
     def _packet_publication(
-        self, run_id: str, *, kind: _PacketKind, enrollment_sha256: str,
+        self, run_id: str, *, kind: _PacketKind, enrollment_sha256: str, native_namespace: NetworkNamespaceIdentity | None,
     ) -> tuple[str, int, int] | None:
         _require_format(run_id, _HEX_ID, "run ID")
         table = _PACKET_PUBLICATION_TABLES[kind]
         with self._database() as db:
-            states = self._require_packet_publication_run(db, run_id, kind)
+            states = self._require_packet_publication_run(db, run_id, kind, native_namespace=native_namespace)
             if not self._packet_publication_schema(db, table, kind):
                 return None
             stored = self._stored_packet_publication(db, run_id, table, kind)

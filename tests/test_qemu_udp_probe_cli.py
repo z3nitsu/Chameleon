@@ -294,7 +294,9 @@ class NativeUdpProbeCliTests(unittest.TestCase):
             )
             self.load.assert_called_once_with(Path("topology.json"), Path("private.json"))
             open_state.assert_called_once_with(self.config.state, operator_authorized=True)
-            lease.journal.udp_probe_packet_publication.assert_called_once_with(_RUN, enrollment_sha256=enrollment)
+            lease.journal.udp_probe_packet_publication.assert_called_once_with(
+                _RUN, enrollment_sha256=enrollment, native_namespace=self.config.namespace,
+            )
             resume.assert_called_once_with(
                 Path("private-output").absolute(), owner_uid=self.config.policy.uid, run_id=_RUN, manifest_sha256=pin,
                 directory_device=24, directory_inode=32, budget=Budget(_RUN, 208.0, self.cancellation),

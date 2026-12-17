@@ -222,7 +222,9 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             code, report = _command(_RESUME_PUBLICATION, _ACTIVE, "--lab", str(_LAB),
                                     "--output", str(_OUTPUT), "--operator-authorized", "--timeout", "8")
         self.assertEqual((code, report), (0, {"ok": True, **retained, "enrollment_verification": "exact-enrollment"}))
-        read.assert_called_once_with(_ACTIVE, enrollment_sha256=enrollment, legacy_manifest_sha256=None)
+        read.assert_called_once_with(
+            _ACTIVE, enrollment_sha256=enrollment, legacy_manifest_sha256=None, native_namespace=self.config.namespace,
+        )
         lease.recheck.assert_called_once_with()
         self.assertEqual(resume.call_args.args, (_OUTPUT.absolute(),))
         self.assertEqual(resume.call_args.kwargs, {
@@ -269,7 +271,9 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
                                     "--output", str(_OUTPUT), "--operator-authorized")
         self.assertEqual((code, report["ok"], report["run_id"], report["error"]), (1, False, _ACTIVE, str(mismatch)))
         self.assertNotIn("enrollment_verification", report)
-        read.assert_called_once_with(_ACTIVE, enrollment_sha256=current, legacy_manifest_sha256=None)
+        read.assert_called_once_with(
+            _ACTIVE, enrollment_sha256=current, legacy_manifest_sha256=None, native_namespace=self.config.namespace,
+        )
         for operation in (lease.recheck, resume, output, run, self.pin):
             operation.assert_not_called()
 
@@ -289,14 +293,18 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         ):
             code, rejected = _command(*args)
             self.assertEqual((code, rejected["ok"], rejected["error"]), (1, False, str(explicit)))
-            read.assert_called_once_with(_ACTIVE, enrollment_sha256=enrollment, legacy_manifest_sha256=None)
+            read.assert_called_once_with(
+                _ACTIVE, enrollment_sha256=enrollment, legacy_manifest_sha256=None, native_namespace=self.config.namespace,
+            )
             lease.recheck.assert_not_called()
             resume.assert_not_called()
             code, report = _command(*args, "--legacy-manifest-sha256", digest)
         self.assertEqual((code, report), (0, {
             "ok": True, "manifest_sha256": digest, "enrollment_verification": "legacy-generations-only",
         }))
-        read.assert_called_with(_ACTIVE, enrollment_sha256=enrollment, legacy_manifest_sha256=digest)
+        read.assert_called_with(
+            _ACTIVE, enrollment_sha256=enrollment, legacy_manifest_sha256=digest, native_namespace=self.config.namespace,
+        )
         resume.assert_called_once()
         self.assertEqual(resume.call_args.kwargs["manifest_sha256"], digest)
         self.pin.assert_not_called()
@@ -407,7 +415,7 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         }))
         self.load.assert_called_once_with(_LAB)
         state.assert_called_once_with(self.config.state, operator_authorized=True)
-        read.assert_called_once_with(_ACTIVE)
+        read.assert_called_once_with(_ACTIVE, native_namespace=self.config.namespace)
         for operation in (self.pin, provider, output, publish, recover, enrollment_hash):
             operation.assert_not_called()
 

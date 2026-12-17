@@ -834,7 +834,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
                     managed.stop(budget=self.budget)
                 self.assertEqual(self.journal.active_run_id(), RUN)
                 with self.assertRaisesRegex(RecoveryRequired, "original finished run"):
-                    self.journal.paused_report(RUN)
+                    self.journal.paused_report(RUN, native_namespace=self.namespace.identity)
             self.assertEqual([item.args[0].owner for item in provider.stop_verified.call_args_list], list(reversed(owners)))
             with self.open_batch(recover=True) as recovery:
                 gate.reset_mock()
@@ -843,7 +843,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
                     call("lease"), call("namespace"), call("inventory"), call("namespace"), call("lease"),
                 ])
                 self.assertIsNone(self.journal.active_run_id())
-                self.assertIsNone(self.journal.paused_report(RUN))
+                self.assertIsNone(self.journal.paused_report(RUN, native_namespace=self.namespace.identity))
                 recovery.stop(budget=self.budget)
         self.assertEqual(provider.stop_verified.call_count, len(owners))
         self.assertEqual(self.loopback_inventory.call_count, 2)
@@ -905,7 +905,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.exit_signal = contexts.enter_context(patch.object(signal, "pidfd_send_signal", create=True))
             managed = contexts.enter_context(self.open_batch())
             contexts.enter_context(managed._prepare_launch(self.namespace, self.budget))
-            owners = self.journal.reserve(RUN, NAMESPACE.boot_id)
+            owners = self.journal.reserve(RUN, NAMESPACE.boot_id, native_guard_required=True, native_namespace=NAMESPACE)
             for index, owner in enumerate(owners):
                 argv = f"qemu-system-x86_64\0-name\0chameleon-{owner.launch_id}\0".encode("ascii")
                 generation = BatchGeneration(_PID + index, _START_TICKS + index, sha256(argv).hexdigest())
@@ -919,10 +919,18 @@ class NativeQemuLauncherTests(unittest.TestCase):
                     si_pid=generation.pid, si_signo=signal.SIGCHLD, si_code=os.CLD_EXITED, si_status=0,
                 )
                 intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
+                self.journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=NAMESPACE)
                 contexts.enter_context(provider.call_args.kwargs["launch"](intent, self.budget))
+                guard = replace(
+                    _GUARD, pid=generation.pid, start_ticks=generation.start_ticks, boot_id=NAMESPACE.boot_id,
+                    process_inode=generation.pid, pidfd_inode=generation.pid,
+                )
+                self.journal.record_native_guard(intent, identity=guard, argv_sha256=generation.argv_sha256)
                 self.journal.acknowledge(intent, generation=generation)
             for owner in owners:
-                self.journal.acknowledge(self.journal.begin(owner, BatchOperation.RESUME))
+                self.journal.acknowledge(self.journal.begin(
+                    owner, BatchOperation.RESUME, native_namespace=self.namespace.identity,
+                ))
             self.exit_poll.side_effect = tuple(watchers.values())
             self.exit_waitid.side_effect = lambda _which, fd, _options: events[fd]
             yield managed, tuple(children.values()), watchers, events
@@ -947,18 +955,30 @@ class NativeQemuLauncherTests(unittest.TestCase):
             exits = managed.require_clean_exits(budget=self.budget)
             for entry in exits:
                 self.journal.acknowledge(self.journal.begin(entry.owner, BatchOperation.STOP))
-            self.journal.finish(RUN)
+            self.journal.finish(RUN, native_namespace=NAMESPACE)
             self.namespace.recheck.side_effect = HostLinkIdentityError("The namespace changed before publication")
-            with self.assertRaisesRegex(HostLinkIdentityError, "namespace changed before publication"):
-                managed.record_dns_packet_publication(RUN, exits, enrollment_sha256=enrollment, **binding)
-            self.assertIsNone(self.journal.dns_packet_publication(RUN, enrollment_sha256=enrollment))
+            for publish in (
+                managed.record_dns_packet_publication, managed.record_isolation_packet_publication,
+                managed.record_udp_batch_packet_publication, managed.record_udp_probe_packet_publication,
+            ):
+                with self.subTest(kind=publish.__name__), self.assertRaisesRegex(
+                    HostLinkIdentityError, "namespace changed before publication",
+                ):
+                    publish(RUN, exits, enrollment_sha256=enrollment, **binding)
+            self.assertIsNone(self.journal.dns_packet_publication(
+                RUN, enrollment_sha256=enrollment, native_namespace=self.namespace.identity,
+            ))
 
             self.namespace.recheck.side_effect = None
             managed.record_dns_packet_publication(RUN, exits, enrollment_sha256=enrollment, **binding)
-            self.assertEqual(self.journal.dns_packet_publication(RUN, enrollment_sha256=enrollment),
-                             DnsPacketPublicationReceipt(**binding, enrollment_verification="exact-enrollment"))
+            receipt = self.journal.dns_packet_publication(
+                RUN, enrollment_sha256=enrollment, native_namespace=self.namespace.identity,
+            )
+            self.assertEqual(receipt, DnsPacketPublicationReceipt(**binding, enrollment_verification="exact-enrollment"))
             with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
-                self.journal.dns_packet_publication(RUN, enrollment_sha256="e" * 64)
+                self.journal.dns_packet_publication(
+                    RUN, enrollment_sha256="e" * 64, native_namespace=self.namespace.identity,
+                )
 
     def test_pending_stop_refuses_before_polling_any_pidfd(self):
         with self.running_children() as (managed, children, _, _):
