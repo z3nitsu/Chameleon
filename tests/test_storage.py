@@ -32,13 +32,17 @@ def snapshot(name: str, *, snapshot_id: str = "1", vm_state: int = 0) -> bytes:
 
 
 def image(*entries: bytes) -> bytearray:
-    data = bytearray(CLUSTER * 6)
+    data = bytearray(CLUSTER * (5 + len(entries)))
     header = struct.pack(
         ">4sIQIIQIIQQIIQQQQII", b"QFI\xfb", 3, 0, 0, 12, VIRTUAL, 0, 1, CLUSTER * 3,
         CLUSTER, 1, len(entries), CLUSTER * 4, 0, 0, 0, 4, 112
     )
     data[:len(header)] = header
-    data[CLUSTER * 4:CLUSTER * 4 + sum(map(len, entries))] = b"".join(entries)
+    cursor = 4 * CLUSTER
+    for index, entry in enumerate(entries):
+        data[cursor:cursor + len(entry)] = entry
+        struct.pack_into(">Q", data, cursor, (5 + index) * CLUSTER)
+        cursor += len(entry)
     return data
 
 
@@ -100,6 +104,22 @@ class Qcow2MetadataTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(StorageError, "L1"):
                             inspect(disk, maximum=size)
+
+    def test_metadata_tables_may_be_adjacent_but_cannot_alias_or_overlap(self):
+        disk = image(snapshot(BASELINE), snapshot("other", snapshot_id="2"))
+        self.assertEqual(inspect(disk).snapshot_id, "1")
+        second = 4 * CLUSTER + len(snapshot(BASELINE))
+        for offset, block in ((40, 1), (40, 4), (40, 5), (48, 4), (48, 5), (4 * CLUSTER, 4), (second, 5)):
+            with self.subTest(offset=offset, block=block), self.assertRaisesRegex(StorageError, "overlap"):
+                changed = disk.copy()
+                struct.pack_into(">Q", changed, offset, block * CLUSTER)
+                inspect(changed)
+        # Separate starting clusters are insufficient when a table extends into another.
+        for offset, size in ((56, 3), (36, CLUSTER // 8 + 1), (4 * CLUSTER + 8, CLUSTER // 8 + 1)):
+            with self.subTest(offset=offset, size=size), self.assertRaisesRegex(StorageError, "overlap"):
+                changed = disk.copy()
+                struct.pack_into(">I", changed, offset, size)
+                inspect(changed)
 
     def test_snapshot_selector_requires_unique_offline_record_with_no_vm_state(self) -> None:
         for data in (
@@ -303,11 +323,12 @@ class NativeQemuStorageTests(unittest.TestCase):
                 QEMU_IMG, "create", "-q", "-f", "qcow2", "-o", "cluster_size=512", str(disk), "2G",
             ], check=True, timeout=10)
             subprocess.run([QEMU_IMG, "snapshot", "-c", BASELINE, str(disk)], check=True, timeout=10)
+            subprocess.run([QEMU_IMG, "snapshot", "-c", "other", str(disk)], check=True, timeout=10)
             with disk.open("rb") as stream:
                 metadata = inspect_qcow2(
                     stream, file_size=disk.stat().st_size, snapshot_name=BASELINE, max_virtual_bytes=2**31,
                 )
-            self.assertEqual((metadata.cluster_bytes, metadata.virtual_bytes), (512, 2**31))
+            self.assertEqual((metadata.cluster_bytes, metadata.virtual_bytes, metadata.snapshot_count), (512, 2**31, 2))
 
     def test_inspects_real_qemu_img_snapshot_without_writing_the_disk(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -129,9 +129,13 @@ def _read_at(stream: BinaryIO, offset: int, count: int, file_size: int) -> bytes
     return data
 
 
-def _table_range(offset: int, count: int, file_size: int, cluster: int) -> None:
+type _Extent = tuple[int, int]
+
+
+def _table_range(offset: int, count: int, file_size: int, cluster: int) -> _Extent:
     if offset < cluster or offset % cluster or count < 1 or offset + count > file_size:
         raise StorageError("QCOW2 metadata table has an invalid range")
+    return offset, offset + count
 
 
 def _minimum_l1_bytes(virtual_size: int, cluster: int) -> int:
@@ -141,10 +145,10 @@ def _minimum_l1_bytes(virtual_size: int, cluster: int) -> int:
     return 8 * ((virtual_size + span - 1) // span)
 
 
-def _check_l1(offset: int, entries: int, file_size: int, cluster: int, virtual_size: int) -> None:
+def _l1_range(offset: int, entries: int, file_size: int, cluster: int, virtual_size: int) -> _Extent:
     if entries * 8 < _minimum_l1_bytes(virtual_size, cluster):
         raise StorageError("QCOW2 L1 table cannot cover the virtual disk")
-    _table_range(offset, entries * 8, file_size, cluster)
+    return _table_range(offset, entries * 8, file_size, cluster)
 
 
 def _extensions(stream: BinaryIO, header_size: int, cluster: int, file_size: int) -> None:
@@ -168,11 +172,13 @@ def _extensions(stream: BinaryIO, header_size: int, cluster: int, file_size: int
 
 def _snapshot_metadata(
     stream: BinaryIO, file_size: int, cluster: int, table: int, count: int, name: str, virtual_size: int
-) -> str:
+) -> tuple[str, list[_Extent]]:
     _table_range(table, _SNAPSHOT.size, file_size, cluster)
-    cursor = table
+    extents = []
+    end = table
     matches = []
     for _ in range(count):
+        cursor = (end + 7) & ~7
         l1, l1_size, id_size, name_size, _, _, _, legacy_vm_state, extra_size = _SNAPSHOT.unpack(
             _read_at(stream, cursor, _SNAPSHOT.size, file_size)
         )
@@ -191,12 +197,13 @@ def _snapshot_metadata(
                 or not snapshot_id.isascii() or not snapshot_id.isprintable()
             ):
                 raise StorageError("QCOW2 baseline must identify an unambiguous, offline snapshot of the bound size")
-            _check_l1(l1, l1_size, file_size, cluster, virtual_size)
             matches.append(snapshot_id)
-        cursor += (_SNAPSHOT.size + len(body) + 7) & ~7
+        extents.append(_l1_range(l1, l1_size, file_size, cluster, snapshot_virtual_size))
+        end = cursor + _SNAPSHOT.size + len(body)
     if len(matches) != 1:
         raise StorageError("QCOW2 does not contain exactly one matching offline snapshot")
-    return matches[0]
+    extents.append((table, end))
+    return matches[0], extents
 
 
 def inspect_qcow2(stream: BinaryIO, *, file_size: int, snapshot_name: str, max_virtual_bytes: int) -> Qcow2Metadata:
@@ -215,10 +222,15 @@ def inspect_qcow2(stream: BinaryIO, *, file_size: int, snapshot_name: str, max_v
         raise StorageError("QCOW2 header geometry is invalid")
     if not 0 < virtual_size <= max_virtual_bytes or virtual_size % 512 or not 1 <= snapshots <= _MAX_SNAPSHOTS:
         raise StorageError("QCOW2 virtual size or number of snapshots is outside policy")
-    _check_l1(l1_offset, l1_size, file_size, cluster, virtual_size)
-    _table_range(refcount_offset, refcount_clusters * cluster, file_size, cluster)
+    active = _l1_range(l1_offset, l1_size, file_size, cluster, virtual_size)
+    refcounts = _table_range(refcount_offset, refcount_clusters * cluster, file_size, cluster)
     _extensions(stream, header_size, cluster, file_size)
-    snapshot_id = _snapshot_metadata(stream, file_size, cluster, snapshot_offset, snapshots, snapshot_name, virtual_size)
+    snapshot_id, extents = _snapshot_metadata(
+        stream, file_size, cluster, snapshot_offset, snapshots, snapshot_name, virtual_size,
+    )
+    ordered = sorted([active, refcounts, *extents])
+    if any(end > start for (_, end), (start, _) in zip(ordered, ordered[1:])):
+        raise StorageError("QCOW2 metadata tables overlap")
     return Qcow2Metadata(virtual_size, cluster, snapshots, snapshot_id)
 
 

@@ -100,6 +100,17 @@ class DeviceRefusalStorageTests(unittest.TestCase):
         small = row["qcow2"] | {"cluster_bytes": 512, "snapshot_count": 128}
         self.refuse(row | {"file_bytes": 1024, "qcow2": small})
 
+    def test_disjoint_metadata_must_fit_even_when_each_table_fits_alone(self):
+        # With one short snapshot and tiny L1 tables, the header, refcount
+        # table and two other tables precede the last eight-byte L1 entry.
+        for count in (1, 2, 4):
+            metadata = replace(STORAGE.qcow2, snapshot_count=count)
+            minimum = (3 + count) * metadata.cluster_bytes + 8
+            receipt = replace(STORAGE, qcow2=metadata, file_bytes=minimum)
+            with self.subTest(count=count):
+                self.assertEqual(read_device_storage(asdict(receipt), BINDING, POLICY), receipt)
+                self.refuse(asdict(replace(receipt, file_bytes=minimum - 1)))
+
     def test_rejects_unsupported_linux_revisions(self):
         row = asdict(STORAGE)
         for field, invalid in (

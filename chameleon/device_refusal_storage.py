@@ -47,7 +47,14 @@ def _metadata(value: object, binding: LabBinding, policy: StoragePolicy, size: i
     table = (count - 1) * aligned + selected
     if count > 1:
         table = min(table, (count - 2) * aligned + ((selected + 7) & ~7) + minimum)
-    if size < cluster + max(cluster, table, _minimum_l1_bytes(virtual, cluster)):
+    # Each table starts on its own cluster. The active and selected L1
+    # tables cover the bound size. Other snapshots need at least one entry.
+    # Only the final table can end without padding to the next cluster.
+    l1 = _minimum_l1_bytes(virtual, cluster)
+    lengths = [table, l1, l1] + [8] * (count - 1)
+    padding = [(-length) % cluster for length in lengths]
+    required = 2 * cluster + sum(lengths) + sum(padding) - max(padding)
+    if size < required:
         raise EvidenceError("The recorded disk cannot hold the required QCOW2 metadata")
     return Qcow2Metadata(virtual, cluster, count, identifier)
 
