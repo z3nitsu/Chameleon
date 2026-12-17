@@ -129,7 +129,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                 self.scenario.root, self.scenario.evidence, self.scenario.lab, reference, "0" * 64,
             )
 
-    def _next_run(self, *, reused_definitions=None, reused_generation=None):
+    def _next_run(self, *, reused_definitions=None, reused_generation=None, start_offset=100):
         # Rebind the scripted provider's console paths and domain definitions. Both
         # sessions use the original state, enrollment, controller and role journals.
         scenario = self.scenario
@@ -164,8 +164,10 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
             arguments = replace(process.link.arguments, domain_xml_sha256=projection.domain_xml_sha256)
             # A reused simulator still requires an earlier or simultaneous analysis start.
             simultaneous = reused_generation is fixture.SIMULATOR and role is fixture.ANALYSIS
-            tick_delta = 0 if role is reused_generation or simultaneous else 100
-            pid_delta = 1000 if simultaneous else 0
+            tick_delta = start_offset if role is fixture.ANALYSIS else 100
+            if role is reused_generation or simultaneous:
+                tick_delta = 0
+            pid_delta = 1000 if tick_delta == 0 and role is not reused_generation else 0
             runtime = replace(
                 process, pid=process.pid + pid_delta, start_ticks=process.start_ticks + tick_delta,
                 link=replace(process.link, arguments=arguments),
@@ -282,9 +284,9 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         record, prefix, _ = self._interrupt_with_tap_samples()
         self.assertEqual(self._verify(record, prefix)["packet_coverage"], "unavailable")
 
-    def _qualify(self, *, observe_taps=False, reused_definitions=None, reused_generation=None):
+    def _qualify(self, *, observe_taps=False, reused_definitions=None, reused_generation=None, start_offset=100):
         reference, digest = self._complete_reference()
-        self._next_run(reused_definitions=reused_definitions, reused_generation=reused_generation)
+        self._next_run(reused_definitions=reused_definitions, reused_generation=reused_generation, start_offset=start_offset)
         if observe_taps:
             record, prefix, taps = self._interrupt_with_tap_samples()
         else:
@@ -475,6 +477,18 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
 
     def test_interruption_rejects_reference_simulator_generation(self):
         self._reject_reused_generation(fixture.SIMULATOR)
+
+    def test_interruption_cannot_predate_the_reference_even_with_four_distinct_processes(self):
+        # Both launches have valid internal order and all four identities are distinct.
+        report = self._qualify(observe_taps=True, start_offset=-1)
+        with self.assertRaisesRegex(ConfigurationError, "start ticks"):
+            qualification.verify_interruption_order(self.scenario.root, report["reference"], report["run_id"])
+        with self.assertRaisesRegex(ConfigurationError, "start ticks"):
+            self._verify_history(*self._receipt(report), require_tap_features=True)
+
+    def test_distinct_interruption_process_can_share_a_start_tick_with_the_reference(self):
+        report = self._qualify(observe_taps=True, start_offset=0)
+        self.assertIs(self._verify_history(*self._receipt(report), require_tap_features=True)["ok"], True)
 
     def test_interruption_rejects_reassigned_generation_even_with_new_active_id(self):
         report = self._qualify()

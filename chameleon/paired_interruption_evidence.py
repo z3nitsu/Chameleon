@@ -23,7 +23,7 @@ from .paired_state import _ANALYSIS_DB, _SIMULATOR_DB
 from .pcap import PCAP_COLLECTOR
 from .replay import ReplayError, prepare_bundle_replay
 from .replay_verification import replay_source_pin, verify_replay_bundles
-from .smoke_journal import Mutation, _digest
+from .smoke_journal import Mutation, _UNSIGNED_TEXT, _digest
 from .world_repeatability_observations import assess_world_repeatability_run
 
 
@@ -53,7 +53,8 @@ def verify_interruption_order(
     ):
         raise ConfigurationError("The settled reference must precede the interruption in the controller journal")
     definitions: set[str] = set()
-    generations: set[tuple[int, str]] = set()
+    generations: set[tuple[int, int]] = set()
+    starts: dict[str, list[int]] = {reference: [], run_id: []}
     for name in (_ANALYSIS_DB, _SIMULATOR_DB):
         with (
             _controller_database(state.absolute(), name=name, max_file_bytes=None) as path,
@@ -80,15 +81,22 @@ def verify_interruption_order(
                 raise ConfigurationError("Invalid paired fixture definition digest") from exc
             # The individual startup checks validate canonical ticks and the same enrolled boot.
             # A libvirt active ID can change without establishing a new host process.
-            for _, _, pid, ticks in rows:
-                if type(pid) is not int or type(ticks) is not str:
-                    raise ConfigurationError("Missing paired QEMU generation")
-                generations.add((pid, ticks))
+            for experiment, _, pid, ticks in rows:
+                if (
+                    type(pid) is not int or not 1 < pid < 2**31
+                    or type(ticks) is not str or not _UNSIGNED_TEXT.fullmatch(ticks) or not 0 < int(ticks) < 2**64
+                ):
+                    raise ConfigurationError("Invalid paired QEMU generation")
+                start = int(ticks)
+                generations.add((pid, start))
+                starts[experiment].append(start)
     # Each inactive XML includes a console path specific to both the role and the run ID.
     if len(definitions) != 4:
         raise ConfigurationError("The reference and interruption require distinct fixture definitions across both roles")
     if len(generations) != 4:
         raise ConfigurationError("The reference and interruption require distinct QEMU generations across both roles")
+    if max(starts[reference]) > min(starts[run_id]):
+        raise ConfigurationError("QEMU start ticks contradict the reference and interruption journal order")
     return baseline, current
 
 
