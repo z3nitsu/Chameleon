@@ -42,7 +42,7 @@ The recorded Slow Internet policy specified 150 ms simulator egress delay, 5% pa
 
 Neighbor policy, VM identity, lab binding and baseline image identity differed together. Two runs per condition cannot establish why the original DNS lookups timed out. Direct observation of neighbor resolution and simulator-side responses would help distinguish explanations.
 
-During preparation of the follow-up deployment, two attempts stopped before the analysis VM resumed. The controller reset both roles. A separate diagnostic run completed. These three attempts remain outside the selected comparison. [Qualification record and exclusions](STATUS.md#worlds-and-evidence)
+During preparation of the follow-up deployment, two attempts stopped before the analysis VM resumed. The controller reset both roles. A separate diagnostic run completed. These three attempts remain outside the selected comparison. [Qualification record and exclusions](VALIDATION.md#worlds-and-evidence)
 
 ## Reproduce the comparison
 

@@ -109,7 +109,7 @@ The manifest preserves experiment ID, fixture SHA-256, submitted and resolved wo
 
 ## Comparison and replay
 
-The CLI compares verified evidence cohorts, exports immutable replay inputs, and admits eligible Blackout replays through the same enrolled controller. A replay uses a fresh run ID, preserves the source evidence, and records its own cleanup outcome. The paired operator session checks the sealed source's pair enrollment, world, collector policy and simulator startup bytes before scheduling replay. Native paired replays have verified their source lineage. Live paired collector interruption remains open. [Comparison and replay contracts](COMPARISON.md) · [Verification record](STATUS.md#comparison-and-replay)
+The CLI compares verified evidence cohorts, exports immutable replay inputs, and admits eligible Blackout replays through the same enrolled controller. A replay uses a fresh run ID, preserves the source evidence, and records its own cleanup outcome. The paired operator session checks the sealed source's pair enrollment, world, collector policy and simulator startup bytes before scheduling replay. Native paired replays have verified their source lineage. Live paired collector interruption remains open. [Comparison and replay contracts](COMPARISON.md) · [Verification record](VALIDATION.md#comparison-and-replay)
 
 The [study comparison](COMPARISON.md#compare-two-studies-with-one-replaced-cohort) reuses the five-world verifier. It compares two independently pinned cohorts for the same effective world while keeping all other recordings fixed. The combined evidence budget counts each distinct experiment once. The report lists the shared control results separately so that a reused run cannot inflate the number of observations.
 

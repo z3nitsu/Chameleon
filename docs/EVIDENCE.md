@@ -66,7 +66,7 @@ Run both commands as that operator in the same mount namespace. [Preparation](..
 )
 ```
 
-Require a successful exit and `ok: true`. The report records `ENOSPC` for allocation and publication. Recovery in a separate process must publish the pending run under its original ID, preserve the baseline manifest and console, verify cleanup and leave no publication pending. The controller checks the run ID and pending terminal record under the recovery lease before recording a retry. A stale receipt cannot authorize a different pending run, changed terminal result or new VM cleanup. Preserve the two sealed bundles from the qualification subdirectory and verify their manifest pins on durable storage before retiring the mount. Host-wide capacity and live guest fault handling require separate tests. [Recorded results](STATUS.md#worlds-and-evidence)
+Require a successful exit and `ok: true`. The report records `ENOSPC` for allocation and publication. Recovery in a separate process must publish the pending run under its original ID, preserve the baseline manifest and console, verify cleanup and leave no publication pending. The controller checks the run ID and pending terminal record under the recovery lease before recording a retry. A stale receipt cannot authorize a different pending run, changed terminal result or new VM cleanup. Preserve the two sealed bundles from the qualification subdirectory and verify their manifest pins on durable storage before retiring the mount. Host-wide capacity and live guest fault handling require separate tests. [Recorded results](VALIDATION.md#worlds-and-evidence)
 
 ## Test Blackout storage with a scripted provider
 
