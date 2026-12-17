@@ -104,6 +104,8 @@ class PairedInterruptionPrefixTests(unittest.TestCase):
             packet_auxdata=self.sample.packet_auxdata,
         )
         verify_reference_exchange(reference, self.lab)
+        with self.assertRaisesRegex(ConfigurationError, "unretained"):
+            verify_reference_exchange(replace(reference, kernel_packets=reference.packet_records + 1), self.lab)
         with self.assertRaisesRegex(ConfigurationError, "execution"):
             verify_reference_exchange(replace(reference, closed=replace(closed, after_ns=end + 1)), self.lab)
 

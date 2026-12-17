@@ -41,6 +41,8 @@ def verify_reference_exchange(sample: PairedDnsCaptureEvidence, lab: PairedNetwo
     """Apply the trigger's DNS checks to an earlier closed capture, which can also contain TCP."""
     if type(sample) is not PairedDnsCaptureEvidence or sample.limit is not None or sample.kernel_drops:
         raise ConfigurationError("Interruption requires a closed reference capture without limits or socket drops")
+    if sample.kernel_packets != sample.packet_records:
+        raise ConfigurationError("The reference socket counted unretained packets")
     _verify_exchange(sample, lab)
 
 

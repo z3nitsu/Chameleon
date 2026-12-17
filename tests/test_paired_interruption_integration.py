@@ -98,14 +98,14 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
     def _verify(self, record, prefix):
         return qualification._verify_run(self.scenario.root, self.scenario.evidence, self.scenario.lab, record, prefix)
 
-    def _complete_reference(self):
+    def _complete_reference(self, *, unretained=0):
         self.dns.configure_capture(include_tcp=True)
         result = self.dns.result
         writer = PacketCapturePcap()
         for i, row in enumerate(iter_managed_pcap(result.pcap)):
             frame = udp_checksum_frame(row.frame, "partial") if i in (0, 2) else row.frame
             writer.append(frame, seconds=row.seconds, nanoseconds=row.nanoseconds)
-        self.dns.result = replace(result, pcap=writer.to_bytes(), kernel_packets=writer.record_count, kernel_drops=0)
+        self.dns.result = replace(result, pcap=writer.to_bytes(), kernel_packets=writer.record_count + unretained, kernel_drops=0)
         with patch.object(provider, "transcript", return_value=_transcript(0)[:3]):
             record = self.dns.session(capture_tcp=True).run()
         self.assertEqual((record.outcome, record.exit_code), (Outcome.COMPLETED, 0))
@@ -116,6 +116,10 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                 self.scenario.root, self.scenario.evidence, self.scenario.lab, record.run_id, digest,
             )
         return record.run_id, digest
+
+    def test_closed_reference_requires_every_counted_packet_even_without_drops(self):
+        with self.assertRaisesRegex(ConfigurationError, "unretained"):
+            self._complete_reference(unretained=1)
 
     def test_completed_source_with_tcp_and_dns_is_an_eligible_reference_only_at_its_pin(self):
         reference, _ = self._complete_reference()
