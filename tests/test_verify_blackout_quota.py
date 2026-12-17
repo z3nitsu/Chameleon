@@ -56,6 +56,24 @@ class QuotaArchiveVolumeTests(unittest.TestCase):
             dispatch.assert_not_called()
         case.volume.require_staging_space.assert_not_called()
 
+    def test_legacy_trial_with_one_generation_cannot_prove_two_boots(self):
+        # Recreate a formerly accepted trial with internally consistent samples,
+        # manifest pins and journal digest. Restore the check before archive readback.
+        with (
+            patch("test_smoke_control._ScriptedProvider.next_generation"),
+            patch.object(journal.BlackoutQuotaFacts, "distinct_generation_from", return_value=True),
+        ):
+            case, report = prepare_trial(self)
+        self.assertTrue(report["ok"])
+        raw = _frame(report)
+        copy = case.root.parent / "archive"
+        copytree(case.root, copy)
+        with self.assertRaisesRegex(journal.BlackoutJournalError, "distinct QEMU generations"):
+            verify_blackout_quota.verify_archive(
+                case.job.state, copy, case.lab, case.policy, raw,
+                receipt_sha256=sha256(raw).hexdigest(), baseline_manifest_sha256=case.pin,
+            )
+
     def test_rejects_original_directory_and_separate_copy_on_original_device(self):
         case, report = prepare_trial(self, separate_volume=False)
         raw = _frame(report)

@@ -49,6 +49,13 @@ class _ScriptedProvider:
         self.writes = []
         self.lost_reply = None
         self.qemu = QEMU
+        self.generation = GENERATION
+
+    def next_generation(self):
+        # Model a new boot that reuses a PID after the previous QEMU process exited.
+        self.case.assertTrue(self.reason.startswith(b"shut off ("))
+        self.qemu = replace(self.qemu, start_ticks=self.qemu.start_ticks + 100)
+        self.generation = replace(self.generation, start_ticks=self.qemu.start_ticks)
 
     def _mutate(self, operation, budget, change):
         intent = self.journal.pending()
@@ -77,11 +84,11 @@ class _ScriptedProvider:
             return self._mutate(Mutation.START_PAUSED, budget, lambda: setattr(self, "reason", b"paused (user)"))
         if argv == RESUME:
             self.case.assertEqual(self.reason, b"paused (user)")
-            self.case.assertEqual(self.journal.identity(budget.run_id).process, GENERATION)
+            self.case.assertEqual(self.journal.identity(budget.run_id).process, self.generation)
             return self._mutate(Mutation.RESUME, budget, lambda: setattr(self, "reason", b"running (unpaused)"))
         if argv == STOP:
             self.case.assertFalse(self.reason.startswith(b"shut off ("))
-            self.case.assertEqual(self.journal.identity(budget.run_id).process, GENERATION)
+            self.case.assertEqual(self.journal.identity(budget.run_id).process, self.generation)
             return self._mutate(Mutation.STOP, budget, lambda: setattr(self, "reason", b"shut off (destroyed)"))
         self.read_calls.append(argv)
         if argv == INFO:

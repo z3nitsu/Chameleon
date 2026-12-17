@@ -30,7 +30,8 @@ from test_smoke_control import (
 )
 from test_smoke_definition import policy as boot_policy
 from test_smoke_evidence import WORLD, console
-from test_smoke_process_recovery import _prepare_definition, _sample
+from test_smoke_process_recovery import _prepare_definition
+from test_qemu_resource_capture import observation
 from tools import qualify_blackout_fault as qualification
 from tools.blackout_recovery_journal import BlackoutJournalError, verify_fault_journals
 from tools.qualify_blackout_recovery import QualificationError, _Job
@@ -81,11 +82,12 @@ class BlackoutFaultIntegrationTests(unittest.TestCase):
         )
 
     def _observe_guest(self, *, pid, start_ticks):
-        self.assertEqual((pid, start_ticks), (GENERATION.pid, GENERATION.start_ticks))
+        expected = self.provider.generation
+        self.assertEqual((pid, start_ticks), (expected.pid, expected.start_ticks))
         self.assertEqual(self.provider.reason, b"running (unpaused)")
         self.output.write_bytes(self.transcript)
         self.provider.reason = b"shut off (shutdown)"
-        return _sample()
+        return observation(pid=pid, start=start_ticks)
 
     def _read_log(self, policy, path, *, expected_identity, directory_identity, max_bytes):
         # Translate the scripted provider's file identities into the test directory.

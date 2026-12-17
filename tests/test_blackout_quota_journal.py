@@ -40,6 +40,7 @@ class QuotaPublicationTests(unittest.TestCase):
 
         baseline = controller().run(case.spec)
         first = _verify(case, "baseline", run_id=baseline.run_id)
+        provider.next_generation()
         started = []
 
         def exhausted(store, record, budget):

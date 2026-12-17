@@ -113,6 +113,8 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         )
         self.assertEqual((code, result["status"]), (0, "completed"))
         self.first = result["record"]["run_id"]
+        self.first_process = self.provider.qemu
+        self.provider.next_generation()
         self.original = _files(self.root / self.first)
         self.pin = sha256(self.original["manifest.json"]).hexdigest()
         # The second console is distinct and exceeds the scripted quota scenario's 32 KiB bound.
@@ -300,6 +302,22 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertIsNone(current.record.exit_code)
         self.assertIs(current.record.outcome, Outcome.FAILED)
         self.assertIs(current.record.evidence, EvidenceStatus.PARTIAL)
+        self.assertTrue(evidence.EvidenceBundle.open(self.root, run_id).verify())
+
+    def test_reused_generation_skips_pressure_but_preserves_publication(self):
+        self.provider.qemu = self.first_process
+        self.provider.generation = replace(self.provider.generation, start_ticks=self.first_process.start_ticks)
+        self.volume.exhausted = Mock(side_effect=AssertionError("ambiguous second boot"))
+        with self.assertRaisesRegex(QualificationError, "distinct QEMU generations"):
+            self._qualify()
+        self.volume.exhausted.assert_not_called()
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.original, _files(self.root / self.first))
+        run_id = self.provider.writes[-1][1]
+        self.assertNotEqual(run_id, self.first)
+        current = controller_status.inspect_controller_status(self.job.state, run_id=run_id)
+        self.assertFalse(current.record.publication_pending)
+        self.assertIs(current.record.cleanup, CleanupStatus.VERIFIED)
         self.assertTrue(evidence.EvidenceBundle.open(self.root, run_id).verify())
 
     def test_allocation_error_alone_cannot_establish_a_publisher_failure(self):

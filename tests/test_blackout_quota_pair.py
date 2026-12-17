@@ -36,7 +36,9 @@ class QuotaPairTests(unittest.TestCase):
             self.case.state, self.case.lab, run_id, spec=self.case.spec, host_boot_id=BOOT, stage=stage,
         )
 
-    def _recover(self):
+    def _recover(self, *, reuse_generation=False):
+        if not reuse_generation:
+            self.scenario.provider.next_generation()
         with patch.object(SmokeEvidenceStore, "publish_terminal", side_effect=OSError(errno.ENOSPC, "capacity")):
             pending = self._controller().run(self.case.spec)
         self.assertIs(pending.storage_capacity_failure, Phase.PUBLISH)
@@ -69,7 +71,20 @@ class QuotaPairTests(unittest.TestCase):
             self._baseline()
         self.assertEqual(self._snapshot(), retained)
 
+    def test_two_individually_verified_runs_cannot_use_one_host_process(self):
+        recovered = self._recover(reuse_generation=True)
+        self.assertNotEqual(self.baseline.run_id, recovered.run_id)
+        self.assertEqual(self.baseline.identity.process, recovered.identity.process)
+        with self.assertRaisesRegex(BlackoutJournalError, "distinct QEMU generations"):
+            self._digest(recovered)
+        # A new provider domain ID does not establish another host process.
+        self.case._write(self.case.mutations_path, "UPDATE enrollments SET active_id=active_id+1 WHERE run_id=?",
+                         recovered.run_id)
+        with self.assertRaisesRegex(BlackoutJournalError, "distinct QEMU generations"):
+            self._digest(self._facts(recovered.run_id, "recovered"))
+
     def test_additional_completed_run_prevents_dispatch_and_pair_verification(self):
+        self.scenario.provider.next_generation()
         self._controller().run(self.case.spec)
         with self.assertRaises(BlackoutJournalError):
             self._baseline()

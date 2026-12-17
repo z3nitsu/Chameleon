@@ -110,6 +110,15 @@ class BlackoutQuotaFacts(BlackoutFaultFacts):
     publication_failure: TerminalLifecycleRow | None
     spec: RunSpec | None = None
 
+    def distinct_generation_from(self, baseline: "BlackoutQuotaFacts") -> bool:
+        """The same host PID can be recycled only with a distinguishable start time."""
+        first, current = baseline.identity.process, self.identity.process
+        return (
+            type(first) is ProcessGeneration and type(current) is ProcessGeneration
+            and self.host_boot_id == baseline.host_boot_id
+            and (first.pid, first.start_ticks) != (current.pid, current.start_ticks)
+        )
+
 
 @contextmanager
 def _protected_files(directory: Path, names: tuple[str, ...], *, state_root: bool = False):
@@ -586,6 +595,8 @@ def _quota_history(
                 raise BlackoutJournalError("A quota journal observation changed during verification")
             history[stage] = asdict(observed)
             if stage == "recovered":
+                if not observed.distinct_generation_from(baseline):
+                    raise BlackoutJournalError("Blackout quota controls require distinct QEMU generations on one host boot")
                 # The per-run facts must match the pending inputs. The settled
                 # report additionally binds the recovery and retry timestamps.
                 retry = len(_QUOTA_LIFECYCLE) + len(_QUOTA_PUBLICATION["pending"])

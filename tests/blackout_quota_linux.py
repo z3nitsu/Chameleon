@@ -113,6 +113,7 @@ def _trial(scratch: Path, policy_path: Path) -> dict[str, object]:
         case.assertEqual((code, control["status"]), (0, "completed"), control)
         first = control["record"]["run_id"]
         pin = sha256((root / first / "manifest.json").read_bytes()).hexdigest()
+        case.provider.next_generation()
         case.transcript = b"scripted boot output\n" * 2048 + case.transcript
         report = qualify_blackout_quota.qualify(
             config, state, world, mount_policy_path=policy_path, baseline_run_id=first,
