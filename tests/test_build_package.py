@@ -20,7 +20,7 @@ from tools import build_package as package
 _TRACKED = (
     "LICENSE", "README.md", "pyproject.toml", "chameleon/__init__.py", "chameleon/__main__.py", "chameleon/core.py",
 )
-_WHEEL = "chameleon_research-0.1.0rc1-py3-none-any.whl"
+_WHEEL = "chameleon_research-0.1.0-py3-none-any.whl"
 
 
 def _git_rows(names: tuple[str, ...], *, mode: str = "100644", stage: str = "0") -> bytes:
@@ -174,7 +174,7 @@ class PackageBuildTests(unittest.TestCase):
         document = tomllib.loads(path.read_text(encoding="utf-8"))
         project = document["project"]
         self.assertEqual((project["name"], project["version"], project["requires-python"]),
-                         ("chameleon-research", "0.1.0rc1", ">=3.12"))
+                         ("chameleon-research", "0.1.0", ">=3.12"))
         self.assertEqual(project["scripts"], {"chameleon": "chameleon.__main__:main"})
         self.assertEqual((project["license"], project["license-files"], project["dependencies"]),
                          ("GPL-3.0-or-later", ["LICENSE"], []))

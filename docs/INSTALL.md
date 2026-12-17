@@ -10,11 +10,11 @@ On Linux, verify the archive before extracting it into a fresh private directory
 
 ```sh
 set -eu
-archive=chameleon-0.1.0rc1.tar.gz
+archive=chameleon-0.1.0.tar.gz
 test "$(sha256sum "$archive" | cut -d ' ' -f 1)" = "${EXPECTED_SOURCE_SHA256:?missing trusted source digest}"
 source_dir=$(mktemp -d)
 tar -xzf "$archive" -C "$source_dir"
-cd "$source_dir/chameleon-0.1.0rc1"
+cd "$source_dir/chameleon-0.1.0"
 git init --quiet
 git add --force -- pyproject.toml README.md LICENSE chameleon
 ```
