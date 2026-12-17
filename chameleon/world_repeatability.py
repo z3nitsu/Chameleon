@@ -16,12 +16,12 @@ from .evidence import EvidenceBundle, EvidenceError
 from .evidence_allocation import EvidenceAllocationError, _AllocationTarget, _hold_evidence_allocation
 from .evidence_manifest import canonical_json
 from .fixture_profile_report import _cohort_identity
+from .host_clock import HostClock, PidNamespace
 from .idle_storage_comparison import _PAIRED, _ZERO_NIC, compare_idle_storage
 from .journal_storage_comparison import append_run_id, compare_journal_storage
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
-from .host_clock import HostClock, PidNamespace
 from .resource_qualification import GuestGenerations
 from .study_timing import RunWindow, paired_sample_overlap_ns, summarize_controller_windows, summarize_windows
 from .world_repeatability_observations import assess_world_repeatability_run
@@ -297,11 +297,12 @@ def _resource_interval_issues(worlds: Sequence[dict[str, object]]) -> list[dict[
 
 
 def _guest_generation_summary(
-    worlds: Sequence[dict[str, object]], generations: GuestGenerations,
+    worlds: Sequence[dict[str, object]], generations: GuestGenerations, windows: dict[str, Any] | None,
 ) -> dict[str, object]:
     """Compare only admission-bound samples in the same Linux process and clock view."""
     scopes: dict[tuple[HostClock, PidNamespace], list[str]] = {}
     members: dict[tuple[HostClock, PidNamespace, int, int], list[dict[str, str]]] = {}
+    starts: dict[str, list[tuple[int, dict[str, str]]]] = {}
     missing_scope = []
     missing_roles = []
     for world in worlds:
@@ -323,15 +324,28 @@ def _guest_generation_summary(
                     missing_roles.append(member)
                 elif scope is not None:
                     members.setdefault((*scope, *generation), []).append(member)
+                    starts.setdefault(run_id, []).append((generation[1], member))
+
+    # Only a positive outer gap establishes an order. Equal ticks are possible.
+    reversed_starts = []
+    if windows is not None:
+        for pair in windows["separated_pairs"]:
+            earlier, later = pair["experiment_ids"]
+            if not any(earlier in group and later in group for group in scopes.values()):
+                continue
+            for first_tick, first in starts.get(earlier, []):
+                for last_tick, last in starts.get(later, []):
+                    if first_tick > last_tick:
+                        reversed_starts.append([first, last])
 
     reused = [group for group in members.values() if len(group) > 1]
     complete = len(scopes) == 1 and not missing_scope and not missing_roles
     return {
         "guest_generations_required": True,
-        "guest_generations_met": False if reused else True if complete else None,
+        "guest_generations_met": False if reused or reversed_starts else True if complete else None,
         "guest_generation_summary": {
             "scope_groups": list(scopes.values()), "missing_scope_ids": missing_scope,
-            "unverified_roles": missing_roles, "reused_generations": reused,
+            "unverified_roles": missing_roles, "reused_generations": reused, "reversed_starts": reversed_starts,
         },
     }
 
@@ -743,6 +757,7 @@ def verify_world_repeatability(
             )
         version = 6
     controller_summary = None
+    windows_summary = None
     separation_met = None
     if controller_reports is not None:
         measurements = []
@@ -808,7 +823,7 @@ def verify_world_repeatability(
         report["command_separation_required"] = True
         report["command_separation_met"] = separation_met
     if generations is not None:
-        report.update(_guest_generation_summary(results, generations))
+        report.update(_guest_generation_summary(results, generations, windows_summary))
     if len(canonical_json(report)) > MAX_REPORT_BYTES:
         raise WorldRepeatabilityError("The repeatability review exceeds the report budget")
     return report

@@ -313,7 +313,7 @@ class StudyControllerUsageTests(_PublicationStudy):
         self.assertIsNone(incomplete["guest_generations_met"])
         self.assertTrue(incomplete["guest_generation_summary"]["unverified_roles"])
 
-    def _measured_study(self, *, reuse=False):
+    def _measured_study(self, *, reuse=False, last_start=None):
         # Give every guest two samples inside its own controller measurement.
         with patch.object(NetworkSmokeEvidenceStore, "publish", new=self.measured_publish):
             self.study.bundles = {name: [] for name in fixture.WORLD_NAMES}
@@ -322,6 +322,8 @@ class StudyControllerUsageTests(_PublicationStudy):
                 # A PID can be reused after a previous guest has retired.
                 first = (102 if reuse and index == 15 else 100, index * 2)
                 second = (100, 18) if reuse and index == 15 else (101, index * 2 + 1)
+                if last_start is not None and index == 15:
+                    second = (103, last_start)
                 analysis = tuple((shift + t, fixture.observation(pid=first[0], start=first[1])) for t in (110, 210))
                 simulator = tuple((shift + t, fixture.observation(pid=second[0], start=second[1])) for t in (120, 220))
                 bundle = self.study.seal(
@@ -348,11 +350,11 @@ class StudyControllerUsageTests(_PublicationStudy):
         return report["guest_generation_summary"]
 
     def test_sequential_measurements_require_a_shared_process_view(self):
-        self._measured_study()
+        self._measured_study(last_start=29)  # Distinct processes can start in the same kernel tick.
         ids = [run_id for run_id, _, _ in self._selected()]
         accepted = self._generation_review(True)
         self.assertEqual(accepted, {
-            "scope_groups": [ids], "missing_scope_ids": [], "unverified_roles": [], "reused_generations": [],
+            "scope_groups": [ids], "missing_scope_ids": [], "unverified_roles": [], "reused_generations": [], "reversed_starts": [],
         })
         self._set_clock(ids[-1], pid_inode=54322)
         self.assertEqual(self._generation_review(None)["scope_groups"], [ids[:-1], ids[-1:]])
@@ -362,6 +364,16 @@ class StudyControllerUsageTests(_PublicationStudy):
             code, out, err = self._review(self._selected(), flag)
             self.assertEqual((code, err), (0, ""))
             self.assertNotIn("guest_generations_met", json.loads(out))
+
+    def test_later_simulator_cannot_predate_an_earlier_publication(self):
+        self._measured_study(last_start=28)
+        ids = [run_id for run_id, _, _ in self._selected()]
+        self.assertEqual(self._generation_review(False)["reversed_starts"], [[
+            {"experiment_id": ids[-2], "role": "simulator"},
+            {"experiment_id": ids[-1], "role": "simulator"},
+        ]])
+        self._set_clock(ids[-1], pid_inode=54322)
+        self.assertEqual(self._generation_review(None)["reversed_starts"], [])
 
     def test_same_process_cannot_supply_blackout_and_paired_intervals(self):
         self._measured_study(reuse=True)
