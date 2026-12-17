@@ -429,6 +429,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Require both --link-controls reports and paused admission to share a verified host clock",
     )
     paired_verify_paused.add_argument(
+        "--require-stable-framing", action="store_true",
+        help="Require identical per-TAP virtio header sizes in both --link-controls reports",
+    )
+    paired_verify_paused.add_argument(
         "--require-quiet-link", action="store_true",
         help="Require matching host clocks and unchanged bridge and TAP counters between --link-controls reports",
     )
@@ -1241,6 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.lab, args.state, run_id=args.run, report_sha256=args.report_sha256,
                     corroborate_journals=args.corroborate_journals, ruleset=args.ruleset,
                     require_quiet_link=args.require_quiet_link, require_transfer_clock=args.require_transfer_clock,
+                    require_stable_framing=args.require_stable_framing,
                     link_controls=(
                         Path(args.link_controls[0]), args.link_controls[1], Path(args.link_controls[2]), args.link_controls[3],
                     ) if args.link_controls else None,

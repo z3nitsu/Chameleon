@@ -115,7 +115,7 @@ class PairedPausedJournalTests(unittest.TestCase):
     def invoke(
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
         link_controls: tuple[Path, str, Path, str] | None = None, require_quiet_link: bool = False,
-        require_transfer_clock: bool = False,
+        require_transfer_clock: bool = False, require_stable_framing: bool = False,
     ) -> tuple[int, str, str]:
         arguments = [
             "paired", "verify-paused", "--lab", str(self.lab_path), "--state", str(state),
@@ -132,6 +132,8 @@ class PairedPausedJournalTests(unittest.TestCase):
             arguments.append("--require-transfer-clock")
         if require_quiet_link:
             arguments.append("--require-quiet-link")
+        if require_stable_framing:
+            arguments.append("--require-stable-framing")
         stdout, stderr = StringIO(), StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = main(arguments)
@@ -143,12 +145,13 @@ class PairedPausedJournalTests(unittest.TestCase):
     def verified(
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
         link_controls: tuple[Path, str, Path, str] | None = None, require_quiet_link: bool = False,
-        require_transfer_clock: bool = False,
+        require_transfer_clock: bool = False, require_stable_framing: bool = False,
     ) -> dict:
         before = self.files(state)
         code, output, error = self.invoke(
             state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset,
             link_controls=link_controls, require_quiet_link=require_quiet_link, require_transfer_clock=require_transfer_clock,
+            require_stable_framing=require_stable_framing,
         )
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(self.files(state), before)
@@ -158,12 +161,13 @@ class PairedPausedJournalTests(unittest.TestCase):
     def refused(
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
         link_controls: tuple[Path, str, Path, str] | None = None, require_quiet_link: bool = False,
-        require_transfer_clock: bool = False,
+        require_transfer_clock: bool = False, require_stable_framing: bool = False,
     ) -> None:
         before = self.files(state)
         code, output, error = self.invoke(
             state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset,
             link_controls=link_controls, require_quiet_link=require_quiet_link, require_transfer_clock=require_transfer_clock,
+            require_stable_framing=require_stable_framing,
         )
         self.assertEqual((code, output), (1, ""))
         result = json.loads(error)
@@ -305,12 +309,16 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.assertIs(bracket["live_containment_verified"], False)
         self.assertEqual(bracket["clock"], self.clock)
         self.assertIs(bracket["counters_unchanged"], True)
+        self.assertIs(bracket["vnet_headers_unchanged"], True)
         self.assertIs(bracket["quiet_required"], False)
         self.assertEqual(bracket["counter_deltas"], {
             role: dict.fromkeys(counters, 0) for role, counters in before["idle_counters"]["after"].items()
         })
         strict = self.verified(state, ruleset=True, link_controls=controls, require_quiet_link=True)
         self.assertEqual(strict["link_controls"], bracket | {"quiet_required": True})
+        stable = self.verified(state, ruleset=True, link_controls=controls, require_stable_framing=True)
+        self.assertIs(bracket["stable_framing_required"], False)
+        self.assertEqual(stable["link_controls"], bracket | {"stable_framing_required": True})
         for stage, raw, path, digest in (("before", before, *controls[:2]), ("after", after, *controls[2:])):
             summary = bracket[stage]
             self.assertEqual(summary["started_ns"], raw["clock_before"]["observed_at_ns"])
@@ -474,11 +482,11 @@ class PairedPausedJournalTests(unittest.TestCase):
         ):
             self.refused(state, report_digest=self.replace_report(state, changed))
 
-    def test_clock_and_quiet_checks_require_all_inputs_before_opening_state(self) -> None:
+    def test_transfer_checks_require_all_inputs_before_opening_state(self) -> None:
         state = self.backup()
         controls = self._transfer_files(self._transfer_report(after=False), self._transfer_report(after=True))
         with patch.object(paired_cli, "_retained_paired_pause", side_effect=AssertionError("unexpected state read")):
-            for option in ("require_transfer_clock", "require_quiet_link"):
+            for option in ("require_transfer_clock", "require_quiet_link", "require_stable_framing"):
                 with self.subTest(option=option):
                     self.refused(state, ruleset=True, **{option: True})
                     self.refused(state, link_controls=controls, **{option: True})
@@ -508,6 +516,24 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.assertIs(result["quiet_required"], False)
         self.assertIs(result["live_containment_verified"], False)
         self.refused(state, ruleset=True, link_controls=controls, require_quiet_link=True)
+
+    def test_changed_tap_header_widths_fail_only_when_stable_framing_is_required(self) -> None:
+        state = self.backup()
+        before = self._transfer_report(after=False)
+        for analysis, simulator in ((12, 12), (10, 10), (12, 10)):
+            after = self._transfer_report(after=True)
+            widths = {"analysis": analysis, "simulator": simulator}
+            after["vnet_header_bytes"] = widths
+            controls = self._transfer_files(before, after)
+            with self.subTest(widths=widths, stable=True):
+                self.refused(state, ruleset=True, link_controls=controls, require_stable_framing=True)
+            for options in ({}, {"require_transfer_clock": True}, {"require_quiet_link": True}):
+                with self.subTest(widths=widths, options=options):
+                    bracket = self.verified(state, ruleset=True, link_controls=controls, **options)["link_controls"]
+                    self.assertIs(bracket["counters_unchanged"], True)
+                    self.assertIs(bracket["vnet_headers_unchanged"], False)
+                    self.assertEqual(bracket["before"]["vnet_header_bytes"], before["vnet_header_bytes"])
+                    self.assertEqual(bracket["after"]["vnet_header_bytes"], widths)
 
     def test_idle_counters_can_increase_across_qualification_and_cannot_roll_back(self) -> None:
         state = self.backup()

@@ -123,6 +123,15 @@ class PairedLinkControlTests(unittest.TestCase):
         self.assertEqual(summary["run_id"], self.report["run_id"])
         self.assertEqual(canonical_json(self.report), before)
 
+    def test_summary_preserves_each_tap_header_width_across_report_versions(self):
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                report, *_ = control_report(version=version)
+                if version == 1:
+                    report.pop("idle_counters")
+                report["vnet_header_bytes"] = {"analysis": 12, "simulator": 10}
+                self.assertEqual(self.verify(report)["vnet_header_bytes"], {"analysis": 12, "simulator": 10})
+
     def test_idle_counters_match_every_interface_and_cannot_be_omitted(self):
         self.assertIs(self.verify(self.report)["idle_counters_verified"], True)
         for edge in ("before", "after"):

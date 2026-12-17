@@ -70,7 +70,7 @@ class PairedLinkControlFileTests(unittest.TestCase):
                 self.assertEqual(summary, self.verify(digest))
                 self.assertEqual(set(summary), {
                     "ok", "schema_version", "scope", "run_id", "link_policy_sha256", "host_policy_sha256",
-                    "ruleset_sha256", "ruleset_generation", "host_macs", "started_ns", "finished_ns", "delivered",
+                    "ruleset_sha256", "ruleset_generation", "host_macs", "vnet_header_bytes", "started_ns", "finished_ns", "delivered",
                     "not_delivered", "idle_counters_verified", "live_containment_verified", "report_sha256",
                 })
                 self.assertIs(summary["idle_counters_verified"], version == 2)

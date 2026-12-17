@@ -159,6 +159,7 @@ def verify_link_controls(
         "run_id": report["run_id"], "link_policy_sha256": policy.link.sha256,
         "host_policy_sha256": _host_policy_sha256(first), "ruleset_sha256": firewall.ruleset_sha256,
         "ruleset_generation": first.ruleset_generation, "host_macs": report["host_macs"],
+        "vnet_header_bytes": dict(headers),
         "started_ns": start, "finished_ns": end, "delivered": delivered, "not_delivered": len(rows) - delivered,
         "idle_counters_verified": report["schema_version"] >= 2, "live_containment_verified": False,
         **({"clock": clock} if clock is not None else {}),

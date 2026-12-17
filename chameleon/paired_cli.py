@@ -142,6 +142,7 @@ def show_paired_paused_report(state: Path, *, run_id: str | None = None) -> tupl
 def _verify_paused_link_controls(
     controls: tuple[Path, str, Path, str], *, lab: PairedNetworkSmokeLab, observation: dict,
     firewall: LinkFirewallFacts, host_policy_sha256: str, require_quiet_link: bool, require_transfer_clock: bool,
+    require_stable_framing: bool,
 ) -> dict[str, object]:
     """Bind two complete host transfer series to the same paused policy and clock."""
     if type(controls) is not tuple or len(controls) != 4:
@@ -171,6 +172,9 @@ def _verify_paused_link_controls(
         raise ConfigurationError("The transfer controls and paused qualification require three distinct run IDs")
     if first["host_macs"] != last["host_macs"]:
         raise ConfigurationError("Host Ethernet addresses changed between the transfer controls")
+    same_headers = first["vnet_header_bytes"] == last["vnet_header_bytes"]
+    if require_stable_framing and not same_headers:
+        raise ConfigurationError("The TAP virtio header size changed between the transfer controls")
     # The retained observations and both transfer summaries have already
     # passed their own boot, endpoint and interval checks.
     if observation["schema_version"] == PAIRED_PAUSED_REPORT_VERSION:
@@ -199,6 +203,7 @@ def _verify_paused_link_controls(
     return {
         "scope": "paired-paused-link-controls", "live_containment_verified": False,
         "before": first, "after": last,
+        "vnet_headers_unchanged": same_headers, "stable_framing_required": require_stable_framing,
         "counter_deltas": deltas, "counters_unchanged": unchanged, "quiet_required": require_quiet_link,
         **({"clock": clock} if clock is not None else {}),
     }
@@ -207,7 +212,7 @@ def _verify_paused_link_controls(
 def verify_paired_paused_report(
     lab_path: Path, state: Path, *, run_id: str, report_sha256: str, corroborate_journals: bool = False,
     ruleset: Path | None = None, link_controls: tuple[Path, str, Path, str] | None = None,
-    require_quiet_link: bool = False, require_transfer_clock: bool = False,
+    require_quiet_link: bool = False, require_transfer_clock: bool = False, require_stable_framing: bool = False,
 ) -> dict[str, object]:
     """Match a historical paused qualification to the selected lab and independent observation pin."""
     if type(run_id) is not str:
@@ -218,8 +223,12 @@ def verify_paired_paused_report(
         raise ConfigurationError("Quiet link verification requires an explicit boolean selection")
     if type(require_transfer_clock) is not bool:
         raise ConfigurationError("The transfer clock requirement must be a boolean")
-    if (require_transfer_clock or require_quiet_link) and (link_controls is None or not corroborate_journals or ruleset is None):
-        raise ConfigurationError("Clock verification requires --link-controls, --ruleset and --corroborate-journals")
+    if type(require_stable_framing) is not bool:
+        raise ConfigurationError("The stable framing requirement must be a boolean")
+    if (require_transfer_clock or require_quiet_link or require_stable_framing) and (
+        link_controls is None or not corroborate_journals or ruleset is None
+    ):
+        raise ConfigurationError("Transfer verification requires --link-controls, --ruleset and --corroborate-journals")
     if type(report_sha256) is not str or not _DIGEST.fullmatch(report_sha256):
         raise ConfigurationError("Paired paused verification requires a lowercase report SHA-256 digest")
     retained = _retained_paired_pause(state, run_id)
@@ -273,6 +282,7 @@ def verify_paired_paused_report(
         result["link_controls"] = _verify_paused_link_controls(
             link_controls, lab=lab, observation=observation, firewall=firewall, host_policy_sha256=before.host_policy_sha256,
             require_quiet_link=require_quiet_link, require_transfer_clock=require_transfer_clock,
+            require_stable_framing=require_stable_framing,
         )
     result["enrollment_verified"] = True
     if firewall is not None:
