@@ -85,9 +85,9 @@ class NativeWorkloadStudyTests(unittest.TestCase):
         results = tuple(_capture(pair, run_id, boot, index, offset)
                         for pair, index in zip(pairs, (1, 3), strict=True))
         if first_generation is not None:
-            first, peer = results[0].exits
-            changed = replace(first, generation=replace(first.generation, **first_generation))
-            results = (replace(results[0], exits=(changed, peer)), results[1])
+            sender, receiver = results[0].exits
+            changed = replace(receiver, generation=replace(receiver.generation, **first_generation))
+            results = (replace(results[0], exits=(sender, changed)), results[1])
         members = tuple(pair.exits[role].owner.member for role in (1, 0) for pair in results)
         guests = tuple(entry.generation for result in results for entry in result.exits)
         controller = frozenset({1234})

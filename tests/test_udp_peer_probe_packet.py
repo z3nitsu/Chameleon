@@ -52,10 +52,11 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         prefix = self.fixture.receiver_console.partition(b"guest status\n")[0]
         started = find_udp_peer_receiver_started(prefix, routes=route, probe=self.fixture.receiver_probe)
         self.assertIsNotNone(started)
+        # The sender (dev-client) precedes the receiver (fin-client) in the journal.
         exits = tuple(
             NativeQemuExit(BatchOwner(_RUN, _BOOT, BatchMember(port.instance_id, port.attachment.machine_id,
                                                              f"00000000-0000-0000-0000-{index:012x}"), f"{index:032x}"),
-                           BatchGeneration(3500 + index, 2**54 + index, str(index) * 64))
+                           BatchGeneration(3500 + index, 2**54 + (1 if port is self.sender else 2), str(index) * 64))
             for index, port in enumerate((self.receiver, self.sender), 1)
         )
         self.result = NativeUdpProbeResult(
@@ -107,7 +108,7 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         self.assertIsNone(dropped_arp["write"])
         self.assertEqual(datagram["write"]["frame"], self.fixture.records[0].egress_frame.hex())
         self.assertEqual([entry["role"] for entry in report["recorded_clean_exits"]], ["sender", "receiver"])
-        self.assertEqual(report["recorded_clean_exits"][0]["generation"]["start_ticks"], 2**54 + 2)
+        self.assertEqual(report["recorded_clean_exits"][0]["generation"]["start_ticks"], 2**54 + 1)
 
     def test_tagged_packet_round_trips_with_original_broker_and_console_spans(self):
         self.prepare_fixture(tagged=True)
@@ -210,6 +211,15 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         exits["exits"][0]["role"] = "receiver"
         self.rewrite_artifact_with_new_manifest(directory, "exits.json", exits)
         with self.assertRaisesRegex(EvidenceError, "exit assignments"):
+            packets.verify_udp_probe_packet(directory)
+
+    def test_resealed_pair_rejects_sender_started_one_tick_after_receiver(self):
+        directory, _ = self.make_packet()
+        exits = decode_json_object((directory / "exits.json").read_bytes())
+        sender, receiver = exits["exits"]
+        sender["generation"]["start_ticks"] = receiver["generation"]["start_ticks"] + 1
+        self.rewrite_artifact_with_new_manifest(directory, "exits.json", exits)
+        with self.assertRaisesRegex(EvidenceError, "start ticks"):
             packets.verify_udp_probe_packet(directory)
 
     def test_resealed_pair_rejects_one_argument_digest_shared_by_both_guests(self):

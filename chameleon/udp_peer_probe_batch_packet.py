@@ -20,7 +20,7 @@ from .controller import Budget
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, experiment_id
 from .native_packet_publication import _require_publication_budget, _resume_native_packet
-from .native_workload_profile import require_distinct_guest_arguments
+from .native_workload_profile import require_native_launches
 from .network_attribution import NetworkAttributionError, NetworkAttributor, NetworkEnvironmentBindings, _LOGICAL_ID, _MAX_ENVIRONMENTS
 from .network_environment import MAX_MACHINES, validate_network_environment
 from .qemu_batch_journal import BatchGeneration, BatchMember
@@ -145,7 +145,7 @@ def _batch_report(
         or len({launch_id for pair in facts for launch_id in pair.launch_ids}) != len(members)
     ):
         raise EvidenceError("The UDP batch requires one boot and broker window, with distinct domains, processes, launches and tags")
-    require_distinct_guest_arguments(generations)
+    require_native_launches(zip(members, generations, strict=True))
 
     start, end = facts[0].window
     barrier = _time(document["receiver_barrier_ns"])

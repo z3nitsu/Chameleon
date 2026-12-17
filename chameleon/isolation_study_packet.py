@@ -28,7 +28,7 @@ from .evidence_manifest import EvidenceError, _SHA256, _fields, experiment_id
 from .isolation_probe_console import IsolationProbeConsoleError, find_isolation_probe_started, verify_isolation_probe_console
 from .isolation_probe_enrollment import ISOLATION_INSTANCES, ISOLATION_ROLES, compile_isolation_probe, isolation_controls
 from .native_packet_publication import _require_publication_budget, _resume_native_packet
-from .native_workload_profile import require_distinct_guest_arguments
+from .native_workload_profile import require_native_launches
 from .network_attribution import NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
 from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES
@@ -291,7 +291,7 @@ def _read_lifecycle(
         {exit.generation.pid for exit in exits.values()},
     )):
         raise EvidenceError("Isolation study requires one boot and distinct original guests and launches")
-    require_distinct_guest_arguments(exit.generation for exit in exits.values())
+    require_native_launches((exit.owner.member, exit.generation) for exit in exits.values())
     listeners = tuple(port for port in ports if port.attachment.machine_id != "sender")
     senders = tuple(port for port in ports if port.attachment.machine_id == "sender")
     previous = window[0]

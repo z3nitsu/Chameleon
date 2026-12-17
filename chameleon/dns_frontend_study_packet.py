@@ -25,7 +25,7 @@ from .dns_frontend_probe_evidence import (
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, experiment_id
 from .native_packet_publication import _require_publication_budget, _resume_native_packet
-from .native_workload_profile import require_distinct_guest_arguments
+from .native_workload_profile import require_native_launches
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings, _LOGICAL_ID, _MAX_ENVIRONMENTS
 from .network_environment import MAX_MACHINES, validate_network_environment
 from .network_ethernet import EthernetPort
@@ -156,7 +156,7 @@ def _check_shared_claims(document: dict[str, object], groups: tuple[_Environment
         generations.append(generation)
     if len(boot_ids) != 1 or len(launches) != len(roster) or len(processes) != len(roster):
         raise EvidenceError("DNS study exits require one boot and distinct launches and processes")
-    require_distinct_guest_arguments(generations)
+    require_native_launches(zip(roster, generations, strict=True))
     return start, end, previous, next(iter(boot_ids))
 
 

@@ -50,6 +50,8 @@ def original_observations():
     consoles = []
     for fixture in fixtures:
         guests = []
+        roles = sorted(port.attachment.machine_id for port in fixture.ports)
+        ticks = {role: tick for tick, role in enumerate(roles, 50 + len(exits))}
         for port in fixture.ports:
             ordinal = len(exits) + 1
             domain = f"b13f0a5e-7e21-4a3e-9655-{ordinal:012x}"
@@ -69,7 +71,7 @@ def original_observations():
             member = NativeIsolationGuest(guest, image, sink)
             guests.append(member)
             exits.append(NativeQemuExit(BatchOwner(RUN, BOOT, member.member, f"{ordinal:032x}"),
-                                       BatchGeneration(1000 + ordinal, 50 + ordinal, digest)))
+                                       BatchGeneration(1000 + ordinal, ticks[role], digest)))
             consoles.append((port, expected_scoped_route_readiness(routes)
                              + encode_isolation_probe_record(probe, phase="started")
                              + encode_isolation_probe_record(probe, phase="success")))
@@ -137,7 +139,7 @@ class IsolationStudyPacketTests(unittest.TestCase):
         self.install_packet(payloads={**self.payloads, name: raw}, marker=packet._json(document))
 
     def test_verifier_replays_original_rows_and_points_to_exact_raw_bytes(self):
-        self.assertEqual(packet.sha256(self.marker).hexdigest(), "114e128181e890e73950c0200c75226c8eb2832b8eafc8a1ddad08931d02a6ca")
+        self.assertEqual(packet.sha256(self.marker).hexdigest(), "8c49f30bcbff8b9b52ea29b67e3aa85dac4375f843edd6b9cb0ba6c4e64090c0")
         self.assertNotIn(CGROUP_WORKLOAD_ARTIFACT, self.payloads)
         report = packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(self.marker).hexdigest())
         self.assertEqual(report["version"], 1)
@@ -172,6 +174,21 @@ class IsolationStudyPacketTests(unittest.TestCase):
         self.replace_artifact("alpha.witness.console", self.payloads["beta.witness.console"])
         with self.assertRaises(EvidenceError):
             packet.verify_isolation_study_packet(self.path)
+
+    def test_launch_ticks_follow_member_order_with_ties_allowed(self):
+        document = json.loads(self.marker)
+        # The receiver launches before the sender even though the sender's exit is recorded first.
+        sender, receiver = document["recorded_clean_exits"][:2]
+        receiver["generation"]["start_ticks"] = sender["generation"]["start_ticks"]
+        marker = packet._json(document)
+        self.install_packet(marker=marker)
+        packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(marker).hexdigest())
+
+        receiver["generation"]["start_ticks"] += 1
+        marker = packet._json(document)
+        self.install_packet(marker=marker)
+        with self.assertRaisesRegex(EvidenceError, "start ticks"):
+            packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(marker).hexdigest())
 
     def test_unmeasured_study_rejects_repeated_argument_digest_across_environments(self):
         document = json.loads(self.marker)

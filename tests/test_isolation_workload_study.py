@@ -52,8 +52,8 @@ def _repeat(original, *, offset=1000, scope="e" * 64):
 
 
 def _change_first_generation(result, **changes):
-    first, *peers = result.exits
-    exits = (replace(first, generation=replace(first.generation, **changes)), *peers)
+    sender, receiver, *peers = result.exits
+    exits = (sender, replace(receiver, generation=replace(receiver.generation, **changes)), *peers)
     workload = replace(result.workload, guests=tuple(entry.generation for entry in exits))
     return replace(result, exits=exits, workload=workload)
 
@@ -209,16 +209,16 @@ class IsolationWorkloadStudyTests(unittest.TestCase):
 
     def test_rejects_reused_execution_identity_for_one_guest(self):
         repeat = _repeat(self.original)
-        first, *others = repeat.exits
-        previous = self.original.exits[0]
+        sender, receiver, *others = repeat.exits
+        previous = self.original.exits[1]
         for reason, entry in (
-            ("launch ID", replace(first, owner=replace(first.owner, launch_id=previous.owner.launch_id))),
-            ("process generation", replace(first, generation=replace(
-                first.generation, start_ticks=previous.generation.start_ticks,
+            ("launch ID", replace(receiver, owner=replace(receiver.owner, launch_id=previous.owner.launch_id))),
+            ("process generation", replace(receiver, generation=replace(
+                receiver.generation, start_ticks=previous.generation.start_ticks,
             ))),
         ):
             with self.subTest(reason=reason):
-                exits = (entry, *others)
+                exits = (sender, entry, *others)
                 workload = replace(repeat.workload, guests=tuple(item.generation for item in exits))
                 self._reject(replace(repeat, exits=exits, workload=workload))
 

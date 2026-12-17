@@ -570,7 +570,15 @@ async function checkInvalidGuestEvidence(page, origin, endpoint, packet, mutatio
     assert.notEqual(first[section][field], last[section][field]);
     last[section][field] = first[section][field];
   }]);
-  for (const [index, [label, mutate]] of [...duplicates, ...Object.entries(mutations)].entries()) {
+  const reverseTicks = report => {
+    const exits = report.pairs?.flatMap(pair => pair.recorded_clean_exits) ?? report.recorded_clean_exits;
+    const first = exits[0].generation;
+    const last = exits.at(-1).generation;
+    assert.notDeepEqual(first.start_ticks, last.start_ticks);
+    [first.start_ticks, last.start_ticks] = [last.start_ticks, first.start_ticks];
+  };
+  const invalid = [...duplicates, ['reversed guest start ticks', reverseTicks], ...Object.entries(mutations)];
+  for (const [index, [label, mutate]] of invalid.entries()) {
     await page.route(match, async route => {
       const response = await route.fetch();
       assert.equal(response.status(), 200);

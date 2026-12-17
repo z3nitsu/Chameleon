@@ -186,6 +186,16 @@ class BatchGeneration:
         _require_format(self.argv_sha256, _SHA256, "argv digest")
 
 
+def native_starts_in_order(launches: Iterable[tuple[BatchMember, BatchGeneration]]) -> bool:
+    """Paused starts follow reservation order. Several processes may start in one kernel tick."""
+    previous = 0
+    for _, generation in sorted(launches, key=lambda item: item[0]):
+        if generation.start_ticks < previous:
+            return False
+        previous = generation.start_ticks
+    return True
+
+
 def distinct_native_arguments(generations: Iterable[BatchGeneration]) -> bool:
     """Each direct QEMU command includes its unique launch ID in the guest name."""
     seen = set()
@@ -1053,6 +1063,8 @@ class QemuBatchJournal:
             generations.append((state.owner, state.generation))
         if not distinct_native_arguments(generation for _, generation in generations):
             raise RecoveryRequired(f"{kind} packet publication requires distinct guest argument digests")
+        if not native_starts_in_order((owner.member, generation) for owner, generation in generations):
+            raise RecoveryRequired(f"{kind} packet publication has start ticks inconsistent with launch order")
         return tuple(generations)
 
     @staticmethod

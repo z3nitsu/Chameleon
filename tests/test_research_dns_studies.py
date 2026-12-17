@@ -163,6 +163,17 @@ class ResearchDnsStudyTests(unittest.TestCase):
         self.assert_problem(ResearchProblem.UNAVAILABLE, self.api.dns_frontend_study, DNS_RUN)
         self.assert_problem(ResearchProblem.UNAVAILABLE, self.inspect_selected, "broker", manifest_sha256=updated)
 
+    def test_refuses_reversed_start_ticks_even_with_the_updated_manifest_pin(self):
+        marker = self.packet / "complete.json"
+        document = decode_json_object(marker.read_bytes())
+        exits = document["recorded_clean_exits"]
+        exits[-1]["generation"]["start_ticks"] = exits[0]["generation"]["start_ticks"] - 1
+        raw = canonical_json(document) + b"\n"
+        marker.write_bytes(raw)
+        with self.assertRaisesRegex(EvidenceError, "start ticks"):
+            verify_dns_frontend_study_packet(self.packet)
+        self.assert_problem(ResearchProblem.UNAVAILABLE, self.inspect_selected, "broker", manifest_sha256=sha256(raw).hexdigest())
+
     def test_refuses_repeated_argument_digest_even_with_the_updated_manifest_pin(self):
         marker = self.packet / "complete.json"
         document = decode_json_object(marker.read_bytes())

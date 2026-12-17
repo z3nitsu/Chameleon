@@ -11,7 +11,7 @@ from .console_capture import MAX_CONSOLE_BYTES
 from .evidence_manifest import EvidenceError, _SHA256, _fields, _matching, _unsigned
 from .network_environment import MAX_MACHINES
 from .probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
-from .qemu_batch_journal import BatchGeneration, distinct_native_arguments
+from .qemu_batch_journal import BatchGeneration, BatchMember, distinct_native_arguments, native_starts_in_order
 from .qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
 from .qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchError, _native_qemu_machine
 from .virtualization import _MAX_MEMORY_KIB, _MAX_VCPUS
@@ -33,6 +33,14 @@ def require_distinct_guest_arguments(generations: Iterable[BatchGeneration]) -> 
     """Check the whole native exit roster, including guests on separate segments."""
     if not distinct_native_arguments(generations):
         raise EvidenceError("Distinct guest launches must have distinct argument digests")
+
+
+def require_native_launches(launches: Iterable[tuple[BatchMember, BatchGeneration]]) -> None:
+    """Check native starts across the roster, independent of resume and exit order."""
+    roster = tuple(launches)
+    require_distinct_guest_arguments(generation for _, generation in roster)
+    if not native_starts_in_order(roster):
+        raise EvidenceError("Guest start ticks conflict with the batch journal's launch order")
 
 
 def native_workload_profile(

@@ -953,6 +953,14 @@ function validNativeExits(exits: NativeExit[], runId: string, bootId: string): b
     pids.add(generation.pid);
     digests.add(generation.argv_sha256);
   }
+  // Compare the journal's ASCII keys independently. Resume and exit order can differ.
+  const starts = [...exits].sort(({ owner: { member: a } }, { owner: { member: b } }) => {
+    if (a.instance_id !== b.instance_id) return a.instance_id < b.instance_id ? -1 : 1;
+    return a.machine_id === b.machine_id ? 0 : a.machine_id < b.machine_id ? -1 : 1;
+  });
+  for (let i = 1; i < starts.length; i++) {
+    if (BigInt(starts[i].generation.start_ticks) < BigInt(starts[i - 1].generation.start_ticks)) return false;
+  }
   // The native launcher includes a unique launch ID in every QEMU command.
   return [members, domains, launches, pids, digests].every(set => set.size === exits.length);
 }

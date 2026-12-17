@@ -186,6 +186,25 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "argument digest"):
             journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64)
 
+    def test_publication_rejects_reversed_ticks_even_when_retired_rows_match(self):
+        generations = self.finish_packet_run()
+        owner, last = generations[-1]
+        last = replace(last, start_ticks=last.start_ticks - 1)
+        reversed_ticks = (*generations[:-1], (owner, last))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_members SET start_ticks = ? WHERE launch_id = ?", (str(last.start_ticks), owner.launch_id))
+
+        journal = self.open(existing_only=True)
+        with self.assertRaisesRegex(RecoveryRequired, "start ticks"):
+            journal.record_dns_packet_publication(
+                RUN, manifest_sha256="f" * 64, directory_device=0, directory_inode=22,
+                generations=reversed_ticks, enrollment_sha256=ENROLLMENT,
+            )
+        self.assertIsNone(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
+        self.seed_legacy_dns_publication(reversed_ticks)
+        with self.assertRaisesRegex(RecoveryRequired, "start ticks"):
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64)
+
     def test_dns_publication_refuses_a_finished_paused_only_run(self):
         owners = self.retire_paused()
         journal = self.open(existing_only=True)

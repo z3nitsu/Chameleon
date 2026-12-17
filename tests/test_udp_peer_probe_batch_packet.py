@@ -108,11 +108,13 @@ def _retained(pair, first_id, *, tagged=True):
     trace = project_udp_peer_probe_trace(capture, environment=environment, sender=sender, receiver=receiver)
     evidence = verify_udp_peer_probe_evidence(environment, sender=sender, receiver=receiver, sender_console=sender_console,
                                               receiver_console=receiver_console, broker_trace=trace, tagged=tagged)
+    # Launch order follows the journal's member keys, independent of exit serialization.
+    ticks = {"receiver": 6000 + first_id, "sender": 6001 + first_id}
     exits = tuple(
         NativeQemuExit(
             BatchOwner(RUN, BOOT, BatchMember(environment.instance_id, guest.guest.port.attachment.machine_id,
                                              guest.guest.binding.domain_uuid), f"{index:032x}"),
-            BatchGeneration(2000 + index, 6000 + index, f"{index:064x}"),
+            BatchGeneration(2000 + index, ticks[guest.guest.port.attachment.machine_id], f"{index:064x}"),
         )
         for index, guest in enumerate((pair.sender, pair.receiver), first_id)
     )
@@ -172,6 +174,24 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
                 digest = sha256((self.directory / "complete.json").read_bytes()).hexdigest()
                 self.assertEqual(batch_packet.verify_udp_probe_batch_packet(self.directory, expected_manifest_sha256=digest), report)
                 self.assertEqual(self.verify_cli(digest), (0, decode_json_object(_json({"ok": True, **report}))))
+
+    def test_launch_ticks_can_tie_but_cannot_reverse_between_environments(self):
+        marker, _ = self.make_packet()
+        alpha = decode_json_object((self.directory / "alpha.exits.json").read_bytes())
+        beta = decode_json_object((self.directory / "beta.exits.json").read_bytes())
+        # Each pair remains valid in isolation. Alpha's sender launches just before beta's receiver.
+        sender = alpha["exits"][0]["generation"]
+        receiver = beta["exits"][1]["generation"]
+        receiver["start_ticks"] = sender["start_ticks"]
+        self.rewrite(marker, "beta.exits.json", _json(beta))
+        self.install_marker(marker)
+        batch_packet.verify_udp_probe_batch_packet(self.directory, expected_manifest_sha256=sha256(_json(marker)).hexdigest())
+
+        receiver["start_ticks"] -= 1
+        self.rewrite(marker, "beta.exits.json", _json(beta))
+        self.install_marker(marker)
+        with self.assertRaisesRegex(EvidenceError, "start ticks"):
+            batch_packet.verify_udp_probe_batch_packet(self.directory, expected_manifest_sha256=sha256(_json(marker)).hexdigest())
 
     def test_matching_pin_still_requires_intact_artifacts(self):
         _, report = self.make_packet(result=self.measured_result(exact_membership=True))
