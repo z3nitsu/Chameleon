@@ -22,8 +22,9 @@ _SPOOL_INODES = 4  # One directory and the three retained inputs.
 _BUNDLE_INODES = 16  # Directory, run, events, manifest and six raw/index pairs.
 _FAILED_WRITE_INODES = 2  # Candidate directory and empty run.json.
 REQUIRED_INODES = _SPOOL_INODES + _BUNDLE_INODES
-# Two claim directories, the spool root and the publication staging root.
-FRESH_INODES = 4 + 2 * REQUIRED_INODES
+ROOT_INODES = 2  # The mount root and its enrolled evidence child exist before registration.
+_SHARED_INODES = 4  # Two claim directories, the spool root and the publication staging root.
+FRESH_INODES = _SHARED_INODES + 2 * REQUIRED_INODES
 # The reference smoke control uses up to 9 KiB for events and 5 KiB for
 # the manifest. Each remaining file fits in a single 4 KiB page. Exclude
 # the two per-run directories, which only draw from the inode budget.
@@ -53,6 +54,23 @@ def fresh_volume_budget(block: int) -> int:
     # recovery, when both complete controls must fit on the same volume.
     staging = _rounded_files(block, STAGING_FILE_LIMITS) + block
     return retained + max(staging, retained)
+
+
+def require_control_space(baseline: QuotaSpace, policy: DirectLogStoragePolicy) -> None:
+    """Check the retained run and second-run allowance before dispatch and during readback."""
+    if (
+        type(baseline) is not QuotaSpace or not supported_block_size(baseline.block_bytes)
+        or policy.capacity_bytes % baseline.block_bytes or baseline.available_bytes % baseline.block_bytes
+        or baseline.available_inodes < REQUIRED_INODES
+        or baseline.available_bytes <= _rounded_files(baseline.block_bytes, STAGING_FILE_LIMITS)
+    ):
+        raise QualificationError("The baseline differs from the enrolled capacity or staging requirements")
+    minimum_inodes = ROOT_INODES + _SHARED_INODES + REQUIRED_INODES
+    if (
+        policy.inode_capacity - baseline.available_inodes < minimum_inodes
+        or baseline.available_bytes >= policy.capacity_bytes
+    ):
+        raise QualificationError("The retained control exceeds its measured capacity")
 
 
 def verify_filled_space(staged: QuotaSpace, filled: QuotaSpace, allocation: QuotaExhaustion) -> int:
@@ -96,22 +114,20 @@ class QuotaPressure:
     def report(self, recovered: QuotaSpace, policy: DirectLogStoragePolicy) -> dict[str, object]:
         charge = self.verify_release()
         block = self.baseline.block_bytes
-        samples = (self.baseline, self.staged, self.filled, self.full, self.released, recovered)
         if (
             type(policy) is not DirectLogStoragePolicy or policy.directory_owner_uid == 0
             or not 0 < policy.capacity_bytes <= MAX_QUALIFICATION_VOLUME_BYTES
             or self.allocation.capacity_bytes != policy.capacity_bytes or self.allocation.errno != errno.ENOSPC
             or self.allocation.bytes_written <= 0
-            or not supported_block_size(block) or policy.capacity_bytes % block
-            or any(
-                not 0 <= sample.available_bytes < policy.capacity_bytes or sample.available_bytes % block
-                or not 0 <= sample.available_inodes < policy.inode_capacity
-                for sample in samples
-            )
-            or self.baseline.available_inodes < REQUIRED_INODES
-            or self.baseline.available_bytes <= _rounded_files(block, STAGING_FILE_LIMITS)
         ):
             raise QualificationError("The quota measurements differ from the enrolled capacity or staging requirements")
+        require_control_space(self.baseline, policy)
+        if any(
+            not 0 <= sample.available_bytes < policy.capacity_bytes or sample.available_bytes % block
+            or not 0 <= sample.available_inodes < policy.inode_capacity
+            for sample in (self.staged, self.filled, self.full, self.released, recovered)
+        ):
+            raise QualificationError("The quota measurements differ from the enrolled capacity")
         if (
             recovered.block_bytes != self.released.block_bytes
             or recovered.available_bytes >= self.released.available_bytes
@@ -119,6 +135,7 @@ class QuotaPressure:
             or recovered.available_inodes >= self.released.available_inodes
         ):
             raise QualificationError("The recovered evidence bundle lacks a matching storage measurement")
+        samples = (self.baseline, self.staged, self.filled, self.full, self.released, recovered)
         return {
             "kind": "tmpfs", "inode_capacity": policy.inode_capacity, **asdict(self.allocation),
             "filler_inode_charge": charge,

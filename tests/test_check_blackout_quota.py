@@ -183,7 +183,10 @@ class CheckBlackoutQuotaTests(unittest.TestCase):
 
     def test_used_blocks_or_insufficient_free_inodes_fail_the_cli(self):
         self.script_mount()
-        for field, value in (("f_bavail", self.info.f_blocks - 1), ("f_favail", FRESH_INODES - 1)):
+        for field, value in (
+            ("f_bavail", self.info.f_blocks - 1), ("f_favail", FRESH_INODES - 1),
+            ("f_favail", self.info.f_files), ("f_favail", self.info.f_files - 1),
+        ):
             with self.subTest(field=field), patch.object(self.info, field, value):
                 code, report = self.invoke()
                 self.assertEqual(code, 1)

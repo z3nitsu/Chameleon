@@ -208,6 +208,27 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         command.assert_not_called()
         self.volume.require_staging_space.assert_not_called()
 
+    def test_empty_filesystem_cannot_hold_the_retained_control(self):
+        before = tuple(self.provider.writes), tuple(self.provider.read_calls)
+        self.volume.require_staging_space.return_value = replace(
+            self.volume.require_staging_space.return_value, available_bytes=self.policy.capacity_bytes,
+        )
+        with self.assertRaisesRegex(ValueError, "control exceeds its measured capacity"):
+            self._qualify()
+        self.assertEqual((tuple(self.provider.writes), tuple(self.provider.read_calls)), before)
+        self.assertEqual(self.writes, [])
+
+    def test_missing_root_inode_rejects_the_trial_before_provider_operations(self):
+        before = tuple(self.provider.writes), tuple(self.provider.read_calls)
+        self.volume.require_staging_space.return_value = replace(
+            self.volume.require_staging_space.return_value, available_inodes=self.policy.inode_capacity - 25,
+        )
+        with self.assertRaisesRegex(ValueError, "control exceeds its measured capacity"):
+            self._qualify()
+        self.assertEqual((tuple(self.provider.writes), tuple(self.provider.read_calls)), before)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(_files(self.root / self.first), self.original)
+
     def test_staging_shortage_rejects_the_run_before_provider_operations(self):
         before = tuple(self.provider.writes)
         self.volume.require_staging_space.side_effect = ValueError("missing staging capacity")
@@ -219,9 +240,12 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
 
     def test_cancellation_after_factory_check_does_not_dispatch_the_guest(self):
         before = tuple(self.provider.writes)
-        self.volume.require_staging_space.side_effect = lambda *_args, **_kwargs: signal.getsignal(signal.SIGTERM)(
-            signal.SIGTERM, None,
-        )
+
+        def cancel_after_measurement(*args, **kwargs):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return self.volume.require_staging_space.return_value
+
+        self.volume.require_staging_space.side_effect = cancel_after_measurement
         with self.assertRaises(ValueError):
             self._qualify()
         self.assertEqual(tuple(self.provider.writes), before)

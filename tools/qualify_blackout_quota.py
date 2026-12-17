@@ -22,7 +22,9 @@ from chameleon.smoke_cli import _record_result, run_blackout_command
 from chameleon.smoke_control import SmokeLab, SmokeLibvirtControl
 from chameleon.smoke_journal import SmokeJournal
 from tools.blackout_quota_evidence import verify_inputs, verify_inventory
-from tools.blackout_quota_pressure import REQUIRED_INODES, STAGING_FILE_LIMITS, QuotaPressure, verify_filled_space
+from tools.blackout_quota_pressure import (
+    REQUIRED_INODES, STAGING_FILE_LIMITS, QuotaPressure, require_control_space, verify_filled_space,
+)
 from tools.blackout_quota_report import SCOPE, QuotaObservation, quota_report, read_quota_record
 from tools.blackout_recovery_journal import require_quota_baseline, verify_quota_journals
 from tools.evidence_quota_scenario import _publisher_errno
@@ -79,6 +81,7 @@ class _Session:
             verify_inventory(root, first.record.run_id)
             self.check_baseline(first)
             baseline = self.volume.require_staging_space(STAGING_FILE_LIMITS, inodes=REQUIRED_INODES)
+            require_control_space(baseline, self.policy)
             return SmokeLibvirtControl(lab, journal)
 
         @contextmanager

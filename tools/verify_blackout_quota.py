@@ -100,11 +100,11 @@ def _archive_state(
             staged_bytes += extent(member)
         before = samples["baseline"]["available_bytes"]
         if run_id == baseline:
-            # At this point the inventory contains just the original control
-            # and shared directories. Each requires a distinct tmpfs inode.
+            # The archive includes the evidence child and its contents.
+            # The enclosing tmpfs root occupied one additional inode.
             if (
                 bundle_bytes + staged_bytes > filesystem["capacity_bytes"] - before
-                or len(states) > filesystem["inode_capacity"] - samples["baseline"]["available_inodes"]
+                or len(states) + 1 > filesystem["inode_capacity"] - samples["baseline"]["available_inodes"]
             ):
                 raise QualificationError("The retained control exceeds its measured capacity")
         elif (

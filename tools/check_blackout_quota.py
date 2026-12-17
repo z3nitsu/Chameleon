@@ -23,7 +23,7 @@ from chameleon.smoke_cli import (
 )
 from chameleon.smoke_control import SmokeLab
 from chameleon.worlds import validate_world
-from tools.blackout_quota_pressure import FRESH_INODES, fresh_volume_budget
+from tools.blackout_quota_pressure import FRESH_INODES, ROOT_INODES, fresh_volume_budget
 from tools.blackout_quota_report import mount_policy_digest
 from tools.evidence_quota_volume import QualificationVolumeError, enrolled_qualification_volume, require_evidence_mount
 from tools.qualify_evidence_quota import _load_mount_policy
@@ -86,7 +86,10 @@ def check(lab_path: Path, state: Path, world_path: Path, *, mount_policy_path: P
             stage = "capacity"
             space = volume.space(required_inodes=FRESH_INODES)
             required = fresh_volume_budget(space.block_bytes)
-            if space.available_bytes != policy.capacity_bytes or space.available_bytes < required:
+            if (
+                space.available_bytes != policy.capacity_bytes or space.available_bytes < required
+                or policy.inode_capacity - space.available_inodes < ROOT_INODES
+            ):
                 raise QualificationVolumeError("The fresh tmpfs must be empty with room for staging and both controls")
             stage = "fresh-volume"
     except (OSError, ValueError, ContainmentRejected) as exc:

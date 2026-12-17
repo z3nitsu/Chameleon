@@ -177,12 +177,21 @@ class BlackoutQuotaArchiveTests(unittest.TestCase):
         report = json.loads(self.raw)
         measurement = report["filesystem"]
         samples = measurement["samples"]
-        samples["baseline"]["available_inodes"] = measurement["inode_capacity"] - 1
-        measurement["retained_growth_inodes"] = (
-            samples["baseline"]["available_inodes"] - samples["recovered"]["available_inodes"]
-        )
-        with self.assertRaisesRegex(ValueError, "control exceeds its measured capacity"):
-            self.verify(_frame(report))
+        # The archive starts at evidence/. The original tmpfs also held its own root.
+        entries = [p for p in self.archive.rglob("*") if self.recovered not in p.parts]
+        baseline_count = 2 + len(entries)
+        self.assertEqual(baseline_count, 26)
+        for occupied in (1, baseline_count - 1, baseline_count):
+            samples["baseline"]["available_inodes"] = measurement["inode_capacity"] - occupied
+            measurement["retained_growth_inodes"] = (
+                samples["baseline"]["available_inodes"] - samples["recovered"]["available_inodes"]
+            )
+            with self.subTest(occupied=occupied):
+                if occupied == baseline_count:
+                    self.assertIs(self.verify(_frame(report))["ok"], True)
+                else:
+                    with self.assertRaisesRegex(ValueError, "control exceeds its measured capacity"):
+                        self.verify(_frame(report))
 
     def test_rejects_a_different_mount_or_evidence_claim(self):
         with patch.object(self.case, "policy", replace(self.case.policy, mount_id=self.case.policy.mount_id + 1)):
