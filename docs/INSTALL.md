@@ -491,10 +491,12 @@ Confirm the original definition, snapshot, disk and powered-off state before ret
 
 ##### Verify a saved device refusal sequence
 
-Keep the five SHA-256 values in an independent trusted record at capture time. Preserve all three clean observations separately. Use the original paths or private copies with their matching digests in the order shown. This command runs offline without libvirt access or a guest disk.
+Keep the five receipt SHA-256 values in an independent trusted record at capture time. For qualification, also supply the three original `EXPECTED_XML_SHA256` values from the independent review of the inactive provider XML. Use the clean, disabled NIC and read-only share digests in that order. All three clean observations must match the same reviewed bytes. Preserve all three clean observations separately. Use the original paths or private copies with their matching digests in the order shown. This command runs offline without libvirt access or a guest disk.
 
 ```sh
-chameleon evidence verify-device-refusals --receipt "$CLEAN_FIRST" "$CLEAN_FIRST_SHA256" \
+chameleon evidence verify-device-refusals \
+  --reviewed-domains "$CLEAN_XML_SHA256" "$NIC_XML_SHA256" "$SHARE_XML_SHA256" \
+  --receipt "$CLEAN_FIRST" "$CLEAN_FIRST_SHA256" \
   --receipt "$NIC" "$NIC_SHA256" \
   --receipt "$CLEAN_MIDDLE" "$CLEAN_MIDDLE_SHA256" \
   --receipt "$SHARE" "$SHARE_SHA256" \
@@ -503,7 +505,7 @@ chameleon evidence verify-device-refusals --receipt "$CLEAN_FIRST" "$CLEAN_FIRST
 
 The [verifier](../chameleon/device_refusal_evidence.py) checks the bytes of each receipt, replays the recorded queries against the idle adapter and compares the disk measurements within and between cases. It requires the same endpoint, binding, storage policy, provider socket identity, boot and namespaces. Monotonic observation windows must be separated and all observation and rejection IDs must be distinct. Every observation needs its own verified receipt.
 
-Expect five `observations`, four controller refusals and `live_containment_verified` set to false. Match each `domain_sha256` against the independently reviewed XML for that case. For each fault, the first rejection checks the original digest and the second checks the device policy. The saved controller phases and blocked retry describe the temporary test journal. The verifier cannot reobserve physical directory state, establish provider authenticity or authorize a boot. [Limits](THREAT_MODEL.md#admission-and-negative-controls)
+Expect five `observations`, four controller refusals and `live_containment_verified` set to false. Require `reviewed_domains_verified: true` for qualification. Omitting `--reviewed-domains` allows historical inspection using only the five receipt digests and reports `reviewed_domains_verified: false`. For each fault, the first rejection checks the original digest and the second checks the device policy. The saved controller phases and blocked retry describe the temporary test journal. The verifier cannot reobserve physical directory state, establish provider authenticity or authorize a boot. [Limits](THREAT_MODEL.md#admission-and-negative-controls)
 
 #### Prepare the direct-file provider
 

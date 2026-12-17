@@ -656,7 +656,12 @@ def main(argv: list[str] | None = None) -> int:
     calibration.add_argument("console", type=Path, metavar="CONSOLE", help="Original console from the stopped calibration guest")
     calibration.add_argument("--sha256", required=True, metavar="DIGEST", help="Previously recorded SHA-256 of the console bytes")
     device_checks = operations.add_parser(
-        "verify-device-refusals", help="Recheck a powered-off clean, NIC, clean, share and clean device series",
+        "verify-device-refusals", allow_abbrev=False,
+        help="Recheck a powered-off clean, NIC, clean, share and clean device series",
+    )
+    device_checks.add_argument(
+        "--reviewed-domains", action="append", nargs=3, metavar=("CLEAN_SHA256", "NIC_SHA256", "SHARE_SHA256"),
+        help="Match every observation to the three independently reviewed inactive XML digests",
     )
     device_checks.add_argument(
         "--receipt", action="append", required=True, nargs=2, metavar=("PATH", "SHA256"),
@@ -1419,7 +1424,13 @@ def main(argv: list[str] | None = None) -> int:
 
                 try:
                     receipts = tuple((Path(path), pin) for path, pin in args.receipt)
-                    output = {"ok": True, **verify_device_refusals(receipts)}
+                    reviewed = None
+                    if args.reviewed_domains is not None:
+                        if len(args.reviewed_domains) != 1:
+                            raise ConfigurationError("Supply --reviewed-domains only once")
+                        clean, nic, share = args.reviewed_domains[0]
+                        reviewed = (clean, nic, share)
+                    output = {"ok": True, **verify_device_refusals(receipts, reviewed_domains=reviewed)}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-link-qualification":

@@ -25,8 +25,8 @@ _CONTROLS = (
 )
 
 
-def _cli(receipts):
-    args = ["evidence", "verify-device-refusals"]
+def _cli(receipts, *extra):
+    args = ["evidence", "verify-device-refusals", *extra]
     for path, digest in receipts:
         args.extend(("--receipt", str(path), digest))
     with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
@@ -93,6 +93,7 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
         self.assertEqual((report["schema_version"], report["scope"]), (1, "powered-off-device-refusals"))
         self.assertIs(report["live_containment_verified"], False)
         self.assertEqual(report["refusal_count"], 4)
+        self.assertIs(report["reviewed_domains_verified"], False)
         for item, (case, _), raw in zip(report["observations"], _CONTROLS, self.originals, strict=True):
             receipt = json.loads(raw)
             self.assertEqual(item["case"], case)
@@ -105,6 +106,39 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
         self._private(out)
         self.assertNotIn(b64encode(controls.ANALYSIS_BLANK).decode("ascii"), out)
         self.assertEqual([path.read_bytes() for path, _ in self.receipts], self.originals)
+
+    def test_independent_inactive_xml_pins_bind_each_case_to_the_review(self):
+        pins = tuple(sha256(controls._domain(device)).hexdigest() for device in (b"", controls._NIC, controls._SHARE))
+        report = verify_device_refusals(self.receipts, reviewed_domains=pins)
+        self.assertIs(report["reviewed_domains_verified"], True)
+        self.assertIs(report["live_containment_verified"], False)
+        code, out, err = _cli(self.receipts, "--reviewed-domains", *pins)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out), {"ok": True, **report})
+        self._private(out)
+        for index, device in enumerate((b"", controls._NIC, controls._SHARE)):
+            # The same parsed device, with different XML bytes, is not the reviewed definition.
+            other = sha256(controls._domain(device) + b"\n").hexdigest()
+            different = (*pins[:index], other, *pins[index + 1:])
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(EvidenceError, "reviewed inactive XML"):
+                    verify_device_refusals(self.receipts, reviewed_domains=different)
+                code, out, err = _cli(self.receipts, "--reviewed-domains", *different)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIs(json.loads(err)["ok"], False)
+                self._private(err)
+
+    def test_malformed_or_repeated_review_is_rejected_before_receipts_are_opened(self):
+        pins = ("1" * 64, "2" * 64, "3" * 64)
+        with patch("chameleon.device_refusal_evidence.read_saved_report", side_effect=AssertionError):
+            for invalid in (pins[:2], list(pins), (*pins, pins[0]), (*pins[:2], pins[0]), (*pins[:2], None)):
+                with self.assertRaises(EvidenceError):
+                    verify_device_refusals(self.receipts, reviewed_domains=invalid)
+            for args in ((*pins[:2], controls._PATH), (*pins, "--reviewed-domains", *pins)):
+                code, out, err = _cli(self.receipts, "--reviewed-domains", *args)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIs(json.loads(err)["ok"], False)
+                self._private(err)
 
     def test_requires_all_five_distinct_controls_in_order_and_independent_pins(self):
         a, b, c, d, e = self.receipts

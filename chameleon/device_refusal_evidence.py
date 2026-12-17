@@ -220,7 +220,9 @@ def _decode(raw: bytes) -> _Observation:
         raise EvidenceError("The retained device control could not be verified") from None
 
 
-def verify_device_refusals(receipts: tuple[tuple[Path, str], ...]) -> dict[str, object]:
+def verify_device_refusals(
+    receipts: tuple[tuple[Path, str], ...], *, reviewed_domains: tuple[str, str, str] | None = None,
+) -> dict[str, object]:
     """Verify five independently pinned, ordered controls without touching a deployment."""
     if type(receipts) is not tuple or len(receipts) != len(DEVICE_SEQUENCE):
         raise EvidenceError("Supply five pinned device receipts in observation order")
@@ -228,6 +230,15 @@ def verify_device_refusals(receipts: tuple[tuple[Path, str], ...]) -> dict[str, 
         if type(pair) is not tuple or len(pair) != 2 or not isinstance(pair[0], Path):
             raise EvidenceError("Each device receipt requires a path and a digest")
         _matching(pair[1], "device receipt SHA-256", _SHA256)
+    expected_domains: dict[str, str] = {}
+    if reviewed_domains is not None:
+        if type(reviewed_domains) is not tuple or len(reviewed_domains) != 3:
+            raise EvidenceError("Supply the reviewed clean, disabled NIC and read-only share XML digests")
+        for digest in reviewed_domains:
+            _matching(digest, "reviewed device XML SHA-256", _SHA256)
+        if len(set(reviewed_domains)) != 3:
+            raise EvidenceError("The three reviewed device definitions require distinct digests")
+        expected_domains = dict(zip(("clean", "disabled-nic", "read-only-share"), reviewed_domains, strict=True))
     results = []
     identities: set[str] = set()
     previous: _Observation | None = None
@@ -239,6 +250,8 @@ def verify_device_refusals(receipts: tuple[tuple[Path, str], ...]) -> dict[str, 
         control = current.control
         if control.case != expected:
             raise EvidenceError("Expected clean, disabled-nic, clean, read-only-share and clean observations in order")
+        if expected_domains and control.domain_sha256 != expected_domains[expected]:
+            raise EvidenceError(f"The {expected} observation differs from the reviewed inactive XML digest")
         for identifier in (current.observation_id, *current.rejected_ids):
             if identifier in identities:
                 raise EvidenceError("A device observation or rejection ID was reused")
@@ -262,6 +275,7 @@ def verify_device_refusals(receipts: tuple[tuple[Path, str], ...]) -> dict[str, 
         })
     return {
         "schema_version": 1, "scope": "powered-off-device-refusals", "live_containment_verified": False,
+        "reviewed_domains_verified": reviewed_domains is not None,
         "observations": results, "refusal_count": sum(len(row["rejected_run_ids"]) for row in results),
         "limitations": [
             "This verifies recorded powered-off checks. It supplies no launch authorization or live containment evidence.",

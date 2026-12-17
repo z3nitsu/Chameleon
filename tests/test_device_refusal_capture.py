@@ -227,6 +227,8 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
                 ("clean", b""), ("disabled-nic", controls._NIC), ("clean", b""),
                 ("read-only-share", shared), ("clean", b""),
             )
+            reviewed = [sha256(controls._domain(device, baseline)).hexdigest() for device in (b"", controls._NIC, shared)]
+            args.extend(("--reviewed-domains", *reviewed))
             for index, (case, device) in enumerate(series):
                 calls.clear()
                 inactive = controls._domain(device, baseline)
@@ -278,6 +280,7 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
         self.assertEqual((pin.call_count, provider.call_count), (5, 112))
         report = self._run(*args)
         self.assertIs(report["ok"], True)
+        self.assertIs(report["reviewed_domains_verified"], True)
         self.assertIs(report["live_containment_verified"], False)
         self.assertEqual(report["refusal_count"], 4)
         self.assertEqual([item["receipt_sha256"] for item in report["observations"]], list(receipts.values()))
