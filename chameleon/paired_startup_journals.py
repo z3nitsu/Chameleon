@@ -16,6 +16,7 @@ from .controller_status import (
 from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceManifest, experiment_id
 from .paired_host_admission import PairedHostAdmission
+from .paired_idle_preflight import PairedIdlePreflight
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX, _read_paired_simulator_startup,
@@ -140,6 +141,7 @@ def _require_readiness_row(db: sqlite3.Connection, ready: PairedSimulatorReady) 
 
 def _corroborate(
     state: Path, lab: PairedNetworkSmokeLab, bundle: EvidenceBundle, status: ControllerStatus,
+    expected_idle: PairedIdlePreflight | None,
 ) -> dict[str, object]:
     manifest = bundle.manifest
     record, history = _require_controller(status, lab, manifest)
@@ -167,6 +169,11 @@ def _corroborate(
         )
         if before != admission.before_start or before.host_boot_id != topology.namespace.boot_id:
             raise ConfigurationError("The before-start journal differs from the sealed host admission or enrolled boot")
+        if expected_idle is not None and (
+            type(expected_idle) is not PairedIdlePreflight or expected_idle.deployment_sha256 != lab.sha256
+            or not before.matches_host(expected_idle.provider, expected_idle.link)
+        ):
+            raise ConfigurationError("The idle deployment, provider or link policy differs from the recorded admission")
 
         identities = []
         roles = {}
@@ -223,6 +230,7 @@ def _corroborate(
 
 def verify_paired_startup_journals(
     state: Path, lab: PairedNetworkSmokeLab, *, run_id: str, manifest_sha256: str, evidence_root: Path | None = None,
+    expected_idle: PairedIdlePreflight | None = None,
 ) -> dict[str, object]:
     """Inspect retained records without opening a controller session or contacting the provider."""
     try:
@@ -240,7 +248,7 @@ def verify_paired_startup_journals(
         bundle = EvidenceBundle.open(root, run_id)
         if bundle.manifest.sha256 != pin:
             raise ConfigurationError("The sealed startup manifest differs from the supplied digest")
-        result = _corroborate(state, lab, bundle, status)
+        result = _corroborate(state, lab, bundle, status, expected_idle)
         if _identity(root.lstat()) != _identity(initial) or root.resolve(strict=True) != root:
             raise ConfigurationError("The paired evidence root changed during verification")
         if inspect_controller_status(state, run_id=run_id, include_history=True) != status:

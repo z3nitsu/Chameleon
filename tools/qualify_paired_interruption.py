@@ -2,6 +2,7 @@
 """Interrupt one enrolled network-smoke collection before final packet statistics."""
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -24,6 +25,7 @@ from chameleon.paired_interruption_taps import tap_report as _tap_report
 from chameleon.paired_lab_config import load_paired_lab
 from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
 from chameleon.paired_network_smoke_session import PairedNetworkSmokeSession
+from chameleon.paired_run_journal import _host_policy_sha256
 from chameleon.paired_tap_features import (
     LiveTapSample, PairedTapFeatures, TapFeatures, inspect_paired_tap_features,
 )
@@ -63,6 +65,21 @@ def _idle(lab: PairedNetworkSmokeLab) -> PairedIdlePreflight:
 def _check_restored(initial: PairedIdlePreflight, final: PairedIdlePreflight, lab: PairedNetworkSmokeLab) -> None:
     if initial.deployment_sha256 != lab.sha256 or final.deployment_sha256 != lab.sha256 or initial.provider != final.provider:
         raise ConfigurationError("The paired provider or deployment changed during qualification")
+    if _host_policy_sha256(initial.link) != _host_policy_sha256(final.link):
+        raise ConfigurationError("The paired host link policy changed during qualification")
+    for before, after in (
+        (initial.analysis_boot, final.analysis_boot), (initial.simulator_boot, final.simulator_boot),
+    ):
+        # Libvirt may change ownership during startup and restore it on shutdown.
+        # Only the inode change time may advance on the original boot files.
+        if (
+            after.kernel.changed_ns < before.kernel.changed_ns or after.initrd.changed_ns < before.initrd.changed_ns
+            or replace(
+                after, kernel=replace(after.kernel, changed_ns=before.kernel.changed_ns),
+                initrd=replace(after.initrd, changed_ns=before.initrd.changed_ns),
+            ) != before
+        ):
+            raise ConfigurationError("The paired kernel, initrd or boot directory changed during qualification")
     # Allocation and observation time may change following a snapshot cycle.
     for before, after in (
         (initial.analysis_storage, final.analysis_storage), (initial.simulator_storage, final.simulator_storage),
@@ -116,7 +133,7 @@ def qualify(
         _verify_reference(state, location.root, lab, reference, manifest_sha256)
         if observer.prefix is None or cancellation.is_set() or record.run_id == reference:
             raise ConfigurationError("The run did not reach an independent interruption point")
-        report = _verify_run(state, location.root, lab, record, observer.prefix)
+        report = _verify_run(state, location.root, lab, record, observer.prefix, expected_idle=before)
         verify_interruption_role_order(state, reference, record.run_id)
         if idle_features is not None:
             report["tap_features"] = _tap_report(lab, observer.prefix, idle_features, samples, _idle_features(lab))

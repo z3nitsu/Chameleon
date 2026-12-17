@@ -147,6 +147,13 @@ class PairedBeforeStart:
     def sha256(self) -> str:
         return _facts_sha256(self)
 
+    def matches_host(self, provider: NetworkSmokeDirectProvider, link: ConnectedLinkPreCaptureFacts) -> bool:
+        """Compare the provider and stable link policy across independently timed inspections."""
+        return (
+            type(provider) is NetworkSmokeDirectProvider and type(link) is ConnectedLinkPreCaptureFacts
+            and _facts_sha256(provider) == self.provider_sha256 and _host_policy_sha256(link) == self.host_policy_sha256
+        )
+
     @classmethod
     def from_observations(
         cls, run_id: str, *, deployment_sha256: str, provider: NetworkSmokeDirectProvider,
@@ -511,11 +518,7 @@ class PairedRunJournal:
                 raise RecoveryRequired("The paired mutation history shows startup without a before-start observation")
             return
         self._boots(before)
-        if (
-            type(provider) is not NetworkSmokeDirectProvider or type(link) is not ConnectedLinkPreCaptureFacts
-            or link.run_id != run_id or _facts_sha256(provider) != before.provider_sha256
-            or _host_policy_sha256(link) != before.host_policy_sha256
-        ):
+        if not before.matches_host(provider, link) or link.run_id != run_id:
             raise RecoveryRequired("The cleanup provider or stable host link policy differs from the before-start observation")
 
     def require_mutation(

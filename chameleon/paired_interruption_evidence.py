@@ -14,6 +14,7 @@ from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analy
 from .network_smoke_evidence import _CONSOLE_ID, _INTERRUPTED_LIMITATION
 from .network_smoke_store import read_paired_packet_prefix, read_paired_packet_sample
 from .paired_dns_capture_evidence import PairedPacketPrefix
+from .paired_idle_preflight import PairedIdlePreflight
 from .paired_interruption_prefix import verify_interrupted_exchange, verify_reference_exchange
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_startup_journals import verify_paired_startup_journals
@@ -64,6 +65,7 @@ def _require_natural_analysis_shutdown(startup: dict[str, object]) -> None:
 
 def verify_interruption_run(
     state: Path, root: Path, lab: PairedNetworkSmokeLab, record: RunRecord, checkpoint: PairedPacketPrefix,
+    *, expected_idle: PairedIdlePreflight | None = None,
 ) -> dict[str, object]:
     """Compare the sealed bytes to the exact triggering batch and both role journals."""
     if (
@@ -81,6 +83,7 @@ def verify_interruption_run(
     manifest = bundle.manifest
     startup = verify_paired_startup_journals(
         state, lab, run_id=record.run_id, manifest_sha256=manifest.sha256, evidence_root=root,
+        expected_idle=expected_idle,
     )
     _require_natural_analysis_shutdown(startup)
     if (

@@ -24,9 +24,11 @@ from chameleon.network_smoke_store import PACKET_PREFIX_PCAP_ARTIFACT, TRANSPORT
 from chameleon.packet_capture_pcap import PacketCapturePcap, iter_managed_pcap
 from chameleon.paired_dns_capture import PairedDnsCaptureCheckpoint
 from chameleon.paired_dns_capture_evidence import PairedPacketPrefix
+from chameleon.paired_idle_preflight import PairedIdlePreflight
 from chameleon.paired_interruption_receipt import verify_paired_interruption
 from chameleon.paired_startup_journals import verify_paired_startup_journals
 from tools import qualify_paired_interruption as qualification
+from test_libvirt_control import STORAGE
 from test_controller_status import append_validation_refusal, place_validation_refusal
 from test_network_smoke_files_evidence import _transcript
 import test_paired_admission as admission
@@ -197,6 +199,30 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         self.assertEqual((report["packet_coverage"], report["packet_events"]), ("unavailable", 0))
         self.assertEqual(report["guest_events"], len(events))
         self.assertIs(report["replay_refused"], True)
+
+    def test_interruption_matches_the_external_idle_provider_and_host_policy_to_sealed_admission(self):
+        record, prefix = self._interrupt()
+        scenario = self.scenario
+        pair = scenario.fixture
+        idle = PairedIdlePreflight(
+            scenario.lab.sha256, pair.provider, admission.host_facts(30, 60, attached=False),
+            STORAGE, replace(STORAGE, inode=STORAGE.inode + 1), pair.analysis.boot, pair.simulator.boot,
+        )
+
+        def verify(expected):
+            return qualification._verify_run(
+                scenario.root, scenario.evidence, scenario.lab, record, prefix, expected_idle=expected,
+            )
+
+        self.assertEqual(verify(idle), self._verify(record, prefix))
+        changed = replace(pair.provider.config, config_ctime_ns=pair.provider.config.config_ctime_ns + 1)
+        for field, value in (
+            ("deployment_sha256", "0" * 64),
+            ("provider", replace(pair.provider, config=changed)),
+            ("link", replace(idle.link, ruleset_generation=idle.link.ruleset_generation + 1)),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ConfigurationError, "recorded admission"):
+                verify(replace(idle, **{field: value}))
 
     def _interrupt_with_tap_samples(self):
         roster = self.scenario.paused

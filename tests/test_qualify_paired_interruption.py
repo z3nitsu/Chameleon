@@ -19,6 +19,7 @@ from chameleon.paired_idle_preflight import PairedIdlePreflight
 from chameleon.paired_network_smoke_session import PairedEvidenceLocation
 from tools import qualify_paired_interruption as tool
 from test_libvirt_control import STORAGE
+import test_paired_admission as admission
 import test_paired_interruption_prefix as packets
 
 
@@ -42,9 +43,12 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         )
         self.sample = tool.LiveTapSample(self.record.run_id, 112, 115, 0, self.features)
         self.location = PairedEvidenceLocation(self.state / "evidence", sentinel.state, sentinel.directory)
+        pair = admission.PairedAdmissionTests()
+        self.addCleanup(pair.doCleanups)
+        pair.setUp()
         self.idle = PairedIdlePreflight(
-            self.lab.sha256, sentinel.provider, sentinel.link, STORAGE, replace(STORAGE, inode=STORAGE.inode + 1),
-            sentinel.analysis_boot, sentinel.simulator_boot,
+            self.lab.sha256, pair.provider, pair.before, STORAGE, replace(STORAGE, inode=STORAGE.inode + 1),
+            pair.analysis.boot, pair.simulator.boot,
         )
         self.settled = ControllerStatus("no-pending-run", "not-observed", None, None)
         self.enterContext(patch.object(tool, "sys", SimpleNamespace(platform="linux")))
@@ -84,7 +88,9 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.assertEqual(report["reference_manifest_sha256"], self.pin)
         self.session.assert_called_once_with(self.lab, self.state, operator_authorized=True, capture_dns=True)
         self.active.run.assert_called_once()
-        self.verify.assert_called_once_with(self.state, self.location.root, self.lab, self.record, self.prefix)
+        self.verify.assert_called_once_with(
+            self.state, self.location.root, self.lab, self.record, self.prefix, expected_idle=self.idle,
+        )
         self.order.assert_called_once_with(self.state, self.reference, self.record.run_id)
         self.assertEqual(self.read.call_count, 2)
         for call in self.read.call_args_list:
@@ -204,6 +210,7 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
             replace(self.idle, simulator_storage=self.idle.analysis_storage),
             replace(self.idle, analysis_storage=replace(STORAGE, qcow2=replace(STORAGE.qcow2, snapshot_id="other"))),
             replace(self.idle, provider=sentinel.other),
+            replace(self.idle, link=replace(self.idle.link, ruleset_generation=22)),
         ):
             self.active.run.reset_mock()
             self.probe.side_effect = [self.idle, final]
@@ -212,6 +219,28 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
             self.assertEqual(failed.exception.run_id, self.record.run_id)
             self.active.run.assert_called_once()
             self.verify.assert_not_called()
+
+    def test_restoration_requires_the_same_link_policy_and_original_boot_files(self):
+        changed = replace(self.idle.link, ruleset_generation=self.idle.link.ruleset_generation + 1)
+        with self.subTest(field="ruleset_generation"), self.assertRaises(ConfigurationError):
+            tool._check_restored(self.idle, replace(self.idle, link=changed), self.lab)
+        for role in ("analysis_boot", "simulator_boot"):
+            boot = getattr(self.idle, role)
+            for name in ("kernel", "initrd"):
+                artifact = getattr(boot, name)
+                for field in ("inode", "modified_ns", "group_gid"):
+                    altered = replace(artifact, **{field: getattr(artifact, field) + 1})
+                    final = replace(self.idle, **{role: replace(boot, **{name: altered})})
+                    with self.subTest(role=role, file=name, field=field), self.assertRaises(ConfigurationError):
+                        tool._check_restored(self.idle, final, self.lab)
+
+    def test_normal_post_shutdown_metadata_changes_and_new_link_samples_are_allowed(self):
+        boot = self.idle.analysis_boot
+        final = replace(
+            self.idle, link=admission.host_facts(500, 520, attached=False),
+            analysis_boot=replace(boot, kernel=replace(boot.kernel, changed_ns=boot.kernel.changed_ns + 1)),
+        )
+        tool._check_restored(self.idle, final, self.lab)
 
     def test_no_trigger_still_checks_idle_and_reference_without_claiming_success(self):
         self.active.run.side_effect = None
