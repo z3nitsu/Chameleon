@@ -438,6 +438,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     paired_verify_paused.add_argument("--corroborate-journals", action="store_true", help="Cross-check the complete paired lifecycle journals")
     paired_startup = paired_actions.add_parser("verify-startup", help="Match sealed simulator startup to both role journals")
+    paired_startup.add_argument(
+        "--require-interruption-reference", action="store_true",
+        help="Require a completed paired run with the original DNS exchange and matching packet totals",
+    )
     paired_startup.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
     paired_startup.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
     paired_startup.add_argument("--run", required=True, help="Recorded run UUID as 32 lowercase hex characters")
@@ -445,6 +449,10 @@ def main(argv: list[str] | None = None) -> int:
     paired_startup.add_argument("--evidence-root", type=Path, help="Private evidence root for separate storage or a backup")
     interruption = paired_actions.add_parser(
         "verify-interruption", allow_abbrev=False, help="Check a pinned interruption receipt against both runs and journals",
+    )
+    interruption.add_argument(
+        "--require-tap-features", action="store_true",
+        help="Require verified host TAP observations from before, during and after the interruption",
     )
     interruption.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
     interruption.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
@@ -1256,16 +1264,24 @@ def main(argv: list[str] | None = None) -> int:
 
                 output = verify_paired_interruption(
                     args.state, load_paired_lab(args.lab), receipt=args.receipt, receipt_sha256=args.receipt_sha256,
-                    evidence_root=args.evidence_root,
+                    evidence_root=args.evidence_root, require_tap_features=args.require_tap_features,
                 )
             elif args.action == "verify-startup":
                 from .paired_lab_config import load_paired_lab
                 from .paired_startup_journals import verify_paired_startup_journals
 
-                output = verify_paired_startup_journals(
-                    args.state, load_paired_lab(args.lab), run_id=args.run, manifest_sha256=args.manifest_sha256,
-                    evidence_root=args.evidence_root,
-                )
+                lab = load_paired_lab(args.lab)
+                if args.require_interruption_reference:
+                    from .paired_interruption_evidence import verify_interruption_reference
+
+                    output = verify_interruption_reference(
+                        args.state, args.evidence_root, lab, args.run, args.manifest_sha256,
+                    )
+                else:
+                    output = verify_paired_startup_journals(
+                        args.state, lab, run_id=args.run, manifest_sha256=args.manifest_sha256,
+                        evidence_root=args.evidence_root,
+                    )
             else:
                 manifest_sha256 = getattr(args, "manifest_sha256", None)
                 pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}

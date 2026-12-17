@@ -59,6 +59,7 @@ class PairedStartupCliTests(unittest.TestCase):
         report = self.invoke(self.scenario.state)
         self.assertEqual(report, self.scenario.verify())
         self.assertEqual(report["outcome"], "failed")
+        self.invoke(self.scenario.state, "--require-interruption-reference", accepted=False)
         raw = self.scenario.pair.prefix
         ready = self.scenario.pair.ready
         self.assertEqual(report["startup"], {

@@ -775,6 +775,16 @@ chameleon paired replay "$SOURCE_ID" --lab LAB.json --state STATE_DIRECTORY \
 
 Use a dedicated Linux deployment with exclusive operator control. This checkout tool **starts both enrolled guests once** and exercises the normal snapshot, admission and cleanup path. Obtain authorization for that run and the host inspections. Use an existing registered state directory and a successful network-smoke v2 experiment from the same deployment. Record its manifest SHA-256 independently. A replay reference also requires the retained original. Both the completed reference and the interrupted experiment require natural analysis guest shutdown. An acknowledged forced stop of the analysis VM disqualifies the run. The simulator may still require a stop during cleanup. The reference needs a corroborated DNS exchange and a closed capture without a socket drop or capture limit. Every packet counted by the socket must have a retained record. The capture can include TCP. Both DNS packets need a valid full or partial UDP checksum.
 
+Check that reference offline before scheduling the interruption. The installed command uses the same evidence checks as the live tool. Use the original protected state or a consistent backup. For separately stored evidence, include `--evidence-root "$EVIDENCE_ROOT"`.
+
+```sh
+chameleon paired verify-startup --lab "$LAB" --state "$STATE" \
+  --run "$REFERENCE_ID" --manifest-sha256 "$REFERENCE_SHA256" \
+  --require-interruption-reference
+```
+
+Check `interruption_reference.pcap_sha256` against the reference capture. The response also reports the DNS result, whether TCP was included, the retained and kernel packet counts, and the drop count. A startup record alone can describe a failed attempt. This option requires a successful reference. A result with `live_provider_checked: false` cannot establish the current state of the provider. The live tool repeats the checks before dispatch and after cleanup.
+
 Set `RECEIPT` to a new file in a private directory outside the evidence store. Decide whether to [record TAP settings](#observe-host-tap-offload-settings) before launching. Save the exact stdout of this one authorized run.
 
 ```sh
@@ -820,6 +830,8 @@ chameleon paired verify-interruption \
   --lab "$LAB" --state "$STATE" \
   --receipt "$RECEIPT" --receipt-sha256 "$RECEIPT_SHA256"
 ```
+
+For qualification with TAP diagnostics, append `--require-tap-features` to the verification command. It rejects receipts without the observations and validates both idle readings and the live samples against the interrupted capture. A successful check reports `tap_features_required: true` and `tap_features_recorded: true`. Without the flag you can still inspect older receipts. Their `tap_features_recorded: false` means the host readings are unavailable.
 
 Both the live qualification tool and this command check that the reference finished before the interruption began in the controller journal. Each also verifies that the reference reset preceded the next selected restore independently in each role journal. Other runs may occur between them. Reversed or interleaved histories fail even if each individual run verifies. It verifies both manifest pins, both roles' startup and reset records, the guest console, the interrupted DNS exchange and the original report bytes. A successful result has scope `paired-interruption-journals`, `live_provider_checked: false` and unavailable packet coverage. Version 2 receipts also undergo checks on interface indices, feature names, sample times and packet counts. The receipt remains the source for the actual host readings and idle checks. The command neither opens a provider session nor starts recovery. [Trust assumptions](THREAT_MODEL.md#managed-paired-connected-worlds)
 

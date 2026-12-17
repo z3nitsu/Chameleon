@@ -119,14 +119,19 @@ def _corroborate(
 
 def verify_paired_interruption(
     state: Path, lab: PairedNetworkSmokeLab, *, receipt: Path, receipt_sha256: str, evidence_root: Path | None = None,
+    require_tap_features: bool = False,
 ) -> dict[str, object]:
     """Verify a quiescent copy. The trusted receipt remains the source for live host observations."""
+    if type(require_tap_features) is not bool:
+        raise ConfigurationError("The TAP observation requirement must be a boolean")
     require_interruption_profile(lab)
     try:
         receipt = receipt.absolute()
         initial = _revision(receipt)
         raw = _receipt_bytes(receipt, receipt_sha256)
         report = _parse(raw, lab)
+        if require_tap_features and "tap_features" not in report:
+            raise ConfigurationError("The interruption receipt lacks required TAP observations")
         state = state.absolute()
         if evidence_root is None and lab.evidence_storage is not None:
             raise ConfigurationError("Select the separately retained evidence with --evidence-root")
@@ -144,6 +149,8 @@ def verify_paired_interruption(
                 raise ConfigurationError("The interruption receipt changed during verification")
             if directories != (_protected_directory(state), _protected_directory(root)) or tuple(map(_revision, paths)) != revisions:
                 raise ConfigurationError("The retained directories or journals changed during interruption verification")
+        if require_tap_features:
+            result["tap_features_required"] = True
         return {**result, "receipt_sha256": receipt_sha256}
     except ConfigurationError:
         raise

@@ -16,6 +16,7 @@ from chameleon import paired_cli, paired_interruption_receipt as verifier, paire
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
 from chameleon.controller_status import _CONTROLLER_DB
+from chameleon.network_smoke_store import TRANSPORT_PCAP_ARTIFACT
 from chameleon.paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
 import test_paired_interruption_integration as scripted
 import test_paired_interruption_prefix as packets
@@ -73,6 +74,17 @@ class ReceiptAdmissionTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.refuse(verifier._frame(self.report | change))
 
+    def test_required_tap_observations_refuse_legacy_receipts_before_opening_state(self):
+        raw = verifier._frame(self.report)
+        self.receipt.write_bytes(raw)
+        for value in (True, 1, None, "true"):
+            message = "lacks required TAP" if value is True else "boolean"
+            with self.subTest(value=value), self.assertRaisesRegex(ConfigurationError, message):
+                verifier.verify_paired_interruption(
+                    self.root, self.lab, receipt=self.receipt, receipt_sha256=sha256(raw).hexdigest(),
+                    require_tap_features=value,
+                )
+
     def test_rejects_linked_receipts(self):
         alias = self.root / "private-marker"
         alias.hardlink_to(self.receipt)
@@ -127,7 +139,35 @@ class InterruptionCommandTests(unittest.TestCase):
             self.assertIs(result["ok"], expected == 0)
             return result
 
+        reference = [
+            "paired", "verify-startup", "--require-interruption-reference", "--lab", str(Path(inputs.prefix) / "pair.json"),
+            "--state", str(backup), "--evidence-root", str(case.scenario.evidence), "--run", report["reference"],
+            "--manifest-sha256", report["reference_manifest_sha256"],
+        ]
+        checked = invoke(reference, 0)
+        self.assertIs(checked["live_provider_checked"], False)
+        self.assertEqual(checked["run_id"], report["reference"])
+        self.assertEqual(checked["manifest_sha256"], report["reference_manifest_sha256"])
+        capture = checked["interruption_reference"]
+        self.assertEqual(capture["dns"], "corroborated")
+        self.assertIs(capture["include_tcp"], True)
+        self.assertGreater(capture["packet_records"], 2)
+        self.assertEqual(capture["packet_records"], capture["kernel_packets"])
+        self.assertEqual(capture["kernel_drops"], 0)
+        pcap = case.scenario.evidence / report["reference"] / f"artifact-{TRANSPORT_PCAP_ARTIFACT}.raw"
+        self.assertEqual(capture["pcap_sha256"], sha256(pcap.read_bytes()).hexdigest())
+        invoke(reference[:-1] + ["0" * 64], 1)
+        invoke(reference[:-3] + [report["run_id"], "--manifest-sha256", report["manifest_sha256"]], 1)
         result = invoke(argv, 0)
+        strict = invoke([*argv, "--require-tap-features"], 0)
+        self.assertEqual(strict, result | {"tap_features_required": True})
+        legacy = report.copy()
+        legacy.pop("tap_features")
+        legacy["schema_version"] = 1
+        plain_path, plain_pin = case._receipt(legacy)
+        plain = argv[:-3] + [str(plain_path), "--receipt-sha256", plain_pin]
+        self.assertIs(invoke(plain, 0)["tap_features_recorded"], False)
+        self.assertIn("lacks required TAP", invoke([*plain, "--require-tap-features"], 1)["error"])
         self.assertEqual(result["reference"], report["reference"])
         self.assertEqual(result["run_id"], report["run_id"])
         self.assertEqual(result["tap_features"], report["tap_features"])

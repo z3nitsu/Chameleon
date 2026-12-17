@@ -15,7 +15,7 @@ from .network_smoke_evidence import _CONSOLE_ID, _INTERRUPTED_LIMITATION, networ
 from .network_smoke_store import read_paired_packet_prefix, read_paired_packet_sample
 from .paired_dns_capture_evidence import PairedPacketPrefix
 from .paired_idle_preflight import PairedIdlePreflight
-from .paired_interruption_prefix import verify_interrupted_exchange, verify_reference_exchange
+from .paired_interruption_prefix import require_interruption_profile, verify_interrupted_exchange, verify_reference_exchange
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_network_smoke_evidence import PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR
 from .paired_startup_journals import verify_paired_startup_journals
@@ -151,10 +151,25 @@ def verify_interruption_run(
     }
 
 
-def verify_interruption_reference(state: Path, root: Path, lab: PairedNetworkSmokeLab, run_id: str, pin: str) -> None:
-    """Check the original journals and the expected DNS answer, including optional TCP captures."""
+def verify_interruption_reference(
+    state: Path, root: Path | None, lab: PairedNetworkSmokeLab, run_id: str, pin: str,
+) -> dict[str, object]:
+    """Apply the live reference checks to a quiescent copy without contacting a provider."""
+    require_interruption_profile(lab)
     startup = verify_paired_startup_journals(state, lab, run_id=run_id, manifest_sha256=pin, evidence_root=root)
     _require_natural_analysis_shutdown(startup)
+    # Startup verification already rejected an omitted root for separate storage.
+    evidence = state.absolute() / "evidence" if root is None else root.absolute()
+    try:
+        details = _reference_exchange(evidence, lab, run_id, pin)
+    except ConfigurationError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigurationError("Could not verify the original interruption reference evidence") from exc
+    return {**startup, "interruption_reference": details, "live_provider_checked": False}
+
+
+def _reference_exchange(root: Path, lab: PairedNetworkSmokeLab, run_id: str, pin: str) -> dict[str, object]:
     bundle = EvidenceBundle.open(root, run_id)
     prepare_bundle_replay(bundle, manifest_sha256=pin, require_network_smoke_analysis=True)
     if bundle.manifest.run.to_dict()["replay_of"] is not None:
@@ -165,7 +180,13 @@ def verify_interruption_reference(state: Path, root: Path, lab: PairedNetworkSmo
     observation = assess_world_repeatability_run(bundle, world=lab.world, manifest_sha256=pin, dns_scope=scope)
     if bundle.manifest.exit_code != 0 or observation["dns"]["status"] != "corroborated":
         raise ConfigurationError("The reference lacks a successful fixture and corroborated enrolled DNS answer")
-    verify_reference_exchange(read_paired_packet_sample(bundle, expected_scope=scope), lab)
+    capture = read_paired_packet_sample(bundle, expected_scope=scope)
+    verify_reference_exchange(capture, lab)
+    return {
+        "dns": "corroborated", "include_tcp": capture.include_tcp, "pcap_sha256": capture.pcap_sha256,
+        "packet_records": capture.packet_records, "kernel_packets": capture.kernel_packets,
+        "kernel_drops": capture.kernel_drops,
+    }
 
 
 def interruption_report(
