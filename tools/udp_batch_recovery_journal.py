@@ -7,6 +7,7 @@ from hashlib import sha256
 from chameleon.config import decode_json_object
 from chameleon.controller import RecoveryRequired
 from chameleon.evidence_manifest import _SHA256, _fields, canonical_json
+from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.network_environment import MAX_MACHINES
 from chameleon.qemu_batch_journal import (
     BatchGeneration, BatchIntent, BatchMember, BatchMemberState, BatchOperation, BatchOwner, BatchPhase,
@@ -21,6 +22,7 @@ _MEMBER_FIELDS = {field.name for field in fields(BatchMember)}
 _GENERATION_FIELDS = {field.name for field in fields(BatchGeneration)}
 _OWNER_FIELDS = {field.name for field in fields(BatchOwner)}
 _GUARD_FIELDS = {field.name for field in fields(QemuGuardIdentity)}
+_NAMESPACE_FIELDS = {field.name for field in fields(NetworkNamespaceIdentity)}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -46,6 +48,8 @@ class UdpBatchResumeCut:
     deployment_sha256: str
     first_receiver: BatchMember
     members: tuple[UdpBatchResumeMember, ...]
+    namespace: NetworkNamespaceIdentity | None
+    enrollment_sha256: str | None
     acknowledged: bool = False
 
     def __post_init__(self) -> None:
@@ -55,6 +59,11 @@ class UdpBatchResumeCut:
             or type(self.run_id) is not str or type(self.boot_id) is not str
             or type(self.deployment_sha256) is not str or _SHA256.fullmatch(self.deployment_sha256) is None
             or type(self.first_receiver) is not BatchMember
+            or (self.namespace is None) != (self.enrollment_sha256 is None)
+            or (self.namespace is not None and (
+                type(self.namespace) is not NetworkNamespaceIdentity or self.namespace.boot_id != self.boot_id
+                or type(self.enrollment_sha256) is not str or _SHA256.fullmatch(self.enrollment_sha256) is None
+            ))
             or type(self.acknowledged) is not bool
         ):
             raise RecoveryRequired("The UDP resume cut requires a bounded enrolled batch")
@@ -65,7 +74,7 @@ class UdpBatchResumeCut:
             or len({member.domain_uuid for member in roster}) != len(roster)
             or len({entry.owner.launch_id for entry in self.members}) != len(roster)
             or len({entry.generation.pid for entry in self.members}) != len(roster)
-            or not common_native_scope(entry.guard for entry in self.members)
+            or not common_native_scope((entry.guard for entry in self.members), self.namespace)
             or not distinct_native_arguments(entry.generation for entry in self.members)
             or not native_starts_in_order((entry.owner.member, entry.generation) for entry in self.members)
         ):
@@ -74,7 +83,10 @@ class UdpBatchResumeCut:
     def to_dict(self) -> dict[str, object]:
         """Return the exact private report object hashed for this cut."""
         data = asdict(self)
-        document = {"schema_version": 1, "scope": _SCOPE, **data, "members": list(data["members"])}
+        version = 1 if self.namespace is None else 2
+        if version == 1:
+            del data["namespace"], data["enrollment_sha256"]
+        document = {"schema_version": version, "scope": _SCOPE, **data, "members": list(data["members"])}
         if not self.acknowledged:
             # Keep the original pending-resume encoding.
             del document["acknowledged"]
@@ -111,19 +123,26 @@ def decode_resume_cut(raw: bytes, *, expected_sha256: str) -> UdpBatchResumeCut:
         raise RecoveryRequired("The retained UDP resume cut differs from its pinned SHA-256")
     try:
         value = decode_json_object(raw)
+        version = value.get("schema_version")
+        if type(version) is not int or version not in (1, 2) or value.get("scope") != _SCOPE:
+            raise ValueError("Invalid UDP resume cut scope or schema version")
         keys = {"schema_version", "scope", "run_id", "boot_id", "deployment_sha256", "first_receiver", "members"}
+        if version == 2:
+            keys.update(("namespace", "enrollment_sha256"))
         if "acknowledged" in value:
             keys.add("acknowledged")
             if value["acknowledged"] is not True:
                 raise ValueError("Invalid UDP resume cut acknowledgement")
         _fields(value, "UDP resume cut", keys)
-        if type(value["schema_version"]) is not int or value["schema_version"] != 1 or value["scope"] != _SCOPE:
-            raise ValueError("Invalid UDP resume cut scope or schema version")
+        namespace = None
+        if version == 2:
+            namespace = NetworkNamespaceIdentity(**_fields(value["namespace"], "network namespace", _NAMESPACE_FIELDS))
         members = value["members"]
         if type(members) is not list or not 1 <= len(members) <= MAX_MACHINES:
             raise ValueError("Invalid UDP resume cut roster size")
         cut = UdpBatchResumeCut(
-            run_id=value["run_id"], boot_id=value["boot_id"], deployment_sha256=value["deployment_sha256"],
+            run_id=value["run_id"], boot_id=value["boot_id"], deployment_sha256=value["deployment_sha256"], namespace=namespace,
+            enrollment_sha256=value.get("enrollment_sha256"),
             first_receiver=BatchMember(**_fields(value["first_receiver"], "first receiver", _MEMBER_FIELDS)),
             members=tuple(_decode_cut_member(member) for member in members), acknowledged="acknowledged" in value,
         )
@@ -135,22 +154,27 @@ def decode_resume_cut(raw: bytes, *, expected_sha256: str) -> UdpBatchResumeCut:
 
 
 def observe_resume_cut(
-    journal: QemuBatchJournal, *, run_id: str, boot_id: str, first_receiver: BatchMember,
-    acknowledged: bool = False,
+    journal: QemuBatchJournal, *, run_id: str, namespace: NetworkNamespaceIdentity, first_receiver: BatchMember,
+    enrollment_sha256: str, acknowledged: bool = False,
 ) -> UdpBatchResumeCut:
     """Read the pending or acknowledged first-receiver resume under the caller's lease."""
     if type(acknowledged) is not bool:
         raise RecoveryRequired("The UDP resume cut requires an explicit acknowledgement mode")
     if type(first_receiver) is not BatchMember or first_receiver not in journal.members:
         raise RecoveryRequired("The UDP resume cut requires an enrolled first receiver")
-    if type(run_id) is not str or journal.active_run_id() != run_id:
-        raise RecoveryRequired("The UDP resume cut requires the exact active native batch run")
+    if type(namespace) is not NetworkNamespaceIdentity:
+        raise RecoveryRequired("The UDP resume cut requires an enrolled network namespace")
     # The journal validates the enrolled roster and rejects RESUME in a paused-only run.
-    states = journal.states(run_id)
+    try:
+        snapshot = journal.native_run_snapshot(run_id)
+    except ValueError as exc:
+        raise RecoveryRequired("The UDP resume cut requires a valid run ID") from exc
+    if snapshot.run.active_run_id != run_id:
+        raise RecoveryRequired("The UDP resume cut requires the exact active native batch run")
     members = []
-    for state in states:
+    for state, dispatch in zip(snapshot.run.members, snapshot.dispatches, strict=True):
         owner, generation = state.owner, state.generation
-        if owner.boot_id != boot_id or generation is None:
+        if owner.boot_id != namespace.boot_id or generation is None:
             raise RecoveryRequired("The UDP resume cut requires every original generation on the same boot")
         receiver = owner.member == first_receiver
         phase = BatchPhase.RUNNING if receiver and acknowledged else BatchPhase.PAUSED
@@ -161,22 +185,31 @@ def observe_resume_cut(
             if acknowledged:
                 raise RecoveryRequired("The acknowledged UDP resume cut requires all members settled with no pending mutation")
             raise RecoveryRequired("The UDP resume cut requires only the first receiver to have a pending RESUME")
-        dispatch = journal.native_guard_dispatch(owner)
         if dispatch is None or dispatch.identity is None or dispatch.argv_sha256 != generation.argv_sha256:
             raise RecoveryRequired("The UDP resume cut lacks a complete original native guard receipt")
         members.append(UdpBatchResumeMember(owner=owner, generation=generation, guard=dispatch.identity))
+    if snapshot.namespace != namespace:
+        raise RecoveryRequired("The UDP resume cut requires the original reserved network namespace")
     return UdpBatchResumeCut(
-        run_id=run_id, boot_id=boot_id, deployment_sha256=journal.deployment_sha256,
-        first_receiver=first_receiver, members=tuple(members), acknowledged=acknowledged,
+        run_id=run_id, boot_id=namespace.boot_id, namespace=namespace, deployment_sha256=journal.deployment_sha256,
+        first_receiver=first_receiver, members=tuple(members), enrollment_sha256=enrollment_sha256, acknowledged=acknowledged,
     )
 
 
-def verify_retired_resume_cut(journal: QemuBatchJournal, cut: UdpBatchResumeCut) -> None:
+def verify_retired_resume_cut(
+    journal: QemuBatchJournal, cut: UdpBatchResumeCut, *, namespace: NetworkNamespaceIdentity | None = None,
+    enrollment_sha256: str | None = None,
+) -> None:
     """Check the original run's durable settlement under the caller's deployment lease."""
     if type(cut) is not UdpBatchResumeCut or journal.deployment_sha256 != cut.deployment_sha256:
         raise RecoveryRequired("The recovered UDP batch differs from the original deployment")
-    snapshot = journal.run_snapshot(cut.run_id)
-    if snapshot.active_run_id is not None:
+    if namespace != cut.namespace or (namespace is not None and type(namespace) is not NetworkNamespaceIdentity):
+        raise RecoveryRequired("The recovered UDP batch differs from the enrolled network namespace")
+    if enrollment_sha256 != cut.enrollment_sha256 or (enrollment_sha256 is not None and type(enrollment_sha256) is not str):
+        raise RecoveryRequired("The recovered UDP batch differs from the original enrollment")
+    retained = journal.native_run_snapshot(cut.run_id)
+    snapshot = retained.run
+    if not snapshot.finished or snapshot.active_run_id is not None:
         raise RecoveryRequired("The recovered UDP batch still has an active run")
     expected = tuple(BatchMemberState(entry.owner, entry.generation, None, BatchPhase.RETIRED) for entry in cut.members)
     if snapshot.members != expected:
@@ -184,5 +217,11 @@ def verify_retired_resume_cut(journal: QemuBatchJournal, cut: UdpBatchResumeCut)
     if snapshot.paused_only:
         raise RecoveryRequired("A recovered UDP resume cut cannot belong to a paused-only run")
     expected_dispatches = tuple(NativeGuardDispatch(entry.guard, entry.generation.argv_sha256) for entry in cut.members)
-    if journal.retired_native_guard_dispatches(cut.run_id) != expected_dispatches:
+    if retained.dispatches != expected_dispatches:
         raise RecoveryRequired("The recovered UDP batch differs from the original native guard receipts")
+    # Legacy observations have no independent namespace pin. Check any stored network for scope conflicts.
+    if cut.namespace is None:
+        if not common_native_scope((entry.guard for entry in cut.members), retained.namespace):
+            raise RecoveryRequired("The legacy UDP resume cut conflicts with the recorded network namespace")
+    elif retained.namespace != cut.namespace:
+        raise RecoveryRequired("The recovered UDP batch differs from the original reserved network namespace")

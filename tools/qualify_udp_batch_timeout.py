@@ -49,8 +49,8 @@ def _expire_after_resume(
         raise QualificationError("Timeout qualification requires the original first receiver and execution budget")
     budget.check()
     cut = observe_resume_cut(
-        batch._journal, run_id=job.run_id, boot_id=job.config.namespace.boot_id,
-        first_receiver=job.first_receiver, acknowledged=True,
+        batch._journal, run_id=job.run_id, namespace=job.config.namespace,
+        first_receiver=job.first_receiver, enrollment_sha256=job.enrollment_sha256, acknowledged=True,
     )
     budget.check()
     while True:
@@ -146,7 +146,9 @@ def _verify_timeout(job: _Job, cut: UdpBatchResumeCut) -> None:
         pin_network_namespace(expected=job.config.namespace) as namespace,
         open_native_qemu_state(job.config.state, operator_authorized=True) as lease,
     ):
-        verify_retired_resume_cut(lease.journal, cut)
+        verify_retired_resume_cut(
+            lease.journal, cut, namespace=job.config.namespace, enrollment_sha256=job.enrollment_sha256,
+        )
         _wait_for_absence(cut, budget)
         namespace.recheck()
 

@@ -304,6 +304,15 @@ class NativeGuardDispatch:
     argv_sha256: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class NativeRunSnapshot:
+    """One consistent view of the batch, ordered launch receipts and reserved network."""
+
+    run: BatchRunSnapshot
+    dispatches: tuple[NativeGuardDispatch | None, ...]
+    namespace: NetworkNamespaceIdentity | None
+
+
 def _guard_identity_bytes(identity: QemuGuardIdentity) -> bytes:
     return json.dumps(asdict(identity), sort_keys=True, separators=(",", ":")).encode("ascii")
 
@@ -647,13 +656,25 @@ class QemuBatchJournal:
                     _require_format(selected, _HEX_ID, "run ID")
                 except ValueError as exc:
                     raise RecoveryRequired("The QEMU batch journal has an invalid retained run ID") from exc
-            finished, states = self._states(db, selected)
-            if finished == (selected == active):
-                raise RecoveryRequired("The QEMU batch journal has an inconsistent run status")
-            if active is not None and selected != active:
-                self._states(db, active)
-            paused_only = self._paused_marker(db, selected) is not None
-            return BatchRunSnapshot(active, selected, finished, paused_only, states)
+            return self._run_snapshot(db, selected, active)
+
+    def _run_snapshot(self, db: sqlite3.Connection, selected: str, active: str | None) -> BatchRunSnapshot:
+        finished, states = self._states(db, selected)
+        if finished == (selected == active):
+            raise RecoveryRequired("The QEMU batch journal has an inconsistent run status")
+        if active is not None and selected != active:
+            self._states(db, active)
+        paused_only = self._paused_marker(db, selected) is not None
+        return BatchRunSnapshot(active, selected, finished, paused_only, states)
+
+    def native_run_snapshot(self, run_id: str) -> NativeRunSnapshot:
+        """Read an exact native run and all of its evidence in a single SQLite transaction."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        with self._database() as db:
+            run = self._run_snapshot(db, run_id, self._active_run(db))
+            network = self._native_namespace(db, run_id, run.members[0].owner.boot_id)
+            guards = tuple(self._native_guard_dispatch(db, state) for state in run.members)
+            return NativeRunSnapshot(run, guards, network)
 
     def require_idle_launch_storage(self) -> None:
         """Check the enrolled idle journal's core tables without making a reservation."""
@@ -990,12 +1011,10 @@ class QemuBatchJournal:
 
     def retired_native_guard_dispatches(self, run_id: str) -> tuple[NativeGuardDispatch | None, ...]:
         """Read the original guard receipts in the roster order of a finished run."""
-        _require_format(run_id, _HEX_ID, "run ID")
-        with self._database() as db:
-            finished, states = self._states(db, run_id)
-            if not finished:
-                raise RecoveryRequired("Retired QEMU guard receipts require a finished run")
-            return tuple(self._native_guard_dispatch(db, state) for state in states)
+        snapshot = self.native_run_snapshot(run_id)
+        if not snapshot.run.finished:
+            raise RecoveryRequired("Retired QEMU guard receipts require a finished run")
+        return snapshot.dispatches
 
     def record_native_guard(self, intent: BatchIntent, *, identity: QemuGuardIdentity, argv_sha256: str) -> None:
         """Commit the exact guard receipt before releasing its private exec pipe."""

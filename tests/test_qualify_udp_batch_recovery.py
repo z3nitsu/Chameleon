@@ -19,8 +19,8 @@ from chameleon.evidence_manifest import canonical_json
 from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_batch_journal import BatchGeneration, BatchOperation, QemuBatchJournal
 from chameleon.qemu_control_binding import QemuGuestControl
-from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
 from chameleon.qemu_monitor import QmpMonitorError, open_qmp_monitor
+from chameleon.qemu_native_launcher import NativeQemuEthernetBatch
 from chameleon.qemu_udp_probe_batch_config import _batch_configuration
 from tools import qualify_udp_batch_recovery as qualification
 from tools.udp_batch_recovery_journal import decode_resume_cut, observe_resume_cut, verify_retired_resume_cut
@@ -75,24 +75,27 @@ class UdpBatchRecoveryQualificationTests(unittest.TestCase):
         info = root.stat()
         self.job = qualification._Job(root / "lab.json", root, self.config, RUN, (info.st_dev, info.st_ino), 20, 10)
         journal = self.journal()
-        journal.reserve(RUN, BOOT, native_guard_required=True)
+        journal.reserve(RUN, BOOT, native_guard_required=True, native_namespace=self.config.namespace)
         for index, state in enumerate(journal.states(RUN), start=1):
             intent = journal.begin(state.owner, BatchOperation.START_PAUSED)
             guard = replace(_GUARD, pid=2000 + index, start_ticks=100 + index, pidfd_inode=500 + index)
             generation = BatchGeneration(guard.pid, guard.start_ticks, f"{index:064x}")
-            journal.claim_start_dispatch(intent, native_guard_required=True)
+            journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=self.config.namespace)
             journal.record_native_guard(intent, identity=guard, argv_sha256=generation.argv_sha256)
             journal.acknowledge(intent, generation=generation)
             if state.owner.member == self.job.first_receiver:
                 self.receiver = state.owner
-        self.intent = journal.begin(self.receiver, BatchOperation.RESUME)
+        self.intent = journal.begin(self.receiver, BatchOperation.RESUME, native_namespace=self.config.namespace)
+        self.pins = {"namespace": self.config.namespace, "enrollment_sha256": self.job.enrollment_sha256}
         self.cut = self.observe_cut()
 
     def journal(self):
         return QemuBatchJournal(self.path, deployment_sha256=DEPLOYMENT, members=self.config.state.members)
 
     def observe_cut(self):
-        return observe_resume_cut(self.journal(), run_id=RUN, boot_id=BOOT, first_receiver=self.job.first_receiver)
+        return observe_resume_cut(
+            self.journal(), run_id=RUN, first_receiver=self.job.first_receiver, **self.pins,
+        )
 
     def cut_message(self, *, run_id=RUN, digest=None, expires=None):
         return qualification._CUT_MESSAGE.pack(
@@ -165,6 +168,34 @@ class UdpBatchRecoveryQualificationTests(unittest.TestCase):
                 )
         pipe.send_bytes.assert_called_once()
         self.assertEqual(self.observe_cut(), self.cut)
+
+    def test_foreign_network_cannot_authorize_a_resume_or_handoff(self):
+        foreign = replace(self.config.namespace, inode=self.config.namespace.inode + 1)
+        job = replace(self.job, config=replace(self.config, namespace=foreign))
+        resume, pipe = Mock(), Mock()
+        with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+            qualification._resume_then_park(
+                SimpleNamespace(_journal=self.journal()), self.intent, Budget(RUN, monotonic() + 5),
+                resume=resume, job=job, pipe=pipe,
+            )
+        resume.assert_not_called()
+        pipe.send_bytes.assert_not_called()
+
+    def test_controller_readback_rejects_a_different_executable_on_the_same_network(self):
+        policy = replace(self.config.policy, executable_sha256="3" * 64)
+        other_job = replace(self.job, config=replace(self.config, policy=policy))
+        self.assertNotEqual(other_job.enrollment_sha256, self.cut.enrollment_sha256)
+        with (
+            patch.object(qualification, "_require_original"),
+            patch.object(qualification, "pin_network_namespace", return_value=nullcontext(Mock())),
+            patch.object(qualification, "open_native_qemu_state", return_value=nullcontext(
+                SimpleNamespace(journal=self.journal()),
+            )),
+            patch.object(qualification, "_wait_for_absence") as absence,
+            self.assertRaisesRegex(qualification.QualificationError, "does not match the worker"),
+        ):
+            qualification._read_cut(other_job, self.cut.sha256)
+        absence.assert_not_called()
 
     def test_missing_qmp_acknowledgement_cannot_send_a_cut(self):
         def scenario(peer):
@@ -281,9 +312,11 @@ class UdpBatchRecoveryQualificationTests(unittest.TestCase):
             self.assertIs(options["recover"], True)
             journal = self.journal()
             recovery_states.append((journal.active_run_id(), self.path.read_bytes()))
-            managed = ManagedQemuEthernetBatch(journal, provider, environments, recovery_only=True,
-                                               native_guard_required=True)
-            return nullcontext(SimpleNamespace(active_run_id=journal.active_run_id, stop=managed.stop))
+            return nullcontext(NativeQemuEthernetBatch(
+                SimpleNamespace(journal=journal, recheck=Mock()), provider, environments,
+                Mock(identity=self.config.namespace), {}, policy=self.config.policy,
+                prepare_inputs=lambda _: nullcontext(), recovery_only=True,
+            ))
 
         def portable_identity(path, _uid):
             info = path.stat()
@@ -306,13 +339,17 @@ class UdpBatchRecoveryQualificationTests(unittest.TestCase):
             patch.object(batch_cli, "_cancellation_signals", return_value=nullcontext()),
             patch.object(batch_cli, "pin_network_namespace", return_value=nullcontext(Mock())),
             patch.object(batch_cli, "open_native_qemu_ethernet_batch", side_effect=reopen),
+            patch("chameleon.qemu_native_launcher.require_loopback_only") as inventory,
         ):
             code = qualification.main(["--lab", str(self.job.lab), "--output", str(self.job.output), "--authorize-process-death"])
         report = json.loads(stdout.getvalue())
         self.assertEqual((code, report["ok"], report["idempotent_recovery"]), (0, True, True))
         self.assertIs(report["original_process_absence_verified"], True)
         self.assertNotIn("acknowledged", report["resume_cut"])
+        self.assertEqual(report["resume_cut"]["schema_version"], 2)
         retained = decode_resume_cut(canonical_json(report["resume_cut"]), expected_sha256=report["resume_cut_sha256"])
+        self.assertEqual(retained.namespace, self.config.namespace)
+        self.assertEqual(retained.enrollment_sha256, self.job.enrollment_sha256)
         self.assertEqual(retained, self.cut)
         self.assertEqual([call.args[0] for call in absence.call_args_list], [member.guard for member in retained.members])
         rescue.assert_not_called()
@@ -320,7 +357,8 @@ class UdpBatchRecoveryQualificationTests(unittest.TestCase):
         provider.prove_retired.assert_called_once()
         ambiguous, _ = provider.prove_retired.call_args.args
         self.assertEqual(ambiguous.pending, self.intent)
+        inventory.assert_called_once()
         self.assertEqual([active for active, _raw in recovery_states], [RUN, None])
         self.assertEqual(tuple((self.job.output / RUN).iterdir()), ())
-        verify_retired_resume_cut(self.journal(), retained)
+        verify_retired_resume_cut(self.journal(), retained, **self.pins)
         self.assertEqual(self.path.read_bytes(), recovery_states[-1][1])

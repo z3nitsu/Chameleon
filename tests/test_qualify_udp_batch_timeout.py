@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Drive a native UDP resume deadline through the real runner and journal."""
 
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
@@ -44,6 +45,7 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         info = root.stat()
         self.job = _Job(root / "lab.json", root, self.config, RUN, (info.st_dev, info.st_ino), 1, 10)
         self.journal = QemuBatchJournal(self.path, deployment_sha256=DEPLOYMENT, members=self.config.state.members)
+        self.pins = {"namespace": self.config.namespace, "enrollment_sha256": self.job.enrollment_sha256}
         self.lease = SimpleNamespace(journal=self.journal, recheck=Mock())
         self.namespace = PinnedNetworkNamespace(24, 25, self.config.namespace)
         self.enterContext(patch.object(self.namespace, "recheck"))
@@ -85,8 +87,9 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         return generations[self.job.first_receiver]
 
     def observe_cut(self):
-        return observe_resume_cut(self.journal, run_id=RUN, boot_id=BOOT,
-                                  first_receiver=self.job.first_receiver, acknowledged=True)
+        return observe_resume_cut(
+            self.journal, run_id=RUN, first_receiver=self.job.first_receiver, acknowledged=True, **self.pins,
+        )
 
     @contextmanager
     def reserve_packet(self, output, *, owner_uid, run_id):
@@ -211,10 +214,32 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         rescue.assert_not_called()
         self.assertEqual(tuple((self.job.output / RUN).iterdir()), ())
         retained = decode_resume_cut(canonical_json(report["resume_cut"]), expected_sha256=report["resume_cut_sha256"])
+        self.assertEqual(retained.namespace, self.config.namespace)
+        self.assertEqual(retained.enrollment_sha256, self.job.enrollment_sha256)
         self.assertEqual(retained, self.cut)
-        verify_retired_resume_cut(self.journal, retained)
+        verify_retired_resume_cut(self.journal, retained, **self.pins)
         self.assertEqual(self.journal.native_namespace(RUN), self.config.namespace)
         self.sleep.assert_called()
+
+    def test_missing_namespace_after_ordinary_cleanup_withholds_timeout_proof(self):
+        def reopen(*args, **kwargs):
+            self.assertIsNone(self.journal.active_run_id())
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("DELETE FROM batch_native_network_namespaces WHERE run_id = ?", (RUN,))
+            return nullcontext(self.lease)
+
+        with (
+            self.scripted_native_run(),
+            patch.object(qualification, "_prepare_job", return_value=self.job),
+            patch.object(qualification, "open_native_qemu_state", side_effect=reopen),
+            patch.object(qualification, "_recover_failed_cut", return_value=True),
+            patch.object(recovery, "prove_qemu_guard_absent") as absent,
+        ):
+            code, report = self.command()
+        self.assertEqual((code, report["ok"]), (1, False))
+        self.assertIn("reserved network namespace", report["error"])
+        self.assertNotIn("resume_cut", report)
+        absent.assert_not_called()
 
     def test_empty_replacement_cannot_satisfy_the_original_packet_reservation(self):
         @contextmanager
@@ -236,7 +261,7 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         self.assertEqual((code, report["ok"], report["idle_verified"]), (1, False, True))
         self.assertIn("packet directory changed after timeout", report["error"])
         proof.assert_called_once_with(self.job, self.cut)
-        verify_retired_resume_cut(self.journal, self.cut)
+        verify_retired_resume_cut(self.journal, self.cut, **self.pins)
 
     def test_deadline_hook_refuses_pending_acknowledgement_and_a_different_receiver(self):
         owner, _ = self.record_paused_roster()
@@ -291,5 +316,5 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         proof.assert_not_called()
         self.provider.resume.assert_called_once()
         self.assertTrue(all(state.phase is BatchPhase.RETIRED for state in self.journal.states(RUN)))
-        verify_retired_resume_cut(self.journal, self.cut)
+        verify_retired_resume_cut(self.journal, self.cut, **self.pins)
         self.assertEqual(tuple((self.job.output / RUN).iterdir()), ())

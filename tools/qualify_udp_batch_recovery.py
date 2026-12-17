@@ -26,7 +26,7 @@ from chameleon.qemu_batch_journal import BatchIntent, BatchMember, BatchOperatio
 from chameleon.qemu_control_binding import QemuGuestControl
 from chameleon.qemu_guard_retirement import prove_qemu_guard_absent
 from chameleon.qemu_native_state import open_native_qemu_state
-from chameleon.qemu_udp_peer_batch import _member, run_native_udp_peer_probe_batch
+from chameleon.qemu_udp_peer_batch import _member, run_native_udp_peer_probe_batch, udp_paused_enrollment_sha256
 from chameleon.qemu_udp_probe_batch_cli import _RECOVERY_SCOPE, recover_udp_probe_batch_command
 from chameleon.qemu_udp_probe_batch_config import NativeUdpProbeBatchConfiguration, load_native_udp_probe_batch_config
 from chameleon.smoke_cli import _cancellation_signals, _private_path
@@ -53,6 +53,12 @@ class _Job:
     output_identity: tuple[int, int]
     timeout: int
     cleanup_timeout: int
+
+    @property
+    def enrollment_sha256(self) -> str:
+        return udp_paused_enrollment_sha256(
+            self.config.state, self.config.pairs, policy=self.config.policy, namespace=self.config.namespace,
+        )
 
     @property
     def first_receiver(self) -> BatchMember:
@@ -99,7 +105,10 @@ def _resume_then_park(
         or intent.owner.member != job.first_receiver
     ):
         raise QualificationError("Qualification may resume only the first enrolled receiver in its original run")
-    options = {"run_id": job.run_id, "boot_id": job.config.namespace.boot_id, "first_receiver": job.first_receiver}
+    options = {
+        "run_id": job.run_id, "namespace": job.config.namespace, "first_receiver": job.first_receiver,
+        "enrollment_sha256": job.enrollment_sha256,
+    }
     budget.check()
     cut = observe_resume_cut(control._journal, **options)
     if resume(control, intent, budget) is not True:
@@ -172,8 +181,8 @@ def _read_cut(job: _Job, digest: str) -> UdpBatchResumeCut:
         pin_network_namespace(expected=job.config.namespace) as namespace,
         open_native_qemu_state(job.config.state, operator_authorized=True) as lease,
     ):
-        cut = observe_resume_cut(lease.journal, run_id=job.run_id, boot_id=job.config.namespace.boot_id,
-                                 first_receiver=job.first_receiver)
+        cut = observe_resume_cut(lease.journal, run_id=job.run_id, namespace=job.config.namespace,
+                                 first_receiver=job.first_receiver, enrollment_sha256=job.enrollment_sha256)
         if cut.sha256 != digest:
             raise QualificationError("The interrupted native journal does not match the worker's resume cut")
         _wait_for_absence(cut, budget)
@@ -239,7 +248,9 @@ def qualify(
         for _ in range(2):
             _recover(job)
             with open_native_qemu_state(config.state, operator_authorized=True) as lease:
-                verify_retired_resume_cut(lease.journal, cut)
+                verify_retired_resume_cut(
+                    lease.journal, cut, namespace=config.namespace, enrollment_sha256=job.enrollment_sha256,
+                )
         _require_original(job)
         if _unpublished(job) != reserved:
             raise QualificationError("The unpublished UDP packet directory changed during recovery")

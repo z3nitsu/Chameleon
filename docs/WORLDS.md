@@ -468,7 +468,11 @@ python -m tools.qualify_udp_batch_timeout --lab "$BATCH_LAB" \
 
 This run waits for the original execution deadline after the first receiver's resume becomes durable. The other guests remain paused and broker workers stay gated. The normal controller handles the timeout with its separate cleanup deadline. The tool checks that cleanup returned on time, the original journal records every member retired, the kernel confirms absence of those processes, and the reserved packet directory is empty. A successful qualification reports `outcome: "timed-out"`, the acknowledged `resume_cut`, and the execution and cleanup timing. Recovery after a failed check remains a failed qualification, even if recovery subsequently verifies the lab idle. [Native confinement](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately)
 
-To recheck either retained observation, pass `canonical_json(report["resume_cut"])` and the recorded `resume_cut_sha256` to `decode_resume_cut` in `tools.udp_batch_recovery_journal`. Under the original protected state lease, use `verify_retired_resume_cut` with that decoded observation and the journal. The readback matches the retired roster and the original native guard receipts. A fresh process absence check still depends on the kernel and the enrolled scope.
+Both tools record a version 2 `resume_cut` that binds the exact UDP enrollment digest and network namespace to the first receiver, original roster and guard observations. Record the report SHA-256 independently. The nested `resume_cut_sha256` covers only the canonical observation. The timeout records `acknowledged: true`. For a controller crash, the resume intent is still pending in SQLite.
+
+To recheck a retained observation, pass `canonical_json(report["resume_cut"])` and the pinned `resume_cut_sha256` to `decode_resume_cut` in `tools.udp_batch_recovery_journal`. Under the original protected state lease, call `verify_retired_resume_cut(journal, cut, namespace=config.namespace, enrollment_sha256=digest)` with the digest computed from the original protected configuration by `udp_paused_enrollment_sha256`. Verification reads the retired roster, namespace and guard receipts in one transaction. A fresh process absence check still depends on the kernel and the enrolled scope.
+
+Version 1 observations preserve the earlier digest. For historical roster and guard checks only, omit both keyword arguments when verifying version 1. Those observations cannot establish the exact enrollment or namespace.
 
 ### Locate an interrupted native run
 
