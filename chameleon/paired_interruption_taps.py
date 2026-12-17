@@ -6,10 +6,9 @@ network namespace, QEMU generations and kernel feature masks at collection time.
 """
 
 from .config import ConfigurationError
-from .events import MAX_COUNTER
 from .link_topology import NetworkNamespaceIdentity
 from .paired_dns_capture_evidence import PairedPacketPrefix
-from .paired_interruption_prefix import verify_interrupted_exchange
+from .paired_interruption_prefix import latest_capture_end_ns, verify_interrupted_exchange
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_tap_features import TAP_FEATURE_NAMES, LiveTapSample, PairedTapFeatures, TapFeatures
 
@@ -68,9 +67,7 @@ def verify_tap_report(
     if type(samples) is not list or not 1 <= len(samples) <= 2:
         raise ConfigurationError("Expected a running TAP observation and at most one later traffic observation")
     live = []
-    # Capture opens after the execution budget starts. Even the last poll after
-    # a complete drain cannot outlive that budget measured from the opening.
-    latest_end = min(MAX_COUNTER, prefix.before.before_ns + lab.run_spec.timeout_seconds * 1_000_000_000)
+    latest_end = latest_capture_end_ns(prefix, lab)
     previous_end = prefix.before.after_ns
     for index, value in enumerate(samples):
         row = _fields(value, _SAMPLE)

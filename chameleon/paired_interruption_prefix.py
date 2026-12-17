@@ -2,6 +2,7 @@
 """Check the DNS exchange at the interruption point of a paired qualification."""
 
 from .config import ConfigurationError
+from .events import MAX_COUNTER
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .packet_capture_pcap import iter_managed_pcap
 from .paired_dns_capture_evidence import PairedDnsCaptureEvidence, PairedPacketPrefix, paired_udp_checksum_form
@@ -44,7 +45,16 @@ def verify_reference_exchange(sample: PairedDnsCaptureEvidence, lab: PairedNetwo
     _verify_exchange(sample, lab)
 
 
+def latest_capture_end_ns(sample: PairedDnsCaptureEvidence | PairedPacketPrefix, lab: PairedNetworkSmokeLab) -> int:
+    """Bound host observations from socket opening, which follows the execution budget start."""
+    return min(MAX_COUNTER, sample.before.before_ns + lab.run_spec.timeout_seconds * 1_000_000_000)
+
+
 def _verify_exchange(sample: PairedDnsCaptureEvidence | PairedPacketPrefix, lab: PairedNetworkSmokeLab) -> None:
+    # A successful reference also closes the socket before execution returns.
+    last = sample.closed if isinstance(sample, PairedDnsCaptureEvidence) else sample.after
+    if last.after_ns > latest_capture_end_ns(sample, lab):
+        raise ConfigurationError("The packet observation exceeds the enrolled execution window")
     dns = lab.world.settings()["network"]["dns"]
     analysis, simulator = lab.analysis.peer_enrollment, lab.simulator.peer_enrollment
     try:

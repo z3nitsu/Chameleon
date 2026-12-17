@@ -75,15 +75,18 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         self.enterContext(patch.object(type(self.scenario.root), "lstat", self.dns.real_lstat))
         return record, observer.prefix, cancel
 
-    def _interrupt(self, *, on_tap_sample=None):
+    def _exchange_checkpoint(self):
         result = self.dns.result
         writer = PacketCapturePcap()
         for row, form in zip(iter_managed_pcap(result.pcap), ("partial", "full"), strict=True):
             writer.append(udp_checksum_frame(row.frame, form), seconds=row.seconds, nanoseconds=row.nanoseconds)
-        checkpoint = PairedDnsCaptureCheckpoint(
+        return PairedDnsCaptureCheckpoint(
             run_id=result.run_id, before=result.before, after=result.after, pcap=writer.to_bytes(),
             packet_records=writer.record_count, limit=writer.limit, packet_auxdata=result.packet_auxdata,
         )
+
+    def _interrupt(self, *, on_tap_sample=None):
+        checkpoint = self._exchange_checkpoint()
         record, prefix, cancel = self._run_with_checkpoint(checkpoint, on_tap_sample=on_tap_sample)
         self.assertFalse(cancel.is_set())
         self.assertEqual(prefix, PairedPacketPrefix.from_checkpoint(checkpoint, include_tcp=False))
@@ -494,8 +497,16 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                 ).rowcount, 0)
         self.assertIs(self._verify_history(*receipt)["ok"], True)
 
+    def test_overlong_exchange_is_retained_without_triggering_qualification_cancellation(self):
+        checkpoint = self._exchange_checkpoint()
+        end = checkpoint.before.before_ns + self.scenario.lab.run_spec.timeout_seconds * 1_000_000_000
+        checkpoint = replace(checkpoint, after=replace(checkpoint.after, before_ns=end - 1, after_ns=end + 1))
+        self._assert_rejected_checkpoint_retained(checkpoint)
+
     def test_request_alone_is_retained_without_triggering_qualification_cancellation(self):
-        checkpoint = self.fixture.checkpoint()
+        self._assert_rejected_checkpoint_retained(self.fixture.checkpoint())
+
+    def _assert_rejected_checkpoint_retained(self, checkpoint):
         record, prefix, cancel = self._run_with_checkpoint(checkpoint)
         self.assertFalse(cancel.is_set())
         self.assertIsNone(prefix)

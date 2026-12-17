@@ -8,14 +8,14 @@ import unittest
 from chameleon.config import ConfigurationError
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
 from chameleon.packet_capture_pcap import MAX_MANAGED_PCAP_RECORDS, PacketCapturePcap
-from chameleon.packet_socket_observation import PacketSocketExclusivity, PacketSocketIdentity
+from chameleon.packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity
 from chameleon.paired_dns_capture_evidence import PairedPacketPrefix
 from chameleon.pcap import PcapIssue
 from chameleon.simulator_boot import enroll_simulator_boot
 from chameleon.simulator_peer_enrollment import enroll_simulator_peer
 from chameleon.worlds import load_world
 from fixtures.network_smoke import DNS_HEADER, DNS_QUESTION
-from chameleon.paired_interruption_prefix import verify_interrupted_exchange
+from chameleon.paired_interruption_prefix import verify_interrupted_exchange, verify_reference_exchange
 from test_paired_dns_capture_evidence import RUN, auxdata, capture, envelope
 from test_paired_dns_measurement import udp_checksum_frame
 import test_paired_idle_preflight as idle_fixture
@@ -88,6 +88,24 @@ class PairedInterruptionPrefixTests(unittest.TestCase):
                 self.assertEqual((prefix.pcap, prefix.metadata_bytes), original)
                 self.assertIn(b'"capture_completeness":"incomplete"', prefix.metadata_bytes)
                 self.assertNotIn(b"kernel_packets", prefix.metadata_bytes)
+
+    def test_prefix_and_closed_reference_must_fit_their_own_execution_windows(self):
+        end = self.before.before_ns + self.lab.run_spec.timeout_seconds * 1_000_000_000
+        last = replace(self.sample.after, before_ns=end - 10, after_ns=end)
+        verify_interrupted_exchange(replace(self.sample, after=last), lab=self.lab, run_id=RUN)
+        with self.assertRaisesRegex(ConfigurationError, "execution"):
+            verify_interrupted_exchange(
+                replace(self.sample, after=replace(last, after_ns=end + 1)), lab=self.lab, run_id=RUN,
+            )
+
+        closed = PacketSocketAbsence(self.before.namespace, end - 10, end)
+        reference = envelope(
+            capture(self.request, self.reply), before=self.before, after=self.sample.after, closed=closed,
+            packet_auxdata=self.sample.packet_auxdata,
+        )
+        verify_reference_exchange(reference, self.lab)
+        with self.assertRaisesRegex(ConfigurationError, "execution"):
+            verify_reference_exchange(replace(reference, closed=replace(closed, after_ns=end + 1)), self.lab)
 
     def test_response_must_match_the_enrolled_world(self):
         broken = enrolled_world(self.lab, BROKEN)

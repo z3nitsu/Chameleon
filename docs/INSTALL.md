@@ -783,6 +783,8 @@ Each live row includes a host monotonic time interval and the number of records 
 
 For each role, `active` lists the enabled features among `selected_names`. The other lists describe changeable features (`available`), the requested settings (`requested`) and features the kernel marks unchangeable across all devices (`never_changed`). Keep the report private with the run ID and manifest pin. Device settings are supplemental observations outside the sealed packet bundle. [Observation limits](THREAT_MODEL.md#managed-paired-connected-worlds) · [Linux ethtool feature fields](https://codebrowser.dev/linux/linux/include/uapi/linux/ethtool.h.html#1654)
 
+The verifier compares each capture with its own enrolled execution limit. For the reference it measures from the first socket inspection through the post-close absence check. For the interrupted run it measures through the last retained batch inspection. An overlong sample fails qualification, even if the DNS exchange matches and all TAP polls were timely. The incomplete capture remains available for inspection.
+
 ##### Verify a saved interruption receipt
 
 Use the installed Linux command with the original protected enrollment and its sidecars. Keep the state and evidence idle throughout inspection. You can use a consistent private backup of the controller, paired run and two role journals together with both sealed experiments. Include the original source bundle for a replay reference. Supply `--evidence-root` for a separate store or backup. Otherwise the command uses `$STATE/evidence`.
