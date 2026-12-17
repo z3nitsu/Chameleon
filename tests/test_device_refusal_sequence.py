@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.__main__ import main
-from chameleon.device_refusal_evidence import verify_device_refusals
+from chameleon.device_refusal_evidence import _decode, verify_device_refusals
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 import test_device_refusal_controls as controls
 
@@ -35,7 +35,7 @@ def _cli(receipts):
 
 
 def _replace_identity(row, old, new):
-    """Keep the individual query labels consistent when reusing another receipt's identity."""
+    """Keep the individual query labels consistent when reusing an identity."""
     if row["observation_id"] == old:
         row["observation_id"] = new
     for query in row["queries"]:
@@ -200,6 +200,15 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
             row["rejected"][1]["binding_sha256"] = reviewed.sha256
             with self.subTest(path=path):
                 self._refuse_resealed(3, row)
+
+    def test_single_receipt_rejects_reused_observation_or_controller_ids(self):
+        for index in (1, 3):
+            for first, second in ((0, 1), (0, 2), (1, 2)):
+                row = json.loads(self.originals[index])
+                ids = [row["observation_id"], *(trial["run_id"] for trial in row["rejected"])]
+                _replace_identity(row, ids[second], ids[first])
+                with self.subTest(case=row["case"], collision=(first, second)), self.assertRaises(EvidenceError):
+                    _decode(canonical_json(row) + b"\n")
 
     def test_observation_and_controller_ids_are_distinct_across_the_entire_sequence(self):
         earlier = json.loads(self.originals[1])

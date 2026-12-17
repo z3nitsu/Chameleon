@@ -326,6 +326,11 @@ class DeviceRefusalControlTests(TestCase):
             with self.subTest(command=command), self.assertRaises(PreflightError):
                 self.verify("disabled-nic", _domain(_NIC), overrides={command: response})
 
+    def test_capture_cannot_issue_a_receipt_for_two_refusals_with_one_run_id(self):
+        with patch("chameleon.controller.uuid4", return_value=Mock(hex="a" * 32)):
+            with self.assertRaisesRegex(EvidenceError, "ID was reused"):
+                self.verify("disabled-nic", _domain(_NIC))
+
     def test_each_controller_refusal_requires_the_enrolled_domain_name(self):
         renamed = DOMAIN_INFO.replace(b"chameleon-analysis", b"chameleon-unexpected")
         self.assertNotEqual(renamed, DOMAIN_INFO)

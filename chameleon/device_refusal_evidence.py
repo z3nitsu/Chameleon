@@ -208,6 +208,10 @@ def _decode(raw: bytes) -> _Observation:
         control.require_distinct_identities(socket_id, namespaces)
         replay = _Replay(control, blobs, row["queries"], row["readings"])
         rejected_ids = replay.check(observation_id, row["rejected"])
+        # The refusal trials use separate controller journals. Neither journal
+        # can detect an ID collision with the other trial or the observation.
+        if len({observation_id, *rejected_ids}) != 1 + len(rejected_ids):
+            raise EvidenceError("A device observation or rejection ID was reused")
         return _Observation(control, replay.disk, boot, socket_id, namespaces, start, end, observation_id, rejected_ids)
     except EvidenceError:
         raise
