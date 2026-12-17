@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useState } from 'react';
-import type { RawReference } from './api';
+import type { EventReference, RawReference, ResearchEvent } from './api';
+
+export interface EvidenceAnchor extends EventReference {
+  collector_id: string;
+  event_type: string;
+  collector_version?: string;
+}
+
+export function matchesAnchor(event: ResearchEvent, reference: EvidenceAnchor): boolean {
+  const clock = reference.observed_at;
+  return event.experiment_id === reference.experiment_id && event.event_id === reference.event_id
+    && event.collector.id === reference.collector_id && event.event_type === reference.event_type
+    && (reference.collector_version === undefined || event.collector.version === reference.collector_version)
+    && sameLocator(event.raw_ref, reference.raw_ref) && event.observed_at.basis === clock.basis
+    && event.observed_at.clock_domain === clock.clock_domain && event.observed_at.timestamp === clock.timestamp;
+}
 
 export function visibleText(value: string): string {
   return value.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu,

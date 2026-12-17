@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { canonicalConfigJson, SYNTHETIC_COMPARISON_FIXTURE } from './api';
-import { hexDump, sameLocator, useLoad, visibleText, type Request } from './runEvidence';
+import { hexDump, matchesAnchor, sameLocator, useLoad, visibleText, type EvidenceAnchor, type Request } from './runEvidence';
 import { PacketWorkspace } from './PacketWorkspace';
 import { FileActivityView, type FileFocus } from './FileActivityView';
 import { matchesFileEvent, validFileEvent } from './fileActivity';
@@ -38,7 +38,7 @@ export type PinnedEvidenceSelection = {
   runId: string;
   manifestSha256: string;
   source: EvidenceSource;
-} & ({ eventId: string; rawRef: RawReference } | { capture: FixtureNetworkCorroborationReport });
+} & ({ eventId: string; rawRef: RawReference; anchor?: EvidenceAnchor } | { capture: FixtureNetworkCorroborationReport });
 
 export interface RunWorkspaceProps {
   client: ResearchClient;
@@ -382,7 +382,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
       const anchor = context.events[0];
       if (context.experiment_id !== runId || context.anchor_event_id !== selectedId || context.events.length !== 1 || !anchor ||
           anchor.experiment_id !== runId || anchor.event_id !== selectedId ||
-          (pin && 'eventId' in pin && selectedId === pin.eventId && !sameLocator(anchor.raw_ref, pin.rawRef))) {
+          (pin && 'eventId' in pin && selectedId === pin.eventId &&
+            (!sameLocator(anchor.raw_ref, pin.rawRef) || (pin.anchor && !matchesAnchor(anchor, pin.anchor))))) {
         throw new Error('The selected observation does not match its report reference.');
       }
       if (linkedEvent && fileKinds.some(kind => kind === linkedEvent.event_type)) {

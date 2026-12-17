@@ -1852,13 +1852,16 @@ try {
 
   const findingRun = strictReport.candidate.runs[0];
   const findingSources = [
-    ['process-start', 'child-process', '{"executable": "/fixture/child", "parent_pid": 20, "pid": 21}'],
-    ['file-create', 'created-file', '{"path": "/fixture/result.txt", "pid": 21}'],
-    ['http-response', 'simulator-response', '{"request_event_id": "simulator-request", "status_code": 200}'],
+    ['process-start', 'child-process', '{"executable": "/fixture/child", "parent_pid": 20, "pid": 21}',
+      anchor => { anchor.collector.id = 'timeline-source'; }],
+    ['file-create', 'created-file', '{"path": "/fixture/result.txt", "pid": 21}',
+      anchor => { anchor.event_type = 'file-modify'; }],
+    ['http-response', 'simulator-response', '{"request_event_id": "simulator-request", "status_code": 200}',
+      anchor => { anchor.observed_at.timestamp = '2026-12-08T15:00:00.9Z'; }],
   ];
   const scopedLog = await readFile(join(primaryRoot, findingRun.experiment_id, 'artifact-scoped-log.raw'));
   const findingDetail = comparison.locator('.compare-finding-detail');
-  for (const [kind, eventId, originalLine] of findingSources) {
+  for (const [kind, eventId, originalLine, alterAnchor] of findingSources) {
     await nav.getByRole('button', { name: 'Compare', exact: true }).click();
     const index = strictReport.findings.findIndex(finding => finding.event_type === kind && finding.candidate.runs.some(
       run => run.experiment_id === findingRun.experiment_id && run.references.some(reference => reference.event_id === eventId),
@@ -1868,16 +1871,34 @@ try {
     const reference = strictReport.findings[index].candidate.runs.find(run => run.experiment_id === findingRun.experiment_id)
       .references.find(reference => reference.event_id === eventId);
     const rawPath = `/api/v1/runs/${findingRun.experiment_id}/events/${eventId}/raw`;
-    const contextPending = page.waitForResponse(response => {
-      const url = new URL(response.url());
-      return url.origin === session.origin && url.pathname === `/api/v1/runs/${findingRun.experiment_id}/event-window`
-        && url.searchParams.get('anchor_event_id') === eventId && url.searchParams.get('limit') === '1';
-    });
-    const pending = page.waitForResponse(response => {
-      const url = new URL(response.url());
-      return url.origin === session.origin && url.pathname === rawPath && response.request().method() === 'GET';
-    });
-    await findingDetail.getByRole('button', { name: eventId, exact: true }).click();
+    const findingLink = findingDetail.getByRole('button', { name: eventId, exact: true });
+    const matchesContext = url => url.origin === session.origin && url.pathname === `/api/v1/runs/${findingRun.experiment_id}/event-window`
+      && url.searchParams.get('anchor_event_id') === eventId && url.searchParams.get('limit') === '1';
+    const matchesRaw = url => url.origin === session.origin && url.pathname === rawPath;
+    await page.route(matchesContext, async route => {
+      assert.equal(new URL(route.request().url()).searchParams.get('manifest_sha256'), findingRun.manifest_sha256);
+      const original = await route.fetch();
+      assert.equal(original.status(), 200);
+      const altered = await original.json();
+      const [anchor] = altered.events;
+      alterAnchor(anchor);
+      assert.equal(anchor.event_id, eventId);
+      assert.deepEqual(anchor.raw_ref, reference.raw_ref);
+      await route.fulfill({ response: original, json: altered });
+    }, { times: 1 });
+    let rawRequested = false;
+    const trackRaw = request => { if (matchesRaw(new URL(request.url()))) rawRequested = true; };
+    page.on('request', trackRaw);
+    await findingLink.click();
+    await inspector.getByRole('alert').filter({ hasText: 'The selected observation does not match its report reference.' }).waitFor();
+    page.off('request', trackRaw);
+    assert.equal(rawRequested, false, `A mismatched ${eventId} anchor triggered a raw evidence request.`);
+    assert.equal(await inspector.locator('pre.run-preview').count(), 0);
+
+    await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+    const contextPending = page.waitForResponse(response => matchesContext(new URL(response.url())));
+    const pending = page.waitForResponse(response => matchesRaw(new URL(response.url())) && response.request().method() === 'GET');
+    await findingLink.click();
     const contextResponse = await contextPending;
     assert.equal(contextResponse.status(), 200);
     assert.equal(new URL(contextResponse.url()).searchParams.get('manifest_sha256'), findingRun.manifest_sha256);

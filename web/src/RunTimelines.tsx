@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useState } from "react";
 import type { Ref } from "react";
-import type { ComparisonReport, EventPage, EventReference, EventWindow, EvidenceSource, ObservationTime, ResearchClient, ResearchEvent } from "./api";
+import type { ComparisonReport, EventPage, EventWindow, EvidenceSource, ObservationTime, ResearchClient, ResearchEvent } from "./api";
 import type { PinnedEvidenceSelection } from "./RunWorkspace";
+import { matchesAnchor, type EvidenceAnchor } from "./runEvidence";
 import "./run-timelines.css";
 
 interface RunTimelinesProps {
@@ -17,13 +18,9 @@ interface RunTimelinesProps {
 
 type Role = "baseline" | "candidate";
 type TimelineRun = ComparisonReport[Role]["runs"][number];
-interface TimelineAnchor extends EventReference {
-  collector_id: string;
-  event_type: string;
-}
-export type TimelineFocus = Partial<Record<Role, TimelineAnchor>>;
+export type TimelineFocus = Partial<Record<Role, EvidenceAnchor>>;
 
-type Result = { client: ResearchClient; runId: string; manifestSha256: string; source: EvidenceSource; reference?: TimelineAnchor; attempt: number } & (
+type Result = { client: ResearchClient; runId: string; manifestSha256: string; source: EvidenceSource; reference?: EvidenceAnchor; attempt: number } & (
   | { status: "ready"; page: EventPage | EventWindow }
   | { status: "error"; message: string }
 );
@@ -54,7 +51,7 @@ const BUCKETS = 12;
 const MAX_MONOTONIC = 2n ** 63n - 1n;
 const UTC = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)$/;
 
-function useTimelinePage(client: ResearchClient, run: TimelineRun | undefined, source: EvidenceSource, reference: TimelineAnchor | undefined) {
+function useTimelinePage(client: ResearchClient, run: TimelineRun | undefined, source: EvidenceSource, reference: EvidenceAnchor | undefined) {
   const [result, setResult] = useState<Result | null>(null);
   const [attempt, setAttempt] = useState(0);
   const runId = run?.experiment_id;
@@ -77,7 +74,7 @@ function useTimelinePage(client: ResearchClient, run: TimelineRun | undefined, s
         if (!("anchor_event_id" in page) || page.anchor_event_id !== anchorId || !anchor || !reference ||
             !Number.isSafeInteger(page.start_index) || page.start_index < 0 ||
             !Number.isSafeInteger(page.matching_count) || page.start_index + page.events.length > page.matching_count ||
-            page.events.some((event) => sourceKey(event) !== sourceKey(anchor)) || !matchesReference(anchor, reference)) {
+            page.events.some((event) => sourceKey(event) !== sourceKey(anchor)) || !matchesAnchor(anchor, reference)) {
           throw new Error("The event window does not match the selected anchor or source.");
         }
       }
@@ -98,15 +95,6 @@ function useTimelinePage(client: ResearchClient, run: TimelineRun | undefined, s
     loading: Boolean(runId && manifestSha256 && !current),
     retry: () => setAttempt((value) => value + 1),
   };
-}
-
-function matchesReference(event: ResearchEvent, reference: TimelineAnchor): boolean {
-  const original = reference.raw_ref;
-  const clock = reference.observed_at;
-  return event.collector.id === reference.collector_id && event.event_type === reference.event_type &&
-    event.raw_ref.artifact_id === original.artifact_id && event.raw_ref.offset === original.offset &&
-    event.raw_ref.length === original.length && event.observed_at.basis === clock.basis &&
-    event.observed_at.clock_domain === clock.clock_domain && event.observed_at.timestamp === clock.timestamp;
 }
 
 function sourceKey(event: ResearchEvent): string {
@@ -365,6 +353,7 @@ export function RunTimelines({ client, report, candidateSource, onEvidence, focu
     if (run?.experiment_id === event.experiment_id) {
       onEvidence({
         runId: event.experiment_id, eventId: event.event_id, rawRef: event.raw_ref,
+        anchor: { ...event, collector_id: event.collector.id, collector_version: event.collector.version },
         manifestSha256: run.manifest_sha256, source: role === "baseline" ? "primary" : candidateSource,
       });
     }

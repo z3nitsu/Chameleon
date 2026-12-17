@@ -503,15 +503,16 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
   const resourceValue = (value: number | string) =>
     typeof value === "string" || Number.isSafeInteger(value) ? value.toLocaleString() : "See raw evidence";
 
-  function openReportEvidence(reference: EventReference) {
-    const { experiment_id: runId, event_id: eventId, raw_ref: rawRef } = reference;
-    const baseline = report.baseline.runs.find((item) => item.experiment_id === runId);
-    if (baseline) {
-      onEvidence({ runId, eventId, rawRef, manifestSha256: baseline.manifest_sha256, source: "primary" });
-      return;
-    }
-    const candidate = report.candidate.runs.find((item) => item.experiment_id === runId);
-    if (candidate) onEvidence({ runId, eventId, rawRef, manifestSha256: candidate.manifest_sha256, source: candidateSource });
+  function evidenceFor({ collector_id, event_type }: Pick<Finding, "collector_id" | "event_type">): EvidenceHandler {
+    return (reference) => {
+      const { experiment_id: runId, event_id: eventId, raw_ref: rawRef } = reference;
+      const baseline = report.baseline.runs.find((item) => item.experiment_id === runId);
+      const run = baseline ?? report.candidate.runs.find((item) => item.experiment_id === runId);
+      if (run) onEvidence({
+        runId, eventId, rawRef, manifestSha256: run.manifest_sha256, source: baseline ? "primary" : candidateSource,
+        anchor: { ...reference, collector_id, event_type },
+      });
+    };
   }
 
   function selectFinding(finding: Finding, index: number) {
@@ -580,7 +581,7 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
               </div>
               <pre className="mono compare-normalized">{JSON.stringify(active.finding.normalized, null, 2)}</pre>
               <div className="compare-two-columns">
-                {ROLES.map((role) => <CohortFinding key={role} role={role} cohort={active.finding[role]} onEvidence={openReportEvidence} />)}
+                {ROLES.map((role) => <CohortFinding key={role} role={role} cohort={active.finding[role]} onEvidence={evidenceFor(active.finding)} />)}
               </div>
             </div>
           </div>
@@ -613,7 +614,7 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
             <div className="compare-two-columns">
               {ROLES.map((role) => (
                 <div key={role}><h4>{ROLE_NAMES[role]}</h4>
-                  <RunCoverage scope={scope} cohortRuns={report[role].runs} onEvidence={openReportEvidence} />
+                  <RunCoverage scope={scope} cohortRuns={report[role].runs} onEvidence={evidenceFor(scope)} />
                 </div>
               ))}
             </div>
@@ -639,14 +640,16 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
                   <td className="mono">{item.experiment_id}</td>
                   <td>{readable(item.metric)} <span className="subtle">· {item.collector_id} / {item.scope}</span></td>
                   <td>{item.observed_samples}</td>
-                  <td><EvidenceLink reference={item.minimum_reference} onEvidence={openReportEvidence} label={resourceValue(item.minimum_observed)} /></td>
-                  <td><EvidenceLink reference={item.maximum_reference} onEvidence={openReportEvidence} label={resourceValue(item.maximum_observed)} /></td>
+                  <td><EvidenceLink reference={item.minimum_reference}
+                    onEvidence={evidenceFor({ collector_id: item.collector_id, event_type: "resource-sample" })} label={resourceValue(item.minimum_observed)} /></td>
+                  <td><EvidenceLink reference={item.maximum_reference}
+                    onEvidence={evidenceFor({ collector_id: item.collector_id, event_type: "resource-sample" })} label={resourceValue(item.maximum_observed)} /></td>
                 </tr>
               ))}</tbody>
             </table>
           </div>
         </section>}
-      <BrokerMeasurements report={report} onEvidence={openReportEvidence} />
+      <BrokerMeasurements report={report} onEvidence={evidenceFor({ collector_id: "ethernet-broker", event_type: "ethernet-exchange" })} />
     </>
   );
 }
