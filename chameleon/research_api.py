@@ -658,6 +658,11 @@ class ResearchAPI:
                     "limit_bytes": None if memory["limit_bytes"] is None else str(memory["limit_bytes"]),
                     "events_delta": {key: str(value) for key, value in events.items()},
                 }
+            namespaces = cast(dict[str, dict[str, int]] | None, workload.get("observer_namespaces"))
+            if namespaces is not None:
+                counters["observer_namespaces"] = {
+                    name: {key: str(value) for key, value in identity.items()} for name, identity in namespaces.items()
+                }
             document["workload_resources"] = counters
         return document
 

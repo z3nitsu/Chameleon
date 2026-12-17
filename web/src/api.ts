@@ -3,7 +3,8 @@ import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture,
 import { appendFilePage, FILE_PAGE_SIZE, type FileActivity, type FileActivityPage } from './fileActivity';
 import { appendProcessPage, PROCESS_PAGE_SIZE, type ProcessTree, type ProcessTreePage } from './processTree';
 import {
-  isWorkloadCounter, matchesMemorySamples, MAX_UINT64, MEMORY_EVENTS, validMemoryControl, type MemoryControl, type WorkloadSample,
+  isWorkloadCounter, matchesMemorySamples, matchesObserverNamespaces, MAX_UINT64, MEMORY_EVENTS, validMemoryControl,
+  validObserverNamespaces, type MemoryControl, type ObserverNamespaces, type WorkloadSample,
 } from './workloadCounters';
 
 export const SYNTHETIC_COMPARISON_FIXTURE = 'synthetic-comparison-demo';
@@ -112,6 +113,7 @@ export interface NativeWorkloadProfile {
 export interface UdpProbeWorkloadResources {
   launch_profile?: NativeWorkloadProfile;
   memory_control?: MemoryControl;
+  observer_namespaces?: ObserverNamespaces;
   scope: 'native-udp-batch-cgroup-v2';
   scope_sha256: string;
   window_start_ns: RecordedInteger;
@@ -872,9 +874,10 @@ const ISOLATION_CASE_ROUTES = {
 const ISOLATION_PORTS = ['alpha/sender', 'alpha/receiver', 'alpha/witness', 'beta/sender', 'beta/receiver', 'beta/witness'];
 const ISOLATION_LISTENER_ORDER = ['alpha/receiver', 'alpha/witness', 'beta/receiver', 'beta/witness'];
 const ISOLATION_RESUME_ORDER = [...ISOLATION_LISTENER_ORDER, 'alpha/sender', 'beta/sender'];
+const NAMESPACE_ID_FIELDS = new Set(['device', 'inode']);
 const ISOLATION_DECIMAL_FIELDS: ReadonlySet<string> = new Set([
   ...DNS_CLOCK_FIELDS, 'listener_barrier_ns', 'start_ticks', 'cpu_usage_delta_usec',
-  'memory_peak_before_bytes', 'lifetime_memory_peak_bytes', 'limit_bytes', ...MEMORY_EVENTS,
+  'memory_peak_before_bytes', 'lifetime_memory_peak_bytes', 'limit_bytes', ...MEMORY_EVENTS, ...NAMESPACE_ID_FIELDS,
 ]);
 const ISOLATION_MAX_BROKER_BYTES = 64 * 1024;
 const ISOLATION_MAX_CONSOLE_BYTES = 128 * 1024;
@@ -1000,6 +1003,13 @@ function matchesUdpLaunchRoster(packet: UdpProbeBatchPacket): boolean {
     && validLaunchProfile(profile, packet.resume_ack_ns));
 }
 
+function validWorkloadObservations(workload: UdpProbeWorkloadResources | IsolationStudyWorkload): boolean {
+  const { memory_control: memory, observer_namespaces: namespaces } = workload;
+  if (memory === undefined) return namespaces === undefined;
+  return !!workload.launch_profile && validMemoryControl(memory, workload.scope === 'native-udp-isolation-study-cgroup-v2')
+    && (namespaces === undefined || validObserverNamespaces(namespaces));
+}
+
 function isUdpWorkload(packet: UdpProbeBatchPacket): boolean {
   const workload = packet.workload_resources;
   if (packet.version === 1) return workload === undefined;
@@ -1007,7 +1017,7 @@ function isUdpWorkload(packet: UdpProbeBatchPacket): boolean {
       || workload.artifact !== UDP_WORKLOAD_ARTIFACT || !isDigest(workload.artifact_sha256)
       || workload.guest_count !== packet.pairs.length * 2
       || (workload.membership_verification !== 'count-only' && workload.membership_verification !== 'exact-pid-set')
-      || (workload.memory_control !== undefined && (!workload.launch_profile || !validMemoryControl(workload.memory_control, false)))
+      || !validWorkloadObservations(workload)
       || !isWorkloadCounter(workload.window_start_ns, MAX_MONOTONIC_NS)
       || !isWorkloadCounter(workload.window_end_ns, MAX_MONOTONIC_NS)
       || !isWorkloadCounter(workload.cpu_usage_delta_usec, MAX_UINT64)
@@ -1332,7 +1342,7 @@ function isIsolationWorkload(packet: IsolationStudyPacket, start: bigint, end: b
   if (workload?.scope !== 'native-udp-isolation-study-cgroup-v2' || !isDigest(workload.scope_sha256)
     || !isDigest(workload.artifact_sha256) || workload.artifact !== UDP_WORKLOAD_ARTIFACT
     || workload.guest_count !== ISOLATION_PORTS.length || workload.membership_verification !== 'exact-pid-set'
-    || (workload.memory_control !== undefined && (!workload.launch_profile || !validMemoryControl(workload.memory_control, true)))
+    || !validWorkloadObservations(workload)
     || !isDnsClock(workload.window_start_ns) || !isDnsClock(workload.window_end_ns)
     || ![workload.cpu_usage_delta_usec, workload.memory_peak_before_bytes, workload.lifetime_memory_peak_bytes]
       .every(value => typeof value === 'string' && isWorkloadCounter(value, MAX_UINT64))) return false;
@@ -1480,7 +1490,11 @@ function nativeInteger(value: unknown, context?: { source: string }): unknown {
 }
 
 function decodeUdpPacket(text: string): unknown {
-  return JSON.parse(text, (_key: string, value: unknown, context?: { source: string }) => nativeInteger(value, context));
+  return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => {
+    // UDP reports and both retained workload formats use numeric namespace IDs on the wire.
+    if (NAMESPACE_ID_FIELDS.has(key)) return typeof value === 'number' ? String(nativeInteger(value, context)) : null;
+    return nativeInteger(value, context);
+  });
 }
 
 function decodeDnsStudy(text: string): unknown {
@@ -1580,20 +1594,26 @@ export function canonicalConfigJson(config: WorldConfig | NetworkTopology | Nati
 }
 
 function verifyWorkloadBytes(bytes: Uint8Array<ArrayBuffer>, workload: UdpProbeWorkloadResources | IsolationStudyWorkload): void {
-  const record = decodeJsonBytes(bytes) as {
+  const record = decodeJsonBytes(bytes, decodeUdpPacket) as {
     schema_version: number; launch_profile?: NativeWorkloadProfile;
     before: WorkloadSample; admitted: WorkloadSample; retired: WorkloadSample;
   } | null;
   const profile = workload.launch_profile;
   if (!record || (profile === undefined
     ? record.schema_version !== (workload.membership_verification === 'count-only' ? 1 : 2) || record.launch_profile !== undefined
-    : (record.schema_version !== 3 && record.schema_version !== 4) || !record.launch_profile
+    : ![3, 4, 5].includes(record.schema_version) || !record.launch_profile
       || canonicalConfigJson(record.launch_profile) !== canonicalConfigJson(profile))) {
     throw new ResearchError('response', 'The launch profile differs from the original workload record.');
   }
+  const samples: [WorkloadSample, WorkloadSample, WorkloadSample] = [record.before, record.admitted, record.retired];
+  const namespaces = workload.observer_namespaces;
+  if ((record.schema_version === 5) !== (namespaces !== undefined)
+    || !samples.every(sample => matchesObserverNamespaces(namespaces, sample))) {
+    throw new ResearchError('response', 'The observer namespaces differ from the original workload record.');
+  }
   const memory = workload.memory_control;
-  if (memory === undefined ? record.schema_version === 4 : record.schema_version !== 4
-    || !matchesMemorySamples(memory, [record.before, record.admitted, record.retired])) {
+  if (memory === undefined ? record.schema_version >= 4 : record.schema_version < 4
+    || !matchesMemorySamples(memory, samples)) {
     throw new ResearchError('response', 'The memory limit or local event counts differ from the original workload record.');
   }
 }
@@ -1653,8 +1673,8 @@ async function readResponseBytes(response: Response, limit: number, label: strin
   }
 }
 
-function decodeJsonBytes(bytes: Uint8Array<ArrayBuffer>): unknown {
-  return decode(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+function decodeJsonBytes(bytes: Uint8Array<ArrayBuffer>, parse = decode): unknown {
+  return parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
 }
 
 function query(values: Record<string, string | number | undefined>): string {

@@ -7,6 +7,7 @@ import type {
 } from './api';
 import { WorkloadLaunchProfile } from './WorkloadLaunchProfile';
 import { WorkloadMemoryFacts } from './WorkloadMemoryFacts';
+import { WorkloadNamespaceFacts } from './WorkloadNamespaceFacts';
 import './dns-study-workspace.css';
 
 function requestError(reason: unknown): string {
@@ -205,6 +206,7 @@ function StudyDetail({ client, runId }: { client: ResearchClient; runId: string 
           <dt>Lifetime memory peak</dt><dd className="mono">{workload.lifetime_memory_peak_bytes} bytes</dd>
           <dt>Memory peak before study</dt><dd className="mono">{workload.memory_peak_before_bytes} bytes</dd>
           <WorkloadMemoryFacts memory={workload.memory_control} />
+          <WorkloadNamespaceFacts namespaces={workload.observer_namespaces} />
           <dt>Observation window</dt><dd className="mono">{workload.window_start_ns}–{workload.window_end_ns} ns</dd>
         </dl>
         <WorkloadLaunchProfile profile={workload.launch_profile} members={packet.resume_ack_ns} />

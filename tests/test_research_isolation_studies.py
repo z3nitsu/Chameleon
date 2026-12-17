@@ -15,7 +15,7 @@ from unittest.mock import patch
 from chameleon import isolation_study_packet as packet
 from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import create_research_server
-from cgroup_fixtures import with_memory_control
+from cgroup_fixtures import with_memory_control, with_observer_namespaces
 from test_isolation_study_packet import RUN, listener_observations, original_observations
 from test_native_workload_study import launch_profile
 from test_research_http import _RequestStream
@@ -91,6 +91,21 @@ class ResearchIsolationStudyTests(unittest.TestCase):
                     "events_delta": {"low": "0", "high": str(maximum), "max": "2", "oom": "1", "oom_kill": "0"},
                 })
                 self.assertEqual(b64decode(self.inspect("workload")["data"]), self.payloads[detail["artifact"]])
+
+    def test_observer_namespace_ids_are_decimal_strings_over_numeric_artifacts(self):
+        groups, result = listener_observations(measured=True)
+        profile = launch_profile(tuple(item.guest for group in groups for item in group.guests))
+        measured = with_memory_control(replace(result.workload, launch_profile=profile))
+        namespaces = {"pid": {"device": 4, "inode": 2**53 + 1}, "time": {"device": 4, "inode": 2**64 - 1}}
+        self.install(groups, replace(result, workload=with_observer_namespaces(measured, namespaces)))
+        detail = self.api.isolation_study(RUN)["workload_resources"]
+        self.assertEqual(detail["observer_namespaces"], {
+            name: {key: str(value) for key, value in pair.items()} for name, pair in namespaces.items()
+        })
+        raw = b64decode(self.inspect("workload")["data"], validate=True)
+        self.assertEqual(raw, self.payloads[detail["artifact"]])
+        for phase in ("before", "admitted", "retired"):
+            self.assertEqual(json.loads(raw)[phase]["observer_namespaces"], namespaces)
 
     def test_separate_inventory_and_exact_browser_precision(self):
         self.assertEqual(self.api.list_isolation_studies(), {"configured": True, "run_ids": [RUN], "next_after_run_id": None})

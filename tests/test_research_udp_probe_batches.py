@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Research the original bytes of independently verified UDP packet batches."""
 
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -15,7 +15,7 @@ from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProble
 from chameleon.udp_peer_probe_batch_packet import (
     BATCH_UDP_PROBE_SCOPE, _read_verified_udp_probe_batch_packet, verify_udp_probe_batch_packet,
 )
-from cgroup_fixtures import with_memory_control
+from cgroup_fixtures import with_memory_control, with_observer_namespaces
 from test_native_workload_study import launch_profile
 import test_research_http as http_fixture
 import test_udp_peer_probe_batch_packet as batch_fixture
@@ -209,6 +209,27 @@ class ResearchUdpProbeBatchTests(unittest.TestCase):
         self.assertEqual(detail["workload_resources"]["memory_control"], {
             "limit_bytes": maximum, "events_delta": {"low": 1, "high": 2**53 + 1, "max": 3, "oom": 0, "oom_kill": 0},
         })
+
+    def test_http_workload_preserves_numeric_namespace_ids_and_raw_bytes(self):
+        client = http_fixture.ResearchHTTPTests()
+        self.addCleanup(client.doCleanups)
+        client.setUp()
+        client.server._api = self.api
+        result = self.batch.measured_result(exact_membership=True)
+        profile = launch_profile(tuple(role.guest for pair in self.batch.pairs for role in (pair.sender, pair.receiver)))
+        measured = with_memory_control(replace(result.workload, launch_profile=profile))
+        namespaces = {"pid": {"device": 4, "inode": 2**53 + 1}, "time": {"device": 4, "inode": 2**64 - 1}}
+        self.batch.make_packet(result=replace(result, workload=with_observer_namespaces(measured, namespaces)))
+        route = f"/api/v1/udp-probes/{_RUN}"
+        status, _, detail = client.exchange("GET", route)
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["workload_resources"]["observer_namespaces"], namespaces)
+        status, _, receipt = client.exchange("GET", f"{route}/workload-resources?manifest_sha256={detail['manifest_sha256']}")
+        self.assertEqual(status, 200)
+        raw = b64decode(receipt["data"], validate=True)
+        self.assertEqual(raw, (self.batch.directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes())
+        for phase in ("before", "admitted", "retired"):
+            self.assertEqual(json.loads(raw)[phase]["observer_namespaces"], namespaces)
 
     def test_http_workload_requires_authorization_a_closed_query_and_a_current_verified_packet(self):
         client = http_fixture.ResearchHTTPTests()

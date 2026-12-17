@@ -9,8 +9,11 @@ export interface MemoryControl<T extends RecordedInteger = RecordedInteger> {
   events_delta: Record<typeof MEMORY_EVENTS[number], T>;
 }
 
+export type ObserverNamespaces = Record<'pid' | 'time', { device: string; inode: string }>;
+
 export interface WorkloadSample {
   schema_version: number;
+  observer_namespaces?: ObserverNamespaces;
   raw: Record<string, string>;
 }
 
@@ -24,6 +27,22 @@ export function validMemoryControl(memory: MemoryControl, decimalStrings: boolea
   return !!memory && Object.keys(memory).length === 2 && (memory.limit_bytes === null || counter(memory.limit_bytes))
     && !!memory.events_delta && Object.keys(memory.events_delta).length === MEMORY_EVENTS.length
     && MEMORY_EVENTS.every(key => counter(memory.events_delta[key]));
+}
+
+export function validObserverNamespaces(namespaces: ObserverNamespaces): boolean {
+  const positive = (value: unknown) => typeof value === 'string' && value !== '0' && isWorkloadCounter(value, MAX_UINT64);
+  const valid = (id: ObserverNamespaces['pid']) => !!id && Object.keys(id).length === 2
+    && positive(id.device) && positive(id.inode);
+  return !!namespaces && Object.keys(namespaces).length === 2 && valid(namespaces.pid) && valid(namespaces.time)
+    && (namespaces.pid.device !== namespaces.time.device || namespaces.pid.inode !== namespaces.time.inode);
+}
+
+export function matchesObserverNamespaces(expected: ObserverNamespaces | undefined, sample: WorkloadSample): boolean {
+  const actual = sample?.observer_namespaces;
+  if (!expected) return actual === undefined;
+  return !!actual && validObserverNamespaces(actual)
+    && actual.pid.device === expected.pid.device && actual.pid.inode === expected.pid.inode
+    && actual.time.device === expected.time.device && actual.time.inode === expected.time.inode;
 }
 
 function readLocalEvents(text: unknown): Map<string, bigint> | null {
@@ -43,7 +62,7 @@ export function matchesMemorySamples(memory: MemoryControl, samples: [WorkloadSa
   const limit = `${memory.limit_bytes ?? 'max'}\n`;
   const readings: Map<string, bigint>[] = [];
   for (const sample of samples) {
-    if (sample?.schema_version !== 3 || sample.raw?.['memory.max.before'] !== limit
+    if (sample?.schema_version !== (sample?.observer_namespaces ? 4 : 3) || sample.raw?.['memory.max.before'] !== limit
       || sample.raw['memory.max.after'] !== limit) return false;
     const current = readLocalEvents(sample.raw['memory.events.local']);
     if (!current) return false;

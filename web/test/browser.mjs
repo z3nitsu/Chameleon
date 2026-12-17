@@ -69,7 +69,7 @@ from chameleon.qemu_native_launcher import NativeQemuExit
 from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
 from chameleon.worlds import load_world, validate_world
-from cgroup_fixtures import memory_sample, with_memory_control
+from cgroup_fixtures import memory_sample, with_memory_control, with_observer_namespaces
 from test_broker_isolation import _packet as isolation_packet
 from test_controller import LAB_ID, LAB_BINDING_SHA256, SPEC, RecordingBackend, _fail
 from test_cgroup_workload_evidence import snapshot
@@ -419,6 +419,8 @@ finally:
     udp.doCleanups()
 batch = UdpPeerProbeBatchPacketTests()
 workload_peak = 9007199254740993
+# Both inodes would round to the same JavaScript number.
+namespaces = {'pid': {'device': 2**53 + 3, 'inode': 2**64 - 1}, 'time': {'device': 2**53 + 3, 'inode': 2**64 - 2}}
 try:
     batch.setUp()
     batch.directory = Path(sys.argv[4]) / BATCH_RUN
@@ -432,6 +434,7 @@ try:
         before=memory_sample(workload.before, limit=ceiling, events=(2, 0, 0, 0, 0)),
         admitted=memory_sample(workload.admitted, limit=ceiling, events=(3, 0, 0, 0, 0)),
         retired=memory_sample(workload.retired, limit=ceiling, events=(5, 2**53 + 7, 2, 0, 0)))
+    workload = with_observer_namespaces(workload, namespaces=namespaces)
     _, batch_report = batch.make_packet(result=replace(measured, workload=workload))
 finally:
     batch.doCleanups()
@@ -488,6 +491,7 @@ for label, run_id, generate in (('measured', '1' * 32, measured_observations),
                                 ('unmeasured', '2' * 32, original_observations),
                                 ('legacy', '4' * 32, measured_observations),
                                 ('profiled', '5' * 32, measured_observations),
+                                ('memory', '6' * 32, measured_observations),
                                 ('startup', '3' * 32, listener_observations)):
     groups, result = generate()
     exits = tuple(replace(exit, owner=replace(exit.owner, run_id=run_id)) for exit in result.exits)
@@ -496,8 +500,10 @@ for label, run_id, generate in (('measured', '1' * 32, measured_observations),
         retired = snapshot(100, 108, 1, peak=workload_peak, usage=14, pids=frozenset({workload.controller_pid}))
         profile = launch_profile(tuple(item.guest for group in groups for item in group.guests)) if label != 'legacy' else None
         workload = replace(workload, run_id=run_id, retired=retired, launch_profile=profile)
-        if label == 'measured':
+        if label in ('measured', 'memory'):
             workload = with_memory_control(workload, limit=None, events=(1, 2**64 - 1, 0, 0, 0))
+        if label == 'measured':
+            workload = with_observer_namespaces(workload, namespaces=namespaces)
     result = replace(result, run_id=run_id, exits=exits, workload=workload)
     if result.listener_startup is not None:
         first, second, *other = result.listener_startup
@@ -601,6 +607,11 @@ async function checkInvalidGuestEvidence(page, origin, endpoint, packet, mutatio
     assert.equal(await page.getByRole('combobox', { name: 'Environment instance', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: 'Inspect control-forwarded', exact: true }).count(), 0);
   }
+}
+
+async function checkObserverNamespaces(page) {
+  await page.getByText('PID · device 9007199254740995 · inode 18446744073709551615', { exact: true }).waitFor();
+  await page.getByText('Time · device 9007199254740995 · inode 18446744073709551614', { exact: true }).waitFor();
 }
 
 async function checkLaunchProfile(page, packet) {
@@ -863,6 +874,15 @@ try {
   assert.equal(await reverified.textContent(), brokerBytes.subarray(control.offset, control.offset + control.length).toString('utf8'));
 
   await checkInvalidGuestEvidence(page, session.origin, 'udp-probes', udpBatch, {
+    'namespaces without memory control': report => { delete report.workload_resources.memory_control; },
+    'a missing time namespace': ({ workload_resources: w }) => { delete w.observer_namespaces.time; },
+    'a repeated namespace pair': ({ workload_resources: w }) => { w.observer_namespaces.time = w.observer_namespaces.pid; },
+    'an additional namespace': ({ workload_resources: w }) => { w.observer_namespaces.mnt = w.observer_namespaces.pid; },
+    'an additional namespace field': ({ workload_resources: w }) => { w.observer_namespaces.pid.extra = 1; },
+    'a zero device': ({ workload_resources: w }) => { w.observer_namespaces.time.device = 0; },
+    'a quoted UDP inode': ({ workload_resources: w }) => { w.observer_namespaces.pid.inode = '18446744073709551615'; },
+    'an overflowing inode': ({ workload_resources: w }) => { w.observer_namespaces.pid.inode = JSON.rawJSON('18446744073709551616'); },
+    'an exponent in a device': ({ workload_resources: w }) => { w.observer_namespaces.time.device = JSON.rawJSON('1e0'); },
     'an overflowing leaf limit': report => { report.workload_resources.memory_control.limit_bytes = '18446744073709551616'; },
     'a fractional leaf limit rounded to one': report => {
       report.workload_resources.memory_control.limit_bytes = JSON.rawJSON('1.00000000000000000001');
@@ -889,7 +909,7 @@ try {
   const batchUrl = url => url.origin === session.origin && url.pathname === `/api/v1/udp-probes/${udpBatch.run_id}`;
   await page.route(batchUrl, async route => {
     const response = await route.fetch();
-    const json = readExactStudyJson(await response.text());
+    const json = readExactStudyJson(await response.text(), JSON.rawJSON);
     json.workload_resources.launch_profile.guests[json.resume_ack_ns[0].domain_uuid].memory_mib = 192;
     await route.fulfill({ response, json });
   }, { times: 1 });
@@ -909,6 +929,34 @@ try {
   await page.getByRole('alert').filter({ hasText: 'memory limit or local event counts differ' }).waitFor();
   assert.equal(await page.getByLabel('Kernel counter record', { exact: true }).count(), 0);
   assert.equal(await page.getByText('Leaf memory limit', { exact: true }).count(), 0);
+
+  const workload = udpBatch.workload_resources;
+  const workloadPath = `/api/v1/udp-probes/${udpBatch.run_id}/workload-resources`;
+  const matchesWorkload = url => url.origin === session.origin && url.pathname === workloadPath;
+  const workloadBytes = await readFile(join(udpPacketRoot, udpBatch.run_id, workload.artifact));
+  // Keep the digest consistent so only a check of the middle sample detects the changed inode.
+  const changedSample = readExactStudyJson(workloadBytes.toString('utf8'), JSON.rawJSON);
+  changedSample.admitted.observer_namespaces.pid.inode = JSON.rawJSON('18446744073709551613');
+  const changedBytes = Buffer.from(JSON.stringify(changedSample) + '\n');
+  const changedDigest = createHash('sha256').update(changedBytes).digest('hex');
+  await page.route(batchUrl, async route => {
+    const response = await route.fetch();
+    const json = readExactStudyJson(await response.text(), JSON.rawJSON);
+    json.workload_resources.artifact_sha256 = changedDigest;
+    await route.fulfill({ response, json });
+  }, { times: 1 });
+  await page.route(matchesWorkload, async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.artifact_sha256 = changedDigest;
+    json.data = changedBytes.toString('base64');
+    await route.fulfill({ response, json });
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Verify packet again', exact: true }).click();
+  await page.getByRole('button', { name: 'Open kernel counter record', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'observer namespaces differ' }).waitFor();
+  assert.equal(await page.getByLabel('Kernel counter record', { exact: true }).count(), 0);
+  assert.equal(await page.getByText('Observer namespaces', { exact: true }).count(), 0);
   await page.getByRole('button', { name: 'Verify packet again', exact: true }).click();
   await page.getByRole('heading', { name: 'Concurrent UDP probe batch', exact: true }).waitFor();
   await page.getByText('Receiver barrier', { exact: true }).waitFor();
@@ -920,13 +968,10 @@ try {
   await page.getByText(`${workloadPeak} bytes`, { exact: true }).waitFor();
   await page.getByText('18446744073709551615 bytes', { exact: true }).waitFor();
   await page.getByText('low 3 · high 9007199254740999 · max 2 · oom 0 · oom_kill 0', { exact: true }).waitFor();
-  const workload = udpBatch.workload_resources;
+  await checkObserverNamespaces(page);
   assert.equal(workload.membership_verification, 'exact-pid-set');
-  const workloadPath = `/api/v1/udp-probes/${udpBatch.run_id}/workload-resources`;
-  const matchesWorkload = url => url.origin === session.origin && url.pathname === workloadPath;
-  const workloadBytes = await readFile(join(udpPacketRoot, udpBatch.run_id, workload.artifact));
-  const workloadArtifact = JSON.parse(workloadBytes.toString('utf8'));
-  assert.equal(workloadArtifact.schema_version, 4);
+  const workloadArtifact = readExactStudyJson(workloadBytes.toString('utf8'));
+  assert.equal(workloadArtifact.schema_version, 5);
   assert.deepEqual(workloadArtifact.launch_profile, workload.launch_profile);
   await checkLaunchProfile(page, udpBatch);
   const admittedPids = [workloadArtifact.controller_pid, ...workloadArtifact.guests.map(guest => guest.pid)].sort((a, b) => a - b);
@@ -1310,7 +1355,9 @@ try {
   await studyRun.selectOption(isolationStudies.legacy.run_id);
   await page.getByText(/This measurement has no launch profile/).waitFor();
   const unavailableLimit = page.getByText('Limit and local event counts unavailable in this record', { exact: true });
+  const unavailableNamespaces = page.getByText('This record lacks PID and time namespace IDs for comparison.', { exact: true });
   await unavailableLimit.waitFor();
+  await unavailableNamespaces.waitFor();
   assert.equal(await page.locator('.workload-launch').count(), 0);
   await studyRun.selectOption(isolationStudies.profiled.run_id);
   await page.getByText('Recorded launch profile', { exact: true }).waitFor();
@@ -1318,6 +1365,12 @@ try {
   await page.getByRole('button', { name: 'Inspect workload counters', exact: true }).click();
   await studyRaw.waitFor();
   assert.equal(JSON.parse(Buffer.from(await studyRaw.textContent(), 'base64')).schema_version, 3);
+  await studyRun.selectOption(isolationStudies.memory.run_id);
+  await page.getByText('No leaf limit (max)', { exact: true }).waitFor();
+  await unavailableNamespaces.waitFor();
+  await page.getByRole('button', { name: 'Inspect workload counters', exact: true }).click();
+  await studyRaw.waitFor();
+  assert.equal(JSON.parse(Buffer.from(await studyRaw.textContent(), 'base64')).schema_version, 4);
   await page.route(url => url.origin === session.origin && url.pathname === studyDetailPath, async route => {
     const response = await route.fetch();
     const json = await response.json();
@@ -1339,14 +1392,32 @@ try {
   await page.getByRole('alert').filter({ hasText: 'launch profile differs' }).waitFor();
   assert.equal(await page.locator('.workload-launch').count(), 0);
   assert.equal(await studyRaw.count(), 0);
+  for (const mutate of [
+    workload => { workload.memory_control.events_delta.high = JSON.rawJSON('18446744073709551615'); },
+    workload => { workload.observer_namespaces.pid.inode = JSON.rawJSON('18446744073709551615'); },
+    workload => { workload.observer_namespaces.time.device = '04'; },
+    workload => { workload.observer_namespaces.pid.device = '18446744073709551616'; },
+  ]) {
+    await page.route(url => url.origin === session.origin && url.pathname === studyDetailPath, async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      mutate(json.workload_resources);
+      await route.fulfill({ response, json });
+    }, { times: 1 });
+    await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: 'selected run and evidence layout' }).waitFor();
+  }
   await page.route(url => url.origin === session.origin && url.pathname === studyDetailPath, async route => {
     const response = await route.fetch();
     const json = await response.json();
-    json.workload_resources.memory_control.events_delta.high = JSON.rawJSON('18446744073709551615');
+    delete json.workload_resources.observer_namespaces;
     await route.fulfill({ response, json });
   }, { times: 1 });
   await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: 'selected run and evidence layout' }).waitFor();
+  await unavailableNamespaces.waitFor();
+  await page.getByRole('button', { name: 'Inspect workload counters', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'observer namespaces differ' }).waitFor();
+  assert.equal(await studyRaw.count(), 0);
   await page.route(url => url.origin === session.origin && url.pathname === studyDetailPath, async route => {
     const response = await route.fetch();
     const json = await response.json();
@@ -1375,6 +1446,7 @@ try {
   await studyWorkload.waitFor();
   await page.getByText('No leaf limit (max)', { exact: true }).waitFor();
   await page.getByText('low 1 · high 18446744073709551615 · max 0 · oom 0 · oom_kill 0', { exact: true }).waitFor();
+  await checkObserverNamespaces(page);
   await checkLaunchProfile(page, studyReport);
 
   const studyDirectory = join(isolationStudyRoot, measuredStudy.run_id);
