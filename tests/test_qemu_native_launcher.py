@@ -44,6 +44,7 @@ from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchErro
 from chameleon.qemu_stream_network import QemuFrameStreamError
 from chameleon.route_netlink import RouteNetlinkError
 from chameleon.unix_diag_capability import UnixDiagCapabilityError
+from native_journal_fixture import record_guarded_start
 from test_boot_artifacts import UID, policy as boot_policy
 from test_qemu_batch_journal import DEPLOYMENT, RUN, _GUARD
 from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, candidate, environment
@@ -805,6 +806,42 @@ class NativeQemuLauncherTests(unittest.TestCase):
         provider.resume.assert_not_called()
         provider.prove_retired.assert_not_called()
         self.open_console.assert_not_called()
+
+    def test_namespace_loss_during_final_inventory_keeps_retired_guests_quarantined(self):
+        owners = self.journal.reserve(RUN, NAMESPACE.boot_id, native_guard_required=True, native_namespace=NAMESPACE)
+        for pid, owner in enumerate(owners, 400):
+            record_guarded_start(self.journal, owner, BatchGeneration(pid, 1, owner.launch_id * 2), NAMESPACE)
+
+        def lose_record(*, deadline):
+            self.assertEqual(deadline, self.budget.deadline)
+            self.assertTrue(all(state.phase is BatchPhase.RETIRED for state in self.journal.states(RUN)))
+            with closing(sqlite3.connect(self.journal_path)) as db, db:
+                db.execute("DELETE FROM batch_native_network_namespaces WHERE run_id = ?", (RUN,))
+
+        self.loopback_inventory.side_effect = lose_record
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        provider.stop_verified.return_value = True
+        with patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)):
+            with self.open_batch() as managed, self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+                managed.stop(budget=self.budget)
+            self.assertEqual(self.journal.active_run_id(), RUN)
+            with self.assertRaisesRegex(RecoveryRequired, "active QEMU batch"):
+                self.journal.reserve("d" * 32, NAMESPACE.boot_id, native_guard_required=True, native_namespace=NAMESPACE)
+            self.loopback_inventory.side_effect = None
+            with self.open_batch(recover=True) as recovery:
+                with self.assertRaisesRegex(RecoveryRequired, "reserved network namespace"):
+                    recovery.stop(budget=self.budget)
+                self.assertEqual(self.journal.active_run_id(), RUN)
+                with closing(sqlite3.connect(self.journal_path)) as db, db:
+                    db.execute("INSERT INTO batch_native_network_namespaces VALUES (?, 1, ?, ?)",
+                               (RUN, str(NAMESPACE.device), str(NAMESPACE.inode)))
+                recovery.stop(budget=self.budget)
+        self.assertIsNone(self.journal.active_run_id())
+        self.assertEqual(self.loopback_inventory.call_count, 2)
+        self.assertEqual(provider.stop_verified.call_count, len(owners))
+        provider.start_paused.assert_not_called()
+        provider.resume.assert_not_called()
 
     def test_failed_post_retirement_inventory_keeps_run_active_until_recovery(self):
         owners = self.journal.reserve(RUN, NAMESPACE.boot_id, paused_only=True, enrollment_sha256="e" * 64)

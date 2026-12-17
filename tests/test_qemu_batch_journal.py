@@ -43,6 +43,10 @@ _GUARD = QemuGuardIdentity(
     proc_mount_device=17, proc_mount_inode=1, pidfd_device=28, pidfd_inode=2**32 + 712,
 )
 _GUARD_ARGV = "3" * 64
+_LEGACY_NATIVE_RESERVATIONS = """CREATE TABLE batch_native_launch_reservations (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
+    protocol INTEGER NOT NULL CHECK (protocol = 1)
+)"""
 _LEGACY_DNS_SQL = """CREATE TABLE batch_dns_packet_publications (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
     protocol INTEGER NOT NULL CHECK (protocol = 1),
@@ -863,6 +867,80 @@ class QemuBatchJournalTests(unittest.TestCase):
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='batch_native_network_namespaces'").fetchone())
         with self.assertRaisesRegex(RecoveryRequired, "no exact enrolled run"):
             reopened.native_namespace(NEXT_RUN)
+
+    def test_retirement_requires_namespace_even_if_the_replacement_matches_the_caller(self):
+        for change, observed in (
+            ("DELETE FROM batch_native_network_namespaces", NATIVE_NAMESPACE),
+            ("DROP TABLE batch_native_network_namespaces", NATIVE_NAMESPACE),
+            ("UPDATE batch_native_network_namespaces SET namespace_inode = '55'", replace(NATIVE_NAMESPACE, inode=55)),
+            ("UPDATE batch_native_launch_reservations SET namespace_sha256 = 'broken'", NATIVE_NAMESPACE),
+            ("UPDATE batch_runs SET boot_id = '" + NEXT_BOOT + "'", replace(NATIVE_NAMESPACE, boot_id=NEXT_BOOT)),
+        ):
+            with self.subTest(change=change), TemporaryDirectory() as root:
+                self.path = Path(root) / "journal.sqlite3"
+                journal = self.open()
+                journal.reserve(RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+                for state in journal.states(RUN):
+                    journal.mark_retired(state)
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute(change)
+                before = self.path.read_bytes()
+                reopened = self.open(existing_only=True)
+                with self.assertRaisesRegex(RecoveryRequired, "original reserved network namespace"):
+                    reopened.native_namespace(RUN)
+                for scope in (observed, None):
+                    with self.assertRaisesRegex(RecoveryRequired, "original reserved network namespace"):
+                        reopened.finish(RUN, native_namespace=scope)
+                self.assertEqual(reopened.active_run_id(), RUN)
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_legacy_scoped_run_cannot_be_released_by_deleting_its_network_row(self):
+        journal = self.open()
+        journal.reserve(RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        for state in journal.states(RUN):
+            journal.mark_retired(state)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("ALTER TABLE batch_native_launch_reservations DROP COLUMN namespace_sha256")
+            self.assertEqual(db.execute("SELECT sql FROM sqlite_schema WHERE name='batch_native_launch_reservations'").fetchone(),
+                             (_LEGACY_NATIVE_RESERVATIONS,))
+        self.assertEqual(journal.native_namespace(RUN), NATIVE_NAMESPACE)
+        self.set_reserved_namespace(None)
+        for scope in (None, NATIVE_NAMESPACE):
+            with self.assertRaisesRegex(RecoveryRequired, "original reserved network namespace"):
+                journal.finish(RUN, native_namespace=scope)
+        self.assertEqual(journal.active_run_id(), RUN)
+        self.set_reserved_namespace(NATIVE_NAMESPACE)
+        journal.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+
+    def test_legacy_reservation_upgrade_is_atomic_and_never_backfills_a_finished_run(self):
+        journal = self.open()
+        journal.reserve(RUN, BOOT)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(_LEGACY_NATIVE_RESERVATIONS)
+            db.execute("INSERT INTO batch_native_launch_reservations VALUES (?, 1)", (RUN,))
+        before = self.path.read_bytes()
+        self.assertIsNone(self.open(existing_only=True).native_namespace(RUN))
+        self.assertEqual(self.path.read_bytes(), before)
+        for state in journal.states(RUN):
+            journal.mark_retired(state)
+        journal.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TRIGGER deny_member BEFORE INSERT ON batch_members "
+                       "BEGIN SELECT RAISE(ABORT, 'scripted insert failure'); END")
+        with self.assertRaisesRegex(RecoveryRequired, "safely access"):
+            journal.reserve(NEXT_RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        self.assertIsNone(journal.active_run_id())
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self.assertEqual(db.execute("SELECT sql FROM sqlite_schema WHERE name='batch_native_launch_reservations'").fetchone(),
+                             (_LEGACY_NATIVE_RESERVATIONS,))
+            db.execute("DROP TRIGGER deny_member")
+        journal.reserve(NEXT_RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        reopened = self.open(existing_only=True)
+        self.assertIsNone(reopened.native_namespace(RUN))
+        self.assertEqual(reopened.native_namespace(NEXT_RUN), NATIVE_NAMESPACE)
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute("SELECT run_id, length(namespace_sha256) FROM batch_native_launch_reservations ORDER BY run_id")
+            self.assertEqual(rows.fetchall(), [(RUN, None), (NEXT_RUN, 64)])
 
     def test_native_namespace_refuses_corrupt_rows_and_tampered_schema(self):
         journal = self.open()

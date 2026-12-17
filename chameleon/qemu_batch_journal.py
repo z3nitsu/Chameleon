@@ -83,6 +83,9 @@ _NATIVE_RESERVATION_SQL = f"""CREATE TABLE {_NATIVE_RESERVATIONS} (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
     protocol INTEGER NOT NULL CHECK (protocol = 1)
 )"""
+# SQLite appends a column immediately before the closing parenthesis during ALTER TABLE.
+_NAMESPACE_COLUMN = "namespace_sha256 TEXT"
+_SCOPED_RESERVATION_SQL = _NATIVE_RESERVATION_SQL[:-1] + f", {_NAMESPACE_COLUMN})"
 _NATIVE_NAMESPACES = "batch_native_network_namespaces"
 _NATIVE_NAMESPACE_INDEX = f"sqlite_autoindex_{_NATIVE_NAMESPACES}_1"
 _NATIVE_NAMESPACE_SQL = f"""CREATE TABLE {_NATIVE_NAMESPACES} (
@@ -487,15 +490,19 @@ class QemuBatchJournal:
         return digest
 
     @staticmethod
-    def _native_reservation_schema(db: sqlite3.Connection) -> bool:
+    def _native_reservation_schema(db: sqlite3.Connection) -> int:
         entries = db.execute(
-            "SELECT type, sql FROM sqlite_schema WHERE name = ? LIMIT 2", (_NATIVE_RESERVATIONS,),
+            "SELECT type, name, sql FROM sqlite_schema WHERE tbl_name = ? COLLATE NOCASE LIMIT 3",
+            (_NATIVE_RESERVATIONS,),
         ).fetchall()
         if not entries:
-            return False
-        if [tuple(entry) for entry in entries] != [("table", _NATIVE_RESERVATION_SQL)]:
-            raise RecoveryRequired("The native QEMU launch reservation schema differs from enrollment")
-        return True
+            return 0
+        for version, sql in enumerate((_NATIVE_RESERVATION_SQL, _SCOPED_RESERVATION_SQL), 1):
+            if {tuple(entry) for entry in entries} == {
+                ("table", _NATIVE_RESERVATIONS, sql), ("index", f"sqlite_autoindex_{_NATIVE_RESERVATIONS}_1", None),
+            }:
+                return version
+        raise RecoveryRequired("The native QEMU launch reservation schema differs from enrollment")
 
     @classmethod
     def _native_reservation(cls, db: sqlite3.Connection, run_id: str) -> bool:
@@ -522,8 +529,27 @@ class QemuBatchJournal:
             raise RecoveryRequired("The native QEMU network namespace journal schema differs from enrollment")
         return True
 
+    @staticmethod
+    def _namespace_digest(run_id: str, network: NetworkNamespaceIdentity) -> str:
+        identity = (run_id, network.boot_id, network.device, network.inode)
+        payload = json.dumps(identity, separators=(",", ":")).encode("ascii")
+        return sha256(b"native-network-reservation-v1\0" + payload).hexdigest()
+
     @classmethod
     def _native_namespace(cls, db: sqlite3.Connection, run_id: str, boot_id: str) -> NetworkNamespaceIdentity | None:
+        network = cls._stored_namespace(db, run_id, boot_id)
+        if cls._native_reservation_schema(db) == 2:
+            row = db.execute(
+                f"SELECT namespace_sha256 FROM {_NATIVE_RESERVATIONS} WHERE run_id = ?", (run_id,),
+            ).fetchone()
+            if row is not None and row[0] is not None and (
+                network is None or row[0] != cls._namespace_digest(run_id, network)
+            ):
+                raise RecoveryRequired("Native QEMU requires the original reserved network namespace")
+        return network
+
+    @classmethod
+    def _stored_namespace(cls, db: sqlite3.Connection, run_id: str, boot_id: str) -> NetworkNamespaceIdentity | None:
         if not cls._native_namespace_schema(db):
             return None
         row = db.execute(
@@ -555,7 +581,12 @@ class QemuBatchJournal:
         if observed is not None and observed.boot_id != boot_id:
             raise RecoveryRequired("Native QEMU requires the original host boot")
         reserved = cls._native_namespace(db, run_id, boot_id)
-        if reserved != observed and not (allow_unscoped_cleanup and reserved is None):
+        # A pre-namespace active run predates the table, which can only be created while reserving a new run.
+        if reserved is None and allow_unscoped_cleanup:
+            if not cls._native_namespace_schema(db) or not cls._native_reservation(db, run_id):
+                return
+            raise RecoveryRequired("Native QEMU requires the original reserved network namespace")
+        if reserved != observed:
             raise RecoveryRequired("Native QEMU requires the original reserved network namespace")
 
     def _states(self, db: sqlite3.Connection, run_id: str) -> tuple[bool, tuple[BatchMemberState, ...]]:
@@ -700,9 +731,17 @@ class QemuBatchJournal:
             owners = tuple(BatchOwner(run_id, boot_id, member, uuid4().hex) for member in self._members)
             db.execute("INSERT INTO batch_runs (run_id, boot_id) VALUES (?, ?)", (run_id, boot_id))
             if native_guard_required:
-                if not self._native_reservation_schema(db):
-                    db.execute(_NATIVE_RESERVATION_SQL)
-                db.execute(f"INSERT INTO {_NATIVE_RESERVATIONS} (run_id, protocol) VALUES (?, 1)", (run_id,))
+                schema = self._native_reservation_schema(db)
+                if not schema:
+                    db.execute(_SCOPED_RESERVATION_SQL)
+                elif schema == 1:
+                    db.execute(f"ALTER TABLE {_NATIVE_RESERVATIONS} ADD COLUMN {_NAMESPACE_COLUMN}")
+                    if self._native_reservation_schema(db) != 2:
+                        raise RecoveryRequired("Could not verify the upgraded QEMU launch reservation schema")
+                db.execute(
+                    f"INSERT INTO {_NATIVE_RESERVATIONS} (run_id, protocol, namespace_sha256) VALUES (?, 1, ?)",
+                    (run_id, self._namespace_digest(run_id, native_namespace) if native_namespace is not None else None),
+                )
                 if native_namespace is not None:
                     if not has_namespace_schema:
                         db.execute(_NATIVE_NAMESPACE_SQL)
