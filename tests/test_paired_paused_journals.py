@@ -215,6 +215,26 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.assertTrue(self.verified(backup, corroborate=False)["enrollment_verified"])
         self.refused(backup)
 
+    def test_distinct_role_pins_are_required_without_role_journals(self) -> None:
+        state = self.backup((_CONTROLLER_DB,))
+        for version in (2, 3, 4):
+            with self.subTest(version=version):
+                report = deepcopy(self.observation)
+                report["schema_version"] = version
+                if version == 2:
+                    for field in _LINK_FIELDS:
+                        del report[field]
+                elif version == 3:
+                    del report["clock_before"], report["cleanup"]["clock_after"]
+                pin = self.replace_report(state, report)
+                self.verified(state, corroborate=False, report_digest=pin)
+                roles = report["roles"]
+                roles["analysis"]["identity_sha256"] = roles["simulator"]["identity_sha256"]
+                pin = self.replace_report(state, report)
+                self.refused(state, corroborate=False, report_digest=pin)
+                with self.assertRaises(ConfigurationError):
+                    paired_cli.show_paired_paused_report(state, run_id=self.run_id)
+
     def test_original_listing_matches_all_phases_with_or_without_journal_corroboration(self) -> None:
         digest = sha256(self.listing).hexdigest()
         for phase in (

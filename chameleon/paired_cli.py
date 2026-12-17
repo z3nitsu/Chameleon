@@ -102,6 +102,8 @@ def _paired_paused_report(record: RunRecord, observation: object) -> bool:
         domains.add(domain)
     if len(domains) != 2:
         return False
+    if pinned_roles and roles["analysis"]["identity_sha256"] == roles["simulator"]["identity_sha256"]:
+        return False
     if version in LINK_REPORT_VERSIONS:
         try:
             policy, view = parse_paired_link_enrollment(observation["link_enrollment"])
