@@ -276,6 +276,23 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
     await rejected('The returned world study does not match the pinned selection');
   }
 
+  // JSON.parse alone rounds the fractional count and hides a quoted counter above 2^53.
+  for (const [pattern, replacement] of [
+    [/"interval_runs":1,/, '"interval_runs":1.000000000000000001,'],
+    [/"sample_count":2,/, '"sample_count":2e0,'],
+    [/"peak_sampled_rss_bytes":9007199254745088/g, '"peak_sampled_rss_bytes":"9007199254745088"'],
+  ]) {
+    await page.route(studyRoute, async route => {
+      const response = await route.fetch({ maxRedirects: 0 });
+      const text = await response.text();
+      const body = text.replace(pattern, replacement);
+      assert.notEqual(body, text);
+      await route.fulfill({ response, body });
+    }, { times: 1 });
+    await submit(seed.partial_plan, seed.partial_plan_sha256, 200);
+    await rejected('The world study contains an invalid integer');
+  }
+
   const partial = await verify('partial_', 3);
   const [ghost] = partial['ghost-internet'].runs;
   await comparison.locator('summary').click();

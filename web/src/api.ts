@@ -1439,9 +1439,26 @@ function decode(text: string): unknown {
   return JSON.parse(text, (_key: string, value: unknown, context?: { source: string }) => exactInteger(value, context));
 }
 
-function decodeCorroboration(text: string): unknown {
-  // Keep the wire distinction between decimal timestamp strings and integer intervals.
+const studyCounters = new Set([
+  'peak_sampled_rss_bytes', 'cpu_counter_delta_ns', 'sample_interval_ns', 'recorded_wall_duration_us',
+]);
+
+function decodeCorroboration(text: string, worldStudy = false): unknown {
   return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => {
+    // Check integer tokens before converting large counters to decimal strings for display.
+    if (worldStudy) {
+      if (typeof value === 'number') {
+        if (!context) {
+          throw new ResearchError('precision', 'This browser cannot verify the original numeric tokens in a world study.');
+        }
+        if (!/^(?:0|-?[1-9][0-9]{0,19})$/.test(context.source)) {
+          throw new ResearchError('response', 'The world study contains an invalid integer.');
+        }
+      } else if (studyCounters.has(key) && value !== null) {
+        throw new ResearchError('response', 'The world study contains an invalid integer.');
+      }
+    }
+    // Keep the wire distinction between decimal timestamp strings and integer intervals.
     if (key === 'timestamp_ns') return value;
     if (key === 'syn_to_syn_ack_ns' && value !== null) {
       return typeof value === 'number' ? context?.source ?? exactInteger(value, context) : undefined;
@@ -2023,7 +2040,7 @@ export class ResearchClient {
     // Match --canonical output byte for byte, including large integers and the trailing LF.
     const file = new Blob([bytes, '\n'], { type: 'application/json' });
     const sha256 = await sha256Hex(new Uint8Array(await file.arrayBuffer()), 'Cannot hash the study report.', signal);
-    return { report: decodeCorroboration(text), file, sha256 };
+    return { report: decodeCorroboration(text, true), file, sha256 };
   }
 
   async verifySavedReport(input: File, candidateSource?: EvidenceSource, signal?: AbortSignal): Promise<VerifiedSavedReport> {
