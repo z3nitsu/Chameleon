@@ -691,7 +691,10 @@ export interface BrokerMeasurement {
 
 interface ComparisonReportFields {
   normalization_version: number | string;
-  comparison_identity: Record<string, unknown> & { collectors: { id: string; version: string }[] };
+  comparison_identity: Record<string, unknown> & {
+    fixture: { id: string; sha256: string };
+    collectors: { id: string; version: string }[];
+  };
   baseline: WorldValidation & { runs: ComparisonRun[] };
   candidate: WorldValidation & { runs: ComparisonRun[] };
   limitations: string[];

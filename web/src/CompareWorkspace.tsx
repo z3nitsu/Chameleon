@@ -467,6 +467,21 @@ function matchesCohort(runs: readonly Pick<ResultRun, "experiment_id" | "manifes
   ));
 }
 
+function matchesStrictMetadata(report: ComparisonReport, selected: Record<Role, readonly RunSummary[]>) {
+  return ROLES.every(role => {
+    const cohort = report[role];
+    const inventory = new Map(selected[role].map(run => [run.experiment_id, run]));
+    return cohort.runs.every(run => {
+      const entry = inventory.get(run.experiment_id);
+      return entry && entry.fixture_id === report.comparison_identity.fixture.id
+        && entry.world === cohort.world.name && entry.world_sha256 === cohort.world_sha256
+        && entry.started_at === run.started_at && entry.ended_at === run.ended_at
+        && entry.outcome === run.outcome && entry.exit_code === run.exit_code
+        && entry.cleanup === run.cleanup && entry.evidence_status === run.evidence_status;
+    });
+  });
+}
+
 function ComparisonResults({ client, report, candidateSource, onEvidence: openEvidence, onExport }: {
   client: ResearchClient;
   report: ComparisonReport;
@@ -480,8 +495,7 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
   const [scopeIndex, setScopeIndex] = useState(0);
   const [timelineFocus, setTimelineFocus] = useState<TimelineFocus | null>(null);
   const timelineSection = useRef<HTMLElement>(null);
-  const fixture = report.comparison_identity?.fixture;
-  const syntheticDemo = typeof fixture === "object" && fixture !== null && "id" in fixture && fixture.id === SYNTHETIC_COMPARISON_FIXTURE;
+  const syntheticDemo = report.comparison_identity.fixture.id === SYNTHETIC_COMPARISON_FIXTURE;
   function onEvidence(selection: PinnedEvidenceSelection) {
     openEvidence({ ...selection, syntheticDemo });
   }
@@ -722,7 +736,8 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
         ? { client, mode, status: "profiles-ready", candidateSource: "candidate", document: await client.fixtureProfiles(baseline, candidate, controller.signal) }
         : { client, mode, status: "strict-ready", candidateSource: "primary", document: await client.compare(baseline, candidate, controller.signal) };
       const report = settled.document.report;
-      if (!matchesCohort(report.baseline.runs, selections.baseline) || !matchesCohort(report.candidate.runs, selections.candidate)) {
+      if (!matchesCohort(report.baseline.runs, selections.baseline) || !matchesCohort(report.candidate.runs, selections.candidate)
+        || (settled.status === "strict-ready" && !matchesStrictMetadata(settled.document.report, selections))) {
         throw new Error("The comparison does not match the selected evidence. Refresh the run inventory and select the runs again.");
       }
       if (!controller.signal.aborted) setRequestState(settled);

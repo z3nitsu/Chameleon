@@ -45,6 +45,36 @@ function instant(time: ObservationTime | null): bigint | null {
   return time.basis === 'monotonic' && counter(time.timestamp) ? BigInt(time.timestamp) : null;
 }
 
+function validRunSummary(run: Run): boolean {
+  const start = utc(run.started_at), end = utc(run.ended_at);
+  if (start === null || end === null || !counter(run.recorded_wall_duration_us)
+    || end - start !== BigInt(run.recorded_wall_duration_us)
+    || !outcomes.has(run.outcome) || !['partial', 'complete', 'unavailable'].includes(run.evidence_status)
+    || !['verified', 'not-required', 'failed'].includes(run.cleanup)
+    || (run.exit_code !== null && !integer(run.exit_code, -(2 ** 31), 2 ** 31 - 1))) return false;
+  if (run.outcome === 'completed'
+    && (run.cleanup !== 'verified' || run.evidence_status !== 'complete' || run.exit_code === null)) return false;
+  return Array.isArray(run.limitations) && run.limitations.length <= 4
+    && run.limitations.every(text => typeof text === 'string' && text.length > 0 && [...text].length <= 256)
+    && integer(run.omitted_limitations, 0, 60) && (!run.omitted_limitations || run.limitations.length === 4)
+    && integer(run.shortened_limitations, 0, run.limitations.length)
+    && integer(run.process_resource_samples_not_aggregated, 0, run.evidence_status === 'unavailable' ? 0 : MAX_EVENTS);
+}
+
+function validReference(run: Run, ref: EventReference, coverage?: Coverage | null): boolean {
+  if (ref?.experiment_id !== run.experiment_id || !id(ref.event_id) || Object.keys(ref).length !== 4) return false;
+  const raw = ref.raw_ref;
+  const time = instant(ref.observed_at);
+  if (time === null || !id(raw?.artifact_id) || Object.keys(raw).length !== 3
+    || !integer(raw.length, 1, 32 * 1024) || !integer(raw.offset, 0, 64 * 1024 * 1024 - raw.length)) return false;
+  if (!coverage) return true;
+  const start = coverage.window_start;
+  const lower = instant(start);
+  const upper = instant(coverage.window_end);
+  return !!start && lower !== null && upper !== null && ref.observed_at.basis === start.basis
+    && ref.observed_at.clock_domain === start.clock_domain && time >= lower && time < upper;
+}
+
 function validReferences(evidence: Evidence, run: Run, count: number, refs: EventReference[], omitted: number,
   coverage?: Coverage | null): boolean {
   if (!integer(count, 0, MAX_EVENTS) || !Array.isArray(refs) || refs.length !== Math.min(2, count)
@@ -52,21 +82,10 @@ function validReferences(evidence: Evidence, run: Run, count: number, refs: Even
   evidence.count += count;
   if (evidence.count > MAX_EVENTS) return false;
   for (const ref of refs) {
-    if (ref?.experiment_id !== run.experiment_id || !id(ref.event_id) || Object.keys(ref).length !== 4) return false;
+    if (!validReference(run, ref, coverage)) return false;
     const identity = ref.experiment_id + '/' + ref.event_id;
     if (evidence.seen.has(identity)) return false;
     evidence.seen.add(identity);
-    const raw = ref.raw_ref;
-    const time = instant(ref.observed_at);
-    if (time === null || !id(raw?.artifact_id) || Object.keys(raw).length !== 3
-      || !integer(raw.length, 1, 32 * 1024) || !integer(raw.offset, 0, 64 * 1024 * 1024 - raw.length)) return false;
-    if (coverage) {
-      const start = coverage.window_start;
-      const lower = instant(start);
-      const upper = instant(coverage.window_end);
-      if (!start || lower === null || upper === null || ref.observed_at.basis !== start.basis
-        || ref.observed_at.clock_domain !== start.clock_domain || time < lower || time >= upper) return false;
-    }
   }
   return true;
 }
@@ -152,21 +171,60 @@ function validCohort(cohort: Finding['baseline'], runs: Run[], scope: Scope | un
     && cohort.observed_count_variability === (complete.length < 2 ? null : new Set(complete).size > 1);
 }
 
+function validResources(report: ComparisonReport, runs: Run[], collectors: Set<string>, scopes: Map<string, Scope>): boolean {
+  const measurements = report.resource_measurements;
+  const metrics = new Set(['cpu_time_ns', 'memory_bytes', 'read_bytes', 'written_bytes']);
+  const capacity = runs.length * collectors.size * 2 * metrics.size;
+  if (!Array.isArray(measurements) || measurements.length > 128
+    || !integer(report.omitted_resource_measurements, 0, capacity - measurements.length)) return false;
+  const groups = new Set<string>();
+  for (const row of measurements) {
+    const index = runs.findIndex(run => run.experiment_id === row?.experiment_id);
+    const run = runs[index];
+    if (!run || run.evidence_status === 'unavailable' || !collectors.has(row.collector_id)
+      || !['guest', 'host'].includes(row.scope) || !metrics.has(row.metric)
+      || !integer(row.observed_samples, 1, MAX_EVENTS)
+      || !counter(row.minimum_observed) || !counter(row.maximum_observed)) return false;
+    const key = [row.experiment_id, row.collector_id, row.scope, row.metric].join('/');
+    if (groups.has(key)) return false;
+    groups.add(key);
+    // One sample may provide multiple metrics and may be both extrema.
+    const coverage = scopes.get(row.collector_id + '/resource-sample')?.runs[index].coverage;
+    const low = BigInt(row.minimum_observed), high = BigInt(row.maximum_observed);
+    if (!validReference(run, row.minimum_reference, coverage) || !validReference(run, row.maximum_reference, coverage)
+      || low > high || (row.observed_samples === 1 && low !== high)
+      || (low === high) !== (row.minimum_reference.event_id === row.maximum_reference.event_id)) return false;
+    if (low === high) {
+      const { observed_at: a, raw_ref: x } = row.minimum_reference;
+      const { observed_at: b, raw_ref: y } = row.maximum_reference;
+      if (a.timestamp !== b.timestamp || a.clock_domain !== b.clock_domain || a.basis !== b.basis
+        || x.artifact_id !== y.artifact_id || x.offset !== y.offset || x.length !== y.length) return false;
+    }
+  }
+  return true;
+}
+
 export function validComparisonFindings(report: ComparisonReport): boolean {
   if (!Array.isArray(report?.findings) || report.findings.length > 256 || !integer(report.omitted_findings, 0, MAX_EVENTS)
+    || !Array.isArray(report.limitations) || !report.limitations.every(text => typeof text === 'string')
     || !Array.isArray(report.scopes) || report.scopes.length > 128 || !integer(report.omitted_scopes, 0, MAX_EVENTS)) return false;
   const ids = new Set<string>();
-  for (const runs of [report.baseline?.runs, report.candidate?.runs]) {
+  for (const cohort of [report.baseline, report.candidate]) {
+    if (typeof cohort?.world?.name !== 'string' || typeof cohort.world_sha256 !== 'string'
+      || !/^[0-9a-f]{64}$/.test(cohort.world_sha256)) return false;
+    const runs = cohort.runs;
     if (!Array.isArray(runs) || !integer(runs.length, 1, 8)) return false;
     for (const [i, run] of runs.entries()) {
       if (typeof run?.experiment_id !== 'string' || !/^[0-9a-f]{32}$/.test(run.experiment_id)
         || ids.has(run.experiment_id) || (i > 0 && runs[i - 1].experiment_id >= run.experiment_id)
-        || !outcomes.has(run.outcome) || !['partial', 'complete', 'unavailable'].includes(run.evidence_status)
+        || !validRunSummary(run)
         || typeof run.manifest_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(run.manifest_sha256)) return false;
       ids.add(run.experiment_id);
     }
   }
-  const roster = report.comparison_identity?.collectors;
+  const fixture = report.comparison_identity?.fixture;
+  if (!id(fixture?.id) || typeof fixture.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(fixture.sha256)) return false;
+  const roster = report.comparison_identity.collectors;
   if (!Array.isArray(roster) || roster.length > 128 || !roster.every(item => id(item?.id)
     && typeof item.version === 'string' && /^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/.test(item.version))) return false;
   const collectors = new Set(roster.map(item => item.id));
@@ -203,5 +261,5 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
       : 'indeterminate';
     if (finding.classification !== classification) return false;
   }
-  return missing.size <= report.omitted_scopes;
+  return missing.size <= report.omitted_scopes && validResources(report, runs, collectors, scopes);
 }

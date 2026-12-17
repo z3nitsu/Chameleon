@@ -1828,6 +1828,18 @@ try {
     (_, finding) => { finding.classification = 'baseline-only'; },
     (_, finding) => { finding.candidate.runs[0].observed_count = JSON.rawJSON('1.00000000000000001'); },
     report => { report.scopes[0].runs.reverse(); },
+    report => { report.baseline.runs[0].cleanup = 'failed'; },
+    report => { report.candidate.runs[0].evidence_status = 'partial'; },
+    report => { report.baseline.runs[0].exit_code = null; },
+    report => { report.candidate.runs[0].recorded_wall_duration_us++; },
+    report => { delete report.baseline.runs[0].limitations; },
+    report => { delete report.limitations; },
+    report => { delete report.resource_measurements; },
+    report => { report.resource_measurements[0].maximum_reference.raw_ref.offset++; },
+    report => { report.baseline.world.name = 'ghost-internet'; },
+    report => { report.candidate.world_sha256 = report.baseline.world_sha256; },
+    report => { report.comparison_identity.fixture.id = 'synthetic-comparison-demo'; },
+    report => { report.candidate.runs[0].exit_code = 17; },
     report => { report.comparison_identity.collectors.push(report.comparison_identity.collectors[0]); },
   ]) {
     await page.route(url => url.origin === session.origin && url.pathname === '/api/v1/compare', async route => {
@@ -1840,7 +1852,7 @@ try {
       await route.fulfill({ response: original, json: report });
     }, { times: 1 });
     await compareReport('/api/v1/compare');
-    await comparison.getByRole('alert').filter({ hasText: /unsupported|not a supported|invalid numeric token/ }).waitFor();
+    await comparison.getByRole('alert').filter({ hasText: /unsupported|not a supported|invalid numeric token|does not match the selected evidence/ }).waitFor();
     assert.equal(await comparison.getByRole('heading', { name: 'Findings' }).count(), 0);
     assert.equal(await exportReport.count(), 0);
   }
