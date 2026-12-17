@@ -50,6 +50,7 @@ _LIBVIRTD = "/usr/sbin/libvirtd"
 _MONOLITHIC_SOCKET = "/run/libvirt/libvirt-sock"
 _MONOLITHIC_COMPANIONS = (_MONOLITHIC_SOCKET + "-ro", "/run/libvirt/libvirt-admin-sock")
 _MONOLITHIC_ARGV = b"\0".join((os.fsencode(_LIBVIRTD), b"--config", os.fsencode(MONOLITHIC_DAEMON_CONFIG_PATH), b""))
+MONOLITHIC_ARGV_SHA256 = sha256(_MONOLITHIC_ARGV).hexdigest()
 _MONOLITHIC_ENV = frozenset((b"PATH=/usr/sbin:/usr/bin:/sbin:/bin", b"LC_ALL=C"))
 _DIAGNOSTIC_DIRECTORY = "/var/log/libvirt/qemu"
 _MAX_UNIX_TABLE = 512 * 1024
@@ -118,7 +119,7 @@ class MonolithicDirectLogProviderPolicy(DirectLogProviderPolicy):
         DirectLogProviderPolicy.__post_init__(self)
         if type(self.daemon_config_sha256) is not str or _DIGEST.fullmatch(self.daemon_config_sha256) is None:
             raise DirectLogProviderError("The monolithic provider requires a canonical daemon configuration digest")
-        if self.argv_sha256 != sha256(_MONOLITHIC_ARGV).hexdigest():
+        if self.argv_sha256 != MONOLITHIC_ARGV_SHA256:
             raise DirectLogProviderError("The monolithic provider requires the exact reviewed daemon launch arguments")
 
 
@@ -154,7 +155,7 @@ def _require_generation(process: int, policy: DirectLogProviderPolicy) -> None:
     status = _read_entry(process, "status", _MAX_STATUS).split(b"\n")
     pid = str(policy.pid).encode("ascii")
     expected_fields = ((b"Tgid:", [pid]), (b"NSpid:", [pid]), (b"Uid:", [b"0"] * 4))
-    monolithic = type(policy) is MonolithicDirectLogProviderPolicy
+    monolithic = policy.executable_path == _LIBVIRTD
     if monolithic:
         expected_fields += ((b"Gid:", [b"0"] * 4),)
     for field, expected in expected_fields:
@@ -264,7 +265,7 @@ def observe_direct_log_daemon_policy(
 
     monolithic = provider_kind == "monolithic"
     if monolithic:
-        expected_argv = sha256(_MONOLITHIC_ARGV).hexdigest()
+        expected_argv = MONOLITHIC_ARGV_SHA256
         if argv_sha256 is not None and (type(argv_sha256) is not str or argv_sha256 != expected_argv):
             raise DirectLogProviderError("The monolithic provider requires the exact reviewed daemon launch arguments")
         if type(daemon_config_sha256) is not str or _DIGEST.fullmatch(daemon_config_sha256) is None:
@@ -418,7 +419,7 @@ def _check_peer(policy: DirectLogProviderPolicy, budget: Budget, *, socket_path:
         credentials = probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _UCRED.size)
         if len(credentials) != _UCRED.size or _UCRED.unpack(credentials)[:2] != (policy.pid, 0):
             raise DirectLogProviderError("The dedicated provider socket did not authenticate the enrolled root daemon")
-        if type(policy) is MonolithicDirectLogProviderPolicy and _UCRED.unpack(credentials)[2] != 0:
+        if policy.executable_path == _LIBVIRTD and _UCRED.unpack(credentials)[2] != 0:
             raise DirectLogProviderError("The monolithic provider socket did not authenticate the enrolled root group")
     budget.check()
 

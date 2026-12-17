@@ -461,6 +461,14 @@ Review the private XML before any authorized definition change. Never start a ca
 
 Independently verify the daemon and record the device number and inode of its private [read-only socket](https://libvirt.org/daemons.html#monolithic-sockets) in decimal as `DEVICE:INODE`. Retain this value as `SOCKET_ID` for the entire sequence. Use the socket at `/run/libvirt/libvirt-sock-ro` and the quiet, read-only `dumpxml --inactive` command shown in the baseline procedure. For each case, review the exact returned bytes independently and set `EXPECTED_XML_SHA256` to their SHA-256.
 
+For qualification use `--reviewed-provider` at capture and offline verification. Before the first control, obtain `DAEMON_PID` and `DAEMON_START_TICKS` (field 22 of the leader's `/proc/PID/stat`) from the trusted launch record. Record `DAEMON_EXE_SHA256` from the reviewed `/usr/sbin/libvirtd` binary and compute `DAEMON_ARGV_SHA256` from the fixed argument bytes including the trailing NUL.
+
+```sh
+printf '%s\000' /usr/sbin/libvirtd --config /etc/libvirt/libvirtd.conf | sha256sum
+```
+
+Use all four original values for every control. These checks require native x86-64 Linux, access to the daemon's proc entries and permission to inspect its listener with `pidfd_getfd`. They check the dedicated daemon's launch environment, mount namespace and filesystem root, inspect its read-only listener and connect once without sending data to check peer credentials. They do not use the read-write or administrative socket. If a check fails, keep the domain powered off and resolve the mismatch. A replacement daemon needs a new sequence.
+
 Set `CASE` and run the [installed check](../chameleon/device_refusal_capture.py) once for each of the following definitions, in order. The operator prepares and reviews each definition separately. The command can only query libvirt. It cannot change a definition or start a guest.
 
 1. Select `clean` with the original blank baseline and no devices added.
@@ -482,6 +490,7 @@ Use the same Linux boot, time namespace, mount namespace and private root-owned 
   chameleon paired check-device-refusal --operator-authorized \
     --refusal-endpoint "$ENDPOINT" --baseline "$BASELINE_FIELDS" \
     --socket-id "$SOCKET_ID" --case "$CASE" \
+    --reviewed-provider "$DAEMON_PID" "$DAEMON_START_TICKS" "$DAEMON_EXE_SHA256" "$DAEMON_ARGV_SHA256" \
     --domain-sha256 "$EXPECTED_XML_SHA256" --receipt "$RECEIPT" "$@"
   sha256sum "$RECEIPT"
 )
@@ -500,6 +509,7 @@ Keep the five receipt SHA-256 values in an independent trusted record at capture
 ```sh
 chameleon evidence verify-device-refusals \
   --reviewed-domains "$CLEAN_XML_SHA256" "$NIC_XML_SHA256" "$SHARE_XML_SHA256" \
+  --reviewed-provider "$DAEMON_PID" "$DAEMON_START_TICKS" "$DAEMON_EXE_SHA256" "$DAEMON_ARGV_SHA256" \
   --receipt "$CLEAN_FIRST" "$CLEAN_FIRST_SHA256" \
   --receipt "$NIC" "$NIC_SHA256" \
   --receipt "$CLEAN_MIDDLE" "$CLEAN_MIDDLE_SHA256" \
@@ -511,7 +521,7 @@ The [verifier](../chameleon/device_refusal_evidence.py) checks the bytes of each
 
 Capture and replay check every powered-off `dominfo` reply, including the queries that ended in a refusal. The `CPU(s)` field must match the current vCPU count, or the configured count when the XML omits `current`. The `Max memory` and `Used memory` fields must match the reviewed `memory` and `currentMemory` values in KiB. Missing, duplicate or conflicting fields invalidate the observation even with matching XML pins. These values describe the inactive configuration. They do not measure host memory use.
 
-Expect five `observations`, four controller refusals and `live_containment_verified` set to false. Require `reviewed_domains_verified: true` for qualification. Omitting `--reviewed-domains` allows historical inspection using only the five receipt digests and reports `reviewed_domains_verified: false`. For each fault, the first rejection checks the original digest and the second checks the device policy. The saved controller phases and blocked retry describe the temporary test journal. The verifier cannot reobserve physical directory state, establish provider authenticity or authorize a boot. [Limits](THREAT_MODEL.md#admission-and-negative-controls)
+Expect five `observations`, four controller refusals and `live_containment_verified` set to false. Require both `reviewed_domains_verified: true` and `reviewed_provider_verified: true` for qualification. Version 2 receipts preserve the process generation, executable and argument digests, listener inode, PID namespace, root directory identity and mount ID. All five must match. Without `--reviewed-provider`, capture produces version 1. Historical review accepts a complete version 1 series or checks consistency across five version 2 receipts without confirming an independent daemon pin. Mixed versions fail. Omitting `--reviewed-domains` allows historical inspection using only the five receipt digests and reports `reviewed_domains_verified: false`. For each fault, the first rejection checks the original digest and the second checks the device policy. The saved controller phases and blocked retry describe the temporary test journal. The verifier cannot reobserve physical directory state, establish provider authenticity or authorize a boot. [Limits](THREAT_MODEL.md#admission-and-negative-controls)
 
 #### Prepare the direct-file provider
 

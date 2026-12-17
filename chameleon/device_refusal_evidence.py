@@ -13,6 +13,7 @@ from .config import decode_json_object
 from .controller import Budget, CleanupStatus, Outcome, Phase
 from .device_refusal import DEVICE_SEQUENCE, REFUSAL_REASONS, DeviceControl
 from .device_refusal_storage import read_device_storage
+from .direct_log_provider import MONOLITHIC_ARGV_SHA256
 from .evidence_manifest import EvidenceError, _SHA256, _fields, _matching, _unsigned, canonical_json, experiment_id
 from .libvirt_control import BoundLibvirtControl
 from .saved_report import read_saved_report
@@ -31,6 +32,60 @@ _FIELDS = {
 }
 
 
+def validate_reviewed_provider(value: object) -> tuple[int, int, str, str]:
+    """Require the independently reviewed daemon generation and exact binary and argument digests."""
+    if type(value) is not tuple or len(value) != 4:
+        raise EvidenceError("Supply the reviewed provider PID, start ticks, executable and argv digests")
+    pid, ticks, executable, argv = value
+    if type(pid) is not int or not 2 <= pid < 2**31 or type(ticks) is not int or not 0 < ticks < 2**64:
+        raise EvidenceError("Invalid reviewed provider process generation")
+    if any(type(pin) is not str or not _SHA256.fullmatch(pin) for pin in (executable, argv)):
+        raise EvidenceError("Invalid reviewed provider digest")
+    if argv != MONOLITHIC_ARGV_SHA256:
+        raise EvidenceError("Expected the dedicated monolithic daemon arguments")
+    return pid, ticks, executable, argv
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceProviderIdentity:
+    """Path-free Linux provider identity observed during one powered-off control."""
+
+    pid: int
+    start_ticks: int
+    executable_sha256: str
+    argv_sha256: str
+    listener_inode: int
+    root_device: int
+    root_inode: int
+    root_mount_id: int
+    pid_namespace_device: int
+    pid_namespace_inode: int
+
+    @property
+    def reviewed_provider(self) -> tuple[int, int, str, str]:
+        return self.pid, self.start_ticks, self.executable_sha256, self.argv_sha256
+
+    def __post_init__(self) -> None:
+        validate_reviewed_provider(self.reviewed_provider)
+        for device in (self.root_device, self.pid_namespace_device):
+            _unsigned(device, "provider device", 2**64 - 1)
+        for identifier in (self.listener_inode, self.root_inode, self.root_mount_id, self.pid_namespace_inode):
+            if not _unsigned(identifier, "provider identity", 2**64 - 1):
+                raise EvidenceError("Expected a positive provider inode or mount identifier")
+
+    def require_distinct_identities(
+        self, control: DeviceControl, socket_id: str, namespaces: dict[str, tuple[int, int]],
+    ) -> None:
+        """Exclude aliases between the provider and simultaneous disk, socket and namespace observations."""
+        identities = {
+            (self.root_device, self.root_inode), (self.pid_namespace_device, self.pid_namespace_inode),
+            (control.policy.filesystem_device, control.policy.inode), tuple(map(int, socket_id.split(":"))),
+            namespaces["time"], namespaces["mnt"],
+        }
+        if len(identities) != 6:
+            raise EvidenceError("The provider root, socket, disk and observer namespaces require distinct identities")
+
+
 @dataclass(frozen=True, slots=True)
 class _Observation:
     control: DeviceControl
@@ -42,14 +97,18 @@ class _Observation:
     end_ns: int
     observation_id: str
     rejected_ids: tuple[str, ...]
+    provider: DeviceProviderIdentity | None
 
 
 def encode_device_control(
     control: DeviceControl, *, boot_id: str, socket_id: str, observation_id: str, start_ns: int, end_ns: int,
     namespaces: dict[str, tuple[int, int]],
     queries: list[tuple[str, str, bytes]], readings: list[StorageReceipt], rejected: list[dict[str, object]],
+    provider: DeviceProviderIdentity | None = None,
 ) -> bytes:
     """Produce a private, replayable receipt only after validating the completed observation."""
+    if provider is not None and type(provider) is not DeviceProviderIdentity:
+        raise EvidenceError("Expected a typed device provider identity")
     # Deduplicate only byte-identical replies, preserving each query and its original run.
     blobs = {control.binding.domain_xml_sha256: b64encode(control.baseline_xml).decode("ascii")}
     trace = []
@@ -58,7 +117,8 @@ def encode_device_control(
         blobs[digest] = b64encode(data).decode("ascii")
         trace.append([run_id, command, digest])
     raw = canonical_json({
-        "schema_version": 1, "scope": _SCOPE, "observation_id": observation_id,
+        "schema_version": 1 if provider is None else 2, "scope": _SCOPE, "observation_id": observation_id,
+        **({"provider": asdict(provider)} if provider is not None else {}),
         "boot_id": boot_id, "socket_id": socket_id, "namespaces": namespaces, "start_ns": start_ns, "end_ns": end_ns,
         "case": control.case, "endpoint": asdict(control.endpoint), "binding": asdict(control.binding),
         "policy": asdict(control.policy), "domain_sha256": control.domain_sha256, "share_path": control.share_path,
@@ -183,9 +243,16 @@ def _decode(raw: bytes) -> _Observation:
     if len(raw) > _MAX_RECEIPT_BYTES:
         raise EvidenceError("Device receipt exceeds the size limit")
     try:
-        row: dict[str, Any] = _fields(decode_json_object(raw), "device receipt", _FIELDS)
-        if type(row["schema_version"]) is not int or row["schema_version"] != 1 or row["scope"] != _SCOPE:
+        row: dict[str, Any] = decode_json_object(raw)
+        version = row.get("schema_version")
+        if type(version) is not int or version not in (1, 2) or row.get("scope") != _SCOPE:
             raise EvidenceError("Unsupported device receipt format")
+        _fields(row, "device receipt", _FIELDS if version == 1 else _FIELDS | {"provider"})
+        provider = None
+        if version == 2:
+            if type(row["provider"]) is not dict:
+                raise EvidenceError("Invalid device provider identity")
+            provider = DeviceProviderIdentity(**row["provider"])
         observation_id = experiment_id(row["observation_id"])
         boot = _matching(row["boot_id"], "device host boot", _UUID)
         socket_id = require_device_socket_id(row["socket_id"])
@@ -206,13 +273,15 @@ def _decode(raw: bytes) -> _Observation:
             domain_sha256=row["domain_sha256"], share_path=row["share_path"],
         )
         control.require_distinct_identities(socket_id, namespaces)
+        if provider is not None:
+            provider.require_distinct_identities(control, socket_id, namespaces)
         replay = _Replay(control, blobs, row["queries"], row["readings"])
         rejected_ids = replay.check(observation_id, row["rejected"])
         # The refusal trials use separate controller journals. Neither journal
         # can detect an ID collision with the other trial or the observation.
         if len({observation_id, *rejected_ids}) != 1 + len(rejected_ids):
             raise EvidenceError("A device observation or rejection ID was reused")
-        return _Observation(control, replay.disk, boot, socket_id, namespaces, start, end, observation_id, rejected_ids)
+        return _Observation(control, replay.disk, boot, socket_id, namespaces, start, end, observation_id, rejected_ids, provider)
     except EvidenceError:
         raise
     except (ValueError, TypeError, RecursionError, TimeoutError):
@@ -222,6 +291,7 @@ def _decode(raw: bytes) -> _Observation:
 
 def verify_device_refusals(
     receipts: tuple[tuple[Path, str], ...], *, reviewed_domains: tuple[str, str, str] | None = None,
+    reviewed_provider: tuple[int, int, str, str] | None = None,
 ) -> dict[str, object]:
     """Verify five independently pinned, ordered controls without touching a deployment."""
     if type(receipts) is not tuple or len(receipts) != len(DEVICE_SEQUENCE):
@@ -239,6 +309,8 @@ def verify_device_refusals(
         if len(set(reviewed_domains)) != 3:
             raise EvidenceError("The three reviewed device definitions require distinct digests")
         expected_domains = dict(zip(("clean", "disabled-nic", "read-only-share"), reviewed_domains, strict=True))
+    if reviewed_provider is not None:
+        validate_reviewed_provider(reviewed_provider)
     results = []
     identities: set[str] = set()
     previous: _Observation | None = None
@@ -247,6 +319,10 @@ def verify_device_refusals(
         if sha256(raw).hexdigest() != pin:
             raise EvidenceError("A device receipt differs from its independently recorded digest")
         current = _decode(raw)
+        if reviewed_provider is not None and (
+            current.provider is None or current.provider.reviewed_provider != reviewed_provider
+        ):
+            raise EvidenceError("The device control lacks the reviewed provider identity")
         control = current.control
         if control.case != expected:
             raise EvidenceError("Expected clean, disabled-nic, clean, read-only-share and clean observations in order")
@@ -261,7 +337,7 @@ def verify_device_refusals(
                 raise EvidenceError("The device observation windows must be strictly ordered and separated")
             if (
                 previous.boot_id != current.boot_id or previous.socket_id != current.socket_id
-                or previous.namespaces != current.namespaces
+                or previous.namespaces != current.namespaces or previous.provider != current.provider
                 or previous.control.binding != control.binding or previous.control.endpoint != control.endpoint
                 or previous.control.policy != control.policy
                 or replace(current.disk, checked_at_utc=previous.disk.checked_at_utc) != previous.disk
@@ -273,7 +349,8 @@ def verify_device_refusals(
             "binding_sha256": control.binding.sha256, "domain_sha256": control.domain_sha256,
             "start_ns": current.start_ns, "end_ns": current.end_ns, "rejected_run_ids": list(current.rejected_ids),
         })
-    return {
+    provider = previous.provider if previous is not None else None
+    report: dict[str, object] = {
         "schema_version": 1, "scope": "powered-off-device-refusals", "live_containment_verified": False,
         "reviewed_domains_verified": reviewed_domains is not None,
         "observations": results, "refusal_count": sum(len(row["rejected_run_ids"]) for row in results),
@@ -283,3 +360,6 @@ def verify_device_refusals(
             "share directory state and exclusive access between observations.",
         ],
     }
+    if provider is not None:
+        report.update(schema_version=2, provider=asdict(provider), reviewed_provider_verified=reviewed_provider is not None)
+    return report

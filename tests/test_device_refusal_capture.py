@@ -15,8 +15,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from chameleon import device_refusal_capture as capture
+from chameleon import device_refusal_capture as capture, device_refusal_provider as daemon
 from chameleon.__main__ import main
+from chameleon.direct_log_provider import MONOLITHIC_ARGV_SHA256
 from chameleon.paired_baseline_template import render_paired_baseline
 import test_device_refusal_controls as controls
 from test_storage import QEMU_IMG
@@ -156,6 +157,26 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
         self.pin.assert_not_called()
         self.provider.assert_not_called()
 
+    def test_listener_replacement_after_one_query_prevents_publication(self):
+        output = self._setup_control()
+        endpoint_probe = Mock(root=daemon.LogIdentity(101, 7), root_mount=88)
+        original = (501, (), (0, 0o600))
+        endpoint_probe.require_listener.side_effect = [original] * 3 + [(502, (), (0, 0o600))]
+        args = ["paired", "check-device-refusal", "--operator-authorized",
+                "--reviewed-provider", "411", "567", "a" * 64, MONOLITHIC_ARGV_SHA256]
+        for key, value in self.options.items():
+            args.extend(("--" + key.replace("_", "-"), str(value)))
+        with (
+            patch.object(daemon, "_pin_daemon_endpoint", return_value=endpoint_probe),
+            patch.object(daemon, "_check_peer"),
+            redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err,
+        ):
+            code = main(args)
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertIn("powered-off domain", json.loads(err.getvalue())["error"])
+        self.provider.assert_called_once()
+        self.assertEqual(list(output.iterdir()), [])
+
     def test_provider_or_observer_changes_prevent_receipt_publication(self):
         output = self._setup_control()
         initial = "powered-off domain, device policy and storage"
@@ -191,6 +212,19 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
         self.assertEqual(list(output.iterdir()), [])
 
     def test_capture_then_verify_after_retiring_the_original_inputs(self):
+        self._capture_series(strict=False)
+
+    def test_reviewed_provider_survives_offline_replay_of_all_five_controls(self):
+        self._capture_series(strict=True)
+
+    def _capture_series(self, *, strict):
+        provider_args = []
+        if strict:
+            endpoint_probe = Mock(root=daemon.LogIdentity(101, 7), root_mount=88)
+            endpoint_probe.require_listener.return_value = (501, (), (0, 0o600))
+            probe = self.enterContext(patch.object(daemon, "_pin_daemon_endpoint", return_value=endpoint_probe))
+            peer = self.enterContext(patch.object(daemon, "_check_peer"))
+            provider_args = ["--reviewed-provider", "411", "567", "a" * 64, MONOLITHIC_ARGV_SHA256]
         output = Path(self.enterContext(TemporaryDirectory())).resolve()
         socket_id = "12:34"
         calls = []
@@ -214,7 +248,7 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
         pin = self.enterContext(patch("chameleon.device_refusal_capture._pin_provider", side_effect=pin_provider))
         provider = self.enterContext(patch("chameleon.libvirt_control._run_virsh", side_effect=query))
         receipts = {}
-        args = ["evidence", "verify-device-refusals"]
+        args = ["evidence", "verify-device-refusals", *provider_args]
         with TemporaryDirectory() as private:
             root = Path(private).resolve()
             share, disk = root / "empty", root / "blank.qcow2"
@@ -236,7 +270,7 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
                 path = output / f"receipt-{index}.json"
                 summary = self._run(
                     "paired", "check-device-refusal", "--operator-authorized", "--refusal-endpoint", endpoint,
-                    "--baseline", fields, "--socket-id", socket_id, "--case", case,
+                    "--baseline", fields, "--socket-id", socket_id, "--case", case, *provider_args,
                     "--domain-sha256", sha256(inactive).hexdigest(), "--receipt", str(path),
                     *(("--share", str(share)) if case == "read-only-share" else ()),
                 )
@@ -250,6 +284,7 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
                 self.assertEqual(summary, {
                     "ok": True, "schema_version": 1, "scope": "powered-off-device-capture", "case": case,
                     "receipt_sha256": digest, "domain_sha256": sha256(inactive).hexdigest(),
+                    **({"reviewed_provider_verified": True} if strict else {}),
                     "live_containment_verified": False,
                 })
                 row = json.loads(raw)
@@ -281,6 +316,15 @@ class DeviceRefusalCaptureTests(unittest.TestCase):
         report = self._run(*args)
         self.assertIs(report["ok"], True)
         self.assertIs(report["reviewed_domains_verified"], True)
+        if strict:
+            self.assertEqual((probe.call_count, peer.call_count), (5, 5))
+            self.assertEqual(endpoint_probe.recheck.call_count, 2 * provider.call_count + 10)
+            self.assertIs(report["reviewed_provider_verified"], True)
+            self.assertEqual(report["provider"]["pid"], 411)
+            self.assertEqual(report["provider"]["listener_inode"], 501)
+            ns = Path("/proc/thread-self/ns/pid").stat()
+            self.assertEqual(report["provider"]["pid_namespace_inode"], ns.st_ino)
+            self.assertEqual(report["provider"]["pid_namespace_device"], ns.st_dev)
         self.assertIs(report["live_containment_verified"], False)
         self.assertEqual(report["refusal_count"], 4)
         self.assertEqual([item["receipt_sha256"] for item in report["observations"]], list(receipts.values()))

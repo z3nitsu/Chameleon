@@ -3,7 +3,7 @@
 
 from base64 import b64encode
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 from io import StringIO
 import json
@@ -13,12 +13,17 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.__main__ import main
-from chameleon.device_refusal_evidence import _decode, verify_device_refusals
+from chameleon.device_refusal_evidence import DeviceProviderIdentity, _decode, encode_device_control, verify_device_refusals
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 import test_device_refusal_controls as controls
 
 
 _SCOPE = ("10000000-0000-4000-8000-000000000001", "12:34", {"mnt": (4, 100), "time": (4, 200)})
+_REVIEWED = (411, 567, "a" * 64, sha256(b"/usr/sbin/libvirtd\0--config\0/etc/libvirt/libvirtd.conf\0").hexdigest())
+_PROVIDER = DeviceProviderIdentity(
+    *_REVIEWED, listener_inode=1977, root_device=9, root_inode=8, root_mount_id=5,
+    pid_namespace_device=4, pid_namespace_inode=300,
+)
 _CONTROLS = (
     ("clean", b""), ("disabled-nic", controls._NIC), ("clean", b""),
     ("read-only-share", controls._SHARE), ("clean", b""),
@@ -51,10 +56,14 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
     def setUpClass(cls):
         fixture = controls.DeviceRefusalControlTests()
         cls.originals = []
+        cls.with_provider = []
         try:
-            for case, device in _CONTROLS:
-                raw, _, _ = fixture.verify(case, controls._domain(device), receipt_scope=_SCOPE)
-                cls.originals.append(raw)
+            with patch("chameleon.device_refusal_capture.encode_device_control", wraps=encode_device_control) as encode:
+                for case, device in _CONTROLS:
+                    raw, _, _ = fixture.verify(case, controls._domain(device), receipt_scope=_SCOPE)
+                    cls.originals.append(raw)
+                    args, kwargs = encode.call_args
+                    cls.with_provider.append(encode_device_control(*args, **(kwargs | {"provider": _PROVIDER})))
         finally:
             fixture.doCleanups()
 
@@ -72,6 +81,9 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
         path.write_bytes(raw)
         path.chmod(0o600)
         return path, sha256(raw).hexdigest()
+
+    def _provider_receipts(self):
+        return tuple(self._write(f"provider-{i}", raw) for i, raw in enumerate(self.with_provider))
 
     def _private(self, text):
         for value in (str(self.root), self.root.name, controls._PATH, controls.BINDING.disk_path, "/run/libvirt/"):
@@ -94,6 +106,8 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
         self.assertIs(report["live_containment_verified"], False)
         self.assertEqual(report["refusal_count"], 4)
         self.assertIs(report["reviewed_domains_verified"], False)
+        self.assertNotIn("provider", report)
+        self.assertNotIn("reviewed_provider_verified", report)
         for item, (case, _), raw in zip(report["observations"], _CONTROLS, self.originals, strict=True):
             receipt = json.loads(raw)
             self.assertEqual(item["case"], case)
@@ -106,6 +120,88 @@ class DeviceRefusalSequenceTests(unittest.TestCase):
         self._private(out)
         self.assertNotIn(b64encode(controls.ANALYSIS_BLANK).decode("ascii"), out)
         self.assertEqual([path.read_bytes() for path, _ in self.receipts], self.originals)
+
+    def test_provider_receipts_keep_independent_review_separate_from_recorded_identity(self):
+        for original, current in zip(self.originals, self.with_provider, strict=True):
+            self.assertEqual(current, canonical_json({
+                **json.loads(original), "schema_version": 2, "provider": asdict(_PROVIDER),
+            }) + b"\n")
+        receipts = self._provider_receipts()
+        recorded = verify_device_refusals(receipts)
+        self.assertEqual(recorded["schema_version"], 2)
+        self.assertEqual(recorded["provider"], asdict(_PROVIDER))
+        self.assertIs(recorded["reviewed_provider_verified"], False)
+        self.assertIs(recorded["live_containment_verified"], False)
+        reviewed = verify_device_refusals(receipts, reviewed_provider=_REVIEWED)
+        self.assertEqual(reviewed, recorded | {"reviewed_provider_verified": True})
+        self._private(json.dumps(reviewed))
+        with self.assertRaises(EvidenceError):
+            verify_device_refusals(self.receipts, reviewed_provider=_REVIEWED)
+        for index, value in enumerate((412, 568, "c" * 64, "d" * 64)):
+            changed = (*_REVIEWED[:index], value, *_REVIEWED[index + 1:])
+            with self.subTest(index=index), self.assertRaises(EvidenceError):
+                verify_device_refusals(receipts, reviewed_provider=changed)
+
+    def test_incomplete_or_mistyped_provider_review_fails_before_reading_receipts(self):
+        with patch("chameleon.device_refusal_evidence.read_saved_report", side_effect=AssertionError):
+            for invalid in (
+                list(_REVIEWED), _REVIEWED[:-1], (*_REVIEWED, 5), (411.0, *_REVIEWED[1:]),
+                (2**31, *_REVIEWED[1:]), (411, True, *_REVIEWED[2:]), (411, 2**64, *_REVIEWED[2:]),
+                (411, 567, "A" * 64, _REVIEWED[3]), (*_REVIEWED[:3], None),
+            ):
+                with self.subTest(invalid=invalid), self.assertRaises(EvidenceError):
+                    verify_device_refusals(self.receipts, reviewed_provider=invalid)
+
+    def test_device_controls_refuse_mixed_versions_and_individually_valid_provider_changes(self):
+        receipts = self._provider_receipts()
+        for index in range(len(receipts)):
+            with self.subTest(legacy_position=index):
+                self._refuse((*receipts[:index], self.receipts[index], *receipts[index + 1:]))
+        row = json.loads(self.with_provider[2])
+        for key, value in row["provider"].items():
+            with self.subTest(field=key):
+                other = value + 1 if type(value) is int else "f" * 64
+                changed = row | {"provider": row["provider"] | {key: other}}
+                raw = canonical_json(changed) + b"\n"
+                if key == "argv_sha256":
+                    with self.assertRaises(EvidenceError):
+                        _decode(raw)
+                else:
+                    self.assertNotEqual(_decode(raw).provider, _PROVIDER)
+                self._refuse((*receipts[:2], self._write("substitution", raw), *receipts[3:]))
+
+    def test_provider_receipt_schema_and_identity_require_exact_fields_and_ranges(self):
+        row = json.loads(self.with_provider[0])
+        identity = row["provider"]
+        for change in (
+            {"schema_version": 1}, {"schema_version": 2.0}, {"schema_version": 3}, {"provider": None},
+            {"provider": identity | {"extra": True}}, {"provider": {k: v for k, v in identity.items() if k != "pid"}},
+        ):
+            with self.subTest(change=change), self.assertRaises(EvidenceError):
+                _decode(canonical_json(row | change))
+        with self.assertRaises(EvidenceError):
+            _decode(canonical_json(json.loads(self.originals[0]) | {"schema_version": 2}))
+        for field in identity:
+            if field in ("executable_sha256", "argv_sha256"):
+                invalid = (None, "f" * 63, "F" * 64, "g" * 64)
+            else:
+                minimum = 2 if field == "pid" else 0 if field.endswith("_device") else 1
+                upper = 2**31 if field == "pid" else 2**64
+                for bound in (minimum, upper - 1):
+                    replace(_PROVIDER, **{field: bound})
+                invalid = (True, minimum - 1, upper, float(identity[field]))
+            for value in invalid:
+                with self.subTest(field=field, value=value), self.assertRaises(EvidenceError):
+                    _decode(canonical_json(row | {"provider": identity | {field: value}}))
+
+    def test_provider_root_and_pid_namespace_are_distinct_from_other_host_objects(self):
+        row = json.loads(self.with_provider[0])
+        disk = (controls._POLICY.filesystem_device, controls._POLICY.inode)
+        for prefix in ("pid_namespace", "root"):
+            for device, inode in (disk, (12, 34), *_SCOPE[2].values(), (9, 8) if prefix == "pid_namespace" else (4, 300)):
+                with self.subTest(prefix=prefix, device=device, inode=inode), self.assertRaises(EvidenceError):
+                    fields = {f"{prefix}_device": device, f"{prefix}_inode": inode}
+                    _decode(canonical_json(row | {"provider": row["provider"] | fields}))
 
     def test_independent_inactive_xml_pins_bind_each_case_to_the_review(self):
         pins = tuple(sha256(controls._domain(device)).hexdigest() for device in (b"", controls._NIC, controls._SHARE))

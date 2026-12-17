@@ -108,6 +108,7 @@ class DeviceRefusalCliTests(unittest.TestCase):
                 capture.assert_called_once_with(
                     baseline_path=self.baseline, endpoint_path=self.endpoint, socket_id=SOCKET,
                     case=case, domain_sha256=PIN, share_path=share, receipt_path=self.receipt, operator_authorized=True,
+                    reviewed_provider=None,
                 )
 
     def refuse_before_io(self, overrides=None, *, authorize=True, platform="linux"):
@@ -121,6 +122,23 @@ class DeviceRefusalCliTests(unittest.TestCase):
         failure = json.loads(err)
         self.assertIs(failure["ok"], False)
         self.assertTrue(failure["error"])
+
+    def test_reviewed_provider_arguments_reach_capture_once_and_reject_ambiguous_pins(self):
+        flags = ["--reviewed-provider", "411", "567", PIN, "c" * 64]
+        args = [*self.arguments(), "--operator-authorized"]
+        with patch.object(device_refusal_capture, "check_device_refusal", return_value={"ok": True}) as capture:
+            code, _, err = self.invoke(*args, *flags)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(capture.call_args.kwargs["reviewed_provider"], (411, 567, PIN, "c" * 64))
+            for bad in (flags * 2, [flags[0], "0411", *flags[2:]], [*flags[:2], "+567", *flags[3:]]):
+                code, out, _ = self.invoke(*args, *bad)
+                self.assertEqual((code, out), (1, ""))
+            capture.assert_called_once()
+        with patch.object(sys, "platform", "linux"), patch.object(device_refusal_capture, "_load_baseline") as read:
+            for pid, ticks, digest in (("1", "567", PIN), ("411", str(2**64), PIN), ("411", "567", PIN.upper())):
+                code, out, _ = self.invoke(*args, flags[0], pid, ticks, digest, PIN)
+                self.assertEqual((code, out), (1, ""))
+            read.assert_not_called()
 
     def test_requires_authorization_and_linux_before_io(self):
         self.refuse_before_io(authorize=False)

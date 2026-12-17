@@ -19,7 +19,10 @@ from . import boot_artifacts, libvirt_control
 from .config import ConfigurationError
 from .controller import Budget, Controller, ExperimentBackend, RecoveryRequired, RunSpec
 from .device_refusal import DEVICE_SEQUENCE, DEVICE_SOCKET, REFUSAL_REASONS, DeviceControl, render_device_definition
-from .device_refusal_evidence import encode_device_control, require_device_socket_id
+from .device_refusal_evidence import (
+    DeviceProviderIdentity, encode_device_control, require_device_socket_id, validate_reviewed_provider,
+)
+from .device_refusal_provider import pin_device_provider
 from .direct_log_provider import _private_monolithic_socket
 from .host_link_identity import _boot_id, _calling_proc_thread, _open_directory, _open_proc_namespace, _require_procfs
 from .libvirt_control import BoundLibvirtControl, CommandRunner
@@ -146,6 +149,7 @@ def _pin_provider(stack: ExitStack, socket_id: str) -> Callable[[], None]:
 
 def _observe(
     control: DeviceControl, query: CommandRunner, *, boot_id: str, socket_id: str, namespaces: _Namespaces,
+    daemon: DeviceProviderIdentity | None = None,
 ) -> bytes:
     control.require_distinct_identities(socket_id, namespaces)
     provider = _read_only_provider(_URI, query)
@@ -187,7 +191,7 @@ def _observe(
         return encode_device_control(
             control, boot_id=boot_id, socket_id=socket_id, namespaces=namespaces,
             observation_id=budget.run_id, start_ns=started, end_ns=perf_counter_ns(),
-            queries=trace, readings=readings, rejected=refusals,
+            queries=trace, readings=readings, rejected=refusals, provider=daemon,
         )
 
 
@@ -226,6 +230,7 @@ def render_device_refusal(
 def check_device_refusal(
     *, baseline_path: str, endpoint_path: str, socket_id: str, case: str, domain_sha256: str,
     share_path: str | None, receipt_path: str, operator_authorized: bool,
+    reviewed_provider: tuple[int, int, str, str] | None = None,
 ) -> dict[str, object]:
     """Save one verified private receipt and return only its public observation summary."""
     if operator_authorized is not True:
@@ -242,6 +247,9 @@ def check_device_refusal(
     stage = "provider socket identity"
     try:
         require_device_socket_id(socket_id)
+        if reviewed_provider is not None:
+            stage = "reviewed provider identity"
+            validate_reviewed_provider(reviewed_provider)
         stage = "protected baseline and endpoint"
         control = replace(
             _load_baseline(baseline_path, endpoint_path), case=case, domain_sha256=domain_sha256, share_path=share_path,
@@ -251,17 +259,31 @@ def check_device_refusal(
             stage = "provider and observer identity"
             boot, namespaces = _pin_observer(stack)
             check_socket = _pin_provider(stack, socket_id)
+            daemon = None
+            check_daemon = None
+            if reviewed_provider is not None:
+                daemon, check_daemon = pin_device_provider(
+                    stack, reviewed_provider, boot_id=boot, socket_id=socket_id, mount_namespace=namespaces["mnt"],
+                    budget=Budget(uuid4().hex, monotonic() + 60),
+                )
+                daemon.require_distinct_identities(control, socket_id, namespaces)
+
+            def check_endpoint() -> None:
+                check_socket()
+                if check_daemon is not None:
+                    check_daemon()
 
             def query(argv: tuple[str, ...], limit: int, budget: Budget) -> bytes:
-                check_socket()
+                check_endpoint()
+                budget.check()
                 result = libvirt_control._run_virsh(argv, limit, budget)
-                check_socket()
+                check_endpoint()
                 return result
 
             stage = "powered-off domain, device policy and storage"
-            receipt = _observe(control, query, boot_id=boot, socket_id=socket_id, namespaces=namespaces)
+            receipt = _observe(control, query, boot_id=boot, socket_id=socket_id, namespaces=namespaces, daemon=daemon)
             stage = "final provider and observer identity"
-            check_socket()
+            check_endpoint()
             if _pin_observer(stack) != (boot, namespaces):
                 raise PreflightError("The observer changed during the check")
             stage = "private receipt publication"
@@ -269,6 +291,7 @@ def check_device_refusal(
         return {
             "ok": True, "schema_version": 1, "scope": "powered-off-device-capture", "case": case,
             "receipt_sha256": sha256(receipt).hexdigest(), "domain_sha256": domain_sha256,
+            **({"reviewed_provider_verified": True} if daemon is not None else {}),
             "live_containment_verified": False,
         }
     except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError, ValueError, TypeError):

@@ -56,6 +56,24 @@ def _required_leaf_memory(values: list[str] | None) -> int | None:
     return int(value)
 
 
+def _add_reviewed_provider(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--reviewed-provider", action="append", nargs=4, metavar=("PID", "START_TICKS", "EXE_SHA256", "ARGV_SHA256"),
+        help="Require the independently reviewed libvirtd generation, executable and raw command line",
+    )
+
+
+def _reviewed_provider(values: list[list[str]] | None) -> tuple[int, int, str, str] | None:
+    if values is None:
+        return None
+    if len(values) != 1:
+        raise ConfigurationError("Supply --reviewed-provider only once")
+    pid, ticks, executable, argv = values[0]
+    if any(not 1 <= len(n) <= 20 or not n.isascii() or not n.isdecimal() or n.startswith("0") for n in (pid, ticks)):
+        raise ConfigurationError("Expected canonical positive decimal PID and start ticks")
+    return int(pid), int(ticks), executable, argv
+
+
 class _PrivateArgumentParser(argparse.ArgumentParser):
     """Keep raw argument values out of syntax diagnostics for private enrollments."""
 
@@ -386,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         selection.add_argument("--case", required=True, choices=("clean", "disabled-nic", "read-only-share"))
         selection.add_argument("--share", help="Canonical empty 0700 share directory for the read-only-share case only")
     device.add_argument("--operator-authorized", action="store_true", help="Confirm exclusive use of the disposable provider")
+    _add_reviewed_provider(device)
     device.add_argument("--socket-id", required=True, metavar="DEVICE:INODE", help="Reviewed read-only provider socket")
     device.add_argument("--domain-sha256", required=True, help="Independent SHA-256 of the current inactive XML")
     device.add_argument("--receipt", metavar="PATH", required=True, help="New private receipt file under a 0700 directory")
@@ -662,6 +681,7 @@ def main(argv: list[str] | None = None) -> int:
         "verify-device-refusals", allow_abbrev=False,
         help="Recheck a powered-off clean, NIC, clean, share and clean device series",
     )
+    _add_reviewed_provider(device_checks)
     device_checks.add_argument(
         "--reviewed-domains", action="append", nargs=3, metavar=("CLEAN_SHA256", "NIC_SHA256", "SHARE_SHA256"),
         help="Match every observation to the three independently reviewed inactive XML digests",
@@ -1241,6 +1261,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = check_device_refusal(
                     baseline_path=args.baseline, endpoint_path=args.refusal_endpoint, socket_id=args.socket_id,
                     case=args.case, domain_sha256=args.domain_sha256, share_path=args.share, receipt_path=args.receipt,
+                    reviewed_provider=_reviewed_provider(args.reviewed_provider),
                     operator_authorized=args.operator_authorized,
                 )
             elif args.action == "qualify-link-controls":
@@ -1445,7 +1466,9 @@ def main(argv: list[str] | None = None) -> int:
                             raise ConfigurationError("Supply --reviewed-domains only once")
                         clean, nic, share = args.reviewed_domains[0]
                         reviewed = (clean, nic, share)
-                    output = {"ok": True, **verify_device_refusals(receipts, reviewed_domains=reviewed)}
+                    output = {"ok": True, **verify_device_refusals(
+                        receipts, reviewed_domains=reviewed, reviewed_provider=_reviewed_provider(args.reviewed_provider),
+                    )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-link-qualification":
