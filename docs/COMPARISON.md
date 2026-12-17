@@ -242,7 +242,7 @@ With `--include-resources` or an option that implies it, `paired_sample_overlap_
 
 ### Include resource observations in a repeatability study
 
-Add `--include-resources` to `chameleon evidence verify-world-repeatability` with the same plan and roots. The default report remains version 1. The option selects a version 2 report with the same outcome rules. A failed protocol observation remains in the report. Resource records that disagree with their original bytes prevent a report.
+Add `--include-resources` to `chameleon evidence verify-world-repeatability` with the same plan and roots. The default report remains version 1. The option selects a version 2 report with the same outcome rules. A failed protocol observation remains in the report. Both report modes verify the collector roster and retained resource artifacts. An unselected resource artifact, a collector for the wrong deployment type or samples that disagree with their original bytes prevent a report.
 
 For each paired run, `qemu_resources` contains the [verified QEMU samples](COLLECTION.md#verify-retained-resource-samples), including each role's first, last and highest sampled RSS references. Check `paired_generation_verification` for the strength of the process identity check. For Blackout, select `network-smoke run --capture-resources` on every baseline to measure the analysis process. Runs with retained samples include `zero_nic_generation_verification`. A run that finished before the first sample reports an unavailable analysis role. Controls recorded without this option keep the original `unpaired-network-smoke` entry with logical byte counts and an empty role map. A single cohort must have one consistent collector selection.
 

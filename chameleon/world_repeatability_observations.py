@@ -24,7 +24,7 @@ from .paired_network_smoke_evidence import (
     read_paired_network_smoke_provenance, verify_paired_network_smoke_readiness,
 )
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
-from .resource_qualification import _resource_report, _retained_bytes, verify_qemu_resource_events
+from .resource_qualification import _resource_report, _retained_bytes
 from .simulation import SIMULATOR_ADDRESS
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, Stream, decode_network_smoke_capture
 from .smoke_trace import TraceStatus
@@ -177,21 +177,19 @@ def assess_world_repeatability_run(
         retained, events = _corroborate_with_events(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=dns_scope)
         wait = _complete_trace(bundle, events)
         enrollment_sha256, readiness = _paired_observations(bundle) if connected else (None, None)
+        # Study acceptance and controller timing depend on the same verified
+        # collector roster and sample windows, even when totals are omitted.
+        if not connected and QEMU_RESOURCE_COLLECTOR.id not in dict(manifest.run.collectors):
+            read_zero_nic_resource_events(bundle, verified_events=events)
+            resources = {
+                "schema_version": 1, "scope": "unpaired-network-smoke",
+                "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest.sha256,
+                "resources": {}, "retained_bytes": _retained_bytes(bundle),
+            }
+        else:
+            resources = _resource_report(bundle, events)
         if include_resources:
-            if not connected and QEMU_RESOURCE_COLLECTOR.id not in dict(manifest.run.collectors):
-                # Preserve the original report bytes for controls recorded without the optional collector.
-                read_zero_nic_resource_events(bundle, verified_events=events)
-                retained["qemu_resources"] = {
-                    "schema_version": 1, "scope": "unpaired-network-smoke",
-                    "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest.sha256,
-                    "resources": {}, "retained_bytes": _retained_bytes(bundle),
-                }
-            else:
-                retained["qemu_resources"] = _resource_report(bundle, events)
-        elif connected:
-            # Controller measurements can use these windows even when the
-            # caller did not request resource totals in the study output.
-            verify_qemu_resource_events(bundle, events)
+            retained["qemu_resources"] = resources
         verify_ordinary_network_smoke_analysis(bundle, events)
     except WorldRepeatabilityObservationError:
         raise

@@ -13,8 +13,11 @@ from chameleon.events import EventType, RawReference
 from chameleon.network_smoke_enrollment import (
     NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256, SimulatorNeighborEnrollment,
 )
+from chameleon.network_smoke_store import PAIRED_RESOURCE_ARTIFACTS
 from chameleon.paired_http_console import encode_http_console_row
-from chameleon.paired_network_smoke_evidence import PAIRED_STARTUP_ARTIFACT
+from chameleon.paired_network_smoke_evidence import PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_ARTIFACT
+from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
+from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
 from chameleon.smoke_capture import Stream, decode_network_smoke_capture
 from chameleon.world_repeatability_observations import (
     WorldRepeatabilityObservationError, _protocol, assess_world_repeatability_run,
@@ -86,10 +89,12 @@ class WorldRepeatabilityObservationsTests(unittest.TestCase):
             bundle, world=self.world if world is None else world, manifest_sha256=bundle.manifest.sha256, dns_scope=scope,
         )
 
-    def reseal(self, bundle, *, run_id, omit=None, replacements=None, extra_artifacts=()):
+    def reseal(self, bundle, *, run_id, omit=None, replacements=None, extra_artifacts=(), extra_collectors=()):
         manifest = bundle.manifest
         root = self.files.fixture.root
-        writer = EvidenceWriter(root, manifest.run.to_dict() | {"experiment_id": run_id})
+        metadata = manifest.run.to_dict() | {"experiment_id": run_id}
+        metadata["collectors"].extend({"id": source.id, "version": source.version} for source in extra_collectors)
+        writer = EvidenceWriter(root, metadata)
         replacements = {} if replacements is None else replacements
         for artifact in manifest.artifacts:
             if artifact.artifact_id in replacements:
@@ -102,7 +107,7 @@ class WorldRepeatabilityObservationsTests(unittest.TestCase):
         for event in bundle.verify():
             if event.event_type is not omit:
                 writer.add_event(event.to_dict() | {"experiment_id": run_id})
-        writer.seal(ended_at=manifest.ended_at, outcome="completed", exit_code=1, cleanup="verified",
+        writer.seal(ended_at=manifest.ended_at, outcome="completed", exit_code=manifest.exit_code, cleanup="verified",
                     coverage=[scope.to_dict() for scope in manifest.coverage], limitations=list(manifest.limitations))
         return EvidenceBundle.open(root, run_id)
 
@@ -155,6 +160,30 @@ class WorldRepeatabilityObservationsTests(unittest.TestCase):
             assess_world_repeatability_run(
                 bundle, world=self.world, manifest_sha256=bundle.manifest.sha256, dns_scope=None, include_resources=1,
             )
+
+    def assert_resource_refusal(self, bundle, world, message):
+        bundle.verify()
+        for include in (False, True):
+            with self.subTest(include=include), self.assertRaisesRegex(WorldRepeatabilityObservationError, message):
+                assess_world_repeatability_run(
+                    bundle, world=world, manifest_sha256=bundle.manifest.sha256, dns_scope=None, include_resources=include,
+                )
+
+    def test_resource_visibility_cannot_hide_a_paired_collector_on_blackout(self):
+        bundle = self.reseal(
+            self.blackout(), run_id="f" * 32, extra_collectors=PAIRED_RESOURCE_COLLECTORS,
+            extra_artifacts=((QEMU_RESOURCE_COLLECTOR.id, PAIRED_RESOURCE_COLLECTORS[0].id, b"foreign"),),
+        )
+        self.assert_resource_refusal(bundle, self.world, "unpaired network smoke")
+
+    def test_resource_visibility_cannot_hide_an_unselected_artifact_on_a_paired_run(self):
+        original, world, _, _ = self.paired(retain_scope=True)
+        self.assertTrue(self.assess(original, world=world)["matches"])
+        bundle = self.reseal(
+            original, run_id=RUN,
+            extra_artifacts=((PAIRED_RESOURCE_ARTIFACTS[0], PAIRED_ENROLLMENT_COLLECTOR.id, b"foreign"),),
+        )
+        self.assert_resource_refusal(bundle, world, "unselected QEMU")
 
     def test_connected_requires_both_correlated_sources_and_the_independent_dns_pin(self):
         bundle, world, frames, line = self.paired()
