@@ -697,6 +697,10 @@ A historical version 3 paused report can still be verified with two version 2 tr
 
 For either combination, the three observation windows must be strictly ordered, with distinct identifiers and identical host policy digests. The two control reports must agree on host Ethernet addresses and show no counter rollback between series. The `link_controls` result preserves both control summaries and their report digests. A match supplies historical evidence only. [Trust assumptions](THREAT_MODEL.md#managed-paired-connected-worlds)
 
+Inspect `link_controls.counter_deltas` for the change from the first series' final idle reading to the second series' initial idle reading. The result keeps packet, byte, error and drop totals separate by direction for `analysis`, `simulator` and `bridge`. By default, increases leave the report readable with `counters_unchanged: false`. Investigate any unexpected changes before using the result.
+
+For a dedicated link expected to stay idle, append `--require-quiet-link` to the command above. This requires the version 4 paused report and both version 3 transfer reports. The verifier fails on any change, including a single dropped frame. Success records `quiet_required: true` and `counters_unchanged: true`. Equal readings alone cannot prove isolation or identify senders.
+
 On success, `ruleset_verification` has scope `paired-paused-ruleset`, `exclusive: true` and `live_containment_verified: false`. The reported generation comes from the three host observations. The listing itself supplies no generation or time. Without `--ruleset`, the verifier checks the retained report as before and omits this field. Earlier reports lack the necessary observations. [Verification limits](THREAT_MODEL.md#managed-paired-connected-worlds)
 
 ##### Verify a retained paired startup
