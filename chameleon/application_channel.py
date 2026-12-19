@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""One anonymous, bounded simulator connection per admitted guest."""
+
+from collections.abc import Callable
+from contextlib import ExitStack
+import socket
+from struct import Struct
+from threading import Barrier, Thread
+from time import monotonic_ns
+
+from .application_services import LIMITS, ServicePort
+from .controller import Budget
+from .virtualization import PreflightError
+
+_FRAME = Struct("!cH")
+
+
+def _read(stream: socket.socket, length: int, budget: Budget, *, allow_eof: bool = False) -> bytes:
+    data = bytearray()
+    while len(data) < length:
+        budget.check()
+        try:
+            part = stream.recv(length - len(data))
+        except socket.timeout:
+            continue
+        if not part:
+            if allow_eof and not data:
+                return b""
+            raise PreflightError("Truncated service frame")
+        data.extend(part)
+    return bytes(data)
+
+
+class ServiceChannel:
+    """Guest input cannot name another machine or select a different policy."""
+
+    def __init__(self, port: ServicePort, admission: Barrier, session: str, group_digest: str):
+        self.port = port
+        self.admission = admission
+        self.identity = {"service_channels": 1, "session": session, "group_sha256": group_digest}
+        self.worker: Thread | None = None
+        self.complete = False
+        self.admitted = False
+        self.checkpoint: Callable[[dict], None] | None = None
+
+    def attach(self, stack: ExitStack) -> socket.socket:
+        self.stream, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        stack.enter_context(self.stream)
+        stack.enter_context(peer)
+        self.stream.settimeout(0.25)
+        return peer
+
+    def start(self, budget: Budget) -> None:
+        self.worker = Thread(target=self._serve, args=(budget,))
+        self.worker.start()
+        self.admission.wait(timeout=15)
+        self.admitted = True
+        budget.check()
+
+    def _serve(self, budget: Budget) -> None:
+        try:
+            while header := _read(self.stream, _FRAME.size, budget, allow_eof=True):
+                op, size = _FRAME.unpack(header)
+                if op not in LIMITS or size > LIMITS[op]:
+                    raise PreflightError("Invalid service channel request")
+                payload = _read(self.stream, size, budget)
+                previous = len(self.port.attempts)
+                out, reply = self.port.exchange(op, payload)
+                if len(reply) > 8192:
+                    raise PreflightError("Service reply exceeds channel limit")
+                budget.check()
+                self.stream.sendall(_FRAME.pack(out, len(reply)) + reply)
+                if len(self.port.attempts) != previous:
+                    observation = self.port.attempts[-1]
+                    if observation["outcome"] == "prepared":
+                        observation["outcome"] = "written"
+                    observation["finished_ns"] = monotonic_ns()
+                    if self.checkpoint:
+                        self.checkpoint(observation)
+            self.complete = self.port.tls is None
+        except (OSError, RuntimeError, ValueError):
+            self.complete = False
+        finally:
+            self.stream.close()
+
+    def finish(self) -> dict:
+        if self.worker is not None and self.worker.ident is not None:
+            self.worker.join(timeout=1)
+            if self.worker.is_alive():
+                self.stream.close()
+                self.worker.join(timeout=1)
+                self.complete = False
+        return {"complete": self.complete, "attempts": list(self.port.attempts)}

@@ -13,8 +13,13 @@ from time import monotonic, time_ns
 from uuid import uuid4
 
 from . import boot_artifacts as boot
-from .application_guest import SERIAL_LIMIT, parse_console, prepare_guest
-from .application_recovery import ACTIVE as _ACTIVE, STAGES as _STAGES, _validate_prefix, lock_root, publish_record, reconcile
+from .application_channel import ServiceChannel
+from .application_guest import SERIAL_LIMIT, GuestImage, parse_console, prepare_guest
+from .application_services import SHARED_COLLECTOR
+from .application_recovery import (
+    ACTIVE as _ACTIVE, CHECKPOINTS, STAGES as _STAGES, _validate_prefix, lock_root,
+    partial_services, publish_record, reconcile,
+)
 from .application_vm import provision
 from .application_worlds import SERVICE_COLLECTOR
 from .config import ConfigurationError, decode_json_object
@@ -36,7 +41,11 @@ def _guest_outcome(raw: bytes, plan: bytes = b"{}") -> tuple[str, dict[str, obje
     try:
         settings = decode_json_object(plan)
         collector = settings.get("collector")
-        if collector == SERVICE_COLLECTOR:
+        if collector == SHARED_COLLECTOR:
+            from .application_console import parse_shared_trace
+
+            result = parse_shared_trace(raw).result
+        elif collector == SERVICE_COLLECTOR:
             from .application_console import parse_world_trace
 
             result = parse_world_trace(raw, settings.get("world")).result
@@ -78,6 +87,12 @@ def run_application(
     image = prepare_guest(profile, store, pin, world=world)
     if plan_sha256 != image.digest:
         raise ConfigurationError("The reviewed guest plan does not match")
+    with cancellation_signals() as cancel:
+        return _run_prepared(image, store, cancel)
+
+
+def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChannel | None = None) -> dict:
+    plan_sha256 = image.digest
     root = image.runs
     if root.is_relative_to(store.absolute()) or store.absolute().is_relative_to(root):
         raise ConfigurationError("Keep the guest run directory separate from the application store")
@@ -85,7 +100,7 @@ def run_application(
 
     run_id = uuid4().hex
     uid = os.geteuid()
-    with cancellation_signals() as cancel, ExitStack() as stack:
+    with ExitStack() as stack:
         try:
             chain, dirs, flags = lock_root(stack, root)
             parent = chain[-1]
@@ -141,7 +156,13 @@ def run_application(
             budget = Budget(run_id, monotonic() + 45, cancel)
             outcome = "completed"
             try:
-                provision(image, serial, budget, record)
+                if channel:
+                    channel.checkpoint = lambda item: save(
+                        CHECKPOINTS[item["attempt"] - 1], canonical_json({"run_id": run_id, "observation": item})
+                    )
+                    provision(image, serial, budget, record, channel)
+                else:
+                    provision(image, serial, budget, record)
                 budget.check()
             except RunCancelled:
                 outcome = "cancelled"
@@ -207,8 +228,15 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
     start = {"run_id": run_id, "plan_sha256": plan, "time_ns": receipt["started_ns"]}
     if version == 2:
         lease = receipt["console_lease"]
+        fields = _RECEIPT_FIELDS
+        if "partial_services" in receipt:
+            fields = fields | {"partial_services"}
+            partial = receipt["partial_services"]
+            if (receipt["outcome"] != "interrupted" or "retired" in stages or "admitted" not in stages
+                    or canonical_json(partial) != canonical_json(partial_services(read, run_id, len(partial["attempts"])))):
+                raise ValueError
         if (
-            receipt.keys() != _RECEIPT_FIELDS or type(lease) is not dict or lease.keys() != {"device", "inode"}
+            receipt.keys() != fields or type(lease) is not dict or lease.keys() != {"device", "inode"}
             or any(type(value) is not int or value < 0 for value in lease.values())
             or type(receipt["console_bytes"]) is not int
         ):
@@ -250,6 +278,9 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
             raise ValueError
     else:
         outcome, result = _guest_outcome(raw, read("plan.json"))
+        if decode_json_object(read("plan.json")).get("collector") == SHARED_COLLECTOR:
+            if version != 2 or stages["retired"]["facts"]["services"]["complete"] is not True:
+                raise ValueError
         if (
             stages.keys() != set(_STAGES) or receipt["outcome"] != outcome
             or receipt["ok"] is not (outcome == "completed")

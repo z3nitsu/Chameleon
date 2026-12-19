@@ -147,6 +147,7 @@ def spawn_guarded_qemu(
     argv: tuple[str, ...], *, executable_fd: int, inherited: tuple[int, ...],
     release_fd: int, firmware_fd: int, serial_limit_bytes: int, source_uid: int, budget: Budget,
     claim_dispatch: Callable[[], None], executable_path: str = _QEMU_EMULATOR, blackout: bool = False,
+    service_fd: int | None = None,
 ) -> subprocess.Popen[bytes]:
     """Launch the caller's prevalidated QEMU argv as a directly owned child.
 
@@ -166,6 +167,14 @@ def spawn_guarded_qemu(
     gid = _checked_guard_gid(source_uid=source_uid, serial_limit_bytes=serial_limit_bytes)
     if type(blackout) is not bool or type(inherited) is not tuple or len(inherited) != (4 if blackout else 5):
         raise QemuExecGuardError("Guarded QEMU launch requires the exact inherited guest descriptors")
+    if service_fd is not None:
+        if (not blackout or type(service_fd) is not int or type(argv) is not tuple or argv[-6:] != (
+            "-chardev", f"socket,id=sharedsvc,fd={service_fd},server=off",
+            "-device", "isa-serial,id=serial1,index=1,chardev=sharedsvc",
+            "-nic", "none",
+        )):
+            raise QemuExecGuardError("Unexpected shared service descriptor")
+        inherited = (*inherited, service_fd)
     descriptors = (executable_fd, *inherited, release_fd, firmware_fd)
     if any(type(fd) is not int or not 3 <= fd <= _MAX_NUMBER for fd in descriptors) or len(set(descriptors)) != len(descriptors):
         raise QemuExecGuardError("Guarded QEMU launch requires distinct inherited descriptors")

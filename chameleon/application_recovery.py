@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from . import boot_artifacts as boot
 from .application_guest import SERIAL_LIMIT
+from .application_services import MAX_EXCHANGES, SHARED_COLLECTOR, ServicePolicy, validate_attempts
 from .config import ConfigurationError, decode_json_object
 from .controller import Budget
 from .evidence_manifest import canonical_json
@@ -22,6 +23,23 @@ from .qemu_guard_retirement import prove_qemu_guard_absent
 
 STAGES = ("dispatch", "owner", "admitted", "resumed", "retired")
 ACTIVE = "active"
+CHECKPOINTS = tuple(f"service-{i}.json" for i in range(1, MAX_EXCHANGES + 1))
+
+
+def partial_services(read: Callable[[str], bytes], run_id: str, count: int) -> dict:
+    plan = decode_json_object(read("plan.json"))
+    if plan.get("collector") != SHARED_COLLECTOR or not 1 <= count <= MAX_EXCHANGES:
+        raise ConfigurationError("Unexpected service checkpoints")
+    attempts = []
+    for name in CHECKPOINTS[:count]:
+        data = read(name)
+        attempt = decode_json_object(data)["observation"]
+        if data != canonical_json({"run_id": run_id, "observation": attempt}) or "finished_ns" not in attempt:
+            raise ConfigurationError("Invalid service checkpoint")
+        attempts.append(attempt)
+    partial = {"complete": False, "attempts": attempts}
+    validate_attempts(ServicePolicy(**plan["service"]), partial)
+    return partial
 
 
 def publish_record(directory: int, flags: int, name: str, raw: bytes) -> None:
@@ -68,6 +86,8 @@ def _read(directory: int, flags: int, name: str) -> bytes:
 
 
 def _validate_prefix(read: Callable[[str], bytes], names: set[str], run_id: str) -> dict[str, dict]:
+    plan = decode_json_object(read("plan.json"))
+    shared = plan.get("collector") == SHARED_COLLECTOR
     stages = {}
     for index, name in enumerate(STAGES):
         if f"{name}.json" not in names:
@@ -88,15 +108,23 @@ def _validate_prefix(read: Callable[[str], bytes], names: set[str], run_id: str)
         elif name == "owner":
             QemuGuardIdentity(**facts)
         elif name == "admitted":
+            extra = {}
+            if shared:
+                if not re.fullmatch("[a-f0-9]{32}", facts["session"]) or not re.fullmatch("[a-f0-9]{64}", facts["group_sha256"]):
+                    raise ConfigurationError("Invalid service group admission")
+                extra = {"service_channels": 1, "session": facts["session"], "group_sha256": facts["group_sha256"]}
             if canonical_json(facts) != canonical_json({
                 "qmp": "prelaunch", "block_devices": 0, "nics": 0, "monitor_sockets": 1,
                 "socket_creation": "denied", "loopback_connect": "denied-ipv4-ipv6",
+                **extra,
             }):
                 raise ConfigurationError("Invalid guest admission")
         elif name == "resumed":
             if canonical_json(facts) != b'{"acknowledged":true}':
                 raise ConfigurationError("Invalid guest resume acknowledgement")
-        elif not stages or canonical_json(facts) != b'{"reaped":true}':
+        elif shared and stages and facts.keys() == {"reaped", "services"} and facts["reaped"] is True:
+            validate_attempts(ServicePolicy(**plan["service"]), facts["services"])
+        elif not stages or canonical_json(facts) != b'{"reaped":true}' or (shared and "resumed" in stages):
             raise ConfigurationError("Invalid guest retirement")
         stages[name] = event
     return stages
@@ -121,7 +149,7 @@ def reconcile(
             or initial.st_dev != os.fstat(parent).st_dev or stat.S_IMODE(initial.st_mode) != 0o700
         ):
             raise ConfigurationError("Unsafe recovery directory")
-        allowed = {"plan.json", "start.json", "receipt.json", "console.raw", *(s + ".json" for s in STAGES)}
+        allowed = {"plan.json", "start.json", "receipt.json", "console.raw", *CHECKPOINTS, *(s + ".json" for s in STAGES)}
         names = set()
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -145,6 +173,18 @@ def reconcile(
         if canonical_json(start["console_lease"]) != canonical_json(lease):
             raise ConfigurationError("Recovery console identity differs")
         stages = _validate_prefix(read, names, run_id)
+        saved = names.intersection(CHECKPOINTS)
+        extra = {}
+        if saved:
+            if "admitted" not in stages or saved != set(CHECKPOINTS[:len(saved)]):
+                raise ConfigurationError("Unexpected service checkpoint sequence")
+            partial = partial_services(read, run_id, len(saved))
+            if "retired" in stages:
+                attempts = stages["retired"]["facts"]["services"]["attempts"]
+                if canonical_json(attempts[:len(saved)]) != canonical_json(partial["attempts"]):
+                    raise ConfigurationError("Service checkpoints differ from retirement")
+            else:
+                extra["partial_services"] = partial
         if "owner" in stages and "retired" not in stages:
             identity = QemuGuardIdentity(**stages["owner"]["facts"])
             if prove_qemu_guard_absent(identity, Budget(run_id, monotonic() + 5)) is not True:
@@ -156,7 +196,8 @@ def reconcile(
         if "receipt.json" in names:
             data = read("receipt.json")
             receipt = decode_json_object(data)
-            if canonical_json(receipt) != data or canonical_json(receipt["stages"]) != canonical_json(stages):
+            if (canonical_json(receipt) != data or canonical_json(receipt["stages"]) != canonical_json(stages)
+                    or extra and receipt.get("partial_services") != extra["partial_services"]):
                 raise ConfigurationError("Incomplete final guest receipt")
             validate(run_id, receipt, read)
         else:
@@ -165,7 +206,7 @@ def reconcile(
                 "schema_version": 2, "run_id": run_id, "plan_sha256": plan,
                 "ok": False, "outcome": "interrupted", "cleanup": cleanup, "result": None,
                 "console_bytes": len(raw), "console_sha256": sha256(raw).hexdigest(), "console_lease": lease,
-                "stages": stages, "started_ns": start["time_ns"], "finished_ns": time_ns(),
+                "stages": stages, "started_ns": start["time_ns"], "finished_ns": time_ns(), **extra,
             }
             validate(run_id, receipt, read)
             data = canonical_json(receipt)

@@ -215,8 +215,10 @@ static int64_t nanoseconds(void)
 }
 
 #include "application_services.h"
+#include "application_shared.h"
 
 static const char *world;
+static int shared;
 static pid_t server;
 static int service_pipe, stop_pipe;
 static char exchanges[2048];
@@ -248,7 +250,8 @@ static int start_services(void)
     int channel[2], stop[2];
     if (!unreachable((struct sockaddr *)&v4, sizeof v4) ||
         !unreachable((struct sockaddr *)&v6, sizeof v6) ||
-        services_bind() || pipe2(channel, O_NONBLOCK | O_CLOEXEC) || pipe2(stop, O_CLOEXEC) ||
+        (shared ? shared_bind() : services_bind()) ||
+        pipe2(channel, O_NONBLOCK | O_CLOEXEC) || pipe2(stop, O_CLOEXEC) ||
         fcntl(channel[1], F_GETPIPE_SZ) < (int)sizeof exchanges)
         return 0;
     server = fork();
@@ -264,10 +267,12 @@ static int start_services(void)
             setresuid(65533, 65533, 65533) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
             write(channel[1], "R", 1) != 1)
             _exit(1);
+        if (shared)
+            _exit(shared_loop(stop[0]) ? 1 : 0);
         services_loop(channel[1], stop[0], !strcmp(world, "broken-internet"));
         _exit(0);
     }
-    services_close();
+    shared_close();
     service_pipe = channel[0];
     stop_pipe = stop[1];
     struct pollfd ready = {service_pipe, POLLIN, 0};
@@ -460,7 +465,8 @@ static void report(void)
     for (size_t i = 0; i < file_count; i++)
         if (!send_line(files[i]))
             return;
-    if (world && (!send_line(server ? "CHAMELEON NETWORK enabled\n" : "CHAMELEON NETWORK disabled\n") ||
+    if (world && (!send_line(shared ? "CHAMELEON NETWORK shared\n" :
+                             server ? "CHAMELEON NETWORK enabled\n" : "CHAMELEON NETWORK disabled\n") ||
                   !send_line(exchanges)))
         return;
     int64_t cpu = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000000LL +
@@ -481,7 +487,8 @@ static void report(void)
         line[n++] = '-';
     line[n++] = '\n';
     line[n] = '\0';
-    if (send_line(line) && send_line(world ? "CHAMELEON END 3\n" : "CHAMELEON END 2\n"))
+    if (send_line(line) && send_line(shared ? "CHAMELEON END 4\n" :
+                                    world ? "CHAMELEON END 3\n" : "CHAMELEON END 2\n"))
         tcdrain(1);
 }
 
@@ -503,14 +510,16 @@ int main(int argc, char **argv)
         goto poweroff;
     if (argc == 2)
         world = argv[1];
-    if (argc > 2 || (world && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&
+    shared = world && !strcmp(world, "shared");
+    if (argc > 2 || (world && !shared && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&
                      strcmp(world, "broken-internet")) || !preflight() ||
         (world && strcmp(world, "blackout") && !start_services()) || !scratch_ready()) {
         if (send_line("CHAMELEON REFUSED 1\n"))
             tcdrain(1);
         goto poweroff;
     }
-    if (world ? (!send_line("CHAMELEON READY 3 ") || !send_line(world) || !send_line("\n"))
+    if (world ? (!send_line(shared ? "CHAMELEON READY 4 " : "CHAMELEON READY 3 ") ||
+                 !send_line(world) || !send_line("\n"))
               : !send_line("CHAMELEON READY 2\n"))
         goto poweroff;
     supervise();

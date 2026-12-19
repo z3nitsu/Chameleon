@@ -69,6 +69,39 @@ class ServicePolicy:
         return asdict(self)
 
 
+def validate_attempts(policy: ServicePolicy, data: dict) -> None:
+    if (type(data) is not dict or data.keys() != {"complete", "attempts"} or type(data["complete"]) is not bool
+            or type(data["attempts"]) is not list or len(data["attempts"]) > MAX_EXCHANGES):
+        raise ValueError("Invalid service journal")
+    previous = 0
+    for index, item in enumerate(data["attempts"], 1):
+        if type(item) is not dict or item.get("protocol") not in ("dns", "http", "https"):
+            raise ValueError("Invalid service observation")
+        fields = {"protocol", "attempt", "code", "outcome", "started_ns", "ready_ns",
+                  "request_sha256", "response_sha256"}
+        sent = "finished_ns" in item
+        if sent:
+            fields.add("finished_ns")
+        lost = policy.drops(index)
+        code = (3 if policy.broken else 0) if item["protocol"] == "dns" else (503 if policy.broken else 200)
+        if (
+            item.keys() != fields or type(item["attempt"]) is not int or item["attempt"] != index
+            or (not sent and (data["complete"] or index != len(data["attempts"])))
+            or item["outcome"] != ("dropped" if lost else ("written" if sent else "prepared"))
+            or not re.fullmatch("[0-9a-f]{64}", item["request_sha256"])
+            or (lost and (item["code"] is not None or item["response_sha256"] is not None))
+            or (not lost and (type(item["code"]) is not int or item["code"] != code
+                              or not re.fullmatch("[0-9a-f]{64}", item["response_sha256"])))
+        ):
+            raise ValueError("Inconsistent service observation")
+        start, ready = item["started_ns"], item["ready_ns"]
+        end = item.get("finished_ns", ready)
+        if (any(type(v) is not int for v in (start, ready, end)) or not previous <= start <= ready <= end < 2**63 - 1
+                or (not lost and ready - start < policy.delay_ms * 1_000_000)):
+            raise ValueError("Inconsistent service timing")
+        previous = end
+
+
 def check_certificate(pem: bytes, pin: str) -> None:
     # Copy exactly one public certificate into the guest, never a combined PEM.
     if (not 0 < len(pem) <= 8192 or sha256(pem).hexdigest() != pin
@@ -91,6 +124,7 @@ def server_context(pem: bytes, pin: str, key: bytes) -> ssl.SSLContext:
         for data in (pem, key):
             fd = os.memfd_create("simulator", os.MFD_CLOEXEC)
             stack.callback(os.close, fd)
+            os.fchmod(fd, 0o600)
             if os.write(fd, data) != len(data):
                 raise ConfigurationError("Incomplete TLS material")
             paths.append(f"/proc/self/fd/{fd}")
@@ -189,9 +223,9 @@ class ServicePort:
         attempt = len(self.attempts) + 1
         drop = self.policy.drops(attempt)
         start = monotonic_ns()
-        if not drop and self.policy.delay_ms:
-            sleep(self.policy.delay_ms / 1000)
-        ready = monotonic_ns()
+        deadline = start if drop else start + self.policy.delay_ms * 1_000_000
+        while (ready := monotonic_ns()) < deadline:
+            sleep((deadline - ready) / 1_000_000_000)
         if opcode == b"T":
             if not drop:
                 reply = self.tls.finish(reply)

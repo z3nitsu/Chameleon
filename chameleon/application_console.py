@@ -138,6 +138,17 @@ def parse_world_trace(raw: bytes, world: str) -> ApplicationTrace:
     return _records(lines, lines[2:boundary], exchanges, network)
 
 
+def parse_shared_trace(raw: bytes) -> ApplicationTrace:
+    """Exchange observations come from the host-side service port only."""
+    if type(raw) is not bytes or not 0 < len(raw) < SERIAL_LIMIT:
+        raise ConfigurationError("Invalid application console extent")
+    lines = raw.split(b"\n")
+    if (not 7 <= len(lines) <= 23 or lines[0] != b"CHAMELEON READY 4 shared"
+            or lines[-5] != b"CHAMELEON NETWORK shared" or lines[-2:] != [b"CHAMELEON END 4", b""]):
+        raise ConfigurationError("Invalid shared application trace")
+    return _records(lines, lines[2:-5], network="shared")
+
+
 def parse_console(raw: bytes, *, require_trace: bool = False) -> dict[str, object]:
     """Retain verification of legacy result-only receipts without admitting them as traces."""
     if type(raw) is not bytes or not 0 < len(raw) < SERIAL_LIMIT:

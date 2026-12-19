@@ -66,6 +66,14 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                               allow_abbrev=False)
     guest.add_argument("--plan-sha256", required=True, action="append", help="Reviewed plan digest")
     guest.add_argument("--authorize-guest", required=True, action="count", help="Authorize this one isolated VM launch")
+    shared_plan = intake.add_parser("plan-shared", help="Review a private service group", allow_abbrev=False)
+    shared_run = intake.add_parser("run-shared", help="Run an approved private service group", allow_abbrev=False)
+    for operation in (shared_plan, shared_run):
+        operation.add_argument("enrollment", type=Path)
+        operation.add_argument("--store", type=Path, required=True, action="append")
+    shared_run.add_argument("--private-key", type=Path, required=True, action="append")
+    shared_run.add_argument("--plan-sha256", required=True, action="append")
+    shared_run.add_argument("--authorize-guests", required=True, action="count")
     verified = intake.add_parser("verify-run", help="Check a completed guest run against a trusted receipt digest",
                                  allow_abbrev=False)
     export = intake.add_parser("export-trace", help="Seal a verified guest trace for comparison", allow_abbrev=False)

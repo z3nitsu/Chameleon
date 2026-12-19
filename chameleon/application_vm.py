@@ -10,6 +10,7 @@ import signal
 import socket
 from uuid import UUID
 
+from .application_channel import ServiceChannel
 from .application_guest import MEMORY_MIB, SERIAL_LIMIT, GuestImage, plan_settings
 from .connected_qemu_runtime import _thread_ids
 from .controller import Budget, ContainmentRejected, RecoveryRequired
@@ -47,8 +48,15 @@ def _sealed(stack: ExitStack, name: str, data: bytes) -> int:
     return fd
 
 
-def _argv(image: GuestImage, run_id: str, kernel: int, initrd: int, serial: int, monitor: int) -> tuple[str, ...]:
+def _argv(image: GuestImage, run_id: str, kernel: int, initrd: int, serial: int, monitor: int,
+          service_fd: int | None = None) -> tuple[str, ...]:
     machine = _native_qemu_machine(image.version)
+    if (service_fd is None) != (image.service is None):
+        raise ContainmentRejected("Guest plan and service descriptor disagree")
+    channel = (
+        "-chardev", f"socket,id=sharedsvc,fd={service_fd},server=off",
+        "-device", "isa-serial,id=serial1,index=1,chardev=sharedsvc",
+    ) if service_fd is not None else ()
     return (
         _QEMU_EMULATOR, "-S", "-nodefaults", "-no-user-config", "-no-reboot", "-display", "none",
         "-name", f"guest=chameleon-{UUID(hex=run_id).hex}", "-uuid", str(UUID(hex=run_id)),
@@ -56,18 +64,18 @@ def _argv(image: GuestImage, run_id: str, kernel: int, initrd: int, serial: int,
         "-accel", "kvm", "-cpu", "host", "-m", f"{MEMORY_MIB}M", "-smp", "1",
         "-sandbox", _SANDBOX, "-L", image.firmware.directory, "-bios", NATIVE_QEMU_BIOS,
         "-kernel", f"/proc/self/fd/{kernel}", "-initrd", f"/proc/self/fd/{initrd}",
-        "-append", plan_settings(image.world)["kernel_arguments"],
+        "-append", plan_settings(image.world, image.service)["kernel_arguments"],
         "-add-fd", f"set=0,fd={serial},opaque=serial0-source",
         "-chardev", "file,id=charserial0,path=/dev/fdset/0,append=on",
         "-device", "isa-serial,id=serial0,chardev=charserial0",
         "-chardev", f"socket,id=charmonitor,fd={monitor},server=off",
-        "-mon", "chardev=charmonitor,id=monitor,mode=control", "-nic", "none",
+        "-mon", "chardev=charmonitor,id=monitor,mode=control", *channel, "-nic", "none",
     )
 
 
 def _verify_paused_process(
     process: int, pid: int, expected_argv: bytes, executable: PinnedQemuExecutable,
-    monitor_inode: int, serial: int, budget: Budget,
+    monitor_inode: int, serial: int, budget: Budget, service_inode: int | None = None,
 ) -> None:
     """Check the actual process after QMP connects, while the vCPU is stopped."""
     _recheck_qemu_executable(process, executable.facts, budget)
@@ -100,12 +108,16 @@ def _verify_paused_process(
                     if len(flags) != 1 or flags[0] & os.O_ACCMODE != os.O_WRONLY or not flags[0] & os.O_APPEND:
                         raise ContainmentRejected("Unexpected console access")
                     serial_seen = True
-        if sockets != {f"socket:[{monitor_inode}]"} or not serial_seen or tids != _thread_ids(tasks, pid):
+        expected = {f"socket:[{monitor_inode}]"}
+        if service_inode is not None:
+            expected.add(f"socket:[{service_inode}]")
+        if sockets != expected or not serial_seen or tids != _thread_ids(tasks, pid):
             raise ContainmentRejected("Unexpected paused socket, console or thread inventory")
 
 
 def provision(
     image: GuestImage, serial: int, budget: Budget, record: Callable[[str, dict[str, object]], None],
+    channel: ServiceChannel | None = None,
 ) -> None:
     """Use fresh volatile boot memory and a single, never retried resume."""
     uid = os.geteuid()
@@ -130,7 +142,12 @@ def provision(
         stack.enter_context(control)
         stack.enter_context(peer)
         monitor_inode = os.fstat(peer.fileno()).st_ino
-        argv = _argv(image, budget.run_id, kernel, initrd, serial, peer.fileno())
+        if channel is not None and channel.port.policy != image.service:
+            raise ContainmentRejected("Service identity differs from the approved guest plan")
+        endpoint = channel.attach(stack) if channel else None
+        service_fd = endpoint.fileno() if endpoint else None
+        service_inode = os.fstat(service_fd).st_ino if service_fd is not None else None
+        argv = _argv(image, budget.run_id, kernel, initrd, serial, peer.fileno(), service_fd)
         expected = "\0".join((*argv, "")).encode("ascii")
         with ExitStack() as pipe:
             reader, writer = os.pipe2(os.O_CLOEXEC)
@@ -139,7 +156,7 @@ def provision(
             child = spawn_guarded_qemu(
                 argv, executable_fd=executable.fd, inherited=(kernel, initrd, serial, peer.fileno()),
                 release_fd=reader, firmware_fd=firmware.directory_fd, source_uid=uid, budget=budget,
-                serial_limit_bytes=SERIAL_LIMIT, blackout=True,
+                serial_limit_bytes=SERIAL_LIMIT, blackout=True, service_fd=service_fd,
                 claim_dispatch=lambda: record("dispatch", {"argv_sha256": sha256(expected).hexdigest()}),
             )
             try:
@@ -153,10 +170,16 @@ def provision(
 
             def retire() -> None:
                 _retire_owned_child(child, pidfd)
-                record("retired", {"reaped": True})
+                if channel:
+                    services = channel.finish()
+                    record("retired", {"reaped": True, "services": services})
+                else:
+                    record("retired", {"reaped": True})
 
             stack.callback(retire)
             peer.close()
+            if endpoint:
+                endpoint.close()
             if os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT | _WAIT_SAME_THREAD) is not None:
                 raise RecoveryRequired("Unexpected guard exit")
             identity = read_qemu_guard_identity(child.pid, pidfd, budget)
@@ -169,17 +192,26 @@ def provision(
             if os.write(writer, b"\x01") != 1:
                 raise RecoveryRequired("Unable to authorize the owned child")
         with open_qmp_monitor(control, expected_version=image.version, budget=budget, operator_authorized=True) as qmp:
-            qmp.require_diskless_q35(budget)
-            _verify_paused_process(process, child.pid, expected, executable, monitor_inode, serial, budget)
-            if _check_serial(serial, uid) != console:
-                raise ContainmentRejected("Serial collector changed before resume")
-            namespace.recheck()
-            _require_guest_namespace(process, namespace)
-            executable.recheck()
-            firmware.recheck()
+            def check_paused() -> None:
+                qmp.require_diskless_q35(budget)
+                _verify_paused_process(process, child.pid, expected, executable, monitor_inode, serial, budget, service_inode)
+                if _check_serial(serial, uid) != console:
+                    raise ContainmentRejected("Serial collector changed before resume")
+                namespace.recheck()
+                _require_guest_namespace(process, namespace)
+                executable.recheck()
+                firmware.recheck()
+
+            check_paused()
             record("admitted", {"qmp": "prelaunch", "block_devices": 0, "nics": 0, "monitor_sockets": 1,
-                                "socket_creation": "denied", "loopback_connect": "denied-ipv4-ipv6"})
+                                "socket_creation": "denied", "loopback_connect": "denied-ipv4-ipv6",
+                                **(channel.identity if channel else {})})
+            if channel:
+                channel.start(budget)
+                check_paused()
             budget.check()
             qmp.resume_paused(budget)
             record("resumed", {"acknowledged": True})
             _wait_child_clean_exit(child, pidfd, identity.pid, budget)
+    if channel and not channel.complete:
+        raise ContainmentRejected("Service collection did not finish cleanly")

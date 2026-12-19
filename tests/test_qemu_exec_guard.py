@@ -80,6 +80,17 @@ class GuardedQemuSpawnTests(unittest.TestCase):
         self._spawn(argv, inherited=_INHERITED[:4], blackout=True)
         self.assertEqual(self.popen.call_args.kwargs["pass_fds"], (_EXEC, *_INHERITED[:4], _RELEASE, _FIRMWARE))
 
+    def test_shared_uart_requires_the_distinct_enrolled_descriptor_and_no_nic(self):
+        args = (*_ARGV, "-chardev", "socket,id=sharedsvc,fd=21,server=off", "-device",
+                "isa-serial,id=serial1,index=1,chardev=sharedsvc", "-nic", "none")
+        for argv, fd in ((args, 20), (args, 22), (args[:-2], 21), ((*args[:-1], "user"), 21),
+                         ((*args[:-3], "other", *args[-2:]), 21)):
+            with self.assertRaises(guard.QemuExecGuardError):
+                self._spawn(argv, inherited=_INHERITED[:4], blackout=True, service_fd=fd)
+        self.popen.assert_not_called()
+        self._spawn(args, inherited=_INHERITED[:4], blackout=True, service_fd=21)
+        self.assertEqual(self.popen.call_args.kwargs["pass_fds"], (_EXEC, *_INHERITED, _RELEASE, _FIRMWARE))
+
     def test_alternate_argv0_must_exactly_match_the_enrolled_path_before_dispatch(self):
         alternate_argv = (_ALTERNATE_PATH, *_ARGV[1:])
         for argv, path in (

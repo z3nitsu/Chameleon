@@ -83,6 +83,19 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.action == "inspect":
                 output = inspect_application(args.source)
+            elif args.action in ("plan-shared", "run-shared"):
+                from .application_group import shared_applications
+
+                if len(args.store) != 1:
+                    raise ConfigurationError("Supply --store exactly once")
+                if args.action == "run-shared":
+                    if len(args.private_key) != 1 or len(args.plan_sha256) != 1 or args.authorize_guests != 1:
+                        raise ConfigurationError("Supply each shared launch option exactly once")
+                    output = shared_applications(args.enrollment, args.store[0], key=args.private_key[0],
+                                                 pin=args.plan_sha256[0], authorized=True)
+                    print(json.dumps(output, indent=2, sort_keys=True))
+                    return 0 if output["ok"] else 1
+                output = shared_applications(args.enrollment, args.store[0])
             elif args.action == "recover":
                 from .application_run import recover_application
 
