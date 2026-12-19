@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Python tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tracked files against ignore rules
+        run: |
+          git ls-files --cached --ignored --exclude-per-directory=.gitignore -z > "$RUNNER_TEMP/ignored"
+          if test -s "$RUNNER_TEMP/ignored"; then
+            echo "Tracked files match repository ignore rules."
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - run: python -B -m unittest discover -s tests
+
+  packages:
+    name: Wheels and browser workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install locked build dependencies
+        run: |
+          python -m pip install --only-binary=:all: --no-deps --require-hashes -r /dev/stdin <<'EOF'
+          setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
+          EOF
+          npm --prefix web ci --ignore-scripts --no-audit --no-fund
+      - name: Type-check and build workspace
+        run: npm --prefix web run build
+      - name: Verify both wheels and test the installed workspace in Chrome
+        run: |
+          output=$(mktemp -d)
+          mkdir "$output/core" "$output/workspace"
+          core=$(python -B -m tools.build_package --wheel-dir "$output/core")
+          python -B -m tools.verify_package_install "$core"
+          workspace=$(python -B -m tools.build_package --wheel-dir "$output/workspace" --workspace)
+          python -B -m tools.verify_package_install "$workspace" --workspace
+          python -m venv "$output/venv"
+          "$output/venv/bin/python" -m pip install --no-index --no-deps "$workspace"
+          CHAMELEON_CLI="$output/venv/bin/chameleon" npm --prefix web run test:browser
