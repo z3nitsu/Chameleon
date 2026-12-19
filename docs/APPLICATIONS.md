@@ -116,6 +116,77 @@ python -m chameleon application run --store "$private/objects" --sha256 "$PIN" \
 
 Each explicit world boots the same image with a loopback-only resolver file. Blackout leaves loopback down. The other worlds start a separate unprivileged service inside the guest. It has no upstream resolver, proxy or route to another machine. This provider supports plain single-question IPv4 A lookups without extensions and HTTP/1.0 or HTTP/1.1 GET with one Host header, no body, and a simple path. Hostnames use ASCII letters, digits, dots and hyphens up to 63 characters. Paths use letters, digits, dots, underscores, slashes and hyphens up to 64 characters. HTTP requests have a 2048-byte limit and a 250 ms header deadline. Responses have empty bodies. HTTPS, arbitrary IP interception, shaped worlds and shared services across guests are outside this provider.
 
+## Shared services for isolated guests
+
+Use `application plan-shared` to review a group of independently enrolled guests. Each guest gets its own run directory, volatile memory, service channel and shaping policy. A single controller supplies DNS, HTTP and HTTPS. Guests cannot address one another. Run separate groups with distinct run directories and test credentials for independent environments. Each invocation creates a fresh service instance.
+
+### Prepare a test origin
+
+Build the current supervisor as above with the adjacent [serial relay](../fixtures/application_shared.h). The kernel also needs a second 8250 serial port. The [HTTPS example](../fixtures/application_https_example.c) needs static OpenSSL libraries and their development dependencies. Run the commands from the repository root with `private` pointing to the protected directory outside the checkout from the profile example.
+
+```sh
+umask 077
+mkdir -m 700 "$private/alpha" "$private/beta"
+cc -std=c11 -O2 -Wall -Wextra -Werror -static -no-pie \
+  -o "$private/https-example" fixtures/application_https_example.c \
+  $(pkg-config --libs --static openssl)
+chmod 600 "$private/https-example"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+  -subj /CN=fixture.test -addext subjectAltName=DNS:fixture.test \
+  -keyout "$private/key.pem" -out "$private/cert.pem"
+chmod 600 "$private/key.pem" "$private/cert.pem"
+sha256sum "$private/https-example" "$private/init" "$private/cert.pem"
+```
+
+Use new filenames for each key pair. Keep the private key on the controller. Use only a disposable test certificate, never production credentials. Ensure the guest clock is within the certificate validity period. The image contains the exact pinned public certificate at `/etc/chameleon.pem`. The example verifies the TLS 1.3 peer, hostname and leaf certificate and requires an authenticated end to the reply.
+
+Review the static example and set `PIN` to its digest. Create `alpha.json` and `beta.json` from the [guest profile](#prepare-a-guest-profile) with the updated supervisor and application digests. Set each profile's `runs` to the corresponding private directory above. Keep profiles and the group file at mode 0600. Substitute absolute paths and actual lowercase SHA-256 digests in `group.json`.
+
+```json
+{
+  "version": 1,
+  "environment": "office",
+  "certificate": "/path/to/private/cert.pem",
+  "certificate_sha256": "<certificate file digest>",
+  "machines": [
+    {
+      "id": "alpha", "profile": "/path/to/private/alpha.json",
+      "application_sha256": "<example digest>",
+      "broken": false, "delay_ms": 25, "loss_percent": 0, "seed": 1
+    },
+    {
+      "id": "beta", "profile": "/path/to/private/beta.json",
+      "application_sha256": "<example digest>",
+      "broken": true, "delay_ms": 0, "loss_percent": 0, "seed": 1
+    }
+  ]
+}
+```
+
+### Plan and run the group
+
+```sh
+python -m chameleon application import "$private/https-example" --store "$private/objects" --sha256 "$PIN"
+python -m chameleon application plan-shared "$private/group.json" --store "$private/objects"
+```
+
+Review the environment, every guest plan, total guest memory and service policies. Keep the group `plan_sha256` separately as `GROUP_PLAN`. The plan includes the digest of the exact enrollment bytes. Any change requires a fresh review.
+
+```sh
+python -m chameleon application run-shared "$private/group.json" --store "$private/objects" \
+  --private-key "$private/key.pem" --plan-sha256 "$GROUP_PLAN" --authorize-guests
+```
+
+The runner accepts 1–16 machines per invocation. This is a safety cap. Each VM needs one vCPU and 256 MiB of RAM. The runner checks host and visible cgroup v2 memory headroom before preparing images and again before launch. The check does not reserve resources. Budget separately for concurrent groups, CPU contention, host overhead and evidence storage. All members must pass paused admission before any can resume. Resume and retirement are independent, so a failed group may contain completed runs. Inspect each machine's `outcome`, `cleanup`, `service_complete` and `attempts` when present. Preserve the group result and individual receipt pins privately. Recover each affected run root separately.
+
+### Interpret shaping and TLS
+
+- Environment and machine IDs start with a lowercase letter and contain up to 32 lowercase letters, digits or hyphens. Machine IDs must be unique in a group.
+- The guest relay accepts loopback traffic for a plain UDP A query for `fixture.test` and a single HTTP/1.1 `GET /fixture` with `Host: fixture.test` on TCP 80 or 443. HTTPS requires the matching SNI. It supports one request per connection and at most eight exchanges and 64 channel frames per run. Unsupported input can terminate collection.
+- Normal service returns 127.0.0.1 and status 200. Broken service returns NXDOMAIN and status 503. The example connects to loopback even after NXDOMAIN. Look for `secure.tmp`, `unavailable.tmp` or `dns-timeout.tmp` in the file findings.
+- Set `delay_ms` from 0 to 250 and `loss_percent` from 0 to 100. The seed ranges from 1 to 4294967295 and must equal 1 at zero loss. Each supported request advances that machine's sequence, including dropped replies. Loss uses the seed, machine ID and attempt number. Delay is a lower bound on retained replies. These controls act on application responses. TLS handshakes, bandwidth, IP packet loss and retransmission timing are outside the model. A dropped DNS reply is silent. A dropped HTTP or HTTPS reply closes the connection without a response.
+- To compare worlds, keep the certificate, profile, environment, machine ID and host boot fixed. Change only the intended policy, review a new plan and run again. Export from each machine's own run root using its receipt pin. A shaped normal policy maps to Slow Internet and a shaped broken policy maps to Custom. The comparison lists plain HTTP and HTTPS separately. A simulator write alone cannot prove delivery. Repeat baselines to measure variation from scheduling and concurrent workloads.
+
 ## Guest observations
 
 The `application-console-v2` plan requires a rebuilt supervisor and a new plan review. The supervisor records the child PID, guest monotonic launch and completion observations, exit or signal, combined CPU time and peak resident bytes from `wait4`. Times bracket the fork and final collection. They are not syscall timestamps. The supervisor sends the detailed records after reaping the child. An interrupted boot can leave only a console prefix.
@@ -156,7 +227,7 @@ python -m chameleon application export-trace "$private/runs/$RUN" "$private/evid
 
 Keep the returned `manifest_sha256` separately. The experiment ID equals the run ID. Each bundle includes the plan, start and lifecycle records, receipt and console. These contain sensitive host identifiers, filenames and application output. Keep them on private storage outside the repository. Export refuses to replace an existing bundle. After a storage failure preserve any incomplete directory and retry in a separate evidence root.
 
-Export requires a retired run with a version two receipt, a version two or three console trace, a consistent controller timeline and an observed exit or signal. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
+Export requires a retired run with a version two receipt, a version two, three or four console trace, a consistent controller timeline and an observed exit or signal. Version four additionally requires clean closure of the simulator channel. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
 
 After exporting two baselines and a candidate with the same profile, application, supervisor, boot image and host boot, set `BASE1`, `BASE2` and `CANDIDATE` to the corresponding run IDs. Use a new path for the report.
 

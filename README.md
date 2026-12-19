@@ -91,6 +91,8 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 The v0.2 development CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. Use [guest-only DNS and HTTP](docs/APPLICATIONS.md#isolated-application-worlds) to [compare behavior across Blackout, Ghost Internet and Broken Internet](docs/APPLICATIONS.md#compare-behavior-across-worlds). The next authorized launch [checks interrupted runs](docs/APPLICATIONS.md#recover-after-interruption) before provisioning. [Compare application traces](docs/APPLICATIONS.md#compare-application-traces) to review process exits, scratch file activity, CPU time and peak memory against the retained console.
 
+For concurrent experiments, [share a simulated origin across isolated guests](docs/APPLICATIONS.md#shared-services-for-isolated-guests). Each machine has a private channel and independent response delay, seeded loss and failure settings. Compare DNS, HTTP and TLS 1.3 HTTPS observations with the application's file and exit behavior.
+
 On Linux, use [HTML export](docs/COMPARISON.md#export-a-verified-html-comparison) to save a verified strict comparison as a standalone offline report.
 
 Version 0.1.0 supports reviewed harmless fixtures on qualified Linux deployments. See [supported environments](docs/ENVIRONMENT.md) and [release gates](docs/ROADMAP.md#release-gates) for coverage and limitations. If you downloaded a source archive, [prepare the source directory](docs/INSTALL.md#prepare-a-source-archive) before building or verifying a wheel.
