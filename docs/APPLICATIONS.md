@@ -32,7 +32,7 @@ A failed publication can leave a private staging file or an installed entry if t
 
 Use a dedicated, unprivileged Linux x86-64 KVM account with CPython 3.12 or later, modern pidfd and pidfs support, sealed memory files, libseccomp, IPv4 and IPv6 loopback, and a protected local filesystem supporting directory locks and atomic no-replace rename. Check access with `python -m chameleon network check-kvm`. The fixed provider uses `/usr/bin/qemu-system-x86_64`. The machine table recognizes QEMU 10.2.1 and 11.0.0. Qualify the deployed binary and host independently.
 
-Use a trusted x86-64 Linux bzImage supporting direct boot, uncompressed initramfs, serial console, procfs, sysfs, IPv6, routing netlink and ACPI poweroff. Prepare a separate protected firmware directory containing only `bios-256k.bin`, `kvmvapic.bin` and `linuxboot_dma.bin`. Each must be a single-link regular file with mode 0444 owned by the enrolled directory owner. Review their package provenance and SHA-256 values.
+Use a trusted x86-64 Linux bzImage supporting direct boot, uncompressed initramfs, serial console, procfs, sysfs, tmpfs, inotify, IPv6, routing netlink and ACPI poweroff. Prepare a separate protected firmware directory containing only `bios-256k.bin`, `kvmvapic.bin` and `linuxboot_dma.bin`. Each must be a single-link regular file with mode 0444 owned by the enrolled directory owner. Review their package provenance and SHA-256 values.
 
 From the repository root, build the [guest supervisor](../fixtures/application_init.c) and [harmless example](../fixtures/application_example.c) into a new private directory. A static C toolchain is required. The example checks the guest credentials and writes `guest-only-ok` followed by a newline.
 
@@ -120,3 +120,27 @@ python -m chameleon application recover "$private/runs"
 Recovery checks the journal, console inode and inherited lock. When a recorded owner lacks a retirement acknowledgement, recovery requires proof that its PID is absent in the original boot and namespace context. It never signals a process. A valid pending receipt keeps its result. Otherwise a recoverable attempt receives an `interrupted` receipt with its original console bytes and no inferred application result. Repeating recovery returns `recovered: null` when idle.
 
 If the lock is busy, retry after the current owner exits. An occupied PID, changed boot context without retirement proof, ambiguous journal, legacy active run or unconfirmed final receipt can block recovery. Preserve the complete directory and keep it quarantined until an authorized operator independently confirms retirement. Never signal a process using a saved PID alone. A leftover `.starting-*` directory predates launch and is ignored.
+
+## Compare application traces
+
+Create a separate private directory once. Export each run using its own independently retained receipt digest. Export reads only the journal. It never boots a guest or reopens the application.
+
+```sh
+mkdir -m 700 "$private/evidence"
+python -m chameleon application export-trace "$private/runs/$RUN" "$private/evidence" \
+  --receipt-sha256 "$RECEIPT"
+```
+
+Keep the returned `manifest_sha256` separately. The experiment ID equals the run ID. Each bundle includes the plan, start and lifecycle records, receipt and console. These contain sensitive host identifiers, filenames and application output. Keep them on private storage outside the repository. Export refuses to replace an existing bundle. After a storage failure preserve any incomplete directory and retry in a separate evidence root.
+
+Only a retired version two run with a consistent controller timeline and an observed exit or signal qualifies. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
+
+After exporting two baselines and a candidate from the same reviewed plan on the same host boot, set `BASE1`, `BASE2` and `CANDIDATE` to the corresponding run IDs. Use a new path for the report.
+
+```sh
+python -m chameleon compare "$private/evidence" --baseline "$BASE1" "$BASE2" \
+  --candidate "$CANDIDATE" > "$private/comparison.json"
+python -m chameleon verify-report "$private/comparison.json" "$private/evidence"
+```
+
+The report matches the supervised process across guest PID changes. It shows per-run CPU nanoseconds and peak resident bytes, plus file activity by exact path. The example should yield process start and exit, three file events and one resource sample. File coverage is optional and reported separately. Missing observations remain indeterminate because the guest monotonic clocks lack a common controller window. These Blackout repeats measure variation under one plan. [Comparison rules](COMPARISON.md)

@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from . import boot_artifacts as boot
 from .application_guest import SERIAL_LIMIT, parse_console, prepare_guest
-from .application_recovery import ACTIVE as _ACTIVE, STAGES as _STAGES, lock_root, publish_record, reconcile
+from .application_recovery import ACTIVE as _ACTIVE, STAGES as _STAGES, _validate_prefix, lock_root, publish_record, reconcile
 from .application_vm import provision
 from .config import ConfigurationError, decode_json_object
 from .controller import Budget, RunCancelled
@@ -22,6 +22,11 @@ from .evidence_manifest import canonical_json
 from .linux_file_publication import rename_noreplace
 from .operator_files import private_path, read_operator_file
 from .run_cancellation import cancellation_signals
+
+_RECEIPT_FIELDS = {
+    "schema_version", "run_id", "plan_sha256", "console_lease", "ok", "outcome", "cleanup", "result",
+    "console_bytes", "console_sha256", "stages", "started_ns", "finished_ns",
+}
 
 
 def _guest_outcome(raw: bytes, plan: bytes = b"{}") -> tuple[str, dict[str, object] | None]:
@@ -193,19 +198,31 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
     plan = sha256(read("plan.json")).hexdigest()
     start = {"run_id": run_id, "plan_sha256": plan, "time_ns": receipt["started_ns"]}
     if version == 2:
-        start["console_lease"] = receipt["console_lease"]
-    if plan != receipt["plan_sha256"] or read("start.json") != canonical_json(start):
-        raise ValueError
-    for index, stage in enumerate(_STAGES):
-        if stage not in stages:
-            continue
-        event = stages[stage]
+        lease = receipt["console_lease"]
         if (
-            (stage != "retired" and not all(s in stages for s in _STAGES[:index]))
-            or event["run_id"] != run_id or event["stage"] != stage
-            or read(stage + ".json") != canonical_json(event)
+            receipt.keys() != _RECEIPT_FIELDS or type(lease) is not dict or lease.keys() != {"device", "inode"}
+            or any(type(value) is not int or value < 0 for value in lease.values())
+            or type(receipt["console_bytes"]) is not int
         ):
             raise ValueError
+        start["console_lease"] = lease
+        observed = _validate_prefix(read, {name + ".json" for name in stages}, run_id)
+        if canonical_json(observed) != canonical_json(stages):
+            raise ValueError
+    if plan != receipt["plan_sha256"] or read("start.json") != canonical_json(start):
+        raise ValueError
+    if version == 1:
+        # Legacy receipts predate the full guard identity and immutable admission record.
+        for index, stage in enumerate(_STAGES):
+            if stage not in stages:
+                continue
+            event = stages[stage]
+            if (
+                (stage != "retired" and not all(s in stages for s in _STAGES[:index]))
+                or event["run_id"] != run_id or event["stage"] != stage
+                or read(stage + ".json") != canonical_json(event)
+            ):
+                raise ValueError
     raw = read("console.raw")
     if len(raw) != receipt["console_bytes"] or sha256(raw).hexdigest() != receipt["console_sha256"]:
         raise ValueError
@@ -233,15 +250,18 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
             raise ValueError
 
 
-def verify_run(directory: Path, receipt_sha256: str) -> dict[str, object]:
-    """Check retained records without opening the store, boot files or KVM."""
+def read_verified_run(directory: Path, receipt_sha256: str) -> tuple[dict, dict[str, bytes]]:
+    """Keep the exact bytes verified against the external pin, without reopening files for export."""
     if sys.platform != "linux" or not re.fullmatch("[0-9a-f]{64}", receipt_sha256):
         raise ConfigurationError("Guest verification requires Linux and a trusted lowercase receipt digest")
+    records = {}
 
     def read(name: str) -> bytes:
-        console = name == "console.raw"
-        return read_operator_file(directory / name, limit=SERIAL_LIMIT if console else 32768,
-                                  label="guest record", private=True, allow_empty=console)
+        if name not in records:
+            console = name == "console.raw"
+            records[name] = read_operator_file(directory / name, limit=SERIAL_LIMIT if console else 32768,
+                                               label="guest record", private=True, allow_empty=console)
+        return records[name]
 
     encoded = read("receipt.json")
     if sha256(encoded).hexdigest() != receipt_sha256:
@@ -250,12 +270,16 @@ def verify_run(directory: Path, receipt_sha256: str) -> dict[str, object]:
         receipt = decode_json_object(encoded)
         if canonical_json(receipt) != encoded:
             raise ValueError
-        run_id = directory.name
-        _validate_receipt(run_id, receipt, read)
-        plan = receipt["plan_sha256"]
+        _validate_receipt(directory.name, receipt, read)
+        return receipt, records
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         raise ConfigurationError("The guest run records are incomplete or inconsistent") from exc
+
+
+def verify_run(directory: Path, receipt_sha256: str) -> dict[str, object]:
+    """Check retained records without opening the store, boot files or KVM."""
+    receipt, _ = read_verified_run(directory, receipt_sha256)
     return {
-        "ok": True, "run_id": run_id, "receipt_sha256": receipt_sha256, "plan_sha256": plan,
+        "ok": True, "run_id": directory.name, "receipt_sha256": receipt_sha256, "plan_sha256": receipt["plan_sha256"],
         "run_ok": receipt["ok"], "outcome": receipt["outcome"], "cleanup": receipt["cleanup"],
     }

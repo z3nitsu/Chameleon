@@ -434,6 +434,15 @@ class EvidenceBundle:
 
     def verify(self) -> tuple[Event, ...]:
         events = self.events()
+        if (
+            self.manifest.run.fixture_id == "application-guest"
+            or "application-trace" in dict(self.manifest.run.collectors)
+            or {"application-console", "application-receipt", "application-plan"}.intersection(self._artifacts)
+        ):
+            from .application_trace import verify_application_trace
+
+            verify_application_trace(self, events)
+            return events
         for name, record in self._artifacts.items():
             with _checked_file(_raw_path(self._path, name), record):
                 pass

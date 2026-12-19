@@ -49,7 +49,6 @@ _REPORT_LIMITATIONS = (
     "Absence requires completed runs, matching complete controller UTC windows, and matchable observations.",
     "Collection scope and clock labels are recorded declarations. Integrity checks cover the stored bytes.",
     "Recorded wall durations include the experiment lifecycle and can be affected by host clock changes.",
-    "Resource summaries contain measured sample extrema for guest and host scopes.",
 )
 
 Scope = tuple[str, EventType]
@@ -211,7 +210,8 @@ class _Run:
         return index is not None and index.overlaps_incomplete_key(pattern)
 
     def observe_resource(self, payload: ResourceSample, event: Event) -> None:
-        if payload.scope == "process":
+        # Only the verified application journal binds exactly one supervised process and one wait4 sample.
+        if payload.scope == "process" and self.bundle.manifest.run.fixture_id != "application-guest":
             self.process_resource_samples += 1
             return
         for name in _RESOURCE_METRICS:
@@ -568,6 +568,11 @@ def compare_bundles(
     broker_measurement_count = sum(len(run.broker_measurements) for run in runs)
     version = report_schema_version if report_schema_version is not None else (2 if broker_measurement_count else 1)
     limitations = list(_REPORT_LIMITATIONS)
+    if baseline[0].manifest.run.fixture_id == "application-guest":
+        limitations.append("Each process sample reports total CPU time and peak resident bytes for one supervised child.")
+        limitations.append("Guest file observations cover only top-level /tmp notifications and can be coalesced.")
+    else:
+        limitations.append("Resource summaries contain measured sample extrema for guest and host scopes.")
     if baseline[0].manifest.run.fixture_id == SYNTHETIC_COMPARISON_FIXTURE:
         limitations.insert(0, SYNTHETIC_COMPARISON_NOTICE)
     if use_blackout_root:

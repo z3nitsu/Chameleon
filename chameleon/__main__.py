@@ -87,12 +87,17 @@ def main(argv: list[str] | None = None) -> int:
                 from .application_run import recover_application
 
                 output = recover_application(args.runs)
-            elif args.action == "verify-run":
-                from .application_run import verify_run
-
+            elif args.action in ("verify-run", "export-trace"):
                 if len(args.receipt_sha256) != 1:
                     raise ConfigurationError("Supply --receipt-sha256 exactly once")
-                output = verify_run(args.directory, args.receipt_sha256[0])
+                if args.action == "export-trace":
+                    from .application_trace import export_trace
+
+                    output = export_trace(args.directory, args.evidence, args.receipt_sha256[0])
+                else:
+                    from .application_run import verify_run
+
+                    output = verify_run(args.directory, args.receipt_sha256[0])
             elif len(args.store) != 1 or len(args.sha256) != 1:
                 raise ConfigurationError("Supply --store and --sha256 exactly once each")
             elif args.action == "import":

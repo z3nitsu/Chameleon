@@ -2,6 +2,7 @@
 """Application run storage and refusal paths. No hypervisor is started here."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
 from hashlib import sha256
 from io import StringIO
 import json
@@ -14,11 +15,23 @@ from unittest.mock import patch
 
 from chameleon.__main__ import main
 from chameleon.application_guest import GuestImage
+from chameleon.application_recovery import STAGES
 from chameleon.application_run import _guest_outcome, run_application, verify_run
 from chameleon.application_vm import _argv, _sealed
 from chameleon.config import ConfigurationError
 from chameleon.controller import RunCancelled
+from chameleon.qemu_guard_identity import QemuGuardIdentity
 from chameleon.qemu_native_firmware import NativeQemuFirmware, NATIVE_QEMU_FIRMWARE_FILES
+
+
+def stage_facts(boot_id="6840b104-2af1-4c25-8f53-bfea46f7876f"):
+    owner = QemuGuardIdentity(43, boot_id, 156, 8, 91, 4, 123, 4, 22, 8, 1, 7, 200)
+    return dict(zip(STAGES, [
+        {"argv_sha256": "8" * 64}, asdict(owner),
+        {"qmp": "prelaunch", "block_devices": 0, "nics": 0, "monitor_sockets": 1,
+         "socket_creation": "denied", "loopback_connect": "denied-ipv4-ipv6"},
+        {"acknowledged": True}, {"reaped": True},
+    ], strict=True))
 
 
 def image(runs=Path("/test/runs")):
@@ -108,7 +121,7 @@ class GuestRunTests(unittest.TestCase):
 
             def simulate(image, fd, budget, record):
                 for stage in ("dispatch", "owner", "admitted", "resumed", "retired"):
-                    record(stage, {})
+                    record(stage, stage_facts()[stage])
                 os.write(fd, raw)
 
             self.launch.side_effect = simulate
@@ -130,7 +143,7 @@ class GuestRunTests(unittest.TestCase):
     def test_verify_rejects_every_modified_record_and_inconsistent_repin(self):
         def simulate(image, fd, budget, record):
             for stage in ("dispatch", "owner", "admitted", "resumed", "retired"):
-                record(stage, {})
+                record(stage, stage_facts()[stage])
             os.write(fd, b"CHAMELEON READY 1\nCHAMELEON RESULT exit 0 -\nCHAMELEON END 1\n")
 
         self.launch.side_effect = simulate
@@ -161,9 +174,9 @@ class GuestRunTests(unittest.TestCase):
                                                   (TimeoutError(), "deadline")), 1):
             def simulate(image, fd, budget, record):
                 for stage in ("dispatch", "owner", "admitted"):
-                    record(stage, {})
+                    record(stage, stage_facts()[stage])
                 os.write(fd, b"prefix")
-                record("retired", {})
+                record("retired", stage_facts()["retired"])
                 raise error
 
             self.launch.side_effect = simulate
@@ -175,7 +188,7 @@ class GuestRunTests(unittest.TestCase):
 
     def test_uncertain_cleanup_quarantines_root(self):
         def simulate(image, fd, budget, record):
-            record("dispatch", {})
+            record("dispatch", stage_facts()["dispatch"])
             raise OSError
 
         self.launch.side_effect = simulate
