@@ -34,6 +34,8 @@ The run root and console use independent Linux advisory locks. Recovery depends 
 
 Shared service workers can still be syncing a checkpoint after a guest exits. The controller retains the directory descriptor and lease until its writer has stopped, including on guest cleanup failure. A stalled filesystem can delay this step. A closed channel with an unfinished TLS exchange leaves service coverage incomplete. A crash can lose the last observation before durable publication. [Session verification](APPLICATIONS.md#verify-an-entire-shared-session) detects mixed launches against trusted pins but cannot recover missing traffic or authenticate records if the controller and pins are compromised.
 
+[Capacity checks](APPLICATIONS.md#estimate-shared-guest-capacity) assume trustworthy procfs and cgroup v2 mounts and stable membership. Counters are sampled separately and simultaneous controllers can observe the same free capacity. Apply external resource limits to the workload and leave headroom for recovery. Worker submission must finish before any member can touch a run root. A task limit reached later can still interrupt provisioning, so verify individual retirement records even on group failure.
+
 The [offline HTML exporter](COMPARISON.md#export-a-verified-html-comparison) renders only a recomputed strict comparison. It escapes untrusted values as text and allows a single stylesheet by digest. Keep output directories separate from evidence, including through mount aliases. The operator must keep both locations exclusive and stable during export. HTML copies contain potentially sensitive observations and have no built-in authenticity check when reopened.
 
 ## Threats and required controls

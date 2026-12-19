@@ -56,6 +56,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
 
     application = commands.add_parser("application", help="Inspect, retain and provision reviewed Linux applications")
     intake = application.add_subparsers(dest="action", required=True)
+    intake.add_parser("capacity", help="Estimate shared guest capacity without preparing or starting VMs",
+                      allow_abbrev=False)
     inspect = intake.add_parser("inspect", help="Identify a bounded x86-64 ELF file")
     inspect.add_argument("source", type=Path)
     retain = intake.add_parser("import", help="Store a digest-pinned application privately on Linux", allow_abbrev=False)

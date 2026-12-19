@@ -120,6 +120,22 @@ Each explicit world boots the same image with a loopback-only resolver file. Bla
 
 Use `application plan-shared` to review a group of independently enrolled guests. Each guest gets its own run directory, volatile memory, service channel and shaping policy. A single controller supplies DNS, HTTP and HTTPS. Guests cannot address one another. Run separate groups with distinct run directories and test credentials for independent environments. Each invocation creates a fresh service instance.
 
+### Estimate shared guest capacity
+
+Run the following command as the lab operator in the same Linux cgroup as the intended controller. It reads local resource counters without a guest profile, store, private key or VM.
+
+```sh
+python -m chameleon application capacity
+```
+
+`ok` means the measurement succeeded. `estimated_max_guests` can be zero. The estimate uses the smallest of three limits.
+
+- Half the available memory divided by 384 MiB per guest. This budgets 256 MiB of guest RAM and 128 MiB for QEMU and temporary image copies. The runner takes the minimum of host `MemAvailable` and remaining memory at each visible cgroup v2 level. At each level it subtracts `memory.current` from the tighter finite value of `memory.high` and `memory.max`, flooring the result at zero. The estimator treats the throttling threshold as a ceiling.
+- Remaining tasks divided by 12, a planning allowance for controller workers and QEMU threads. Each visible ancestor's `pids.current` is charged against its own `pids.max`.
+- The per-invocation safety cap of 16 machines.
+
+A `null` cgroup reading means there was no visible finite limit for that resource. Shared launches require a readable unified hierarchy under `/sys/fs/cgroup` and reject legacy memory or task controllers. The estimate cannot see hidden ancestor limits, reserve resources, or predict CPU contention, storage use or exact thread demand. Budget other simultaneous groups separately. Repeat measurements when changing workloads.
+
 ### Prepare a test origin
 
 Build the current supervisor as above with the adjacent [serial relay](../fixtures/application_shared.h). The kernel also needs a second 8250 serial port. The [HTTPS example](../fixtures/application_https_example.c) needs static OpenSSL libraries and their development dependencies. Run the commands from the repository root with `private` pointing to the protected directory outside the checkout from the profile example.
@@ -180,7 +196,7 @@ python -m chameleon application run-shared "$private/group.json" --store "$priva
   --private-key "$private/key.pem" --plan-sha256 "$GROUP_PLAN" --authorize-guests
 ```
 
-The runner accepts 1–16 machines per invocation. This is a safety cap. Each VM needs one vCPU and 256 MiB of RAM. The runner checks host and visible cgroup v2 memory headroom before preparing images and again before launch. The check does not reserve resources. Budget separately for concurrent groups, CPU contention, host overhead and evidence storage. All members must pass paused admission before any can resume. Resume and retirement are independent, so a failed group may contain completed runs. Inspect each machine's `outcome`, `cleanup`, `service_complete` and `attempts` when present. Preserve the group result and individual receipt pins privately. Recover each affected run root separately.
+The runner checks [capacity](#estimate-shared-guest-capacity) before preparing images and again before launch. Each VM uses one vCPU. All members must pass paused admission before any can resume. Resume and retirement are independent, so a failed group may contain completed runs. Inspect each machine's `outcome`, `cleanup`, `service_complete` and `attempts` when present. Preserve the group result and individual receipt pins privately. Recover each affected run root separately.
 
 The controller submits all guest workers before allowing any of them to open a run root. If a worker cannot be started during submission, the entire launch is refused. A later failure can leave individual journals. Cancellation releases workers waiting at paused admission and each owner still attempts retirement. Check cleanup before retrying.
 
@@ -275,6 +291,8 @@ python -m chameleon application recover "$private/runs"
 ```
 
 Recovery checks the journal, console inode and inherited lock. When a recorded owner lacks a retirement acknowledgement, recovery requires proof that its PID is absent in the original boot and namespace context. It never signals a process. A valid pending receipt keeps its result. Otherwise a recoverable attempt receives an `interrupted` receipt with its original console bytes and no inferred application result. Repeating recovery returns `recovered: null` when idle.
+
+A capacity refusal happens before automatic recovery. The interrupted journals remain in their original run roots. Use `application recover` on each root to reconcile them without needing enough headroom to boot another group. Keep the returned receipt pins together with the interrupted plan. Verify that session separately from any subsequent launch.
 
 If the lock is busy, retry after the current owner exits. An occupied PID, changed boot context without retirement proof, ambiguous journal, legacy active run or unconfirmed final receipt can block recovery. Preserve the complete directory and keep it quarantined until an authorized operator independently confirms retirement. Never signal a process using a saved PID alone. A leftover `.starting-*` directory predates launch and is ignored.
 

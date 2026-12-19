@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 
-from .application_group import MAX_GUESTS
+from .application_capacity import MAX_GUESTS
 from .application_guest import MEMORY_MIB
 from .application_packets import PACKET_COLLECTOR
 from .application_recovery import STAGES

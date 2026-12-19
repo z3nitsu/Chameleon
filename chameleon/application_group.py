@@ -9,6 +9,7 @@ import sys
 from threading import Barrier, Event
 from uuid import uuid4
 
+from .application_capacity import MAX_GUESTS, check_capacity as _check_capacity
 from .application_channel import ServiceChannel
 from .application_guest import GuestImage, MEMORY_MIB, prepare_guest
 from .application_packets import read_scheduler
@@ -21,7 +22,6 @@ from .run_cancellation import cancellation_signals
 
 _GROUP = {"version", "environment", "certificate", "certificate_sha256", "machines"}
 _MACHINE = {"id", "profile", "application_sha256", "broken", "delay_ms", "loss_percent", "seed"}
-MAX_GUESTS = 16
 
 
 def _read(path: Path, size: int, label: str) -> bytes:
@@ -65,31 +65,6 @@ def _prepare(path: Path, store: Path) -> tuple[dict, dict[str, GuestImage], byte
                      for name, image in guests.items()},
     }
     return manifest, guests, certificate
-
-
-def _check_capacity(count: int) -> None:
-    # Leave headroom for QEMU, transient image copies and other lab users.
-    available = next(int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()
-                     if line.startswith("MemAvailable:"))
-    # Visible cgroup v2 ancestors may impose tighter limits than the host.
-    root = Path("/sys/fs/cgroup")
-    for line in Path("/proc/self/cgroup").read_text().splitlines():
-        if not line.startswith("0::/"):
-            continue
-        relative = Path(line[4:])
-        if relative.is_absolute() or ".." in relative.parts:
-            raise ConfigurationError("Cannot determine the visible memory limits")
-        for level in (relative, *relative.parents):
-            directory = root / level
-            try:
-                limit = (directory / "memory.max").read_text().strip()
-            except FileNotFoundError:
-                continue
-            if limit != "max":
-                remaining = int(limit) - int((directory / "memory.current").read_text())
-                available = min(available, remaining // 1024)
-    if count * (MEMORY_MIB + 128) * 1024 > available // 2:
-        raise ConfigurationError("Insufficient available memory for the requested concurrent guests")
 
 
 def shared_applications(path: Path, store: Path, *, key: Path | None = None, pin: str | None = None,

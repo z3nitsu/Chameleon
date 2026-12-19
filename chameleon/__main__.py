@@ -83,6 +83,10 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.action == "inspect":
                 output = inspect_application(args.source)
+            elif args.action == "capacity":
+                from .application_capacity import shared_capacity
+
+                output = shared_capacity()
             elif args.action == "verify-shared":
                 from .application_roster import verify_shared
 
