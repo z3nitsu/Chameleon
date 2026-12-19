@@ -3,6 +3,7 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import asdict
 from hashlib import sha256
 import os
 import signal
@@ -159,7 +160,8 @@ def provision(
                 raise RecoveryRequired("Unexpected guard exit")
             identity = read_qemu_guard_identity(child.pid, pidfd, budget)
             process = _open_directory(stack, str(child.pid), parent=proc)
-            record("owner", {"pid": child.pid, "start_ticks": identity.start_ticks, "boot_id": identity.boot_id})
+            # The guard cannot exec before the complete recovery identity is durable.
+            record("owner", asdict(identity))
             executable.recheck()
             firmware.recheck()
             budget.check()

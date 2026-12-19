@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Serialize private application runs and retain partial evidence on failure."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from hashlib import sha256
 import os
@@ -13,17 +14,14 @@ from uuid import uuid4
 
 from . import boot_artifacts as boot
 from .application_guest import SERIAL_LIMIT, parse_console, prepare_guest
+from .application_recovery import ACTIVE as _ACTIVE, STAGES as _STAGES, lock_root, publish_record, reconcile
 from .application_vm import provision
 from .config import ConfigurationError, decode_json_object
 from .controller import Budget, RunCancelled
 from .evidence_manifest import canonical_json
-from .linux_file_publication import rename_noreplace, write_private_file
-from .operator_files import read_operator_file
+from .linux_file_publication import rename_noreplace
+from .operator_files import private_path, read_operator_file
 from .run_cancellation import cancellation_signals
-
-_STAGES = ("dispatch", "owner", "admitted", "resumed", "retired")
-_ACTIVE = "active"
-
 
 def _guest_outcome(raw: bytes) -> tuple[str, dict[str, object] | None]:
     if raw in (b"CHAMELEON REFUSED 1\n", b"CHAMELEON REFUSED 1\r\n"):
@@ -75,32 +73,31 @@ def run_application(
     uid = os.geteuid()
     with cancellation_signals() as cancel, ExitStack() as stack:
         try:
-            dirs, flags = boot._linux_flags()
-            chain = boot._directory_chain(str(root), uid, dirs, stack)
+            chain, dirs, flags = lock_root(stack, root)
             parent = chain[-1]
-            if stat.S_IMODE(parent.initial.st_mode) != 0o700 or os.path.samestat(parent.initial, store.stat()):
+            if os.path.samestat(parent.initial, store.stat()):
                 raise ConfigurationError("Choose a separate private guest run directory")
-            fcntl.flock(parent.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            # An interrupted run keeps the fixed name and blocks further dispatch.
-            os.mkdir(_ACTIVE, 0o700, dir_fd=parent.fd)
-            os.fsync(parent.fd)
-            directory = os.open(_ACTIVE, dirs, dir_fd=parent.fd)
+            recovered = reconcile(chain, dirs, flags, _validate_receipt)
+            # Only make a run active after its plan, initial identity and empty
+            # locked console are durable. A staging directory can never launch.
+            current = ".starting-" + run_id
+            os.mkdir(current, 0o700, dir_fd=parent.fd)
+            directory = os.open(current, dirs, dir_fd=parent.fd)
             stack.callback(os.close, directory)
             identity = os.fstat(directory)
             if stat.S_IMODE(identity.st_mode) != 0o700 or identity.st_uid != uid:
                 raise ConfigurationError("Unsafe guest run directory")
-        except (OSError, boot.BootArtifactError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             raise ConfigurationError("Guest run storage is unavailable, busy or has an unresolved active run") from exc
 
         def recheck() -> None:
             boot._check_chain(chain, exact_private=False)
-            if boot._identity(boot._entry_stat(_ACTIVE, parent.fd)) != boot._identity(identity):
+            if boot._identity(boot._entry_stat(current, parent.fd)) != boot._identity(identity):
                 raise ConfigurationError("Guest run directory changed")
 
         def save(name: str, data: bytes) -> None:
             recheck()
-            write_private_file(directory, flags, name, data, uid)
-            os.fsync(directory)
+            publish_record(directory, flags, name, data)
             recheck()
 
         stages: dict[str, dict[str, object]] = {}
@@ -115,11 +112,18 @@ def run_application(
         try:
             save("plan.json", image.manifest)
             started = time_ns()
-            save("start.json", canonical_json({"run_id": run_id, "plan_sha256": plan_sha256, "time_ns": started}))
             serial = os.open("console.raw", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC |
                              os.O_NOFOLLOW, 0o600, dir_fd=directory)
             stack.callback(os.close, serial)
-            os.fsync(directory)
+            fcntl.flock(serial, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(serial)
+            lease = {"device": info.st_dev, "inode": info.st_ino}
+            save("start.json", canonical_json({"run_id": run_id, "plan_sha256": plan_sha256, "time_ns": started,
+                                               "console_lease": lease}))
+            rename_noreplace(parent.fd, current, _ACTIVE)
+            current = _ACTIVE
+            os.fsync(parent.fd)
+            recheck()
             budget = Budget(run_id, monotonic() + 45, cancel)
             outcome = "completed"
             try:
@@ -141,7 +145,7 @@ def run_application(
             ok = result is not None and result["kind"] == "exit" and result["code"] == 0
             cleanup = "retired" if retired else ("unconfirmed" if "dispatch" in stages else "not-started")
             receipt = {
-                "schema_version": 1, "run_id": run_id, "plan_sha256": plan_sha256,
+                "schema_version": 2, "run_id": run_id, "plan_sha256": plan_sha256, "console_lease": lease,
                 "ok": ok, "outcome": outcome, "cleanup": cleanup, "result": result,
                 "console_bytes": len(raw), "console_sha256": sha256(raw).hexdigest(),
                 "stages": stages, "started_ns": started, "finished_ns": time_ns(),
@@ -155,11 +159,77 @@ def run_application(
                 if boot._identity(boot._entry_stat(run_id, parent.fd)) != boot._identity(identity):
                     raise ConfigurationError("Published run identity changed")
             return {
-                **receipt, "stages": list(stages), "receipt_sha256": sha256(data).hexdigest(),
+                **{k: v for k, v in receipt.items() if k != "console_lease"},
+                "recovered": recovered, "stages": list(stages), "receipt_sha256": sha256(data).hexdigest(),
                 "result": None if result is None else {"kind": result["kind"], "code": result["code"]},
             }
         except (OSError, ValueError) as exc:
             raise ConfigurationError("Could not finalize the run. Preserve the private run directory for recovery") from exc
+
+
+def recover_application(runs: Path) -> dict[str, object]:
+    """Reconcile a run without access to the application, kernel or emulator."""
+    if sys.platform != "linux":
+        raise ConfigurationError("Guest recovery requires Linux")
+    try:
+        with ExitStack() as stack:
+            chain, dirs, flags = lock_root(stack, private_path(runs, "application runs"))
+            return {"ok": True, "recovered": reconcile(chain, dirs, flags, _validate_receipt)}
+    except (OSError, TypeError, KeyError, ValueError, RecursionError) as exc:
+        raise ConfigurationError("Guest recovery remains blocked. Preserve the private run directory") from exc
+
+
+def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) -> None:
+    version, stages = receipt["schema_version"], receipt["stages"]
+    if (
+        not re.fullmatch("[0-9a-f]{32}", run_id) or receipt["run_id"] != run_id
+        or type(version) is not int or version not in (1, 2)
+        or type(stages) is not dict or stages.keys() - set(_STAGES)
+        or type(receipt["started_ns"]) is not int or receipt["started_ns"] <= 0
+        or type(receipt["finished_ns"]) is not int or receipt["finished_ns"] <= 0
+    ):
+        raise ValueError
+    plan = sha256(read("plan.json")).hexdigest()
+    start = {"run_id": run_id, "plan_sha256": plan, "time_ns": receipt["started_ns"]}
+    if version == 2:
+        start["console_lease"] = receipt["console_lease"]
+    if plan != receipt["plan_sha256"] or read("start.json") != canonical_json(start):
+        raise ValueError
+    for index, stage in enumerate(_STAGES):
+        if stage not in stages:
+            continue
+        event = stages[stage]
+        if (
+            (stage != "retired" and not all(s in stages for s in _STAGES[:index]))
+            or event["run_id"] != run_id or event["stage"] != stage
+            or read(stage + ".json") != canonical_json(event)
+        ):
+            raise ValueError
+    raw = read("console.raw")
+    if len(raw) != receipt["console_bytes"] or sha256(raw).hexdigest() != receipt["console_sha256"]:
+        raise ValueError
+    interrupted = receipt["outcome"] == "interrupted" and version == 2
+    if interrupted:
+        expected = "retired" if "retired" in stages else ("absent" if "owner" in stages else "not-started")
+        if receipt["cleanup"] != expected or ("retired" in stages and "dispatch" not in stages):
+            raise ValueError
+    elif (
+        receipt["cleanup"] not in ("not-started", "retired")
+        or (receipt["cleanup"] == "retired") != ("retired" in stages)
+        or ("dispatch" in stages) != ("retired" in stages)
+    ):
+        raise ValueError
+    if interrupted or receipt["outcome"] in ("cancelled", "deadline", "provider-error", "incomplete"):
+        if receipt["result"] is not None or receipt["ok"] is not False:
+            raise ValueError
+    else:
+        outcome, result = _guest_outcome(raw)
+        if (
+            stages.keys() != set(_STAGES) or receipt["outcome"] != outcome
+            or receipt["ok"] is not (outcome == "completed")
+            or canonical_json(receipt["result"]) != canonical_json(result)
+        ):
+            raise ValueError
 
 
 def verify_run(directory: Path, receipt_sha256: str) -> dict[str, object]:
@@ -177,38 +247,11 @@ def verify_run(directory: Path, receipt_sha256: str) -> dict[str, object]:
         raise ConfigurationError("The guest receipt does not match the supplied digest")
     try:
         receipt = decode_json_object(encoded)
-        run_id = receipt["run_id"]
-        stages = receipt["stages"]
-        if (
-            not re.fullmatch("[0-9a-f]{32}", run_id) or directory.name != run_id
-            or type(receipt["schema_version"]) is not int or receipt["schema_version"] != 1
-            or canonical_json(receipt) != encoded or type(stages) is not dict or stages.keys() - set(_STAGES)
-            or receipt["cleanup"] not in ("not-started", "retired")
-            or (receipt["cleanup"] == "retired") != ("retired" in stages)
-            or ("dispatch" in stages) != ("retired" in stages)
-        ):
+        if canonical_json(receipt) != encoded:
             raise ValueError
-        plan = sha256(read("plan.json")).hexdigest()
-        start = {"run_id": run_id, "plan_sha256": plan, "time_ns": receipt["started_ns"]}
-        if plan != receipt["plan_sha256"] or read("start.json") != canonical_json(start):
-            raise ValueError
-        for stage, event in stages.items():
-            if event["run_id"] != run_id or event["stage"] != stage or read(stage + ".json") != canonical_json(event):
-                raise ValueError
-        raw = read("console.raw")
-        if len(raw) != receipt["console_bytes"] or sha256(raw).hexdigest() != receipt["console_sha256"]:
-            raise ValueError
-        if receipt["outcome"] in ("cancelled", "deadline", "provider-error", "incomplete"):
-            if receipt["result"] is not None or receipt["ok"] is not False:
-                raise ValueError
-        else:
-            outcome, result = _guest_outcome(raw)
-            if (
-                stages.keys() != set(_STAGES) or receipt["outcome"] != outcome
-                or receipt["ok"] is not (outcome == "completed")
-                or canonical_json(receipt["result"]) != canonical_json(result)
-            ):
-                raise ValueError
+        run_id = directory.name
+        _validate_receipt(run_id, receipt, read)
+        plan = receipt["plan_sha256"]
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         raise ConfigurationError("The guest run records are incomplete or inconsistent") from exc
     return {

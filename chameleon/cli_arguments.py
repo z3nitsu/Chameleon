@@ -69,6 +69,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                                  allow_abbrev=False)
     verified.add_argument("directory", type=Path, help="Private directory for the completed run")
     verified.add_argument("--receipt-sha256", action="append", required=True, help="Previously retained receipt digest")
+    recover = intake.add_parser("recover", help="Reconcile an interrupted run without starting a guest", allow_abbrev=False)
+    recover.add_argument("runs", type=Path, help="Private run root from the guest profile")
     for operation in (plan, guest):
         operation.add_argument("--profile", type=Path, required=True, action="append", help="Private approved guest profile")
     for operation in (retain, check, plan, guest):

@@ -83,6 +83,10 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.action == "inspect":
                 output = inspect_application(args.source)
+            elif args.action == "recover":
+                from .application_run import recover_application
+
+                output = recover_application(args.runs)
             elif args.action == "verify-run":
                 from .application_run import verify_run
 

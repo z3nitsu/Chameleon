@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Reconcile a diskless guest journal without interacting with a live process."""
+
+from collections.abc import Callable
+from contextlib import ExitStack
+from hashlib import sha256
+import os
+from pathlib import Path
+import re
+import stat
+from time import monotonic, time_ns
+from uuid import uuid4
+
+from . import boot_artifacts as boot
+from .application_guest import SERIAL_LIMIT
+from .config import ConfigurationError, decode_json_object
+from .controller import Budget
+from .evidence_manifest import canonical_json
+from .linux_file_publication import rename_noreplace, write_private_file
+from .qemu_guard_identity import QemuGuardIdentity
+from .qemu_guard_retirement import prove_qemu_guard_absent
+
+STAGES = ("dispatch", "owner", "admitted", "resumed", "retired")
+ACTIVE = "active"
+
+
+def publish_record(directory: int, flags: int, name: str, raw: bytes) -> None:
+    # A killed publisher may leave an uncommitted private temporary file.
+    pending = f".writing-{uuid4().hex}"
+    write_private_file(directory, flags, pending, raw, os.geteuid())
+    os.fsync(directory)
+    rename_noreplace(directory, pending, name)
+    os.fsync(directory)
+
+
+def lock_root(stack: ExitStack, root: Path) -> tuple[list[boot._Directory], int, int]:
+    import fcntl
+
+    dirs, flags = boot._linux_flags()
+    chain = boot._directory_chain(str(root), os.geteuid(), dirs, stack)
+    if stat.S_IMODE(chain[-1].initial.st_mode) != 0o700:
+        raise ConfigurationError("Require an exclusive private guest run directory")
+    fcntl.flock(chain[-1].fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    boot._check_chain(chain)
+    return chain, dirs, flags
+
+
+def _read(directory: int, flags: int, name: str) -> bytes:
+    maximum = SERIAL_LIMIT if name == "console.raw" else 32768
+    before = boot._entry_stat(name, directory)
+    if (
+        not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or before.st_nlink != 1
+        or before.st_dev != os.fstat(directory).st_dev or stat.S_IMODE(before.st_mode) != 0o600
+        or before.st_size > maximum
+    ):
+        raise ConfigurationError("Invalid recovery record")
+    fd = os.open(name, flags, dir_fd=directory)
+    try:
+        expected = boot._state(before, exact=True)
+        if boot._state(os.fstat(fd), exact=True) != expected:
+            raise ConfigurationError("Recovery record changed")
+        data = os.read(fd, maximum + 1)
+        if len(data) != before.st_size or boot._state(boot._entry_stat(name, directory), exact=True) != expected:
+            raise ConfigurationError("Recovery record changed")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _validate_prefix(read: Callable[[str], bytes], names: set[str], run_id: str) -> dict[str, dict]:
+    stages = {}
+    for index, name in enumerate(STAGES):
+        if f"{name}.json" not in names:
+            continue
+        raw = read(f"{name}.json")
+        event = decode_json_object(raw)
+        if (
+            event.keys() != {"run_id", "stage", "time_ns", "facts"} or event["run_id"] != run_id
+            or event["stage"] != name or type(event["time_ns"]) is not int or event["time_ns"] <= 0
+            or type(event["facts"]) is not dict or canonical_json(event) != raw
+            or (name != "retired" and len(stages) != index)
+        ):
+            raise ConfigurationError("Invalid guest lifecycle journal")
+        facts = event["facts"]
+        if name == "dispatch":
+            if facts.keys() != {"argv_sha256"} or not re.fullmatch("[0-9a-f]{64}", facts["argv_sha256"]):
+                raise ConfigurationError("Invalid dispatch identity")
+        elif name == "owner":
+            QemuGuardIdentity(**facts)
+        elif name == "admitted":
+            if canonical_json(facts) != canonical_json({
+                "qmp": "prelaunch", "block_devices": 0, "nics": 0, "monitor_sockets": 1,
+                "socket_creation": "denied", "loopback_connect": "denied-ipv4-ipv6",
+            }):
+                raise ConfigurationError("Invalid guest admission")
+        elif name == "resumed":
+            if canonical_json(facts) != b'{"acknowledged":true}':
+                raise ConfigurationError("Invalid guest resume acknowledgement")
+        elif not stages or canonical_json(facts) != b'{"reaped":true}':
+            raise ConfigurationError("Invalid guest retirement")
+        stages[name] = event
+    return stages
+
+
+def reconcile(
+    chain: list[boot._Directory], dirs: int, flags: int, validate: Callable[[str, dict, Callable[[str], bytes]], None],
+) -> dict[str, object] | None:
+    """Only the run-root lease holder may publish the interrupted attempt."""
+    import fcntl
+
+    parent = chain[-1].fd
+    try:
+        initial = boot._entry_stat(ACTIVE, parent)
+    except FileNotFoundError:
+        return None
+    with ExitStack() as stack:
+        directory = os.open(ACTIVE, dirs, dir_fd=parent)
+        stack.callback(os.close, directory)
+        if (
+            not os.path.samestat(initial, os.fstat(directory)) or initial.st_uid != os.geteuid()
+            or initial.st_dev != os.fstat(parent).st_dev or stat.S_IMODE(initial.st_mode) != 0o700
+        ):
+            raise ConfigurationError("Unsafe recovery directory")
+        allowed = {"plan.json", "start.json", "receipt.json", "console.raw", *(s + ".json" for s in STAGES)}
+        names = set()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if len(names) >= 32 or (entry.name not in allowed and not re.fullmatch(r"\.writing-[0-9a-f]{32}", entry.name)):
+                    raise ConfigurationError("Unexpected recovery inventory")
+                names.add(entry.name)
+
+        def read(name: str) -> bytes:
+            return _read(directory, flags, name)
+
+        start = decode_json_object(read("start.json"))
+        run_id = start["run_id"]
+        plan = sha256(read("plan.json")).hexdigest()
+        if not re.fullmatch("[0-9a-f]{32}", run_id) or plan != start["plan_sha256"]:
+            raise ConfigurationError("Recovery plan identity differs")
+        serial = os.open("console.raw", flags, dir_fd=directory)
+        stack.callback(os.close, serial)
+        fcntl.flock(serial, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        info = os.fstat(serial)
+        lease = {"device": info.st_dev, "inode": info.st_ino}
+        if canonical_json(start["console_lease"]) != canonical_json(lease):
+            raise ConfigurationError("Recovery console identity differs")
+        stages = _validate_prefix(read, names, run_id)
+        if "owner" in stages and "retired" not in stages:
+            identity = QemuGuardIdentity(**stages["owner"]["facts"])
+            if prove_qemu_guard_absent(identity, Budget(run_id, monotonic() + 5)) is not True:
+                raise ConfigurationError("The recorded guest PID is still occupied")
+        os.fsync(serial)
+        raw = read("console.raw")
+        if not os.path.samestat(info, boot._entry_stat("console.raw", directory)):
+            raise ConfigurationError("Recovery console changed")
+        if "receipt.json" in names:
+            data = read("receipt.json")
+            receipt = decode_json_object(data)
+            if canonical_json(receipt) != data or canonical_json(receipt["stages"]) != canonical_json(stages):
+                raise ConfigurationError("Incomplete final guest receipt")
+            validate(run_id, receipt, read)
+        else:
+            cleanup = "retired" if "retired" in stages else ("absent" if "owner" in stages else "not-started")
+            receipt = {
+                "schema_version": 2, "run_id": run_id, "plan_sha256": plan,
+                "ok": False, "outcome": "interrupted", "cleanup": cleanup, "result": None,
+                "console_bytes": len(raw), "console_sha256": sha256(raw).hexdigest(), "console_lease": lease,
+                "stages": stages, "started_ns": start["time_ns"], "finished_ns": time_ns(),
+            }
+            validate(run_id, receipt, read)
+            data = canonical_json(receipt)
+            publish_record(directory, flags, "receipt.json", data)
+        boot._check_chain(chain, exact_private=False)
+        if boot._identity(initial) != boot._identity(boot._entry_stat(ACTIVE, parent)):
+            raise ConfigurationError("Active run identity changed")
+        rename_noreplace(parent, ACTIVE, run_id)
+        os.fsync(parent)
+        if not os.path.samestat(initial, boot._entry_stat(run_id, parent)):
+            raise ConfigurationError("Recovered run identity changed")
+        return {
+            "run_id": run_id, "outcome": receipt["outcome"], "cleanup": receipt["cleanup"],
+            "run_ok": receipt["ok"], "receipt_sha256": sha256(data).hexdigest(),
+        }
