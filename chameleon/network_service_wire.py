@@ -45,6 +45,7 @@ def _canonical_ipv4(value: str | None) -> IPv4Address | None:
 
 def dns_reply(
     request: bytes, *, response: Literal["address", "nxdomain"], answer_address: str | None,
+    api: bool = False,
 ) -> bytes | None:
     """Reply to one complete fixture IN A query using the supplied service policy.
 
@@ -52,13 +53,14 @@ def dns_reply(
     for NXDOMAIN. Unknown questions, other sections, recursion and forwarding
     are outside this responder. The optional request RD bit is only echoed.
     """
-    if type(request) is not bytes or len(request) != MAX_DNS_REQUEST_BYTES:
+    expected = b"\x03api" + _DNS_QUESTION if api else _DNS_QUESTION
+    if type(request) is not bytes or len(request) != _DNS_HEADER.size + len(expected):
         return None
     identifier, flags, questions, answers, authority, additional = _DNS_HEADER.unpack_from(request)
     question = request[_DNS_HEADER.size:]
     if (
         flags & ~_RECURSION_DESIRED or (questions, answers, authority, additional) != (1, 0, 0, 0)
-        or question.lower() != _DNS_QUESTION or type(response) is not str
+        or question.lower() != expected or type(response) is not str
     ):
         return None
 

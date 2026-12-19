@@ -127,7 +127,10 @@ test('shared HTTPS evidence must reference a simulator observation', () => {
   assert.ok(validComparisonFindings(input));
   row.request.host = 'other.test:443';
   assert.equal(validComparisonFindings(input), false);
-  row.request.host = 'fixture.test:443';
+  row.request.host = 'api.fixture.test:443';
+  assert.equal(validComparisonFindings(input), false);
+  row.request.target = '/health';
+  assert.ok(validComparisonFindings(input));
   row.candidate[0].runs[0].example.raw_ref.artifact_id = 'application-console';
   assert.equal(validComparisonFindings(input), false);
 });

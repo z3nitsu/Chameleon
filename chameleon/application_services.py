@@ -21,6 +21,12 @@ MAX_EXCHANGES = 8
 MAX_RECORDS = 64
 LIMITS = {b"D": 512, b"H": 1024, b"T": 2048, b"R": 0}
 _ID = re.compile("[a-z][a-z0-9-]{0,31}")
+_HTTPS_NAMES = (FIXTURE_ZONE, f"api.{FIXTURE_ZONE}")
+_JSON_BODIES = {"/health": b'{"status":"healthy"}\n', "/version": b'{"version":1}\n'}
+_JSON_REQUEST = re.compile(
+    rb"GET (/health|/version) HTTP/1\.1\r\n"
+    rb"(?i:Host:[ \t]*([a-z.]+)(?::443)?[ \t]*\r\n(?:Connection:[ \t]*close[ \t]*\r\n)?)\r\n"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +88,13 @@ def validate_attempts(policy: ServicePolicy, data: dict) -> None:
         sent = "finished_ns" in item
         if sent:
             fields.add("finished_ns")
+        if item["protocol"] == "dns" and item.get("host") == _HTTPS_NAMES[1]:
+            fields.add("host")
+        elif "host" in item or "target" in item:
+            if (item["protocol"] != "https" or item.get("host") not in _HTTPS_NAMES
+                    or type(item.get("target")) is not str or item["target"] not in _JSON_BODIES):
+                raise ValueError("Invalid HTTPS route")
+            fields.update(("host", "target"))
         lost = policy.drops(index)
         code = (3 if policy.broken else 0) if item["protocol"] == "dns" else (503 if policy.broken else 200)
         if (
@@ -113,12 +126,29 @@ def check_certificate(pem: bytes, pin: str) -> None:
         raise ConfigurationError("Invalid public simulator certificate") from exc
 
 
-def server_context(pem: bytes, pin: str, key: bytes) -> ssl.SSLContext:
-    check_certificate(pem, pin)
+class _ServerPeer(ssl.SSLObject):
+    sni: str | None = None
+
+
+def _record_sni(peer: _ServerPeer, host: str | None, context: ssl.SSLContext) -> int | None:
+    if host not in _HTTPS_NAMES:
+        return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+    peer.sni = host
+    return None
+
+
+def _tls_context() -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
     context.num_tickets = 0
-    context.sni_callback = lambda _, host, __: None if host == FIXTURE_ZONE else ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+    context.sslobject_class = _ServerPeer
+    context.sni_callback = _record_sni
+    return context
+
+
+def server_context(pem: bytes, pin: str, key: bytes) -> ssl.SSLContext:
+    check_certificate(pem, pin)
+    context = _tls_context()
     with ExitStack() as stack:
         paths = []
         for data in (pem, key):
@@ -132,20 +162,37 @@ def server_context(pem: bytes, pin: str, key: bytes) -> ssl.SSLContext:
     return context
 
 
-def _response(policy: ServicePolicy, kind: str, request: bytes) -> tuple[bytes, int]:
+def _response(policy: ServicePolicy, kind: str, request: bytes, sni: str | None) -> tuple[bytes, int, dict]:
     if kind == "dns":
+        api = request[12:16].lower() == b"\x03api"
         response = dns_reply(request, response="nxdomain" if policy.broken else "address",
-                             answer_address=None if policy.broken else "127.0.0.1")
+                             answer_address=None if policy.broken else "127.0.0.1", api=api)
         status = 3 if policy.broken else 0
+        if api and response is not None:
+            return response, status, {"host": _HTTPS_NAMES[1]}
     else:
         status = 503 if policy.broken else 200
+        if kind == "https":
+            match = _JSON_REQUEST.fullmatch(request)
+            if match:
+                target = match[1].decode("ascii")
+                host = match[2].decode("ascii").lower()
+                if host not in _HTTPS_NAMES or host != sni:
+                    raise ValueError("Unsupported HTTPS origin")
+                body = b'{"status":"unavailable"}\n' if policy.broken else _JSON_BODIES[target]
+                line = b"503 Service Unavailable" if policy.broken else b"200 OK"
+                headers = (b"HTTP/1.1 " + line + b"\r\nContent-Type: application/json\r\n"
+                           + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                return headers + body, status, {"host": host, "target": target}
+            if sni != FIXTURE_ZONE:
+                raise ValueError("Unsupported HTTPS origin")
         response = http_reply(request, status_code=status, frontend_address="127.0.0.1")
         # Permit one exact origin. The TLS connection additionally requires this SNI.
         if not re.search(rb"\r\nHost:[ \t]*fixture\.test[ \t]*\r\n", request, re.I):
             response = None
     if response is None:
         raise ValueError("Unsupported simulated request")
-    return response, status
+    return response, status, {}
 
 
 class _TLS:
@@ -219,7 +266,8 @@ class ServicePort:
             request = payload
         if len(self.attempts) >= MAX_EXCHANGES:
             raise ValueError("Shared service exchange limit reached")
-        reply, code = _response(self.policy, kind, request)
+        sni = self.tls.peer.sni if opcode == b"T" else None
+        reply, code, route = _response(self.policy, kind, request, sni)
         attempt = len(self.attempts) + 1
         drop = self.policy.drops(attempt)
         start = monotonic_ns()
@@ -232,6 +280,7 @@ class ServicePort:
             self.tls = None
             opcode = b"F"
         self.attempts.append({
+            **route,
             "protocol": kind, "attempt": attempt, "code": None if drop else code,
             "outcome": "dropped" if drop else "prepared", "started_ns": start, "ready_ns": ready,
             "request_sha256": sha256(request).hexdigest(),

@@ -164,14 +164,15 @@ def _service_events(events: list[dict], attempts: list[dict], raw: bytes) -> Non
             return event_id
 
         if item["protocol"] == "dns":
-            question = {"name": FIXTURE_ZONE, "query_type": 1}
+            question = {"name": item.get("host", FIXTURE_ZONE), "query_type": 1}
             add("dns-query", question, item["started_ns"])
             if item["outcome"] == "written":
                 add("dns-response", {**question, "response_code": item["code"],
                                      "answers": [] if item["code"] else ["127.0.0.1"]}, item["finished_ns"])
         else:
-            host = FIXTURE_ZONE + (":443" if item["protocol"] == "https" else "")
-            request = add("http-request", {"method": "GET", "host": host, "target": HTTP_TARGET}, item["started_ns"])
+            host = item.get("host", FIXTURE_ZONE) + (":443" if item["protocol"] == "https" else "")
+            request = add("http-request", {"method": "GET", "host": host, "target": item.get("target", HTTP_TARGET)},
+                          item["started_ns"])
             if item["outcome"] == "written":
                 add("http-response", {"request_event_id": request, "status_code": item["code"]}, item["finished_ns"])
 

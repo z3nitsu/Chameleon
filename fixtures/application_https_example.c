@@ -63,17 +63,23 @@ static int dns(int fd)
     return 0;
 }
 
-static int exchange_http(int fd, SSL *tls)
+struct endpoint {
+    const char *host, *request, *ok, *unavailable;
+};
+
+static const struct endpoint fixture = {
+    "fixture.test",
+    "GET /fixture HTTP/1.1\r\nHost: fixture.test\r\nConnection: close\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+    "Content-Length: 18\r\nConnection: close\r\n\r\nChameleon fixture\n",
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n"
+    "Content-Length: 18\r\nConnection: close\r\n\r\nChameleon fixture\n"
+};
+
+static int exchange_http(int fd, SSL *tls, const struct endpoint *endpoint)
 {
-    static const char request[] =
-        "GET /fixture HTTP/1.1\r\nHost: fixture.test\r\nConnection: close\r\n\r\n";
-    static const char ok[] =
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-        "Content-Length: 18\r\nConnection: close\r\n\r\nChameleon fixture\n";
-    static const char unavailable[] =
-        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n"
-        "Content-Length: 18\r\nConnection: close\r\n\r\nChameleon fixture\n";
-    const int length = sizeof request - 1;
+    const char *request = endpoint->request;
+    const int length = (int)strlen(request);
     if (tls) {
         if (SSL_write(tls, request, length) != length)
             return INVALID;
@@ -82,7 +88,7 @@ static int exchange_http(int fd, SSL *tls)
     }
 
     // Require EOF (authenticated close_notify over TLS) and reject extra data.
-    char reply[sizeof unavailable];
+    char reply[256];
     size_t used = 0;
     while (used < sizeof reply) {
         int space = sizeof reply - used;
@@ -103,19 +109,21 @@ static int exchange_http(int fd, SSL *tls)
             used += n;
         }
     }
-    if (used == sizeof ok - 1 && !memcmp(reply, ok, used))
+    if (used == sizeof reply)
+        return INVALID;
+    if (used == strlen(endpoint->ok) && !memcmp(reply, endpoint->ok, used))
         return 200;
-    if (used == sizeof unavailable - 1 && !memcmp(reply, unavailable, used))
+    if (used == strlen(endpoint->unavailable) && !memcmp(reply, endpoint->unavailable, used))
         return 503;
     return INVALID;
 }
 
 static int http(int fd)
 {
-    return exchange_http(fd, NULL);
+    return exchange_http(fd, NULL, &fixture);
 }
 
-static int https(int fd)
+static int https_request(int fd, const struct endpoint *endpoint)
 {
     int result = TLS_FAILURE;
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
@@ -131,15 +139,15 @@ static int https(int fd)
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     tls = SSL_new(ctx);
     if (!tls || !SSL_set_fd(tls, fd) ||
-        !SSL_set_tlsext_host_name(tls, "fixture.test") ||
-        !SSL_set1_host(tls, "fixture.test") || SSL_connect(tls) != 1 ||
+        !SSL_set_tlsext_host_name(tls, endpoint->host) ||
+        !SSL_set1_host(tls, endpoint->host) || SSL_connect(tls) != 1 ||
         SSL_get_verify_result(tls) != X509_V_OK)
         goto done;
 
     // Even a different leaf signed by the trusted certificate is out of scope.
     X509 *peer = SSL_get_peer_certificate(tls);
     if (peer && X509_cmp(peer, pin) == 0)
-        result = exchange_http(fd, tls);
+        result = exchange_http(fd, tls, endpoint);
     X509_free(peer);
 done:
     SSL_free(tls);
@@ -147,6 +155,41 @@ done:
     X509_free(pin);
     return result;
 }
+
+static int https(int fd)
+{
+    return https_request(fd, &fixture);
+}
+
+#ifdef EXPANDED_HTTPS
+static const char unavailable[] =
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+    "Content-Length: 25\r\nConnection: close\r\n\r\n{\"status\":\"unavailable\"}\n";
+
+static int health(int fd)
+{
+    static const struct endpoint endpoint = {
+        "api.fixture.test",
+        "GET /health HTTP/1.1\r\nHost: api.fixture.test\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        "Content-Length: 21\r\nConnection: close\r\n\r\n{\"status\":\"healthy\"}\n",
+        unavailable
+    };
+    return https_request(fd, &endpoint);
+}
+
+static int version(int fd)
+{
+    static const struct endpoint endpoint = {
+        "api.fixture.test",
+        "GET /version HTTP/1.1\r\nHost: api.fixture.test\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        "Content-Length: 14\r\nConnection: close\r\n\r\n{\"version\":1}\n",
+        unavailable
+    };
+    return https_request(fd, &endpoint);
+}
+#endif
 
 static int report(const char *path, const char *message)
 {
@@ -184,6 +227,12 @@ int main(void)
         return 6;
     if (secure == INVALID)
         return 7;
+#ifdef EXPANDED_HTTPS
+    if (probe(SOCK_STREAM, 443, health) != secure)
+        return 9;
+    if (probe(SOCK_STREAM, 443, version) != secure)
+        return 10;
+#endif
     if (rcode == 0 && plain == 200 && secure == 200)
         return report("/tmp/secure.tmp", "secure\n");
     if (rcode == 3 && plain == 503 && secure == 503)

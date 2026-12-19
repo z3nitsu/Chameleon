@@ -10,15 +10,29 @@ import subprocess
 from sys import platform
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from chameleon.application_services import ServicePolicy, ServicePort, SharedInternet, check_certificate
+from chameleon.application_services import (
+    ServicePolicy, ServicePort, SharedInternet, _tls_context, check_certificate, validate_attempts,
+)
 
 DNS = bytes.fromhex("123401000001000000000000") + b"\x07fixture\x04test\0\0\1\0\1"
 HTTP = b"GET /fixture HTTP/1.1\r\nHost: fixture.test\r\nConnection: close\r\n\r\n"
 BASE = ServicePolicy("team", "alpha", "a" * 64, 0, 0, 1, False)
+API = "api.fixture.test"
+HEALTH = HTTP.replace(b"/fixture", b"/health").replace(b"fixture.test", API.encode())
 
 
 class ServiceTests(unittest.TestCase):
+    def test_api_origin_has_a_closed_dns_question(self):
+        query = DNS[:12] + b"\x03api" + DNS[12:]
+        port = ServicePort(BASE, ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER))
+        self.assertEqual(port.exchange(b"D", query)[1][-4:], b"\x7f\0\0\1")
+        self.assertEqual(port.attempts[0]["host"], API)
+        for malformed in (query.replace(b"api", b"www"), query + b"\0", query.replace(b"test", b"host")):
+            with self.assertRaises(ValueError):
+                port.exchange(b"D", malformed)
+
     def test_boundaries_and_environment_isolation(self):
         for changes in ({"delay_ms": 251}, {"delay_ms": True}, {"seed": 2}, {"loss_percent": -1},
                         {"seed": 0}, {"machine": "../other"}, {"environment": ""}, {"broken": 0}):
@@ -52,6 +66,7 @@ class ServiceTests(unittest.TestCase):
     def test_no_proxy_or_arbitrary_destination(self):
         port = ServicePort(BASE, ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER))
         for frame in ((b"H", HTTP.replace(b"fixture.test", b"other.test")), (b"H", HTTP + HTTP),
+                      (b"H", HEALTH), (b"H", HTTP.replace(b"/fixture", b"/version")),
                       (b"D", DNS.replace(b"fixture", b"outside")), (b"R", b"x"), (b"H", b"x" * 1025),
                       (b"X", DNS), (b"T", b"")):
             with self.assertRaises(ValueError):
@@ -63,22 +78,48 @@ class ServiceTests(unittest.TestCase):
             port.exchange(b"D", DNS)
 
 
-@unittest.skipUnless(platform == "linux" and shutil.which("openssl"), "Linux memfd and OpenSSL")
+    def test_route_metadata_validation(self):
+        policy = replace(BASE, loss_percent=100)
+        port = ServicePort(policy, ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER))
+        port.exchange(b"H", HTTP)
+        item = dict(port.attempts[0], finished_ns=port.attempts[0]["ready_ns"])
+        journal = {"complete": True, "attempts": [item]}
+        validate_attempts(policy, journal)
+        item.update(host=API, target="/health")
+        with self.assertRaises(ValueError):
+            validate_attempts(policy, journal)
+        item.update(protocol="https")
+        validate_attempts(policy, journal)
+        for name, invalid in (("host", "other.test"), ("host", API + ":443"), ("host", API.upper()),
+                              ("target", "/fixture"), ("target", "/health?x"), ("target", [])):
+            with self.assertRaises(ValueError):
+                validate_attempts(policy, dict(journal, attempts=[dict(item, **{name: invalid})]))
+            with self.assertRaises(ValueError):
+                validate_attempts(policy, dict(journal, attempts=[{k: v for k, v in item.items() if k != name}]))
+
+
+@unittest.skipUnless(shutil.which("openssl"), "OpenSSL required")
 class TLSTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         cert, key = root / "public.pem", root / "key.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-                        "-nodes", "-days", "1", "-subj", "/CN=fixture.test", "-addext", "subjectAltName=DNS:fixture.test",
+                        "-nodes", "-days", "1", "-subj", "/CN=fixture.test", "-addext",
+                        "subjectAltName=DNS:fixture.test,DNS:api.fixture.test",
                         "-keyout", str(key), "-out", str(cert)], capture_output=True, check=True)
         pem = cert.read_bytes()
         a = replace(BASE, certificate_sha256=sha256(pem).hexdigest())
         b = replace(a, machine="beta", broken=True)
+        if platform != "linux":
+            # Use the temporary files directly where Linux memfd is unavailable.
+            context = _tls_context()
+            context.load_cert_chain(cert, key)
+            self.enterContext(patch("chameleon.application_services.server_context", return_value=context))
         self.service = SharedInternet((a, b), pem, key.read_bytes())
         self.trusted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.trusted.load_verify_locations(cadata=pem.decode("ascii"))
 
-    def exchange(self, machine, host="fixture.test", trusted=True):
+    def exchange(self, machine, host="fixture.test", trusted=True, request=HTTP):
         incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         context = self.trusted if trusted else ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         peer = context.wrap_bio(incoming, outgoing, server_hostname=host)
@@ -97,7 +138,7 @@ class TLSTests(unittest.TestCase):
             except ssl.SSLWantReadError:
                 send()
         self.assertEqual(peer.version(), "TLSv1.3")
-        peer.write(HTTP)
+        peer.write(request)
         send()
         result = peer.read(1024)
         self.assertEqual(peer.read(1), b"")
@@ -110,6 +151,37 @@ class TLSTests(unittest.TestCase):
             self.assertIsNone(port.tls)
             self.assertEqual(len(port.attempts), 1)
             self.assertEqual(port.attempts[0]["protocol"], "https")
+            self.assertNotIn("host", port.attempts[0])
+            self.assertNotIn("target", port.attempts[0])
+
+    def test_static_json_routes_and_journal(self):
+        for machine, port in self.service.ports.items():
+            for host in ("fixture.test", API):
+                for target, body in (("/health", b'{"status":"healthy"}\n'), ("/version", b'{"version":1}\n')):
+                    request = HEALTH.replace(b"/health", target.encode()).replace(
+                        API.encode(), host.upper().encode() + b":443")
+                    status = b"200 OK"
+                    if machine == "beta":
+                        status, body = b"503 Service Unavailable", b'{"status":"unavailable"}\n'
+                    expected = (b"HTTP/1.1 " + status + b"\r\nContent-Type: application/json\r\n"
+                                + b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+                    self.assertEqual(self.exchange(machine, host, request=request), expected)
+                    event = port.attempts[-1]
+                    self.assertEqual((event["host"], event["target"]), (host, target))
+                    self.assertEqual(event["request_sha256"], sha256(request).hexdigest())
+                    event.update(finished_ns=event["ready_ns"], outcome="written")
+            validate_attempts(port.policy, {"complete": True, "attempts": port.attempts})
+
+    def test_reject_mismatched_origins_and_invalid_routes(self):
+        port = self.service.ports["alpha"]
+        for host, request in (("fixture.test", HEALTH), (API, HTTP), (API, HTTP.replace(b"fixture.test", API.encode())),
+                              (API, HEALTH.replace(b"/health", b"/health?test")), (API, HEALTH + HTTP),
+                              (API, HEALTH.replace(b"GET", b"POST")), (API, HEALTH.replace(b"test", b"test:80")),
+                              (API, HEALTH.replace(b"Connection:", b"Host: api.fixture.test\r\nConnection:"))):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                self.exchange("alpha", host, request=request)
+            port.exchange(b"R", b"")
+        self.assertEqual(port.attempts, [])
 
     def test_reject_other_sni_and_untrusted_certificates(self):
         with self.assertRaises(ssl.SSLError):

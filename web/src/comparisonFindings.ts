@@ -228,9 +228,12 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
     const dns = row?.event_type === 'dns-response';
     if ((!dns && row?.event_type !== 'http-response') || !row.request || typeof row.request !== 'object') return false;
     const request = row.request;
-    if (shared && (dns ? !('name' in request && request.name === 'fixture.test')
-      : !('host' in request && ['fixture.test', 'fixture.test:443'].includes(request.host)
-          && request.target === '/fixture'))) return false;
+    if (shared && (dns ? !('name' in request && ['fixture.test', 'api.fixture.test'].includes(request.name))
+      : !('host' in request && (
+        (['fixture.test', 'fixture.test:443'].includes(request.host) && request.target === '/fixture')
+        || (['fixture.test:443', 'api.fixture.test:443'].includes(request.host)
+            && ['/health', '/version'].includes(request.target))
+      )))) return false;
     if (dns ? !('name' in request && typeof request.name === 'string' && request.query_type === 1)
       : !('host' in request && typeof request.host === 'string' && request.method === 'GET'
           && typeof request.target === 'string')) return false;
