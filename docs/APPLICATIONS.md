@@ -128,11 +128,11 @@ Build the current supervisor as above with the adjacent [serial relay](../fixtur
 umask 077
 mkdir -m 700 "$private/alpha" "$private/beta"
 cc -std=c11 -O2 -Wall -Wextra -Werror -static -no-pie \
-  -o "$private/https-example" fixtures/application_https_example.c \
+  -DEXPANDED_HTTPS -o "$private/https-example" fixtures/application_https_example.c \
   $(pkg-config --libs --static openssl)
 chmod 600 "$private/https-example"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
-  -subj /CN=fixture.test -addext subjectAltName=DNS:fixture.test \
+  -subj /CN=fixture.test -addext subjectAltName=DNS:fixture.test,DNS:api.fixture.test \
   -keyout "$private/key.pem" -out "$private/cert.pem"
 chmod 600 "$private/key.pem" "$private/cert.pem"
 sha256sum "$private/https-example" "$private/init" "$private/cert.pem"
@@ -182,10 +182,51 @@ The runner accepts 1–16 machines per invocation. This is a safety cap. Each VM
 ### Interpret shaping and TLS
 
 - Environment and machine IDs start with a lowercase letter and contain up to 32 lowercase letters, digits or hyphens. Machine IDs must be unique in a group.
-- The guest relay accepts loopback traffic for a plain UDP A query for `fixture.test` and a single HTTP/1.1 `GET /fixture` with `Host: fixture.test` on TCP 80 or 443. HTTPS requires the matching SNI. It supports one request per connection and at most eight exchanges and 64 channel frames per run. Unsupported input can terminate collection.
+- DNS answers plain UDP A questions for `fixture.test` and `api.fixture.test`. The existing `GET /fixture` on `fixture.test` supports HTTP on port 80 and HTTPS on port 443.
+- The HTTPS service also supports `GET /health` and `GET /version` on both names. The HTTP/1.1 Host must match TLS SNI. Send only Host and optional `Connection: close` in that order. The API returns JSON with `{"status":"healthy"}` or `{"version":1}`. Both routes return `{"status":"unavailable"}` with status 503 under a broken policy. The expanded example checks both API responses on separate authenticated connections to `api.fixture.test`. Omit `-DEXPANDED_HTTPS` for the original three-exchange example.
+- The relay accepts one request per connection and at most eight exchanges and 64 channel frames per run. Unsupported input can terminate collection. There is no proxy or general Internet access.
 - Normal service returns 127.0.0.1 and status 200. Broken service returns NXDOMAIN and status 503. The example connects to loopback even after NXDOMAIN. Look for `secure.tmp`, `unavailable.tmp` or `dns-timeout.tmp` in the file findings.
-- Set `delay_ms` from 0 to 250 and `loss_percent` from 0 to 100. The seed ranges from 1 to 4294967295 and must equal 1 at zero loss. Each supported request advances that machine's sequence, including dropped replies. Loss uses the seed, machine ID and attempt number. Delay is a lower bound on retained replies. These controls act on application responses. TLS handshakes, bandwidth, IP packet loss and retransmission timing are outside the model. A dropped DNS reply is silent. A dropped HTTP or HTTPS reply closes the connection without a response.
+- Set `delay_ms` from 0 to 250 and `loss_percent` from 0 to 100. The seed ranges from 1 to 4294967295 and must equal 1 at zero loss. In group version 1, each supported request advances that machine's sequence, including dropped replies. Loss uses the seed, machine ID and attempt number. Delay is a lower bound on retained replies. Version 1 shapes application responses. TLS handshakes, bandwidth, IP packet loss and retransmission timing are outside the model. A dropped DNS reply is silent. A dropped HTTP or HTTPS reply closes the connection without a response.
 - To compare worlds, keep the certificate, profile, environment, machine ID and host boot fixed. Change only the intended policy, review a new plan and run again. Export from each machine's own run root using its receipt pin. A shaped normal policy maps to Slow Internet and a shaped broken policy maps to Custom. The comparison lists plain HTTP and HTTPS separately. A simulator write alone cannot prove delivery. Repeat baselines to measure variation from scheduling and concurrent workloads.
+
+### Shape packets inside each guest
+
+The group format selects one shaping layer. Version 1 applies delay and loss to simulator responses. Version 2 applies them to the guest's Linux loopback queue. It covers DNS requests and replies, TCP connection setup, TLS handshakes, acknowledgments and retransmissions. The simulator adds no second delay or loss. Each member keeps its own delay, loss and seed. No host interface changes are needed.
+
+Use a guest kernel with networking scheduler support, netem and seed readback. Rebuild the supervisor with the [queue implementation](../fixtures/application_netem.h) and review its new digest. For a modular guest kernel, obtain its matching uncompressed, dependency-free `sch_netem.ko` from a trusted kernel package. Check its release, provenance and SHA-256 independently. Store it as a private mode 0600 file. For example, to prepare a Zstandard-compressed module with a known source path in `MODULE_ZST`, use a fresh destination.
+
+```sh
+umask 077
+zstd -d "$MODULE_ZST" -o "$private/sch_netem.ko"
+sha256sum "$private/sch_netem.ko"
+```
+
+Change the top-level `version` to 2 in a copy of the group file and add the following top-level `netem` object alongside `machines`. Replace the path and digest.
+
+```json
+{
+  "netem": {
+    "module": "/path/to/private/sch_netem.ko",
+    "module_sha256": "<uncompressed module digest>"
+  }
+}
+```
+
+For a built-in scheduler set both fields to JSON `null`. Run the same plan and authorization commands using the new enrollment. Check for `application-console-v5`, the scheduler device `lo`, a 128-packet limit, the expected module pin or built-in selection, and the exact `-- packets` arguments. A module enters the guest image only after digest and ELF identity checks. The guest kernel loads it before the application starts. Failure to configure or read back the queue prevents application launch.
+
+Start with zero delay and loss for a packet-mode control. Try `delay_ms` of 5 or 10 on a second run. A request and its reply each traverse the queue, so even small delays can accumulate across connection setup. Use `loss_percent` of 100 to test a dropped first DNS question. The example should record `dns-timeout.tmp` while the simulator sees no exchange. Keep the same seed when repeating a nonzero loss profile. Packet order, kernel behavior, segmentation and timing can affect results. High delay or loss can exhaust the application's three-second limit.
+
+The per-machine `result.packet_queue` and verification output report packets sent, dropped and still queued at the final guest sample. These are aggregate kernel counters for all loopback traffic. A queued packet has no known final outcome. A simulator write may precede a packet drop. Compare version 5 runs to other version 5 runs with the same template and module, including the zero-impairment control.
+
+### Qualify recovery after a shared controller crash
+
+Use a dedicated test group with fresh private run roots and the reviewed example. For a visible interruption window, use a 200 ms response delay in version 1 or a small per-packet delay in version 2. Retain the reviewed plan and run the controller as a directly owned child process. Test only when authorized to interrupt that disposable run.
+
+1. Wait for every member to publish `active/resumed.json` and `active/service-1.json`. Check that each admission has the same session and group digest, no member has retired and the original controller process is still running.
+2. Terminate only the controller through its owned child handle with SIGKILL. Wait for its exit and for the recorded guest processes to disappear. Never signal a PID read from a journal. If retirement remains uncertain, preserve the run roots for investigation.
+3. Use [recovery](#recover-after-interruption) on one root, then repeat it to confirm the second call finds no active run. Leave another root for automatic reconciliation at the next separately authorized launch.
+4. Verify the interrupted receipts using the returned pins. Check `outcome` is `interrupted`, `cleanup` is `absent`, `run_ok` is false and the incomplete service prefix matches the checkpoint files. A final queue sample may be missing. Keep that uncertainty separate from a measured zero.
+5. Verify the fresh group has new run IDs and a new session. Check the original journals still verify and the fresh members retire independently.
 
 ## Guest observations
 
@@ -227,7 +268,7 @@ python -m chameleon application export-trace "$private/runs/$RUN" "$private/evid
 
 Keep the returned `manifest_sha256` separately. The experiment ID equals the run ID. Each bundle includes the plan, start and lifecycle records, receipt and console. These contain sensitive host identifiers, filenames and application output. Keep them on private storage outside the repository. Export refuses to replace an existing bundle. After a storage failure preserve any incomplete directory and retry in a separate evidence root.
 
-Export requires a retired run with a version two receipt, a version two, three or four console trace, a consistent controller timeline and an observed exit or signal. Version four additionally requires clean closure of the simulator channel. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
+Export requires a retired run with a version two receipt, a console trace from version two through five, a consistent controller timeline and an observed exit or signal. Versions four and five additionally require clean closure of the simulator channel. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
 
 After exporting two baselines and a candidate with the same profile, application, supervisor, boot image and host boot, set `BASE1`, `BASE2` and `CANDIDATE` to the corresponding run IDs. Use a new path for the report.
 
