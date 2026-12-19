@@ -86,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         argv = sys.argv[1:]
     # argparse can report unknown options at the root and invalid values in
     # subparsers. Use the same diagnostic policy throughout this invocation.
-    private = argv[:1] == ["application"] or tuple(argv[:2]) in {
+    private = argv[:1] in (["application"], ["export-html"]) or tuple(argv[:2]) in {
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
         ("evidence", "verify-device-refusals"),
@@ -781,6 +781,13 @@ def main(argv: list[str] | None = None) -> int:
     verify_report.add_argument("report", type=Path, help="Comparison JSON from the CLI or workspace")
     verify_report.add_argument("root", type=Path, help="Private evidence root for baseline runs and, by default, candidate runs")
     verify_report.add_argument("--candidate-root", type=Path, help="Private evidence root for candidate runs")
+
+    html = commands.add_parser("export-html", help="Recompute a strict comparison and write private offline HTML",
+                               allow_abbrev=False)
+    html.add_argument("report", type=Path, help="Saved strict comparison JSON")
+    html.add_argument("root", type=Path, help="Private evidence root for baseline and, by default, candidate runs")
+    html.add_argument("destination", type=Path, help="New .html file in a private directory outside the evidence")
+    html.add_argument("--candidate-root", type=Path, action="append", help="Separate candidate evidence root")
 
     research = commands.add_parser("research", help="Serve the private loopback research API")
     research_actions = research.add_subparsers(dest="action", required=True)
@@ -1547,6 +1554,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "compare":
             output = _compare(
                 args.root, args.baseline, args.candidate, candidate_root=args.candidate_root, fixture_profiles=args.fixture_profiles,
+            )
+        elif args.command == "export-html":
+            from .html_report import export_html_report
+
+            if args.candidate_root and len(args.candidate_root) > 1:
+                raise ConfigurationError("Supply --candidate-root only once")
+            output = export_html_report(
+                args.report, args.root, args.destination,
+                candidate_root=args.candidate_root[0] if args.candidate_root else None,
             )
         elif args.command == "verify-report":
             from .comparison_verification import ReportVerificationError, verify_comparison_report

@@ -18,6 +18,8 @@ The [comparison tutorial](COMPARISON.md#try-a-comparison-without-a-vm) reserves 
 
 The [offline application store](APPLICATIONS.md) holds untrusted bytes separately from enrolled fixtures. A digest binds the bytes to an independently supplied identity. It confers no execution authority. Keep the store on exclusive local storage with a quota. A trusted operator controls mounts and directory contents. The non-executable framing and mode prevent accidental direct launch, while a user with read access can still recover the original program. No controller or workspace endpoint accepts these objects as boot or replay inputs.
 
+The [offline HTML exporter](COMPARISON.md#export-a-verified-html-comparison) renders only a recomputed strict comparison. It escapes untrusted values as text and allows a single stylesheet by digest. Keep output directories separate from evidence, including through mount aliases. The operator must keep both locations exclusive and stable during export. HTML copies contain potentially sensitive observations and have no built-in authenticity check when reopened.
+
 ## Threats and required controls
 
 | Threat | Required defense | Qualification evidence |

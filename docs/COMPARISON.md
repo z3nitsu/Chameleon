@@ -432,6 +432,20 @@ The command reads the cohort IDs and manifest digests from the saved report, the
 
 The workspace's **Open saved report** action performs the same verification with the evidence roots enrolled at service startup. Choose the original candidate source when it differs from the report kind's default. A verified report can be explored down to the original raw bytes or exported again byte for byte. [Research workspace](RESEARCH.md#browser-workspace)
 
+## Export a verified HTML comparison
+
+The v0.2 development CLI can turn a saved strict comparison into one offline HTML file on Linux. After the [synthetic example](#try-a-comparison-without-a-vm), run the following command from the same private working directory.
+
+```sh
+python -m chameleon export-html comparison-demo/comparison.json comparison-demo/evidence comparison-demo/report.html
+```
+
+For separate candidate evidence, append `--candidate-root /path/to/candidate/evidence`. Choose a new `.html` name in an operator-owned mode 0700 directory outside both evidence roots. Use simple Linux path components with letters, digits, dots, hyphens and underscores. Existing files and linked paths are refused.
+
+The exporter checks the saved report against sealed evidence before publishing the mode 0600 file. It returns the saved JSON digest, HTML digest and HTML byte count. Keep the digests separately. Open the HTML locally to read the limitations, retained findings and counts of omitted records. Expand a finding to see each run's coverage and event references. The file has no scripts or remote assets. It can contain sensitive paths, world settings and run identifiers.
+
+Opening an offline copy does not recheck the original evidence. Retain the JSON and bundles for [independent verification](#verifying-a-saved-report). The exporter rejects descriptive fixture profiles and fails if the rendered file would exceed 16 MiB.
+
 ## Preparing a replay
 
 ```sh
