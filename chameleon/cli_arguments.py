@@ -61,8 +61,13 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     retain.add_argument("source", type=Path)
     check = intake.add_parser("verify", help="Verify a stored application on Linux", allow_abbrev=False)
     plan = intake.add_parser("plan", help="Prepare a diskless guest manifest without starting a VM", allow_abbrev=False)
-    plan.add_argument("--profile", type=Path, required=True, action="append", help="Private approved guest profile")
-    for operation in (retain, check, plan):
+    guest = intake.add_parser("run", help="Run one reviewed static executable only inside a disposable KVM guest",
+                              allow_abbrev=False)
+    guest.add_argument("--plan-sha256", required=True, action="append", help="Reviewed plan digest")
+    guest.add_argument("--authorize-guest", required=True, action="count", help="Authorize this one isolated VM launch")
+    for operation in (plan, guest):
+        operation.add_argument("--profile", type=Path, required=True, action="append", help="Private approved guest profile")
+    for operation in (retain, check, plan, guest):
         operation.add_argument("--store", type=Path, action="append", required=True, help="Existing private directory")
         operation.add_argument("--sha256", action="append", required=True, help="Expected application SHA-256")
 

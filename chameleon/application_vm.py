@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Provision and retire one directly owned, initially paused Blackout guest."""
+
+from collections.abc import Callable
+from contextlib import ExitStack
+from hashlib import sha256
+import os
+import signal
+import socket
+from uuid import UUID
+
+from .application_guest import BOOT_ARGS, MEMORY_MIB, SERIAL_LIMIT, GuestImage
+from .connected_qemu_runtime import _thread_ids
+from .controller import Budget, ContainmentRejected, RecoveryRequired
+from .host_link_identity import _open_directory, _read_entry, _require_procfs, pin_network_namespace
+from .qemu_direct_launch import _SANDBOX
+from .qemu_exec_guard import spawn_guarded_qemu
+from .qemu_executable import PinnedQemuExecutable, _recheck_qemu_executable, open_qemu_launch_executable
+from .qemu_executable_version import require_qemu_executable_profile
+from .qemu_guard_identity import (
+    _WAIT_SAME_THREAD, _require_guest_namespace, _require_no_launch_capabilities, read_qemu_guard_identity,
+    require_current_qemu_guard_identity,
+)
+from .qemu_kvm import require_kvm_api
+from .qemu_monitor import open_qmp_monitor
+from .qemu_native_firmware import open_native_qemu_firmware, require_native_linux_boot_image
+from .qemu_native_launcher import _check_serial, _reap_owned_child, _retire_owned_child, _wait_child_clean_exit
+from .qemu_runtime import _MAX_ARGV, _MAX_STATUS, QemuProcessPolicy, _check_status
+from .qemu_stream_launch import NATIVE_QEMU_BIOS, _native_qemu_machine
+from .virtualization import _QEMU_EMULATOR
+
+
+def _sealed(stack: ExitStack, name: str, data: bytes) -> int:
+    import fcntl
+
+    fd = os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    stack.callback(os.close, fd)
+    os.fchmod(fd, 0o400)
+    seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+    if os.write(fd, data) != len(data):
+        raise ContainmentRejected("Incomplete guest boot snapshot")
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+    if fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals != seals or os.pread(fd, len(data) + 1, 0) != data:
+        raise ContainmentRejected("Invalid guest boot snapshot")
+    os.lseek(fd, 0, os.SEEK_SET)
+    return fd
+
+
+def _argv(image: GuestImage, run_id: str, kernel: int, initrd: int, serial: int, monitor: int) -> tuple[str, ...]:
+    machine = _native_qemu_machine(image.version)
+    return (
+        _QEMU_EMULATOR, "-S", "-nodefaults", "-no-user-config", "-no-reboot", "-display", "none",
+        "-name", f"guest=chameleon-{UUID(hex=run_id).hex}", "-uuid", str(UUID(hex=run_id)),
+        "-machine", f"{machine},usb=off,vmport=off,dump-guest-core=off,acpi=on",
+        "-accel", "kvm", "-cpu", "host", "-m", f"{MEMORY_MIB}M", "-smp", "1",
+        "-sandbox", _SANDBOX, "-L", image.firmware.directory, "-bios", NATIVE_QEMU_BIOS,
+        "-kernel", f"/proc/self/fd/{kernel}", "-initrd", f"/proc/self/fd/{initrd}", "-append", BOOT_ARGS,
+        "-add-fd", f"set=0,fd={serial},opaque=serial0-source",
+        "-chardev", "file,id=charserial0,path=/dev/fdset/0,append=on",
+        "-device", "isa-serial,id=serial0,chardev=charserial0",
+        "-chardev", f"socket,id=charmonitor,fd={monitor},server=off",
+        "-mon", "chardev=charmonitor,id=monitor,mode=control", "-nic", "none",
+    )
+
+
+def _verify_paused_process(
+    process: int, pid: int, expected_argv: bytes, executable: PinnedQemuExecutable,
+    monitor_inode: int, serial: int, budget: Budget,
+) -> None:
+    """Check the actual process after QMP connects, while the vCPU is stopped."""
+    _recheck_qemu_executable(process, executable.facts, budget)
+    if _read_entry(process, "cmdline", _MAX_ARGV) != expected_argv:
+        raise ContainmentRejected("Unexpected paused command line")
+    with ExitStack() as stack:
+        tasks = _open_directory(stack, "task", parent=process)
+        tids = _thread_ids(tasks, pid)
+        policy = QemuProcessPolicy(os.geteuid())
+        for tid in tids:
+            budget.check()
+            task = _open_directory(stack, str(tid), parent=tasks)
+            status = _read_entry(task, "status", _MAX_STATUS)
+            _check_status(status, tid, policy, tgid=pid, thread_count=len(tids), require_no_permitted_caps=True)
+            _require_no_launch_capabilities(status)
+        descriptors = _open_directory(stack, "fd", parent=process)
+        info = _open_directory(stack, "fdinfo", parent=process)
+        sockets = set()
+        serial_seen = False
+        with os.scandir(descriptors) as entries:
+            for index, item in enumerate(entries):
+                if index >= 256:
+                    raise ContainmentRejected("Unexpected descriptor count")
+                target = os.readlink(item.name, dir_fd=descriptors)
+                if target.startswith("socket:"):
+                    sockets.add(target)
+                if os.path.samestat(os.stat(item.name, dir_fd=descriptors), os.fstat(serial)):
+                    fields = _read_entry(info, item.name, 4096).splitlines()
+                    flags = [int(row.split()[1], 8) for row in fields if row.startswith(b"flags:")]
+                    if len(flags) != 1 or flags[0] & os.O_ACCMODE != os.O_WRONLY or not flags[0] & os.O_APPEND:
+                        raise ContainmentRejected("Unexpected console access")
+                    serial_seen = True
+        if sockets != {f"socket:[{monitor_inode}]"} or not serial_seen or tids != _thread_ids(tasks, pid):
+            raise ContainmentRejected("Unexpected paused socket, console or thread inventory")
+
+
+def provision(
+    image: GuestImage, serial: int, budget: Budget, record: Callable[[str, dict[str, object]], None],
+) -> None:
+    """Use fresh volatile boot memory and a single, never retried resume."""
+    uid = os.geteuid()
+    if uid == 0 or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise ContainmentRejected("Require an unprivileged owner with waitable children")
+    with ExitStack() as stack:
+        proc = _open_directory(stack, "/proc")
+        _require_procfs(proc)
+        caller = _open_directory(stack, str(os.getpid()), parent=proc)
+        _require_no_launch_capabilities(_read_entry(caller, "status", _MAX_STATUS))
+        namespace = stack.enter_context(pin_network_namespace())
+        require_current_qemu_guard_identity(namespace, budget)
+        require_kvm_api(namespace, uid=uid, budget=budget)
+        executable = stack.enter_context(open_qemu_launch_executable(image.qemu_sha256, budget))
+        require_qemu_executable_profile(executable, expected_version=image.version, source_uid=uid, budget=budget)
+        firmware = stack.enter_context(open_native_qemu_firmware(image.firmware, budget))
+        kernel = _sealed(stack, "kernel", image.kernel)
+        require_native_linux_boot_image(kernel, budget)
+        initrd = _sealed(stack, "initrd", image.initramfs)
+        console = _check_serial(serial, uid)
+        control, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        stack.enter_context(control)
+        stack.enter_context(peer)
+        monitor_inode = os.fstat(peer.fileno()).st_ino
+        argv = _argv(image, budget.run_id, kernel, initrd, serial, peer.fileno())
+        expected = "\0".join((*argv, "")).encode("ascii")
+        with ExitStack() as pipe:
+            reader, writer = os.pipe2(os.O_CLOEXEC)
+            pipe.callback(os.close, reader)
+            pipe.callback(os.close, writer)
+            child = spawn_guarded_qemu(
+                argv, executable_fd=executable.fd, inherited=(kernel, initrd, serial, peer.fileno()),
+                release_fd=reader, firmware_fd=firmware.directory_fd, source_uid=uid, budget=budget,
+                serial_limit_bytes=SERIAL_LIMIT, blackout=True,
+                claim_dispatch=lambda: record("dispatch", {"argv_sha256": sha256(expected).hexdigest()}),
+            )
+            try:
+                pidfd = os.pidfd_open(child.pid, 0)
+            except OSError:
+                pipe.close()
+                _reap_owned_child(child)
+                record("retired", {"reaped": True})
+                raise
+            stack.callback(os.close, pidfd)
+
+            def retire() -> None:
+                _retire_owned_child(child, pidfd)
+                record("retired", {"reaped": True})
+
+            stack.callback(retire)
+            peer.close()
+            if os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT | _WAIT_SAME_THREAD) is not None:
+                raise RecoveryRequired("Unexpected guard exit")
+            identity = read_qemu_guard_identity(child.pid, pidfd, budget)
+            process = _open_directory(stack, str(child.pid), parent=proc)
+            record("owner", {"pid": child.pid, "start_ticks": identity.start_ticks, "boot_id": identity.boot_id})
+            executable.recheck()
+            firmware.recheck()
+            budget.check()
+            if os.write(writer, b"\x01") != 1:
+                raise RecoveryRequired("Unable to authorize the owned child")
+        with open_qmp_monitor(control, expected_version=image.version, budget=budget, operator_authorized=True) as qmp:
+            qmp.require_diskless_q35(budget)
+            _verify_paused_process(process, child.pid, expected, executable, monitor_inode, serial, budget)
+            if _check_serial(serial, uid) != console:
+                raise ContainmentRejected("Serial collector changed before resume")
+            namespace.recheck()
+            _require_guest_namespace(process, namespace)
+            executable.recheck()
+            firmware.recheck()
+            record("admitted", {"qmp": "prelaunch", "block_devices": 0, "nics": 0, "monitor_sockets": 1,
+                                "socket_creation": "denied", "loopback_connect": "denied-ipv4-ipv6"})
+            budget.check()
+            qmp.resume_paused(budget)
+            record("resumed", {"acknowledged": True})
+            _wait_child_clean_exit(child, pidfd, identity.pid, budget)

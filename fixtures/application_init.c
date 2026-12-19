@@ -313,8 +313,14 @@ int main(void)
     cfmakeraw(&term);
     if (tcsetattr(1, TCSANOW, &term))
         goto poweroff;
-    if (preflight() && send_line("CHAMELEON READY 1\n"))
-        supervise();
+    if (!preflight()) {
+        if (send_line("CHAMELEON REFUSED 1\n"))
+            tcdrain(1);
+        goto poweroff;
+    }
+    if (!send_line("CHAMELEON READY 1\n"))
+        goto poweroff;
+    supervise();
     report();
 
 poweroff:

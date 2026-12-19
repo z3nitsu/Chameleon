@@ -25,10 +25,13 @@ class ApplicationPlanTests(unittest.TestCase):
         source.write_bytes(synthetic_elf())
         self.pin = sha256(source.read_bytes()).hexdigest()
         import_application(source, self.store, self.pin)
+        init = root / "init"
+        init.write_bytes(synthetic_elf() + b"init")
         self.profile = root / "approved.json"
         self.cfg = {
             "schema_version": 1, "application_sha256": self.pin, "kernel": str(source), "kernel_sha256": self.pin,
-            "init": str(source), "init_sha256": self.pin, "qemu_version": [10, 2, 1], "qemu_sha256": "a" * 64,
+            "init": str(init), "init_sha256": sha256(init.read_bytes()).hexdigest(), "runs": str(root / "runs"),
+            "qemu_version": [10, 2, 1], "qemu_sha256": "a" * 64,
             "firmware": {"directory": str(root / "firmware"), "owner_uid": os.geteuid(),
                          "files": dict.fromkeys(NATIVE_QEMU_FIRMWARE_FILES, "b" * 64)},
         }
@@ -46,11 +49,13 @@ class ApplicationPlanTests(unittest.TestCase):
         self.assertEqual(plan["initramfs_sha256"], sha256(image.initramfs).hexdigest())
         self.assertEqual((plan["nics"], plan["disks"], plan["world"]), (0, 0, "blackout"))
         self.assertNotEqual(self.prepare(qemu_sha256="1" * 64).digest, image.digest)
+        self.assertNotEqual(self.prepare(runs="/different").digest, image.digest)
 
     def test_rejects_unapproved_boot_and_runtime_options(self):
         for changes in ({"kernel_sha256": "0" * 64}, {"init_sha256": "0" * 64}, {"kernel": "relative"},
                         {"application_sha256": "0" * 64}, {"qemu_version": [10, 2, True]},
-                        {"firmware": {}}, {"extra_args": ["-nic", "user"]}, {"schema_version": True}):
+                        {"firmware": {}}, {"extra_args": ["-nic", "user"]}, {"schema_version": True},
+                        {"runs": "../other"}, {"init": self.cfg["kernel"], "init_sha256": self.pin}):
             with self.subTest(changes=changes), self.assertRaises(ConfigurationError):
                 self.prepare(**changes)
         self.prepare()

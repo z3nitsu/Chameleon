@@ -441,8 +441,11 @@ def _reap_owned_child(child: subprocess.Popen[bytes]) -> None:
 
 
 def _wait_owned_clean_exit(owned: _OwnedNativeQemuChild, budget: Budget) -> None:
-    pidfd = owned.pidfd
-    if owned.child.pid != owned.identity.generation.pid:
+    _wait_child_clean_exit(owned.child, owned.pidfd, owned.identity.generation.pid, budget)
+
+
+def _wait_child_clean_exit(child: subprocess.Popen[bytes], pidfd: int, expected_pid: int, budget: Budget) -> None:
+    if child.pid != expected_pid:
         raise RecoveryRequired("The retained native QEMU child differs from its process generation")
     try:
         watcher = select.poll()
@@ -466,7 +469,7 @@ def _wait_owned_clean_exit(owned: _OwnedNativeQemuChild, budget: Budget) -> None
     except OSError as exc:
         raise RecoveryRequired("The retained native QEMU child could not confirm its exit") from exc
     if (
-        event is None or event.si_pid != owned.identity.generation.pid or event.si_signo != signal.SIGCHLD
+        event is None or event.si_pid != expected_pid or event.si_signo != signal.SIGCHLD
         or event.si_code != os.CLD_EXITED or event.si_status != 0
     ):
         raise RecoveryRequired("The retained native QEMU child did not exit normally with status zero")
@@ -475,7 +478,7 @@ def _wait_owned_clean_exit(owned: _OwnedNativeQemuChild, budget: Budget) -> None
     if remaining <= 0:
         raise TimeoutError("The native QEMU exit deadline elapsed")
     try:
-        code = owned.child.wait(timeout=min(remaining, _CLEANUP_SECONDS))
+        code = child.wait(timeout=min(remaining, _CLEANUP_SECONDS))
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError("The native QEMU child could not be reaped within the exit deadline") from exc
     except OSError as exc:

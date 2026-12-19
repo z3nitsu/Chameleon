@@ -11,7 +11,7 @@ import sys
 from .applications import _HEADER, _PROGRAM, _identify, _read_application
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
-from .operator_files import read_operator_file
+from .operator_files import private_path, read_operator_file
 from .qemu_native_firmware import NativeQemuFirmware, parse_native_qemu_firmware
 from .qemu_stream_launch import _native_qemu_machine
 from .virtualization import PreflightError
@@ -21,7 +21,7 @@ MEMORY_MIB = 256
 BOOT_ARGS = "console=ttyS0 quiet loglevel=0 rdinit=/init panic=-1"
 _PIN = re.compile("[0-9a-f]{64}")
 _FIELDS = {"schema_version", "application_sha256", "kernel", "kernel_sha256", "init", "init_sha256",
-           "qemu_sha256", "qemu_version", "firmware"}
+           "qemu_sha256", "qemu_version", "firmware", "runs"}
 _LIMITS = {"exit": (0, 255), "signal": (1, 64), "timeout": (0, 0), "error": (1, 4095)}
 
 
@@ -82,6 +82,7 @@ class GuestImage:
     version: tuple[int, int, int]
     qemu_sha256: str
     manifest: bytes
+    runs: Path
 
     @property
     def digest(self) -> str:
@@ -99,10 +100,12 @@ def prepare_guest(profile: Path, store: Path, pin: str) -> GuestImage:
             cfg.keys() != _FIELDS or type(cfg["schema_version"]) is not int or cfg["schema_version"] != 1
             or any(type(cfg[k]) is not str or not _PIN.fullmatch(cfg[k]) for k in _FIELDS if k.endswith("_sha256"))
             or cfg["application_sha256"] != pin or type(cfg["qemu_version"]) is not list
-            or any(type(cfg[k]) is not str or not cfg[k].startswith("/") for k in ("kernel", "init"))
+            or cfg["application_sha256"] == cfg["init_sha256"]
+            or any(type(cfg[k]) is not str or not cfg[k].startswith("/") for k in ("kernel", "init", "runs"))
         ):
             raise ValueError
         firmware = parse_native_qemu_firmware(cfg["firmware"])
+        runs = private_path(Path(cfg["runs"]), "application runs")
         version = tuple(cfg["qemu_version"])
         machine = _native_qemu_machine(version)
     except (PreflightError, TypeError, ValueError) as exc:
@@ -121,4 +124,4 @@ def prepare_guest(profile: Path, store: Path, pin: str) -> GuestImage:
         "vcpus": 1, "memory_mib": MEMORY_MIB, "nics": 0, "disks": 0, "kernel_arguments": BOOT_ARGS,
         "serial_limit_bytes": SERIAL_LIMIT, "collector": "application-console-v1",
     })
-    return GuestImage(kernel, image, firmware, version, cfg["qemu_sha256"], manifest)
+    return GuestImage(kernel, image, firmware, version, cfg["qemu_sha256"], manifest, runs)

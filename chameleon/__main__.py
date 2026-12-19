@@ -87,11 +87,22 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigurationError("Supply --store and --sha256 exactly once each")
             elif args.action == "import":
                 output = import_application(args.source, args.store[0], args.sha256[0])
-            elif args.action == "plan":
-                from .application_guest import prepare_guest
-
+            elif args.action in ("plan", "run"):
                 if len(args.profile) != 1:
                     raise ConfigurationError("Supply --profile exactly once")
+                if args.action == "run":
+                    from .application_run import run_application
+
+                    if len(args.plan_sha256) != 1 or args.authorize_guest != 1:
+                        raise ConfigurationError("Supply the guest authorization and plan digest once")
+                    output = run_application(
+                        args.profile[0], args.store[0], args.sha256[0],
+                        plan_sha256=args.plan_sha256[0], authorized=True,
+                    )
+                    print(json.dumps(output, indent=2, sort_keys=True))
+                    return 0 if output["ok"] else 1
+                from .application_guest import prepare_guest
+
                 image = prepare_guest(args.profile[0], args.store[0], args.sha256[0])
                 output = {"ok": True, "plan_sha256": image.digest, "plan": json.loads(image.manifest),
                           "execution_allowed": False}

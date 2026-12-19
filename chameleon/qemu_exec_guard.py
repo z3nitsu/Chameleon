@@ -70,6 +70,11 @@ try:
         # before the emulator or any of its worker threads can run.
         import errno
         import socket
+        probes = []
+        for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            probe = socket.socket(family, socket.SOCK_DGRAM)
+            probe.bind((address, 0))
+            probes.append(probe)
         lib = ctypes.CDLL("libseccomp.so.2")
         lib.seccomp_init.argtypes = [ctypes.c_uint32]
         lib.seccomp_init.restype = ctypes.c_void_p
@@ -87,6 +92,12 @@ try:
         if lib.seccomp_load(ctx):
             os._exit(126)
         lib.seccomp_release(ctx)
+        # Negative controls target only these freshly bound local sockets.
+        # UDP connect sends no payload. Close both descriptors before exec.
+        for probe in probes:
+            if probe.connect_ex(probe.getsockname()) != errno.EPERM:
+                os._exit(126)
+            probe.close()
         for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX, socket.AF_PACKET, socket.AF_NETLINK):
             try:
                 socket.socket(family, socket.SOCK_DGRAM).close()

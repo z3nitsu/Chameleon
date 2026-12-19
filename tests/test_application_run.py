@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Application run storage and refusal paths. No hypervisor is started here."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from chameleon.__main__ import main
+from chameleon.application_guest import GuestImage
+from chameleon.application_run import _guest_outcome, run_application
+from chameleon.application_vm import _argv, _sealed
+from chameleon.config import ConfigurationError
+from chameleon.controller import RunCancelled
+from chameleon.qemu_native_firmware import NativeQemuFirmware, NATIVE_QEMU_FIRMWARE_FILES
+
+
+def image(runs=Path("/test/runs")):
+    roms = NativeQemuFirmware("/test/roms", 1000, tuple((name, "1" * 64) for name in NATIVE_QEMU_FIRMWARE_FILES))
+    return GuestImage(b"kernel", b"archive", roms, (10, 2, 1), "2" * 64, b'{"example":true}', runs)
+
+
+class GuestCommandTests(unittest.TestCase):
+    def test_preflight_refusal_is_distinct_from_execution(self):
+        self.assertEqual(_guest_outcome(b"CHAMELEON REFUSED 1\n"), ("guest-refused", None))
+        self.assertEqual(_guest_outcome(b"CHAMELEON REFUSED 1\nextra"), ("invalid-console", None))
+
+    def test_rejects_implicit_or_repeated_authorization_and_freeform_args(self):
+        args = ["application", "run", "--store", "private-store", "--profile", "private-profile",
+                "--sha256", "a" * 64, "--plan-sha256", "b" * 64]
+        with patch("chameleon.application_run.provision") as launch:
+            for tail in ([], ["--authorize"], ["--authorize-guest"] * 2, ["--authorize-guest", "--store", "extra"],
+                         ["--authorize-guest", "--plan-sha256", "extra"], ["--authorize-guest", "--args", "private"]):
+                log = StringIO()
+                with self.subTest(tail=tail), redirect_stderr(log), redirect_stdout(log):
+                    try:
+                        result = main(args + tail)
+                    except SystemExit as exc:
+                        result = exc.code
+                    self.assertNotEqual(result, 0)
+                    self.assertNotIn("private-", log.getvalue())
+                    self.assertNotIn("a" * 64, log.getvalue())
+            launch.assert_not_called()
+
+    def test_argv_is_fixed_and_boot_inputs_use_only_descriptors(self):
+        argv = _argv(image(), "a" * 32, 7, 8, 9, 10)
+        self.assertEqual(argv[1:4], ("-S", "-nodefaults", "-no-user-config"))
+        self.assertEqual(argv[-2:], ("-nic", "none"))
+        self.assertEqual(argv[argv.index("-kernel") + 1], "/proc/self/fd/7")
+        self.assertEqual(argv[argv.index("-initrd") + 1], "/proc/self/fd/8")
+        self.assertEqual(argv.count("-device"), 1)
+        self.assertTrue(argv[argv.index("-device") + 1].startswith("isa-serial,"))
+        for forbidden in ("-netdev", "-net", "-drive", "-blockdev", "-fsdev", "-virtfs", "-incoming", "-daemonize"):
+            self.assertNotIn(forbidden, argv)
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux sealed boot inputs and private run storage")
+class GuestRunTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.runs = self.root / "runs"
+        self.runs.mkdir(mode=0o700)
+        self.store = self.root / "objects"
+        self.store.mkdir(mode=0o700)
+        self.image = image(self.runs)
+        self.enterContext(patch("chameleon.application_run.prepare_guest", return_value=self.image))
+        self.launch = self.enterContext(patch("chameleon.application_run.provision"))
+
+    def start(self, **changes):
+        opts = dict(plan_sha256=self.image.digest, authorized=True)
+        return run_application(self.root / "profile", self.store, "a" * 64, **(opts | changes))
+
+    def test_sealed_guest_file_rejects_writes_and_truncation(self):
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            fd = _sealed(stack, "test", b"abc")
+            with self.assertRaises(OSError):
+                os.write(fd, b"d")
+            with self.assertRaises(OSError):
+                os.ftruncate(fd, 0)
+            self.assertEqual(os.read(fd, 4), b"abc")
+
+    def test_no_launch_on_unauthorized_busy_or_unsafe_directory(self):
+        for changes in ({"authorized": False}, {"authorized": 1}, {"plan_sha256": "0" * 64}):
+            with self.assertRaises(ConfigurationError):
+                self.start(**changes)
+        self.runs.chmod(0o755)
+        with self.assertRaises(ConfigurationError):
+            self.start()
+        self.runs.chmod(0o700)
+        (self.runs / "active").mkdir()
+        with self.assertRaises(ConfigurationError):
+            self.start()
+        self.launch.assert_not_called()
+
+    def test_collection_is_separate_from_retirement_and_exit_status(self):
+        for frame, expected, success in ((b"exit 0 6162", "completed", True), (b"exit 7 -", "guest-nonzero", False),
+                                         (b"timeout 0 -", "guest-timeout", False), (b"bad", "invalid-console", False),
+                                         (b"error 75 -", "guest-error", False), (b"signal 9 -", "guest-signal", False)):
+            raw = b"CHAMELEON READY 1\nCHAMELEON RESULT " + frame + b"\nCHAMELEON END 1\n"
+
+            def simulate(image, fd, budget, record):
+                for stage in ("dispatch", "owner", "admitted", "resumed", "retired"):
+                    record(stage, {})
+                os.write(fd, raw)
+
+            self.launch.side_effect = simulate
+            result = self.start()
+            self.assertIs(result["ok"], success)
+            self.assertEqual(result["outcome"], expected)
+            self.assertEqual(result["cleanup"], "retired")
+            directory = self.runs / result["run_id"]
+            self.assertEqual((directory / "console.raw").read_bytes(), raw)
+            saved = (directory / "receipt.json").read_bytes()
+            self.assertEqual(sha256(saved).hexdigest(), result["receipt_sha256"])
+            self.assertEqual(json.loads(saved)["console_sha256"], sha256(raw).hexdigest())
+            self.assertNotIn("output_hex", json.dumps(result))
+
+    def test_cancel_and_lost_ack_do_not_retry_or_lose_partial_console(self):
+        for count, (error, outcome) in enumerate(((RunCancelled(), "cancelled"), (OSError(), "provider-error"),
+                                                  (TimeoutError(), "deadline")), 1):
+            def simulate(image, fd, budget, record):
+                for stage in ("dispatch", "owner", "admitted"):
+                    record(stage, {})
+                os.write(fd, b"prefix")
+                record("retired", {})
+                raise error
+
+            self.launch.side_effect = simulate
+            result = self.start()
+            self.assertEqual(self.launch.call_count, count)
+            self.assertFalse(result["ok"])
+            self.assertEqual((result["outcome"], result["cleanup"]), (outcome, "retired"))
+            self.assertEqual((self.runs / result["run_id"] / "console.raw").read_bytes(), b"prefix")
+
+    def test_uncertain_cleanup_quarantines_root(self):
+        def simulate(image, fd, budget, record):
+            record("dispatch", {})
+            raise OSError
+
+        self.launch.side_effect = simulate
+        result = self.start()
+        self.assertEqual(result["cleanup"], "unconfirmed")
+        self.assertTrue((self.runs / "active" / "receipt.json").is_file())
+        with self.assertRaises(ConfigurationError):
+            self.start()
+        self.launch.assert_called_once()
