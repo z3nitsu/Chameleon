@@ -1,6 +1,6 @@
 # Contributing
 
-Read the [architecture](docs/ARCHITECTURE.md), [threat model](docs/THREAT_MODEL.md), and [current status](docs/STATUS.md) before making a change. Keep changes focused and include tests for state transitions, validation, error reporting, and cleanup when those contracts change.
+Read the [architecture](docs/ARCHITECTURE.md), [threat model](docs/THREAT_MODEL.md), and [release gates](docs/ROADMAP.md#release-gates) before making a change. Keep changes focused and include tests for state transitions, validation, error reporting, and cleanup when those contracts change.
 
 Use Python 3.12 or newer. Run portable tests from the repository root.
 

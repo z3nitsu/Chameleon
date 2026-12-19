@@ -1,6 +1,6 @@
 # Threat model
 
-Chameleon runs reviewed Linux fixtures on a shared research host. The principal security objective is to contain each fixture and its evidence pipeline within an explicitly authorized, disposable lab. Existing host services, networks, storage, and virtual machines are outside that authorization. This is a design and test specification. [STATUS.md](STATUS.md) records verification results.
+Chameleon runs reviewed Linux fixtures on a shared research host. The principal security objective is to contain each fixture and its evidence pipeline within an explicitly authorized, disposable lab. Existing host services, networks, storage, and virtual machines are outside that authorization. This is a design and test specification. The [release gates](ROADMAP.md#release-gates) describe the required containment checks.
 
 ## Assets and trust boundaries
 

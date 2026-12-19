@@ -38,7 +38,7 @@ Each selection included six paired runs. The two QEMU sample intervals overlappe
 
 ## Measured five-world study
 
-A separate seven-run study at `64b84d3` checked the cost of running and recording the same fixture. It used three fresh Blackout controls and one fresh run per connected world. Slow Internet used the permanent-neighbor deployment. This selection cannot explain the two earlier timeouts or estimate variability within a connected world.
+A separate seven-run study at `5635ba9` checked the cost of running and recording the same fixture. It used three fresh Blackout controls and one fresh run per connected world. Slow Internet used the permanent-neighbor deployment. This selection cannot explain the two earlier timeouts or estimate variability within a connected world.
 
 The controller ran in a disconnected Ubuntu 26.04 VM with two vCPUs, 3 GiB of RAM and 2 GiB of temporary encrypted swap. Linux 7.0.0-44, QEMU 10.2.1, libvirt 12.0.0 and Python 3.14.4 hosted the nested KVM runs. The controller used the same 60-second execution limit for every world. All four connected pairs passed [strict paused admission](INSTALL.md#match-host-controls-to-paused-admission) before execution. Each first paused cycle changed the simulator TAP framing from 24 to 10 bytes. Fresh cycles passed with stable framing.
 
@@ -52,7 +52,7 @@ The controller ran in a disconnected Ubuntu 26.04 VM with two vCPUs, 3 GiB of RA
 
 Time and storage are totals per row. The evidence column includes sealed bundles, retained publication inputs and directory allocation. Across the five deployments, journal allocation grew separately by 68 KiB over seven new reservations and 91 lifecycle events. The measured idle disk and boot file allocations were unchanged. These endpoints cannot establish peak storage.
 
-RSS shows the largest observed resident set size per QEMU role. The 39 samples cover 11 admission-bound process intervals. The largest controller lifetime RSS was 51,318,784 bytes. The samples can miss peaks, and maxima from different processes need not coincide. The [capped workload measurements](VALIDATION.md#development-verification) use separate cgroups and a different guest roster.
+RSS shows the largest observed resident set size per QEMU role. The 39 samples cover 11 admission-bound process intervals. The largest controller lifetime RSS was 51,318,784 bytes. The samples can miss peaks, and maxima from different processes need not coincide. The [capped workload measurements](COLLECTION.md#compare-repeated-native-workloads) use separate cgroups and a different guest roster.
 
 The version 10 report verified all five protocol outcomes, 11 distinct guest generations and positive gaps for all 21 command pairs through publication. Windows reproduced the protocol, identity, timing and journal checks from the archived inputs. The original Linux deployment supplied the filesystem allocation measurements.
 
@@ -72,7 +72,7 @@ The recorded Slow Internet policy specified 150 ms simulator egress delay, 5% pa
 
 Neighbor policy, VM identity, lab binding and baseline image identity differed together. Two runs per condition cannot establish why the original DNS lookups timed out. Direct observation of neighbor resolution and simulator-side responses would help distinguish explanations.
 
-During preparation of the follow-up deployment, two attempts stopped before the analysis VM resumed. The controller reset both roles. A separate diagnostic run completed. These three attempts remain outside the selected comparison. [Qualification record and exclusions](VALIDATION.md#worlds-and-evidence)
+During preparation of the follow-up deployment, two attempts stopped before the analysis VM resumed. The controller reset both roles. A separate diagnostic run completed. These three attempts remain outside the selected comparison.
 
 ## Reproduce the comparison
 

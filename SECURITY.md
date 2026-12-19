@@ -6,4 +6,4 @@ Treat guest output, capture files, and experiment inputs as untrusted. Keep them
 
 If containment cannot be established or cleanup fails, stop scheduling experiments for the affected guest. Preserve the journal and investigation evidence. An authorized operator should inspect the dedicated resources before resuming use.
 
-Report suspected vulnerabilities through a private channel provided by the maintainers. If a channel is unavailable, ask the maintainers for one and keep the details private. Include the affected revision, expected and observed behaviour, and minimal non-sensitive evidence. See the [qualification record](docs/STATUS.md) for the tested configurations and remaining limits of v0.1.0.
+Report suspected vulnerabilities through a private channel provided by the maintainers. If a channel is unavailable, ask the maintainers for one and keep the details private. Include the affected revision, expected and observed behaviour, and minimal non-sensitive evidence. See the [supported environments](docs/ENVIRONMENT.md) for the tested configurations and remaining limits of v0.1.0.

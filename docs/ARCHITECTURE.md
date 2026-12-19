@@ -1,6 +1,6 @@
 # Architecture
 
-This specification describes the v0.1 architecture. Automated coverage and remaining release gates are tracked in the project status. [Project status](STATUS.md)
+This specification describes the v0.1 architecture. The [release gates](ROADMAP.md#release-gates) define how to verify each subsystem.
 
 Chameleon runs reviewed Linux fixtures under controlled network conditions and records the evidence needed to compare executions. The libvirt provider manages dedicated KVM guests with enrolled snapshots, and the native provider launches reviewed diskless QEMU guests on private streams. Offline research tools operate on sealed evidence independently of either execution provider. Live deployments qualify their own provider, topology, and cleanup. [Supported environments](ENVIRONMENT.md)
 
@@ -61,7 +61,7 @@ Run, replay and the interruption check require a [PairedQualification](../chamel
 
 After both restores are acknowledged, the controller records the host boot, provider and link observations before either VM starts paused. Admission checks the paused QEMU generations, live TAP attachments, serial and diagnostics writers, and host link continuity. The simulator resumes first. The paired journal retains the first verified simulator startup prefix and its link and service record offsets while analysis remains paused. Analysis resumes only after the controller revalidates that durable record and repeats the live checks. [Paired backend](../chameleon/paired_network_smoke_backend.py) · [Startup observations](../chameleon/paired_startup.py)
 
-Cleanup stops and resets both owned domains and verifies their idle baselines and the enrolled provider and host link policy. Recovery can finish cleanup or publication without resuming either guest. When publication needs the already committed simulator startup prefix, it revalidates the journal record and restores those bytes to the evidence spool before sealing. The startup index records the matching before-start host observations and the admitted role identity digests. An existing legacy index stays byte-identical during retry. An unacknowledged provider call quarantines the pair for operator reconciliation. This checkpoint has portable coverage. Native validation on a separately provisioned dedicated KVM/libvirt environment remains pending. [Paired journal](../chameleon/paired_run_journal.py) · [Verification status](STATUS.md)
+Cleanup stops and resets both owned domains and verifies their idle baselines and the enrolled provider and host link policy. Recovery can finish cleanup or publication without resuming either guest. When publication needs the already committed simulator startup prefix, it revalidates the journal record and restores those bytes to the evidence spool before sealing. The startup index records the matching before-start host observations and the admitted role identity digests. An existing legacy index stays byte-identical during retry. An unacknowledged provider call quarantines the pair for operator reconciliation. [Paired journal](../chameleon/paired_run_journal.py) · [Startup verification](INSTALL.md#verify-a-retained-paired-startup)
 
 ## Worlds and fixtures
 
@@ -111,7 +111,7 @@ The manifest preserves experiment ID, fixture SHA-256, submitted and resolved wo
 
 ## Comparison and replay
 
-The CLI compares verified evidence cohorts, exports immutable replay inputs, and admits eligible Blackout replays through the same enrolled controller. A replay uses a fresh run ID, preserves the source evidence, and records its own cleanup outcome. The paired operator session checks the sealed source's pair enrollment, world, collector policy and simulator startup bytes before scheduling replay. Native paired replays have verified their source lineage. Live paired collector interruption remains open. [Comparison and replay contracts](COMPARISON.md) · [Verification record](VALIDATION.md#comparison-and-replay)
+The CLI compares verified evidence cohorts, exports immutable replay inputs, and admits eligible Blackout replays through the same enrolled controller. A replay uses a fresh run ID, preserves the source evidence, and records its own cleanup outcome. The paired operator session checks the sealed source's pair enrollment, world, collector policy and simulator startup bytes before scheduling replay. Native paired replays have verified their source lineage. [Comparison and replay contracts](COMPARISON.md) · [Interruption and recovery](INSTALL.md#qualify-interrupted-packet-collection)
 
 The [study comparison](COMPARISON.md#compare-two-studies-with-one-replaced-cohort) reuses the five-world verifier. It compares two independently pinned cohorts for the same effective world while keeping all other recordings fixed. The combined evidence budget counts each distinct experiment once. The report lists the shared control results separately so that a reused run cannot inflate the number of observations.
 
