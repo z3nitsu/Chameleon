@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 from time import monotonic, time_ns
@@ -13,10 +14,11 @@ from uuid import uuid4
 from . import boot_artifacts as boot
 from .application_guest import SERIAL_LIMIT, parse_console, prepare_guest
 from .application_vm import provision
-from .config import ConfigurationError
+from .config import ConfigurationError, decode_json_object
 from .controller import Budget, RunCancelled
 from .evidence_manifest import canonical_json
 from .linux_file_publication import rename_noreplace, write_private_file
+from .operator_files import read_operator_file
 from .run_cancellation import cancellation_signals
 
 _STAGES = ("dispatch", "owner", "admitted", "resumed", "retired")
@@ -158,3 +160,58 @@ def run_application(
             }
         except (OSError, ValueError) as exc:
             raise ConfigurationError("Could not finalize the run. Preserve the private run directory for recovery") from exc
+
+
+def verify_run(directory: Path, receipt_sha256: str) -> dict[str, object]:
+    """Check retained records without opening the store, boot files or KVM."""
+    if sys.platform != "linux" or not re.fullmatch("[0-9a-f]{64}", receipt_sha256):
+        raise ConfigurationError("Guest verification requires Linux and a trusted lowercase receipt digest")
+
+    def read(name: str) -> bytes:
+        console = name == "console.raw"
+        return read_operator_file(directory / name, limit=SERIAL_LIMIT if console else 32768,
+                                  label="guest record", private=True, allow_empty=console)
+
+    encoded = read("receipt.json")
+    if sha256(encoded).hexdigest() != receipt_sha256:
+        raise ConfigurationError("The guest receipt does not match the supplied digest")
+    try:
+        receipt = decode_json_object(encoded)
+        run_id = receipt["run_id"]
+        stages = receipt["stages"]
+        if (
+            not re.fullmatch("[0-9a-f]{32}", run_id) or directory.name != run_id
+            or type(receipt["schema_version"]) is not int or receipt["schema_version"] != 1
+            or canonical_json(receipt) != encoded or type(stages) is not dict or stages.keys() - set(_STAGES)
+            or receipt["cleanup"] not in ("not-started", "retired")
+            or (receipt["cleanup"] == "retired") != ("retired" in stages)
+            or ("dispatch" in stages) != ("retired" in stages)
+        ):
+            raise ValueError
+        plan = sha256(read("plan.json")).hexdigest()
+        start = {"run_id": run_id, "plan_sha256": plan, "time_ns": receipt["started_ns"]}
+        if plan != receipt["plan_sha256"] or read("start.json") != canonical_json(start):
+            raise ValueError
+        for stage, event in stages.items():
+            if event["run_id"] != run_id or event["stage"] != stage or read(stage + ".json") != canonical_json(event):
+                raise ValueError
+        raw = read("console.raw")
+        if len(raw) != receipt["console_bytes"] or sha256(raw).hexdigest() != receipt["console_sha256"]:
+            raise ValueError
+        if receipt["outcome"] in ("cancelled", "deadline", "provider-error", "incomplete"):
+            if receipt["result"] is not None or receipt["ok"] is not False:
+                raise ValueError
+        else:
+            outcome, result = _guest_outcome(raw)
+            if (
+                stages.keys() != set(_STAGES) or receipt["outcome"] != outcome
+                or receipt["ok"] is not (outcome == "completed")
+                or canonical_json(receipt["result"]) != canonical_json(result)
+            ):
+                raise ValueError
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise ConfigurationError("The guest run records are incomplete or inconsistent") from exc
+    return {
+        "ok": True, "run_id": run_id, "receipt_sha256": receipt_sha256, "plan_sha256": plan,
+        "run_ok": receipt["ok"], "outcome": receipt["outcome"], "cleanup": receipt["cleanup"],
+    }

@@ -65,6 +65,10 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                               allow_abbrev=False)
     guest.add_argument("--plan-sha256", required=True, action="append", help="Reviewed plan digest")
     guest.add_argument("--authorize-guest", required=True, action="count", help="Authorize this one isolated VM launch")
+    verified = intake.add_parser("verify-run", help="Check a completed guest run against a trusted receipt digest",
+                                 allow_abbrev=False)
+    verified.add_argument("directory", type=Path, help="Private directory for the completed run")
+    verified.add_argument("--receipt-sha256", action="append", required=True, help="Previously retained receipt digest")
     for operation in (plan, guest):
         operation.add_argument("--profile", type=Path, required=True, action="append", help="Private approved guest profile")
     for operation in (retain, check, plan, guest):

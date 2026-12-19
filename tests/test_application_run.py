@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from chameleon.__main__ import main
 from chameleon.application_guest import GuestImage
-from chameleon.application_run import _guest_outcome, run_application
+from chameleon.application_run import _guest_outcome, run_application, verify_run
 from chameleon.application_vm import _argv, _sealed
 from chameleon.config import ConfigurationError
 from chameleon.controller import RunCancelled
@@ -122,6 +122,39 @@ class GuestRunTests(unittest.TestCase):
             self.assertEqual(sha256(saved).hexdigest(), result["receipt_sha256"])
             self.assertEqual(json.loads(saved)["console_sha256"], sha256(raw).hexdigest())
             self.assertNotIn("output_hex", json.dumps(result))
+            verification = verify_run(directory, result["receipt_sha256"])
+            self.assertIs(verification["ok"], True)
+            self.assertIs(verification["run_ok"], success)
+            self.assertEqual(verification["outcome"], expected)
+
+    def test_verify_rejects_every_modified_record_and_inconsistent_repin(self):
+        def simulate(image, fd, budget, record):
+            for stage in ("dispatch", "owner", "admitted", "resumed", "retired"):
+                record(stage, {})
+            os.write(fd, b"CHAMELEON READY 1\nCHAMELEON RESULT exit 0 -\nCHAMELEON END 1\n")
+
+        self.launch.side_effect = simulate
+        result = self.start()
+        directory = self.runs / result["run_id"]
+        for file in directory.iterdir():
+            original = file.read_bytes()
+            file.write_bytes(original + b"x")
+            with self.subTest(name=file.name), self.assertRaises(ConfigurationError):
+                verify_run(directory, result["receipt_sha256"])
+            file.write_bytes(original)
+        receipt = directory / "receipt.json"
+        altered = receipt.read_bytes().replace(b'"completed"', b'"guest-nonzero"')
+        receipt.write_bytes(altered)
+        with self.assertRaises(ConfigurationError):
+            verify_run(directory, sha256(altered).hexdigest())
+        self.launch.assert_called_once()
+
+    def test_failed_preflight_with_empty_console_has_verifiable_failure_receipt(self):
+        self.launch.side_effect = ConfigurationError("preflight failed")
+        result = self.start()
+        verification = verify_run(self.runs / result["run_id"], result["receipt_sha256"])
+        self.assertFalse(verification["run_ok"])
+        self.assertEqual(verification["cleanup"], "not-started")
 
     def test_cancel_and_lost_ack_do_not_retry_or_lose_partial_console(self):
         for count, (error, outcome) in enumerate(((RunCancelled(), "cancelled"), (OSError(), "provider-error"),
