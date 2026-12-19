@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { checkPairedPackets, checkReportPackets } from './paired-packets.mjs';
 import { checkFileActivity } from './file-activity.mjs';
+import { checkOfflineReport } from './offline-report.mjs';
 import { checkProcessTree } from './process-tree.mjs';
 import { checkQuietCoverage } from './quiet-coverage.mjs';
 import { checkWorldStudy } from './world-study.mjs';
@@ -3033,6 +3034,13 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   });
   assert.equal(generated.status, 0, generated.error?.message ?? generated.stderr);
   const receipt = JSON.parse(generated.stdout);
+  if (process.platform === 'linux') {
+    const destination = join(demo, 'report.html');
+    const exported = spawnSync(cliProgram, [...cliPrefix, 'export-html', join(demo, 'comparison.json'),
+      join(demo, 'evidence'), destination], { ...serverOptions, encoding: 'utf8', timeout: 15000 });
+    assert.equal(exported.status, 0, exported.error?.message ?? exported.stderr);
+    await checkOfflineReport(browser, await readFile(destination), JSON.parse(exported.stdout), receipt);
+  }
   for (const { experiment_id: id } of [...receipt.baseline, ...receipt.candidate]) {
     assert.match(id, /^[a-f0-9]{32}$/);
     await cp(join(demo, 'evidence', id), join(primaryRoot, id), { recursive: true, force: false, errorOnExist: true });
