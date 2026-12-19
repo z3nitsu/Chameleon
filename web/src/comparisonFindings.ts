@@ -174,6 +174,10 @@ function validCohort(cohort: Finding['baseline'], runs: Run[], scope: Scope | un
 function validResources(report: ComparisonReport, runs: Run[], collectors: Set<string>, scopes: Map<string, Scope>): boolean {
   const measurements = report.resource_measurements;
   const metrics = new Set(['cpu_time_ns', 'memory_bytes', 'read_bytes', 'written_bytes']);
+  const identity = report.comparison_identity;
+  const applicationTrace = identity.fixture.id === 'application-guest' && identity.collectors.some(
+    collector => collector.id === 'application-trace' && ['2', '3'].includes(collector.version)
+  );
   const capacity = runs.length * collectors.size * 2 * metrics.size;
   if (!Array.isArray(measurements) || measurements.length > 128
     || !integer(report.omitted_resource_measurements, 0, capacity - measurements.length)) return false;
@@ -182,9 +186,14 @@ function validResources(report: ComparisonReport, runs: Run[], collectors: Set<s
     const index = runs.findIndex(run => run.experiment_id === row?.experiment_id);
     const run = runs[index];
     if (!run || run.evidence_status === 'unavailable' || !collectors.has(row.collector_id)
-      || !['guest', 'host'].includes(row.scope) || !metrics.has(row.metric)
+      || !metrics.has(row.metric)
       || !integer(row.observed_samples, 1, MAX_EVENTS)
       || !counter(row.minimum_observed) || !counter(row.maximum_observed)) return false;
+    if (row.scope === 'process') {
+      // The supervised application contributes one terminal wait4 sample.
+      if (!applicationTrace || row.collector_id !== 'application-trace' || row.observed_samples !== 1
+        || !['cpu_time_ns', 'memory_bytes'].includes(row.metric)) return false;
+    } else if (row.scope !== 'guest' && row.scope !== 'host') return false;
     const key = [row.experiment_id, row.collector_id, row.scope, row.metric].join('/');
     if (groups.has(key)) return false;
     groups.add(key);
@@ -200,6 +209,54 @@ function validResources(report: ComparisonReport, runs: Run[], collectors: Set<s
       if (a.timestamp !== b.timestamp || a.clock_domain !== b.clock_domain || a.basis !== b.basis
         || x.artifact_id !== y.artifact_id || x.offset !== y.offset || x.length !== y.length) return false;
     }
+  }
+  return true;
+}
+
+function validApplicationResponses(report: ComparisonReport, scopes: Map<string, Scope>): boolean {
+  const rows = report.application_responses;
+  const { fixture, collectors } = report.comparison_identity;
+  const traced = fixture.id === 'application-guest' && collectors.length === 1
+    && collectors[0].id === 'application-trace' && collectors[0].version === '3';
+  if (!traced) return rows === undefined;
+  if (!Array.isArray(rows) || rows.length > 128) return false;
+  const totals = new Map<string, number>();
+  const seen = new Set<string>();
+  const runs = [...report.baseline.runs, ...report.candidate.runs];
+  for (const row of rows) {
+    const dns = row?.event_type === 'dns-response';
+    if ((!dns && row?.event_type !== 'http-response') || !row.request || typeof row.request !== 'object') return false;
+    const request = row.request;
+    if (dns ? !('name' in request && typeof request.name === 'string' && request.query_type === 1)
+      : !('host' in request && typeof request.host === 'string' && request.method === 'GET'
+          && typeof request.target === 'string')) return false;
+    const scope = scopes.get('application-trace/' + row.event_type);
+    for (const side of ['baseline', 'candidate'] as const) {
+      const results = row[side];
+      if (!Array.isArray(results) || results.length > 1) return false;
+      if (!results.length) continue;
+      const world = report[side].world.name;
+      const code = world === 'ghost-internet' ? (dns ? 0 : 200) : world === 'broken-internet' ? (dns ? 3 : 503) : null;
+      const result = results[0];
+      if (code === null || result?.code !== code || !Array.isArray(result.runs)
+        || !integer(result.runs.length, 1, report[side].runs.length)) return false;
+      const ids = new Set<string>();
+      for (const item of result.runs) {
+        const run = report[side].runs.find(r => r.experiment_id === item?.experiment_id);
+        if (!run || ids.has(run.experiment_id) || !integer(item.observations, 1, 8)
+          || !validReference(run, item.example, scope?.runs[runs.indexOf(run)].coverage)
+          || item.example.raw_ref.artifact_id !== 'application-console') return false;
+        const identity = run.experiment_id + '/' + item.example.event_id;
+        const count = (totals.get(run.experiment_id) ?? 0) + item.observations;
+        if (seen.has(identity) || count > 8) return false;
+        ids.add(run.experiment_id);
+        seen.add(identity);
+        totals.set(run.experiment_id, count);
+      }
+    }
+    if (!row.baseline.length && !row.candidate.length) return false;
+    const differ = row.baseline.length && row.candidate.length ? row.baseline[0].code !== row.candidate[0].code : null;
+    if (row.observed_codes_differ !== differ) return false;
   }
   return true;
 }
@@ -261,5 +318,6 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
       : 'indeterminate';
     if (finding.classification !== classification) return false;
   }
-  return missing.size <= report.omitted_scopes && validResources(report, runs, collectors, scopes);
+  return missing.size <= report.omitted_scopes && validResources(report, runs, collectors, scopes)
+    && validApplicationResponses(report, scopes);
 }

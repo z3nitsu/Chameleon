@@ -639,6 +639,35 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
       </section>
       <RunTimelines client={client} report={report} candidateSource={candidateSource} onEvidence={onEvidence} focus={timelineFocus}
         sectionRef={timelineSection} onClearFocus={() => showTimeline(null)} />
+      {report.application_responses && <section className="panel">
+        <div className="section-head"><h3>Guest service responses</h3></div>
+        <p className="subtle compare-section-note">
+          Each link opens a recorded reply for one run. A send does not confirm delivery.
+          Missing observations leave the comparison unresolved.
+        </p>
+        {report.application_responses.length ? <div className="compare-table-scroll">
+          <table className="data-table">
+            <thead><tr><th scope="col">Request</th>{ROLES.map(role => (
+              <th scope="col" key={role}>{ROLE_NAMES[role]} · {readable(report[role].world.name)}</th>
+            ))}<th scope="col">Observed codes</th></tr></thead>
+            <tbody>{report.application_responses.map((row, index) => (
+              <tr key={index}>
+                <th scope="row" className="mono">{"name" in row.request
+                  ? `DNS A ${row.request.name}` : `GET ${row.request.host}${row.request.target}`}</th>
+                {ROLES.map(role => <td key={role}>{row[role].length ? row[role].map(result => (
+                  <div key={result.code}><strong>{result.code}</strong>
+                    {result.runs.map(run => <div key={run.experiment_id}>
+                      <EvidenceLink reference={run.example} label={`${run.experiment_id.slice(0, 8)} · ×${run.observations}`}
+                        onEvidence={evidenceFor({ collector_id: "application-trace", event_type: row.event_type })} />
+                    </div>)}
+                  </div>
+                )) : "No observation"}</td>)}
+                <td>{row.observed_codes_differ === null ? "Unresolved" : row.observed_codes_differ ? "Different" : "Same"}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div> : <p className="empty">No service responses recorded.</p>}
+      </section>}
       <RecordedTiming report={report} />
       {(report.resource_measurements.length > 0 || report.omitted_resource_measurements > 0) &&
         <section className="panel">

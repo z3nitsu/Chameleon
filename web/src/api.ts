@@ -690,7 +690,19 @@ export interface BrokerMeasurement {
   } | null;
 }
 
+interface ApplicationResponse {
+  code: number;
+  runs: { experiment_id: string; observations: number; example: EventReference }[];
+}
+
 interface ComparisonReportFields {
+  application_responses?: {
+    event_type: 'dns-response' | 'http-response';
+    request: { name: string; query_type: number } | { host: string; method: string; target: string };
+    baseline: ApplicationResponse[];
+    candidate: ApplicationResponse[];
+    observed_codes_differ: boolean | null;
+  }[];
   normalization_version: number | string;
   comparison_identity: Record<string, unknown> & {
     fixture: { id: string; sha256: string };

@@ -3061,6 +3061,28 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   await page.getByRole('button', { name: 'Open recorded world', exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Prepare replay' }).count(), 0);
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  const application = spawnSync(python, ['-B', '-c', `
+import sys
+from pathlib import Path
+sys.path.insert(0, 'tests')
+from test_application_trace import write_bundle, plan_settings, world_console
+from chameleon.comparison import compare_bundles
+from chameleon.evidence_manifest import canonical_json
+def guest(name):
+    return write_bundle(Path(sys.argv[1]), world_console(name), **plan_settings(name))
+result = compare_bundles([guest('ghost-internet')], [guest('broken-internet')])
+sys.stdout.buffer.write(canonical_json(result.to_dict()))
+`, primaryRoot], { ...pythonOptions, timeout: 15000 });
+  assert.equal(application.status, 0, application.error?.message ?? application.stderr?.toString('utf8'));
+  await verifiedSavedReport(await submitSavedReport('applications.json', application.stdout),
+    application.stdout, 'strict', 'primary');
+  const services = comparison.locator('section.panel').filter({ hasText: 'Guest service responses' });
+  await services.getByText('DNS A fixture.test', { exact: true }).waitFor();
+  await services.getByText('GET fixture.test/', { exact: true }).waitFor();
+  assert.equal(await services.getByText('Different', { exact: true }).count(), 2);
+  assert.equal(await services.getByRole('button').count(), 4);
+  await services.getByText('503', { exact: true }).waitFor();
+  await comparison.getByRole('heading', { name: 'Resource measurements', exact: true }).waitFor();
   const demoReport = await readFile(join(demo, 'comparison.json'));
   await verifiedSavedReport(await submitSavedReport('comparison.json', demoReport), demoReport, 'strict', 'primary');
   await comparison.locator('p').filter({ hasText: 'Synthetic demo · No VM ran.' }).waitFor();
