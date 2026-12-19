@@ -3089,16 +3089,19 @@ from dataclasses import replace
 from pathlib import Path
 sys.path.insert(0, 'tests')
 from test_application_shared_trace import shared_bundle, BASE
+from chameleon.application_packets import PacketScheduler
 from chameleon.comparison import compare_bundles
 from chameleon.evidence_manifest import canonical_json
 root = Path(sys.argv[1])
-result = compare_bundles([shared_bundle(root, replace(BASE, delay_ms=25))],
-                         [shared_bundle(root, replace(BASE, broken=True, delay_ms=5))])
+def api(policy):
+    return shared_bundle(root, policy, scheduler=PacketScheduler(None),
+                         route={"host": "api.fixture.test", "target": "/health"})
+result = compare_bundles([api(replace(BASE, delay_ms=25))], [api(replace(BASE, broken=True, delay_ms=5))])
 sys.stdout.buffer.write(canonical_json(result.to_dict()))
 `, primaryRoot], { ...pythonOptions, timeout: 15000 });
   assert.equal(shared.status, 0, shared.error?.message ?? shared.stderr?.toString('utf8'));
   await verifiedSavedReport(await submitSavedReport('shared.json', shared.stdout), shared.stdout, 'strict', 'primary');
-  await services.getByText('HTTPS GET fixture.test:443/fixture', { exact: true }).waitFor();
+  await services.getByText('HTTPS GET api.fixture.test:443/health', { exact: true }).waitFor();
   assert.equal(await services.getByText('Different', { exact: true }).count(), 1);
   assert.equal(await services.getByRole('button').count(), 2);
   const demoReport = await readFile(join(demo, 'comparison.json'));

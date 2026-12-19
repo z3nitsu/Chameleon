@@ -36,7 +36,7 @@ function report(version) {
   const baseline = cohort('1'.repeat(32)), candidate = cohort('2'.repeat(32));
   return {
     comparison_identity: { fixture: { id: 'application-guest', sha256: digest }, collectors: [{ id: collector_id, version }] },
-    ...(['3', '4'].includes(version) ? { application_responses: [] } : {}),
+    ...(['3', '4', '5'].includes(version) ? { application_responses: [] } : {}),
     baseline, candidate, limitations: [], findings: [], omitted_findings: 0, scopes: [], omitted_scopes: 0,
     omitted_resource_measurements: 0,
     resource_measurements: [...baseline.runs, ...candidate.runs].flatMap(({ experiment_id }) =>
@@ -50,10 +50,10 @@ function report(version) {
 }
 
 test('process extrema require the supervised trace and one consistent terminal sample', () => {
-  for (const version of ['2', '3', '4']) assert.ok(validComparisonFindings(report(version)));
+  for (const version of ['2', '3', '4', '5']) assert.ok(validComparisonFindings(report(version)));
   for (const change of [
     identity => { identity.fixture.id = 'other'; },
-    identity => { identity.collectors[0].version = '5'; },
+    identity => { identity.collectors[0].version = '6'; },
     (identity, row) => { identity.collectors.push({ id: 'other', version: '2' }); row.collector_id = 'other'; },
     (_, row) => { row.scope = 'thread'; },
     (_, row) => { row.metric = 'read_bytes'; },

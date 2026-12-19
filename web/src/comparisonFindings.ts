@@ -176,7 +176,7 @@ function validResources(report: ComparisonReport, runs: Run[], collectors: Set<s
   const metrics = new Set(['cpu_time_ns', 'memory_bytes', 'read_bytes', 'written_bytes']);
   const identity = report.comparison_identity;
   const applicationTrace = identity.fixture.id === 'application-guest' && identity.collectors.some(
-    collector => collector.id === 'application-trace' && ['2', '3', '4'].includes(collector.version)
+    collector => collector.id === 'application-trace' && ['2', '3', '4', '5'].includes(collector.version)
   );
   const capacity = runs.length * collectors.size * 2 * metrics.size;
   if (!Array.isArray(measurements) || measurements.length > 128
@@ -217,9 +217,9 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
   const rows = report.application_responses;
   const { fixture, collectors } = report.comparison_identity;
   const traced = fixture.id === 'application-guest' && collectors.length === 1
-    && collectors[0].id === 'application-trace' && ['3', '4'].includes(collectors[0].version);
+    && collectors[0].id === 'application-trace' && ['3', '4', '5'].includes(collectors[0].version);
   if (!traced) return rows === undefined;
-  const shared = collectors[0].version === '4';
+  const shared = ['4', '5'].includes(collectors[0].version);
   if (!Array.isArray(rows) || rows.length > 128) return false;
   const totals = new Map<string, number>();
   const seen = new Set<string>();
