@@ -5,12 +5,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <inttypes.h>
 #include <linux/rtnetlink.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/reboot.h>
@@ -28,6 +30,13 @@ static unsigned char output[4096];
 static size_t used;
 static const char *kind = "error";
 static int code = EIO;
+static const char hex[] = "0123456789abcdef";
+static int watch_fd, watch_id, partial;
+static char files[16][192];
+static size_t file_count;
+static int64_t start, finish;
+static pid_t child;
+static struct rusage usage;
 
 static int loopback_only(void)
 {
@@ -182,12 +191,87 @@ static void launch(int out, int failure)
     _exit(127);
 }
 
-static int64_t milliseconds(void)
+static int scratch_ready(void)
+{
+    if (mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+              "size=256k,nr_inodes=32,mode=0700,uid=65534,gid=65534"))
+        return 0;
+    watch_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watch_fd < 0)
+        return 0;
+    watch_id = inotify_add_watch(watch_fd, "/tmp", IN_ONLYDIR | IN_DONT_FOLLOW |
+        IN_CREATE | IN_MODIFY | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO);
+    return watch_id >= 0;
+}
+
+static int64_t nanoseconds(void)
 {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         return -1;
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+static int record_file(const struct inotify_event *event)
+{
+    if (file_count == sizeof files / sizeof files[0] || event->wd != watch_id)
+        return 0;
+    const char *action;
+    switch (event->mask) {
+    case IN_CREATE:
+    case IN_MOVED_TO: action = "create"; break;
+    case IN_MODIFY: action = "modify"; break;
+    case IN_DELETE:
+    case IN_MOVED_FROM: action = "delete"; break;
+    default: return 0; // Includes IN_ISDIR and unexpected watch changes.
+    }
+    size_t len = strnlen(event->name, event->len);
+    if (!len || len > 64 || len == event->len ||
+        !strcmp(event->name, ".") || !strcmp(event->name, "..") ||
+        strspn(event->name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") != len)
+        return 0;
+    char name[129];
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = event->name[i];
+        name[2 * i] = hex[c >> 4];
+        name[2 * i + 1] = hex[c & 15];
+    }
+    name[2 * len] = '\0';
+    int64_t now = nanoseconds();
+    if (now < start)
+        return 0;
+    int n = snprintf(files[file_count], sizeof files[0],
+                     "CHAMELEON FILE %s %" PRId64 " %s\n", action, now, name);
+    if (n <= 0 || (size_t)n >= sizeof files[0])
+        return 0;
+    file_count++;
+    return 1;
+}
+
+// Keep only a bounded prefix. Even a continuous writer cannot delay the deadline.
+static void drain_files(void)
+{
+    while (!partial) {
+        _Alignas(struct inotify_event) unsigned char buffer[4096];
+        ssize_t n = read(watch_fd, buffer, sizeof buffer);
+        if (n < 0 && errno == EAGAIN)
+            return;
+        if (n <= 0) {
+            partial = 1;
+            return;
+        }
+        size_t offset = 0;
+        while (offset < (size_t)n) {
+            const struct inotify_event *event = (const void *)(buffer + offset);
+            size_t left = (size_t)n - offset;
+            if (left < sizeof *event || event->len > left - sizeof *event ||
+                event->len % _Alignof(struct inotify_event) || !record_file(event)) {
+                partial = 1;
+                return;
+            }
+            offset += sizeof *event + event->len;
+        }
+    }
 }
 
 static void supervise(void)
@@ -196,31 +280,32 @@ static void supervise(void)
     if (pipe2(data, O_CLOEXEC) || pipe2(failure, O_CLOEXEC) ||
         fcntl(data[0], F_SETFL, O_NONBLOCK) < 0)
         return;
-    int64_t start = milliseconds();
+    start = nanoseconds();
     if (start < 0)
         return;
-    pid_t child = fork();
+    child = fork();
     if (child < 0)
         return;
     if (!child)
         launch(data[1], failure[1]);
 
-    struct pollfd stream = {data[0], POLLIN, 0};
+    struct pollfd streams[] = {{data[0], POLLIN, 0}, {watch_fd, POLLIN, 0}};
     if (close(data[1]) || close(failure[1]))
         goto stop;
     for (;;) {
-        int64_t now = milliseconds();
+        int64_t now = nanoseconds();
         if (now < start)
             goto stop;
-        if (now - start >= 3000) {
+        if (now - start >= 3000000000LL) {
             kind = "timeout";
             code = 0;
             goto stop;
         }
-        if (stream.fd >= 0) {
+        drain_files();
+        if (streams[0].fd >= 0) {
             unsigned char extra;
             size_t space = sizeof output - used;
-            ssize_t n = read(stream.fd, space ? output + used : &extra, space ? space : 1);
+            ssize_t n = read(streams[0].fd, space ? output + used : &extra, space ? space : 1);
             if (n > 0) {
                 if (!space) {
                     code = EOVERFLOW;
@@ -230,18 +315,18 @@ static void supervise(void)
                 continue;
             }
             if (!n)
-                stream.fd = -1;
+                streams[0].fd = -1;
             else if (errno != EAGAIN)
                 goto stop;
         }
-        if (stream.fd < 0) {
-            pid_t done = waitpid(child, &status, WNOHANG);
+        if (streams[0].fd < 0) {
+            pid_t done = wait4(child, &status, WNOHANG, &usage);
             if (done < 0)
                 return;
             if (done == child)
                 break;
         }
-        if (poll(&stream, 1, 10) < 0)
+        if (poll(streams, partial ? 1 : 2, 10) < 0)
             goto stop;
     }
 
@@ -256,13 +341,18 @@ static void supervise(void)
         kind = "signal";
         code = WTERMSIG(status);
     }
-    return;
+    goto reaped;
 
 stop:
-    if ((kill(child, SIGKILL) && errno != ESRCH) || waitpid(child, &status, 0) != child) {
-        kind = "error";
-        code = EIO;
-    }
+    if ((kill(child, SIGKILL) && errno != ESRCH) ||
+        wait4(child, &status, 0, &usage) != child)
+        return;
+
+reaped:
+    drain_files();
+    if (!strcmp(kind, "error") || !strcmp(kind, "timeout"))
+        partial = 1;
+    finish = nanoseconds();
 }
 
 static int send_line(const char *line)
@@ -280,9 +370,23 @@ static int send_line(const char *line)
 
 static void report(void)
 {
-    static const char hex[] = "0123456789abcdef";
+    if (child <= 0 || finish <= 0 || finish < start)
+        return;
     char line[sizeof output * 2 + 80];
-    int n = snprintf(line, sizeof line, "CHAMELEON RESULT %s %d ", kind, code);
+    int n = snprintf(line, sizeof line, "CHAMELEON START %d %" PRId64 "\n", child, start);
+    if (n <= 0 || n > 64 || !send_line(line))
+        return;
+    for (size_t i = 0; i < file_count; i++)
+        if (!send_line(files[i]))
+            return;
+    int64_t cpu = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000000LL +
+                  (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) * 1000LL;
+    int64_t rss = (int64_t)usage.ru_maxrss * 1024;
+    n = snprintf(line, sizeof line, "CHAMELEON EXIT %" PRId64 " %" PRId64 " %" PRId64 " %s\n",
+                 finish, cpu, rss, partial ? "partial" : "complete");
+    if (n <= 0 || n > 128 || !send_line(line))
+        return;
+    n = snprintf(line, sizeof line, "CHAMELEON RESULT %s %d ", kind, code);
     if (n <= 0 || n > 64)
         return;
     for (size_t i = 0; i < used; i++) {
@@ -293,7 +397,7 @@ static void report(void)
         line[n++] = '-';
     line[n++] = '\n';
     line[n] = '\0';
-    if (send_line(line) && send_line("CHAMELEON END 1\n"))
+    if (send_line(line) && send_line("CHAMELEON END 2\n"))
         tcdrain(1);
 }
 
@@ -313,12 +417,12 @@ int main(void)
     cfmakeraw(&term);
     if (tcsetattr(1, TCSANOW, &term))
         goto poweroff;
-    if (!preflight()) {
+    if (!preflight() || !scratch_ready()) {
         if (send_line("CHAMELEON REFUSED 1\n"))
             tcdrain(1);
         goto poweroff;
     }
-    if (!send_line("CHAMELEON READY 1\n"))
+    if (!send_line("CHAMELEON READY 2\n"))
         goto poweroff;
     supervise();
     report();

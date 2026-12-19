@@ -8,6 +8,7 @@ import re
 import stat
 import sys
 
+from .application_console import SERIAL_LIMIT, parse_console as parse_console
 from .applications import _HEADER, _PROGRAM, _identify, _read_application
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
@@ -16,13 +17,16 @@ from .qemu_native_firmware import NativeQemuFirmware, parse_native_qemu_firmware
 from .qemu_stream_launch import _native_qemu_machine
 from .virtualization import PreflightError
 
-SERIAL_LIMIT = 16384
 MEMORY_MIB = 256
 BOOT_ARGS = "console=ttyS0 quiet loglevel=0 rdinit=/init panic=-1"
 _PIN = re.compile("[0-9a-f]{64}")
 _FIELDS = {"schema_version", "application_sha256", "kernel", "kernel_sha256", "init", "init_sha256",
            "qemu_sha256", "qemu_version", "firmware", "runs"}
-_LIMITS = {"exit": (0, 255), "signal": (1, 64), "timeout": (0, 0), "error": (1, 4095)}
+PLAN_SETTINGS = {
+    "schema_version": 1, "world": "blackout", "vcpus": 1, "memory_mib": MEMORY_MIB,
+    "nics": 0, "disks": 0, "kernel_arguments": BOOT_ARGS,
+    "serial_limit_bytes": SERIAL_LIMIT, "collector": "application-console-v2",
+}
 
 
 def _static_executable(data: bytes) -> None:
@@ -55,23 +59,6 @@ def build_initramfs(init: bytes, application: bytes) -> bytes:
         image.extend(data)
         image.extend(b"\0" * (-len(image) % 4))
     return bytes(image)
-
-
-def parse_console(raw: bytes) -> dict[str, object]:
-    """Treat guest output as data. Missing, duplicated or trailing records invalidate the result."""
-    if type(raw) is not bytes or not 0 < len(raw) < SERIAL_LIMIT:
-        raise ConfigurationError("Invalid application console extent")
-    match = re.fullmatch(
-        rb"CHAMELEON READY 1(\r?\n)CHAMELEON RESULT (exit|signal|timeout|error) "
-        rb"(0|[1-9][0-9]{0,3}) (-|(?:[0-9a-f]{2}){1,4096})\1CHAMELEON END 1\1", raw,
-    )
-    if not match:
-        raise ConfigurationError("Incomplete or ambiguous application console")
-    kind, code, output = match[2].decode(), int(match[3]), match[4].decode()
-    low, high = _LIMITS[kind]
-    if not low <= code <= high:
-        raise ConfigurationError("Invalid application status")
-    return {"kind": kind, "code": code, "output_hex": "" if output == "-" else output}
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,11 +104,9 @@ def prepare_guest(profile: Path, store: Path, pin: str) -> GuestImage:
         raise ConfigurationError("Guest boot input digest mismatch")
     image = build_initramfs(init, application)
     manifest = canonical_json({
-        "schema_version": 1, "profile_sha256": sha256(raw).hexdigest(), "world": "blackout",
+        **PLAN_SETTINGS, "profile_sha256": sha256(raw).hexdigest(),
         "application_sha256": pin, "init_sha256": cfg["init_sha256"], "kernel_sha256": cfg["kernel_sha256"],
         "initramfs_sha256": sha256(image).hexdigest(), "qemu_sha256": cfg["qemu_sha256"],
         "machine": machine, "qemu_version": list(version), "firmware_sha256": dict(firmware.files),
-        "vcpus": 1, "memory_mib": MEMORY_MIB, "nics": 0, "disks": 0, "kernel_arguments": BOOT_ARGS,
-        "serial_limit_bytes": SERIAL_LIMIT, "collector": "application-console-v1",
     })
     return GuestImage(kernel, image, firmware, version, cfg["qemu_sha256"], manifest, runs)

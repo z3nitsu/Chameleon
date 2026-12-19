@@ -93,6 +93,12 @@ The command constructs a fresh in-memory boot image and starts one paused KVM gu
 
 Exit status zero requires a successful guest exit, complete console protocol and confirmed QEMU retirement. A timeout, nonzero exit, signal, cancellation or uncertain result returns a nonzero CLI status. A lost resume acknowledgement never triggers automatic redispatch. A new invocation is a new run.
 
+## Guest observations
+
+The `application-console-v2` plan requires a rebuilt supervisor and a new plan review. The supervisor records the child PID, guest monotonic launch and completion observations, exit or signal, combined CPU time and peak resident bytes from `wait4`. Times bracket the fork and final collection. They are not syscall timestamps. The supervisor sends the detailed records after reaping the child. An interrupted boot can leave only a console prefix.
+
+The only writable scratch area is a 256 KiB, 32-inode guest tmpfs at `/tmp` with execution, devices and set-ID disabled. File growth is limited to zero bytes. The example creates, truncates and removes an empty file. The supervisor observes up to 16 top-level create, modify and delete notifications. Moves count as departure and arrival. Inotify can coalesce events. Times record notification collection. Unrepresentable names, directory activity, overflow, watch errors and forced termination mark file coverage partial. No scratch data survives shutdown.
+
 ## Verify a retained run
 
 Retain the CLI's `receipt_sha256` independently as `RECEIPT` and the returned `run_id` as `RUN`. The private run directory contains the plan, lifecycle records, raw console and receipt. The receipt preserves output as hexadecimal data. Avoid rendering decoded bytes directly in a terminal.
@@ -101,6 +107,16 @@ Retain the CLI's `receipt_sha256` independently as `RECEIPT` and the returned `r
 python -m chameleon application verify-run "$private/runs/$RUN" --receipt-sha256 "$RECEIPT"
 ```
 
-Verification reads only the retained records. `ok` reports integrity and `run_ok` reports the original execution result. For example, an intact timeout record has `ok: true`, `run_ok: false` and outcome `guest-timeout`. Keep failed and partial records. These receipts cover guest-reported execution and host lifecycle only. They do not provide process or file traces for the comparison engine.
+Verification reads only the retained records. `ok` reports integrity and `run_ok` reports the original execution result. For example, an intact timeout record has `ok: true`, `run_ok: false` and outcome `guest-timeout`. Keep failed and partial records. Legacy result-only receipts remain verifiable.
 
-If cleanup cannot be confirmed or publication is interrupted, the `active` directory blocks another launch in that run root. Preserve the complete directory. Inspect the recorded host boot ID, process ID, start ticks and command digest against the owned process before any intervention. Never signal a process using a saved PID alone. Keep the enrollment quarantined until an authorized operator independently confirms retirement and archives the incomplete run. Automatic crash reconciliation is outside this profile.
+## Recover after interruption
+
+The next authorized run reconciles `active` under the exclusive run-root lock before creating a new guest. Its `recovered` field identifies any prior run and receipt. To recover without launching anything, run
+
+```sh
+python -m chameleon application recover "$private/runs"
+```
+
+Recovery checks the journal, console inode and inherited lock. When a recorded owner lacks a retirement acknowledgement, recovery requires proof that its PID is absent in the original boot and namespace context. It never signals a process. A valid pending receipt keeps its result. Otherwise a recoverable attempt receives an `interrupted` receipt with its original console bytes and no inferred application result. Repeating recovery returns `recovered: null` when idle.
+
+If the lock is busy, retry after the current owner exits. An occupied PID, changed boot context without retirement proof, ambiguous journal, legacy active run or unconfirmed final receipt can block recovery. Preserve the complete directory and keep it quarantined until an authorized operator independently confirms retirement. Never signal a process using a saved PID alone. A leftover `.starting-*` directory predates launch and is ignored.

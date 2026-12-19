@@ -23,11 +23,12 @@ from .linux_file_publication import rename_noreplace
 from .operator_files import private_path, read_operator_file
 from .run_cancellation import cancellation_signals
 
-def _guest_outcome(raw: bytes) -> tuple[str, dict[str, object] | None]:
+
+def _guest_outcome(raw: bytes, plan: bytes = b"{}") -> tuple[str, dict[str, object] | None]:
     if raw in (b"CHAMELEON REFUSED 1\n", b"CHAMELEON REFUSED 1\r\n"):
         return "guest-refused", None
     try:
-        result = parse_console(raw)
+        result = parse_console(raw, require_trace=decode_json_object(plan).get("collector") == "application-console-v2")
     except ConfigurationError:
         return "invalid-console", None
     if result["kind"] == "exit":
@@ -139,7 +140,7 @@ def run_application(
             result = None
             retired = "retired" in stages
             if tuple(stages) == _STAGES and outcome == "completed":
-                outcome, result = _guest_outcome(raw)
+                outcome, result = _guest_outcome(raw, image.manifest)
             elif outcome == "completed":
                 outcome = "incomplete"
             ok = result is not None and result["kind"] == "exit" and result["code"] == 0
@@ -223,7 +224,7 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
         if receipt["result"] is not None or receipt["ok"] is not False:
             raise ValueError
     else:
-        outcome, result = _guest_outcome(raw)
+        outcome, result = _guest_outcome(raw, read("plan.json"))
         if (
             stages.keys() != set(_STAGES) or receipt["outcome"] != outcome
             or receipt["ok"] is not (outcome == "completed")
