@@ -1,6 +1,6 @@
-# Offline application intake
+# Application intake and disposable guests
 
-The v0.2 development CLI identifies and retains a single authorized, harmless Linux application as data. It never invokes the program, its interpreter or a dependency resolver. The existing controllers continue to accept only their reviewed fixtures.
+The v0.2 development CLI identifies and retains an authorized, harmless Linux application as data. Inspection, import, verification and planning never invoke the program, its interpreter or a dependency resolver. A separate command runs an approved static executable only inside a new diskless Blackout guest. The existing fixture controllers and workspace have no application launch endpoint.
 
 ## Inspect a file
 
@@ -27,3 +27,80 @@ python -m chameleon application verify --store "$HOME/chameleon-applications" --
 Import checks the bytes in memory and atomically installs a new mode 0600 file named `<digest>.cham`. It refuses existing entries. The format consists of the ASCII string `CHAMELEON-APPLICATION`, one zero byte, version byte 1 and the exact input bytes. Verification checks the private directory and file, framing, original digest and ELF structure without consulting the source file. The operator must protect the stored bytes and trusted pin separately. The format provides no encryption.
 
 A failed publication can leave a private staging file or an installed entry if the final readback failed. Preserve unexpected entries for investigation. Verify any installed entry before relying on it. Use an operator-managed storage quota to limit total space across imports.
+
+## Prepare a guest profile
+
+Use a dedicated, unprivileged Linux x86-64 KVM account with CPython 3.12 or later, modern pidfd and pidfs support, sealed memory files, libseccomp, IPv4 and IPv6 loopback, and a protected local filesystem supporting directory locks and atomic no-replace rename. Check access with `python -m chameleon network check-kvm`. The fixed provider uses `/usr/bin/qemu-system-x86_64`. The machine table recognizes QEMU 10.2.1 and 11.0.0. Qualify the deployed binary and host independently.
+
+Use a trusted x86-64 Linux bzImage supporting direct boot, uncompressed initramfs, serial console, procfs, sysfs, IPv6, routing netlink and ACPI poweroff. Prepare a separate protected firmware directory containing only `bios-256k.bin`, `kvmvapic.bin` and `linuxboot_dma.bin`. Each must be a single-link regular file with mode 0444 owned by the enrolled directory owner. Review their package provenance and SHA-256 values.
+
+From the repository root, build the [guest supervisor](../fixtures/application_init.c) and [harmless example](../fixtures/application_example.c) into a new private directory. A static C toolchain is required. The example checks the guest credentials and writes `guest-only-ok` followed by a newline.
+
+```sh
+umask 077
+private="$HOME/chameleon-guest"
+mkdir -m 700 "$private" "$private/runs" "$private/objects"
+cc -std=c11 -O2 -Wall -Wextra -Werror -static -no-pie -o "$private/init" fixtures/application_init.c
+cc -std=c11 -O2 -Wall -Wextra -Werror -static -no-pie -o "$private/example" fixtures/application_example.c
+chmod 600 "$private/init" "$private/example"
+sha256sum "$private/init" "$private/example"
+```
+
+Review the supervisor and application separately. Both must be static x86-64 `ET_EXEC` inputs without interpreter or dynamic segments. The supervisor limit is 4 MiB. The application limit is 16 MiB and the kernel limit is 64 MiB. The supervisor runs as guest PID 1 and must be trusted. Do not substitute the program being studied for the supervisor.
+
+Create `$private/guest.json` with mode 0600. Replace the placeholders with absolute protected paths, lowercase digests, the exact QEMU version and the numeric firmware owner UID. The profile and run directory must be owned by the operator. Keep the run directory separate from the store and leave its contents under exclusive control.
+
+```json
+{
+  "schema_version": 1,
+  "runs": "/path/to/private/runs",
+  "application_sha256": "<reviewed example digest>",
+  "init": "/path/to/private/init",
+  "init_sha256": "<reviewed supervisor digest>",
+  "kernel": "/path/to/protected/vmlinuz",
+  "kernel_sha256": "<reviewed kernel digest>",
+  "qemu_version": [10, 2, 1],
+  "qemu_sha256": "<reviewed QEMU digest>",
+  "firmware": {
+    "directory": "/path/to/protected/roms",
+    "owner_uid": 0,
+    "files": {
+      "bios-256k.bin": "<BIOS digest>",
+      "kvmvapic.bin": "<APIC ROM digest>",
+      "linuxboot_dma.bin": "<Linux boot ROM digest>"
+    }
+  }
+}
+```
+
+## Run one reviewed application
+
+Set `PIN` to the trusted example digest. Import once, then inspect the plan.
+
+```sh
+python -m chameleon application import "$private/example" --store "$private/objects" --sha256 "$PIN"
+python -m chameleon application plan --store "$private/objects" --sha256 "$PIN" --profile "$private/guest.json"
+```
+
+The plan binds the exact profile bytes, kernel, supervisor, application, generated boot image and selected provider settings. Planning does not qualify KVM or check the installed firmware and emulator. Review the plan, retain its `plan_sha256` as `PLAN`, and explicitly authorize one launch only on a qualified lab.
+
+```sh
+python -m chameleon application run --store "$private/objects" --sha256 "$PIN" \
+  --profile "$private/guest.json" --plan-sha256 "$PLAN" --authorize-guest
+```
+
+The command constructs a fresh in-memory boot image and starts one paused KVM guest with one vCPU and 256 MiB memory. There is no persistent domain, disk, NIC, shared folder or host command fallback. The [host admission checks](THREAT_MODEL.md#assets-and-trust-boundaries) precede resume. The supervisor checks guest mounts, interfaces and routes. It runs `/application` with UID and GID 65534, cleared supplementary groups, no new privileges, no command arguments, `LANG=C` and null stdin. It limits execution to three seconds and retains at most 4096 combined stdout and stderr bytes. Overflow ends the run with a guest error. The host enforces a 16 KiB console cap and a separate 45-second provider budget. Use a host quota for aggregate storage.
+
+Exit status zero requires a successful guest exit, complete console protocol and confirmed QEMU retirement. A timeout, nonzero exit, signal, cancellation or uncertain result returns a nonzero CLI status. A lost resume acknowledgement never triggers automatic redispatch. A new invocation is a new run.
+
+## Verify a retained run
+
+Retain the CLI's `receipt_sha256` independently as `RECEIPT` and the returned `run_id` as `RUN`. The private run directory contains the plan, lifecycle records, raw console and receipt. The receipt preserves output as hexadecimal data. Avoid rendering decoded bytes directly in a terminal.
+
+```sh
+python -m chameleon application verify-run "$private/runs/$RUN" --receipt-sha256 "$RECEIPT"
+```
+
+Verification reads only the retained records. `ok` reports integrity and `run_ok` reports the original execution result. For example, an intact timeout record has `ok: true`, `run_ok: false` and outcome `guest-timeout`. Keep failed and partial records. These receipts cover guest-reported execution and host lifecycle only. They do not provide process or file traces for the comparison engine.
+
+If cleanup cannot be confirmed or publication is interrupted, the `active` directory blocks another launch in that run root. Preserve the complete directory. Inspect the recorded host boot ID, process ID, start ticks and command digest against the owned process before any intervention. Never signal a process using a saved PID alone. Keep the enrollment quarantined until an authorized operator independently confirms retirement and archives the incomplete run. Automatic crash reconciliation is outside this profile.

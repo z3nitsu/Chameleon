@@ -89,7 +89,7 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 ## Project status
 
-The v0.2 development CLI adds [offline application intake](docs/APPLICATIONS.md). It can identify a Linux ELF file and verify a private stored copy. Imported files cannot be run by the controller.
+The v0.2 development CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. The host retains a bounded console and a receipt for offline verification.
 
 On Linux, use [HTML export](docs/COMPARISON.md#export-a-verified-html-comparison) to save a verified strict comparison as a standalone offline report.
 
