@@ -64,7 +64,7 @@ def _argv(image: GuestImage, run_id: str, kernel: int, initrd: int, serial: int,
         "-accel", "kvm", "-cpu", "host", "-m", f"{MEMORY_MIB}M", "-smp", "1",
         "-sandbox", _SANDBOX, "-L", image.firmware.directory, "-bios", NATIVE_QEMU_BIOS,
         "-kernel", f"/proc/self/fd/{kernel}", "-initrd", f"/proc/self/fd/{initrd}",
-        "-append", plan_settings(image.world, image.service)["kernel_arguments"],
+        "-append", plan_settings(image.world, image.service, image.scheduler)["kernel_arguments"],
         "-add-fd", f"set=0,fd={serial},opaque=serial0-source",
         "-chardev", "file,id=charserial0,path=/dev/fdset/0,append=on",
         "-device", "isa-serial,id=serial0,chardev=charserial0",
@@ -142,7 +142,7 @@ def provision(
         stack.enter_context(control)
         stack.enter_context(peer)
         monitor_inode = os.fstat(peer.fileno()).st_ino
-        if channel is not None and channel.port.policy != image.service:
+        if channel is not None and channel.port.policy != image.port:
             raise ContainmentRejected("Service identity differs from the approved guest plan")
         endpoint = channel.attach(stack) if channel else None
         service_fd = endpoint.fileno() if endpoint else None

@@ -9,6 +9,7 @@ import stat
 import sys
 
 from .application_console import SERIAL_LIMIT, parse_console as parse_console
+from .application_packets import PACKET_COLLECTOR, PacketScheduler, port_policy
 from .application_services import SHARED_COLLECTOR, ServicePolicy, check_certificate
 from .application_worlds import SERVICE_COLLECTOR, application_world
 from .applications import _HEADER, _PROGRAM, _identify, _read_application
@@ -40,16 +41,22 @@ def _static_executable(data: bytes) -> None:
         raise ConfigurationError("Guest execution requires a static x86-64 ET_EXEC without a dynamic segment")
 
 
-def plan_settings(world: str | None, service: ServicePolicy | None = None) -> dict:
+def plan_settings(world: str | None, service: ServicePolicy | None = None, scheduler: PacketScheduler | None = None) -> dict:
+    if scheduler and not service:
+        raise ConfigurationError("Packet shaping requires a shared application service")
     if service is not None:
         if world is not None:
             raise ConfigurationError("A shared port supplies its own world")
         policy = service.world()
-        return {
+        settings = {
             **PLAN_SETTINGS, "world": policy.settings()["name"], "world_sha256": policy.sha256,
             "collector": SHARED_COLLECTOR, "kernel_arguments": f"{BOOT_ARGS} -- shared",
             "service": service.settings(),
         }
+        if scheduler:
+            settings.update(collector=PACKET_COLLECTOR, scheduler=scheduler.settings(),
+                            kernel_arguments=f"{BOOT_ARGS} -- {scheduler.arguments(service)}")
+        return settings
     if world is None:
         return PLAN_SETTINGS.copy()
     policy = application_world(world)
@@ -59,7 +66,18 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None) -> di
     }
 
 
-def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, certificate: bytes = b"") -> bytes:
+def scheduler_from_plan(plan: dict) -> PacketScheduler | None:
+    if plan.get("collector") != PACKET_COLLECTOR:
+        return None
+    scheduler = PacketScheduler(plan["scheduler"]["module_sha256"])
+    settings = plan_settings(None, ServicePolicy(**plan["service"]), scheduler)
+    if canonical_json({k: plan[k] for k in settings}) != canonical_json(settings):
+        raise ConfigurationError("Packet scheduler enrollment disagrees with guest boot settings")
+    return scheduler
+
+
+def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, certificate: bytes = b"",
+                    module: bytes = b"") -> bytes:
     """Create a deterministic newc image. No archive names come from input files."""
     _static_executable(init)
     _static_executable(application)
@@ -78,6 +96,7 @@ def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, 
         ("dev/null", stat.S_IFCHR | 0o666, b"", 1, 3),
         *resolver_files,
         *shared_files,
+        *([("sch_netem.ko", stat.S_IFREG | 0o400, module, 0, 0)] if module else []),
         ("init", stat.S_IFREG | 0o700, init, 0, 0),
         ("application", stat.S_IFREG | 0o555, application, 0, 0),
         ("TRAILER!!!", 0, b"", 0, 0),
@@ -103,6 +122,11 @@ class GuestImage:
     runs: Path
     world: str | None = None
     service: ServicePolicy | None = None
+    scheduler: PacketScheduler | None = None
+
+    @property
+    def port(self) -> ServicePolicy | None:
+        return port_policy(self.service, self.scheduler is not None) if self.service else None
 
     @property
     def digest(self) -> str:
@@ -110,11 +134,16 @@ class GuestImage:
 
 
 def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = None,
-                  service: ServicePolicy | None = None, certificate: bytes = b"") -> GuestImage:
+                  service: ServicePolicy | None = None, certificate: bytes = b"",
+                  scheduler: PacketScheduler | None = None, module: bytes = b"") -> GuestImage:
     """Snapshot verified file contents once for a deterministic, reviewable boot plan."""
     if sys.platform != "linux":
         raise ConfigurationError("Guest provisioning requires Linux")
-    settings = plan_settings(world, service)
+    settings = plan_settings(world, service, scheduler)
+    if scheduler:
+        scheduler.verify(module)
+    elif module:
+        raise ConfigurationError("Unexpected guest module")
     if service is not None:
         check_certificate(certificate, service.certificate_sha256)
     elif certificate:
@@ -141,11 +170,12 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
     kernel = read_operator_file(Path(cfg["kernel"]), limit=64 * 1024 * 1024, label="guest kernel")
     if sha256(init).hexdigest() != cfg["init_sha256"] or sha256(kernel).hexdigest() != cfg["kernel_sha256"]:
         raise ConfigurationError("Guest boot input digest mismatch")
-    image = build_initramfs(init, application, resolver=world is not None or service is not None, certificate=certificate)
+    image = build_initramfs(init, application, resolver=world is not None or service is not None,
+                            certificate=certificate, module=module)
     manifest = canonical_json({
         **settings, "profile_sha256": sha256(raw).hexdigest(),
         "application_sha256": pin, "init_sha256": cfg["init_sha256"], "kernel_sha256": cfg["kernel_sha256"],
         "initramfs_sha256": sha256(image).hexdigest(), "qemu_sha256": cfg["qemu_sha256"],
         "machine": machine, "qemu_version": list(version), "firmware_sha256": dict(firmware.files),
     })
-    return GuestImage(kernel, image, firmware, version, cfg["qemu_sha256"], manifest, runs, world, service)
+    return GuestImage(kernel, image, firmware, version, cfg["qemu_sha256"], manifest, runs, world, service, scheduler)

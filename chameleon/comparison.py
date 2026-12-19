@@ -639,8 +639,12 @@ def compare_bundles(
         "scopes": [],
         "resource_measurements": [],
     }
-    if baseline[0].manifest.run.collectors in ((("application-trace", "3"),), (("application-trace", "4"),)):
-        limitations.append("Response codes describe sends inside the guest. Missing replies do not establish absence.")
+    collectors = baseline[0].manifest.run.collectors
+    if collectors in {(("application-trace", v),) for v in ("3", "4", "5")}:
+        if collectors[0][1] == "3":
+            limitations.append("Response codes describe sends inside the guest. Missing replies do not establish absence.")
+        else:
+            limitations.append("Response codes describe simulator writes to private channels. Guest delivery is unverified.")
         report["application_responses"] = _application_responses(before, after)
     if version == 2:
         report["broker_measurements"] = []

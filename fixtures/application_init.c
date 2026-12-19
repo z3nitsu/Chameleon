@@ -216,6 +216,34 @@ static int64_t nanoseconds(void)
 
 #include "application_services.h"
 #include "application_shared.h"
+#include "application_netem.h"
+
+static int packets_enabled, load_scheduler;
+static unsigned delay_ms, loss_percent, loss_seed;
+
+static int packet_number(const char *arg, unsigned *dest)
+{
+    if (!*arg || (*arg == '0' && arg[1]))
+        return 0;
+    uint64_t n = 0;
+    for (; *arg; arg++) {
+        if (*arg < '0' || *arg > '9')
+            return 0;
+        n = n * 10 + (*arg - '0');
+        if (n > UINT32_MAX)
+            return 0;
+    }
+    *dest = (unsigned)n;
+    return 1;
+}
+
+static int packet_arguments(char **argv)
+{
+    load_scheduler = !strcmp(argv[5], "module");
+    return (load_scheduler || !strcmp(argv[5], "builtin")) &&
+           packet_number(argv[2], &delay_ms) && packet_number(argv[3], &loss_percent) &&
+           packet_number(argv[4], &loss_seed) && (loss_percent || loss_seed == 1);
+}
 
 static const char *world;
 static int shared;
@@ -250,6 +278,7 @@ static int start_services(void)
     int channel[2], stop[2];
     if (!unreachable((struct sockaddr *)&v4, sizeof v4) ||
         !unreachable((struct sockaddr *)&v6, sizeof v6) ||
+        (packets_enabled && !packet_setup(delay_ms, loss_percent, loss_seed, load_scheduler)) ||
         (shared ? shared_bind() : services_bind()) ||
         pipe2(channel, O_NONBLOCK | O_CLOEXEC) || pipe2(stop, O_CLOEXEC) ||
         fcntl(channel[1], F_GETPIPE_SZ) < (int)sizeof exchanges)
@@ -469,6 +498,15 @@ static void report(void)
                              server ? "CHAMELEON NETWORK enabled\n" : "CHAMELEON NETWORK disabled\n") ||
                   !send_line(exchanges)))
         return;
+    if (packets_enabled) {
+        unsigned sent, dropped, queued;
+        if (!packet_finish(&sent, &dropped, &queued))
+            return;
+        n = snprintf(line, sizeof line, "CHAMELEON NETEM lo 1: 128 %u %u %u %u %u %u\n",
+                     delay_ms, loss_percent, loss_seed, sent, dropped, queued);
+        if (n <= 0 || n > 128 || !send_line(line))
+            return;
+    }
     int64_t cpu = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000000LL +
                   (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) * 1000LL;
     int64_t rss = (int64_t)usage.ru_maxrss * 1024;
@@ -487,7 +525,7 @@ static void report(void)
         line[n++] = '-';
     line[n++] = '\n';
     line[n] = '\0';
-    if (send_line(line) && send_line(shared ? "CHAMELEON END 4\n" :
+    if (send_line(line) && send_line(packets_enabled ? "CHAMELEON END 5\n" : shared ? "CHAMELEON END 4\n" :
                                     world ? "CHAMELEON END 3\n" : "CHAMELEON END 2\n"))
         tcdrain(1);
 }
@@ -508,17 +546,20 @@ int main(int argc, char **argv)
     cfmakeraw(&term);
     if (tcsetattr(1, TCSANOW, &term))
         goto poweroff;
-    if (argc == 2)
+    if (argc >= 2)
         world = argv[1];
-    shared = world && !strcmp(world, "shared");
-    if (argc > 2 || (world && !shared && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&
+    packets_enabled = world && !strcmp(world, "packets");
+    shared = packets_enabled || (world && !strcmp(world, "shared"));
+    if ((packets_enabled ? argc != 6 || !packet_arguments(argv) : argc > 2) ||
+        (world && !shared && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&
                      strcmp(world, "broken-internet")) || !preflight() ||
         (world && strcmp(world, "blackout") && !start_services()) || !scratch_ready()) {
         if (send_line("CHAMELEON REFUSED 1\n"))
             tcdrain(1);
         goto poweroff;
     }
-    if (world ? (!send_line(shared ? "CHAMELEON READY 4 " : "CHAMELEON READY 3 ") ||
+    if (world ? (!send_line(packets_enabled ? "CHAMELEON READY 5 " :
+                            shared ? "CHAMELEON READY 4 " : "CHAMELEON READY 3 ") ||
                  !send_line(world) || !send_line("\n"))
               : !send_line("CHAMELEON READY 2\n"))
         goto poweroff;

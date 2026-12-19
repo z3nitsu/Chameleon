@@ -12,8 +12,9 @@ from time import monotonic, time_ns
 from uuid import uuid4
 
 from . import boot_artifacts as boot
-from .application_guest import SERIAL_LIMIT
-from .application_services import MAX_EXCHANGES, SHARED_COLLECTOR, ServicePolicy, validate_attempts
+from .application_guest import SERIAL_LIMIT, scheduler_from_plan
+from .application_packets import SERVICE_COLLECTORS, journal_policy
+from .application_services import MAX_EXCHANGES, validate_attempts
 from .config import ConfigurationError, decode_json_object
 from .controller import Budget
 from .evidence_manifest import canonical_json
@@ -28,7 +29,7 @@ CHECKPOINTS = tuple(f"service-{i}.json" for i in range(1, MAX_EXCHANGES + 1))
 
 def partial_services(read: Callable[[str], bytes], run_id: str, count: int) -> dict:
     plan = decode_json_object(read("plan.json"))
-    if plan.get("collector") != SHARED_COLLECTOR or not 1 <= count <= MAX_EXCHANGES:
+    if plan.get("collector") not in SERVICE_COLLECTORS or not 1 <= count <= MAX_EXCHANGES:
         raise ConfigurationError("Unexpected service checkpoints")
     attempts = []
     for name in CHECKPOINTS[:count]:
@@ -38,7 +39,7 @@ def partial_services(read: Callable[[str], bytes], run_id: str, count: int) -> d
             raise ConfigurationError("Invalid service checkpoint")
         attempts.append(attempt)
     partial = {"complete": False, "attempts": attempts}
-    validate_attempts(ServicePolicy(**plan["service"]), partial)
+    validate_attempts(journal_policy(plan), partial)
     return partial
 
 
@@ -87,7 +88,8 @@ def _read(directory: int, flags: int, name: str) -> bytes:
 
 def _validate_prefix(read: Callable[[str], bytes], names: set[str], run_id: str) -> dict[str, dict]:
     plan = decode_json_object(read("plan.json"))
-    shared = plan.get("collector") == SHARED_COLLECTOR
+    scheduler_from_plan(plan)
+    shared = plan.get("collector") in SERVICE_COLLECTORS
     stages = {}
     for index, name in enumerate(STAGES):
         if f"{name}.json" not in names:
@@ -123,7 +125,7 @@ def _validate_prefix(read: Callable[[str], bytes], names: set[str], run_id: str)
             if canonical_json(facts) != b'{"acknowledged":true}':
                 raise ConfigurationError("Invalid guest resume acknowledgement")
         elif shared and stages and facts.keys() == {"reaped", "services"} and facts["reaped"] is True:
-            validate_attempts(ServicePolicy(**plan["service"]), facts["services"])
+            validate_attempts(journal_policy(plan), facts["services"])
         elif not stages or canonical_json(facts) != b'{"reaped":true}' or (shared and "resumed" in stages):
             raise ConfigurationError("Invalid guest retirement")
         stages[name] = event

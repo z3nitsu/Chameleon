@@ -11,6 +11,7 @@ import unittest
 from uuid import uuid4
 
 from chameleon.application_guest import plan_settings
+from chameleon.application_packets import port_policy
 from chameleon.application_trace import _ARTIFACTS, _project
 from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
@@ -21,15 +22,24 @@ from test_application_trace import journal
 from test_application_worlds import world_console
 
 
-def shared_bundle(root, policy, protocol="https"):
+def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(12, 0, 0), route=None):
     run = uuid4().hex
     raw = (world_console("blackout").replace(b"3 blackout", b"4 shared")
            .replace(b"NETWORK disabled", b"NETWORK shared").replace(b"END 3", b"END 4"))
-    records = journal(raw, run_id=run, **plan_settings(None, policy))
+    if scheduler:
+        fields = (policy.delay_ms, policy.loss_percent, policy.seed, *counters)
+        netem = b"CHAMELEON NETEM lo 1: 128 " + b" ".join(str(n).encode() for n in fields)
+        raw = (raw.replace(b"4 shared", b"5 packets").replace(b"END 4", b"END 5")
+               .replace(b"CHAMELEON EXIT", netem + b"\nCHAMELEON EXIT"))
+    records = journal(raw, run_id=run, **plan_settings(None, policy, scheduler))
     receipt = json.loads(records["receipt.json"])
+    if scheduler:
+        receipt["result"]["packet_queue"] = dict(zip(("sent", "dropped", "queued"), counters, strict=True))
     stages = receipt["stages"]
     stages["admitted"]["facts"].update(channel(Barrier(1)).identity)
-    attempts = [observation(policy, protocol)] if protocol else []
+    attempts = [observation(port_policy(policy, scheduler is not None), protocol)] if protocol else []
+    if route:
+        attempts[0].update(route)
     stages["retired"]["facts"]["services"] = dict(complete=True, attempts=attempts)
     for name, event in stages.items():
         records[name + ".json"] = canonical_json(event)

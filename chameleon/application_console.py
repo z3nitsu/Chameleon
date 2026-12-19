@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bounded guest framing. Application output is opaque, even when it looks like a record."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
 from .application_worlds import application_world
+from .application_services import ServicePolicy
 from .config import ConfigurationError
 
 SERIAL_LIMIT = 16384
@@ -33,6 +34,7 @@ class ApplicationTrace:
     result: dict[str, object]
     exchanges: tuple[Exchange, ...] = ()
     network: str | None = None
+    queue: tuple[int, int, int] | None = None
 
 
 def _number(value: bytes) -> int:
@@ -136,6 +138,25 @@ def parse_world_trace(raw: bytes, world: str) -> ApplicationTrace:
     exchanges = tuple(_exchange(line, world == "broken-internet") for line in rows)
     network = "disabled" if disabled else ("partial" if partial else "enabled")
     return _records(lines, lines[2:boundary], exchanges, network)
+
+
+def parse_packet_trace(raw: bytes, policy: ServicePolicy) -> ApplicationTrace:
+    """Require packet-mode readback even for a control with no delay or loss."""
+    if type(raw) is not bytes or not 0 < len(raw) < SERIAL_LIMIT:
+        raise ConfigurationError("Invalid application console extent")
+    lines = raw.split(b"\n")
+    if (not 8 <= len(lines) <= 24 or lines[0] != b"CHAMELEON READY 5 packets"
+            or lines[-6] != b"CHAMELEON NETWORK shared" or lines[-2:] != [b"CHAMELEON END 5", b""]):
+        raise ConfigurationError("Invalid packet trace")
+    prefix = b"CHAMELEON NETEM lo 1: 128 "
+    fields = lines[-5].removeprefix(prefix).split(b" ")
+    if not lines[-5].startswith(prefix) or len(fields) != 6:
+        raise ConfigurationError("Missing guest packet scheduler readback")
+    delay, loss, seed, sent, dropped, queued = map(_number, fields)
+    if ((delay, loss, seed) != (policy.delay_ms, policy.loss_percent, policy.seed)
+            or max(sent, dropped) >= 2**32 or queued > 128 or (loss == 100 and (sent or queued))):
+        raise ConfigurationError("Unexpected guest packet scheduler settings or counters")
+    return replace(_records(lines, lines[2:-6], network="shared"), queue=(sent, dropped, queued))
 
 
 def parse_shared_trace(raw: bytes) -> ApplicationTrace:

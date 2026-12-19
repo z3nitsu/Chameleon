@@ -9,11 +9,14 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from . import boot_artifacts as boot
-from .application_console import ApplicationTrace, SERIAL_LIMIT, parse_shared_trace, parse_trace, parse_world_trace
-from .application_guest import _PIN, plan_settings
+from .application_console import (
+    ApplicationTrace, SERIAL_LIMIT, parse_packet_trace, parse_shared_trace, parse_trace, parse_world_trace,
+)
+from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS, PacketScheduler
+from .application_guest import _PIN, plan_settings, scheduler_from_plan
 from .application_recovery import STAGES, lock_root
 from .application_run import _validate_receipt, read_verified_run
-from .application_services import SHARED_COLLECTOR, ServicePolicy
+from .application_services import ServicePolicy
 from .application_worlds import SERVICE_COLLECTOR, application_world
 from .config import ConfigurationError, decode_json_object
 from .events import Event
@@ -39,8 +42,9 @@ _DIGESTS = {"application_sha256", "init_sha256", "kernel_sha256", "initramfs_sha
 def _validate_plan(raw: bytes) -> dict:
     plan = decode_json_object(raw)
     firmware = plan["firmware_sha256"]
-    if plan["collector"] == SHARED_COLLECTOR:
-        settings = plan_settings(None, ServicePolicy(**plan["service"]))
+    if plan["collector"] in SERVICE_COLLECTORS:
+        scheduler = scheduler_from_plan(plan)
+        settings = plan_settings(None, ServicePolicy(**plan["service"]), scheduler)
     else:
         settings = plan_settings(plan["world"] if plan["collector"] == SERVICE_COLLECTOR else None)
     if (
@@ -186,9 +190,12 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     stages = receipt["stages"]
     raw = records["console.raw"]
     explicit = plan["collector"] == SERVICE_COLLECTOR
-    service = ServicePolicy(**plan["service"]) if plan["collector"] == SHARED_COLLECTOR else None
-    collector = {"id": _SOURCE, "version": "4" if service else "3" if explicit else "2"}
-    if service:
+    service = ServicePolicy(**plan["service"]) if plan["collector"] in SERVICE_COLLECTORS else None
+    packets = plan["collector"] == PACKET_COLLECTOR
+    collector = {"id": _SOURCE, "version": plan["collector"][-1]}
+    if packets:
+        trace = parse_packet_trace(raw, service)
+    elif service:
         trace = parse_shared_trace(raw)
     else:
         trace = parse_world_trace(raw, plan["world"]) if explicit else parse_trace(raw)
@@ -212,7 +219,8 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     attempts = []
     if service:
         baseline = ServicePolicy(service.environment, service.machine, service.certificate_sha256, 0, 0, 1, False)
-        template = sha256(canonical_json({**plan, **plan_settings(None, baseline)})).hexdigest()
+        scheduler = PacketScheduler(plan["scheduler"]["module_sha256"]) if packets else None
+        template = sha256(canonical_json({**plan, **plan_settings(None, baseline, scheduler)})).hexdigest()
         attempts = stages["retired"]["facts"]["services"]["attempts"]
     binding = sha256(canonical_json({
         "plan_sha256": template, "boot_id": stages["owner"]["facts"]["boot_id"],
@@ -232,7 +240,14 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
         "Guest times bound launch and collection. CPU time and peak resident bytes describe the single supervised child.",
         "Top-level /tmp notifications may coalesce and lack writer PIDs. Moves count as departures or arrivals.",
     ]
-    if service:
+    if trace.queue is not None:
+        sent, drops, queued = trace.queue
+        limitations.append(
+            f"Guest {service.environment}/{service.machine} loopback netem {service.delay_ms} ms per direction, "
+            f"{service.loss_percent}% loss, seed {service.seed}. Queue sample reports {sent} sent, {drops} dropped, "
+            f"{queued} queued. Counters cover all loopback traffic. Simulator writes do not prove delivery."
+        )
+    elif service:
         dropped = sum(item["outcome"] == "dropped" for item in attempts)
         limitations.append(
             f"Simulator {service.environment}/{service.machine} applied {service.delay_ms} ms delay and "
@@ -312,5 +327,6 @@ def export_trace(directory: Path, root: Path, receipt_sha256: str) -> dict:
         "manifest_sha256": manifest.sha256, "events": len(rows), "run_ok": receipt["ok"],
         "file_coverage": next(row["status"] for row in final["coverage"] if row["event_type"] == "file-create"),
         "world": metadata["world"]["name"],
+        **({"packet_queue": receipt["result"]["packet_queue"]} if "packet_queue" in receipt["result"] else {}),
         "service_exchanges": sum(row["event_type"] in ("dns-response", "http-response") for row in rows),
     }

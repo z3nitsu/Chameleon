@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .application_channel import ServiceChannel
 from .application_guest import GuestImage, MEMORY_MIB, prepare_guest
+from .application_packets import read_scheduler
 from .application_run import _run_prepared
 from .application_services import ServicePolicy, SharedInternet
 from .config import ConfigurationError, MAX_CONFIG_BYTES, decode_json_object
@@ -32,11 +33,13 @@ def _prepare(path: Path, store: Path) -> tuple[dict, dict[str, GuestImage], byte
         raise ConfigurationError("Shared application guests require an unprivileged Linux operator")
     raw = _read(path, MAX_CONFIG_BYTES, "shared service enrollment")
     cfg = decode_json_object(raw)
-    if (cfg.keys() != _GROUP or type(cfg["version"]) is not int or cfg["version"] != 1
+    fields = _GROUP | {"netem"} if cfg.get("version") == 2 else _GROUP
+    if (cfg.keys() != fields or type(cfg["version"]) is not int or cfg["version"] not in (1, 2)
             or type(cfg["machines"]) is not list or not 1 <= len(cfg["machines"]) <= MAX_GUESTS
             or type(cfg["certificate"]) is not str or not cfg["certificate"].startswith("/")):
         raise ValueError
     _check_capacity(len(cfg["machines"]))
+    scheduler, module = read_scheduler(cfg["netem"]) if cfg["version"] == 2 else (None, b"")
     certificate = _read(Path(cfg["certificate"]), 8192, "public simulator certificate")
     guests = {}
     roots = [store.absolute()]
@@ -49,14 +52,14 @@ def _prepare(path: Path, store: Path) -> tuple[dict, dict[str, GuestImage], byte
         if policy.machine in guests:
             raise ValueError
         image = prepare_guest(Path(entry["profile"]), store, entry["application_sha256"],
-                              service=policy, certificate=certificate)
+                              service=policy, certificate=certificate, scheduler=scheduler, module=module)
         if any(image.runs.is_relative_to(root) or root.is_relative_to(image.runs)
                or image.runs.samefile(root) for root in roots):
             raise ConfigurationError("Each guest needs a separate private run root outside the store")
         roots.append(image.runs)
         guests[policy.machine] = image
     manifest = {
-        "version": 1, "environment": cfg["environment"], "enrollment_sha256": sha256(raw).hexdigest(),
+        "version": cfg["version"], "environment": cfg["environment"], "enrollment_sha256": sha256(raw).hexdigest(),
         "guest_memory_mib": len(guests) * MEMORY_MIB,
         "machines": {name: {"plan_sha256": image.digest, "plan": decode_json_object(image.manifest)}
                      for name, image in guests.items()},
@@ -99,7 +102,7 @@ def shared_applications(path: Path, store: Path, *, key: Path | None = None, pin
         if authorized is not True or key is None or pin != digest:
             raise ConfigurationError("Shared guest launch requires authorization and the exact reviewed group plan")
         _check_capacity(len(guests))
-        service = SharedInternet(tuple(image.service for image in guests.values()), certificate,
+        service = SharedInternet(tuple(image.port for image in guests.values()), certificate,
                                  _read(key, 16384, "private simulator key"))
     except ConfigurationError:
         raise

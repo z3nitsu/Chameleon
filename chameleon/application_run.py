@@ -15,7 +15,8 @@ from uuid import uuid4
 from . import boot_artifacts as boot
 from .application_channel import ServiceChannel
 from .application_guest import SERIAL_LIMIT, GuestImage, parse_console, prepare_guest
-from .application_services import SHARED_COLLECTOR
+from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
+from .application_services import SHARED_COLLECTOR, ServicePolicy
 from .application_recovery import (
     ACTIVE as _ACTIVE, CHECKPOINTS, STAGES as _STAGES, _validate_prefix, lock_root,
     partial_services, publish_record, reconcile,
@@ -35,13 +36,21 @@ _RECEIPT_FIELDS = {
 }
 
 
-def _guest_outcome(raw: bytes, plan: bytes = b"{}") -> tuple[str, dict[str, object] | None]:
+def _guest_outcome(raw: bytes, plan: bytes = b"{}", *, service_attempts: int = 0) -> tuple[str, dict[str, object] | None]:
     if raw in (b"CHAMELEON REFUSED 1\n", b"CHAMELEON REFUSED 1\r\n"):
         return "guest-refused", None
     try:
         settings = decode_json_object(plan)
         collector = settings.get("collector")
-        if collector == SHARED_COLLECTOR:
+        if collector == PACKET_COLLECTOR:
+            from .application_console import parse_packet_trace
+
+            trace = parse_packet_trace(raw, ServicePolicy(**settings["service"]))
+            queue = dict(zip(("sent", "dropped", "queued"), trace.queue, strict=True))
+            if service_attempts and not queue["sent"]:
+                raise ConfigurationError("Service observations contradict the loopback counters")
+            result = {**trace.result, "packet_queue": queue}
+        elif collector == SHARED_COLLECTOR:
             from .application_console import parse_shared_trace
 
             result = parse_shared_trace(raw).result
@@ -174,7 +183,8 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             result = None
             retired = "retired" in stages
             if tuple(stages) == _STAGES and outcome == "completed":
-                outcome, result = _guest_outcome(raw, image.manifest)
+                attempts = stages["retired"]["facts"].get("services", {}).get("attempts", [])
+                outcome, result = _guest_outcome(raw, image.manifest, service_attempts=len(attempts))
             elif outcome == "completed":
                 outcome = "incomplete"
             ok = result is not None and result["kind"] == "exit" and result["code"] == 0
@@ -196,7 +206,7 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             return {
                 **{k: v for k, v in receipt.items() if k != "console_lease"},
                 "recovered": recovered, "stages": list(stages), "receipt_sha256": sha256(data).hexdigest(),
-                "result": None if result is None else {"kind": result["kind"], "code": result["code"]},
+                "result": None if result is None else {k: v for k, v in result.items() if k != "output_hex"},
             }
         except (OSError, ValueError) as exc:
             raise ConfigurationError("Could not finalize the run. Preserve the private run directory for recovery") from exc
@@ -277,10 +287,12 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
         if receipt["result"] is not None or receipt["ok"] is not False:
             raise ValueError
     else:
-        outcome, result = _guest_outcome(raw, read("plan.json"))
-        if decode_json_object(read("plan.json")).get("collector") == SHARED_COLLECTOR:
+        count = 0
+        if decode_json_object(read("plan.json")).get("collector") in SERVICE_COLLECTORS:
             if version != 2 or stages["retired"]["facts"]["services"]["complete"] is not True:
                 raise ValueError
+            count = len(stages["retired"]["facts"]["services"]["attempts"])
+        outcome, result = _guest_outcome(raw, read("plan.json"), service_attempts=count)
         if (
             stages.keys() != set(_STAGES) or receipt["outcome"] != outcome
             or receipt["ok"] is not (outcome == "completed")
@@ -318,7 +330,9 @@ def read_verified_run(directory: Path, receipt_sha256: str) -> tuple[dict, dict[
 def verify_run(directory: Path, receipt_sha256: str) -> dict[str, object]:
     """Check retained records without opening the store, boot files or KVM."""
     receipt, _ = read_verified_run(directory, receipt_sha256)
+    result = receipt["result"] or {}
     return {
         "ok": True, "run_id": directory.name, "receipt_sha256": receipt_sha256, "plan_sha256": receipt["plan_sha256"],
         "run_ok": receipt["ok"], "outcome": receipt["outcome"], "cleanup": receipt["cleanup"],
+        **({"packet_queue": result["packet_queue"]} if "packet_queue" in result else {}),
     }
