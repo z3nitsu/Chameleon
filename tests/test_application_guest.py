@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import stat
+import unittest
+
+from chameleon.application_guest import build_initramfs, parse_console
+from chameleon.config import ConfigurationError
+from test_blackout_probe_build import archive_entries, synthetic_elf
+
+
+def console(result: bytes) -> bytes:
+    return b"CHAMELEON READY 1\nCHAMELEON RESULT " + result + b"\nCHAMELEON END 1\n"
+
+
+class ApplicationGuestTests(unittest.TestCase):
+    def test_deterministic_diskless_image_has_only_the_reviewed_files_and_devices(self):
+        init = synthetic_elf()
+        application = init.replace(b"synthetic", b"alternate")
+        image = build_initramfs(init, application)
+        self.assertEqual(image, build_initramfs(init, application))
+        entries = archive_entries(image)
+        entries.pop("TRAILER!!!")
+        files = {name for name, (fields, _) in entries.items() if not stat.S_ISDIR(fields[1])}
+        self.assertEqual(files, {"init", "application", "dev/console", "dev/null"})
+        for name, mode, content in (("init", 0o700, init), ("application", 0o555, application)):
+            fields, data = entries[name]
+            self.assertEqual(fields[1:4], (stat.S_IFREG | mode, 0, 0))
+            self.assertEqual(data, content)
+        for name, device in (("dev/console", (5, 1)), ("dev/null", (1, 3))):
+            fields, data = entries[name]
+            self.assertTrue(stat.S_ISCHR(fields[1]))
+            self.assertEqual(fields[9:11], device)
+            self.assertEqual(data, b"")
+        self.assertEqual(stat.S_IMODE(entries["dev/console"][0][1]), 0o600)
+
+    def test_both_programs_must_be_static_executables(self):
+        valid = synthetic_elf()
+        for invalid in (b"", synthetic_elf(file_type=3), synthetic_elf(interp=True), synthetic_elf(dynamic_tag=0)):
+            for pair in ((invalid, valid), (valid, invalid)):
+                with self.subTest(invalid=invalid, init=pair[0] is invalid), self.assertRaises(ConfigurationError):
+                    build_initramfs(*pair)
+
+    def test_console_accepts_status_boundaries_and_uniform_line_endings(self):
+        for kind, codes in (("exit", (0, 255)), ("signal", (1, 64)), ("timeout", (0,)), ("error", (1, 4095))):
+            for code in codes:
+                raw = console(f"{kind} {code} -".encode("ascii"))
+                for framed in (raw, raw.replace(b"\n", b"\r\n")):
+                    self.assertEqual(parse_console(framed), {"kind": kind, "code": code, "output_hex": ""})
+        payload = b"00ff" * 2048
+        self.assertEqual(parse_console(console(b"exit 0 " + payload))["output_hex"], payload.decode("ascii"))
+
+    def test_console_rejects_noncanonical_results_and_oversized_output(self):
+        for result in (
+            b"exit 256 -", b"exit -1 -", b"exit +1 -", b"exit 01 -", b"signal 0 -", b"signal 65 -",
+            b"timeout 1 -", b"error 0 -", b"error 4096 -", b"other 0 -", b"exit  0 -", b"exit 0 ",
+            b"exit 0 f", b"exit 0 FF", b"exit 0 gg", b"exit 0 \xff", b"exit 0 " + b"00" * 4097,
+        ):
+            with self.subTest(result=result[:32]), self.assertRaises(ConfigurationError):
+                parse_console(console(result))
+
+    def test_console_requires_one_complete_frame(self):
+        raw = console(b"exit 0 -")
+        for invalid in (
+            b"", raw[:-1], raw + raw, b"noise\n" + raw, raw + b"\n", raw.replace(b"\n", b"\r\n", 1),
+            raw.replace(b"READY 1", b"READY 2"), raw.replace(b"END 1", b"END 2"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                parse_console(invalid)

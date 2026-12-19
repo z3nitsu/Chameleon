@@ -53,14 +53,16 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     parser = parser_type(prog="python -m chameleon")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    application = commands.add_parser("application", help="Inspect and retain offline Linux applications without execution")
+    application = commands.add_parser("application", help="Inspect, retain and provision reviewed Linux applications")
     intake = application.add_subparsers(dest="action", required=True)
     inspect = intake.add_parser("inspect", help="Identify a bounded x86-64 ELF file")
     inspect.add_argument("source", type=Path)
     retain = intake.add_parser("import", help="Store a digest-pinned application privately on Linux", allow_abbrev=False)
     retain.add_argument("source", type=Path)
     check = intake.add_parser("verify", help="Verify a stored application on Linux", allow_abbrev=False)
-    for operation in (retain, check):
+    plan = intake.add_parser("plan", help="Prepare a diskless guest manifest without starting a VM", allow_abbrev=False)
+    plan.add_argument("--profile", type=Path, required=True, action="append", help="Private approved guest profile")
+    for operation in (retain, check, plan):
         operation.add_argument("--store", type=Path, action="append", required=True, help="Existing private directory")
         operation.add_argument("--sha256", action="append", required=True, help="Expected application SHA-256")
 

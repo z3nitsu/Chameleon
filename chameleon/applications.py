@@ -141,10 +141,15 @@ def import_application(source: Path, store: Path, pin: str) -> dict[str, object]
     return result
 
 
-def verify_application(store: Path, pin: str) -> dict[str, object]:
+def _read_application(store: Path, pin: str) -> tuple[bytes, dict[str, object]]:
     framed = read_operator_file(
         _entry(store, pin), limit=MAX_APPLICATION_BYTES + len(_FRAME), label="stored application", private=True,
     )
     if not framed.startswith(_FRAME):
         raise ConfigurationError("Invalid stored application format")
-    return _pinned(framed[len(_FRAME):], pin)
+    raw = framed[len(_FRAME):]
+    return raw, _pinned(raw, pin)
+
+
+def verify_application(store: Path, pin: str) -> dict[str, object]:
+    return _read_application(store, pin)[1]

@@ -87,6 +87,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigurationError("Supply --store and --sha256 exactly once each")
             elif args.action == "import":
                 output = import_application(args.source, args.store[0], args.sha256[0])
+            elif args.action == "plan":
+                from .application_guest import prepare_guest
+
+                if len(args.profile) != 1:
+                    raise ConfigurationError("Supply --profile exactly once")
+                image = prepare_guest(args.profile[0], args.store[0], args.sha256[0])
+                output = {"ok": True, "plan_sha256": image.digest, "plan": json.loads(image.manifest),
+                          "execution_allowed": False}
             else:
                 output = verify_application(args.store[0], args.sha256[0])
         elif args.command == "demo":

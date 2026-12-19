@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from chameleon.application_guest import prepare_guest
+from chameleon.applications import import_application
+from chameleon.config import ConfigurationError
+from chameleon.qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
+from test_blackout_probe_build import synthetic_elf
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux operator files")
+class ApplicationPlanTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.store = root / "objects"
+        self.store.mkdir(mode=0o700)
+        source = root / "input"
+        source.write_bytes(synthetic_elf())
+        self.pin = sha256(source.read_bytes()).hexdigest()
+        import_application(source, self.store, self.pin)
+        self.profile = root / "approved.json"
+        self.cfg = {
+            "schema_version": 1, "application_sha256": self.pin, "kernel": str(source), "kernel_sha256": self.pin,
+            "init": str(source), "init_sha256": self.pin, "qemu_version": [10, 2, 1], "qemu_sha256": "a" * 64,
+            "firmware": {"directory": str(root / "firmware"), "owner_uid": os.geteuid(),
+                         "files": dict.fromkeys(NATIVE_QEMU_FIRMWARE_FILES, "b" * 64)},
+        }
+
+    def prepare(self, **changes):
+        self.profile.write_text(json.dumps(self.cfg | changes))
+        self.profile.chmod(0o600)
+        return prepare_guest(self.profile, self.store, self.pin)
+
+    def test_manifest_binds_approved_inputs_without_paths(self):
+        image = self.prepare()
+        self.assertEqual(self.prepare().digest, image.digest)
+        self.assertNotIn(bytes(self.store.parent), image.manifest)
+        plan = json.loads(image.manifest)
+        self.assertEqual(plan["initramfs_sha256"], sha256(image.initramfs).hexdigest())
+        self.assertEqual((plan["nics"], plan["disks"], plan["world"]), (0, 0, "blackout"))
+        self.assertNotEqual(self.prepare(qemu_sha256="1" * 64).digest, image.digest)
+
+    def test_rejects_unapproved_boot_and_runtime_options(self):
+        for changes in ({"kernel_sha256": "0" * 64}, {"init_sha256": "0" * 64}, {"kernel": "relative"},
+                        {"application_sha256": "0" * 64}, {"qemu_version": [10, 2, True]},
+                        {"firmware": {}}, {"extra_args": ["-nic", "user"]}, {"schema_version": True}):
+            with self.subTest(changes=changes), self.assertRaises(ConfigurationError):
+                self.prepare(**changes)
+        self.prepare()
+        self.profile.chmod(0o644)
+        with self.assertRaises(ConfigurationError):
+            prepare_guest(self.profile, self.store, self.pin)
