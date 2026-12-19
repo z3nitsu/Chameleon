@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/rtnetlink.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -14,6 +15,7 @@
 #include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -73,14 +75,50 @@ static int mounts_ok(void)
     return fclose(file) == 0 && ok;
 }
 
-static int empty_table(const char *path, int header, int ipv6)
+// A legacy /proc/net/route read can return zero bytes without even a header.
+// Require a complete kernel route dump across all IPv4 routing tables.
+static int no_ipv4_routes(void)
+{
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0)
+        return 0;
+    struct {
+        struct nlmsghdr header;
+        struct rtmsg route;
+    } request = {
+        .header = {.nlmsg_len = sizeof request, .nlmsg_type = RTM_GETROUTE,
+                   .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 1},
+        .route = {.rtm_family = AF_INET}
+    };
+    struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+    int ok = sendto(fd, &request, sizeof request, 0, (struct sockaddr *)&kernel,
+                    sizeof kernel) == sizeof request;
+    struct pollfd stream = {fd, POLLIN, 0};
+    if (ok && poll(&stream, 1, 500) == 1) {
+        struct {
+            struct nlmsghdr header;
+            int status;
+        } reply;
+        socklen_t length = sizeof kernel;
+        ssize_t n = recvfrom(fd, &reply, sizeof reply, MSG_TRUNC | MSG_DONTWAIT,
+                             (struct sockaddr *)&kernel, &length);
+        ok = n == sizeof reply && length == sizeof kernel && kernel.nl_pid == 0 &&
+             reply.header.nlmsg_len == sizeof reply && reply.header.nlmsg_seq == 1 &&
+             reply.header.nlmsg_type == NLMSG_DONE && !(reply.header.nlmsg_flags & NLM_F_DUMP_INTR) &&
+             reply.status == 0;
+    } else {
+        ok = 0;
+    }
+    return close(fd) == 0 && ok;
+}
+
+static int empty_table(const char *path, int ipv6)
 {
     FILE *file = fopen(path, "r");
     if (!file)
         return 0;
     char line[512];
-    int ok = !header || (fgets(line, sizeof line, file) &&
-             !strncmp(line, "Iface", 5) && strchr(line, '\n'));
+    int ok = 1;
     while (ok && fgets(line, sizeof line, file)) {
         // Linux exposes its IPv6 unreachable default sentinels even with lo down.
         static const char prefix[] =
@@ -109,10 +147,9 @@ static int preflight(void)
         return 0;
     int ok = mount("sysfs", "/sys", "sysfs", flags, NULL) == 0;
     if (ok) {
-        ok = mounts_ok() && loopback_only() &&
-             empty_table("/proc/net/route", 1, 0) &&
-             empty_table("/proc/net/if_inet6", 0, 0) &&
-             empty_table("/proc/net/ipv6_route", 0, 1);
+        ok = mounts_ok() && loopback_only() && no_ipv4_routes() &&
+             empty_table("/proc/net/if_inet6", 0) &&
+             empty_table("/proc/net/ipv6_route", 1);
         if (umount("/sys"))
             ok = 0;
     }
