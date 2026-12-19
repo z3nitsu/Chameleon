@@ -93,6 +93,8 @@ The v0.2 development CLI can [inspect and import a Linux application](docs/APPLI
 
 For concurrent experiments, [share a simulated origin across isolated guests](docs/APPLICATIONS.md#shared-services-for-isolated-guests). Each machine has a private channel and independent delay, loss and failure settings. Choose response shaping or [guest packet shaping](docs/APPLICATIONS.md#shape-packets-inside-each-guest). Compare DNS, HTTP and TLS 1.3 HTTPS observations with the application's file and exit behavior.
 
+Save the group preview and independent receipt digests to [verify an entire shared session](docs/APPLICATIONS.md#verify-an-entire-shared-session). The [comparison report](docs/COMPARISON.md#application-network-measurements) separates simulator observations from guest packet counts for each launch.
+
 On Linux, use [HTML export](docs/COMPARISON.md#export-a-verified-html-comparison) to save a verified strict comparison as a standalone offline report.
 
 Version 0.1.0 supports reviewed harmless fixtures on qualified Linux deployments. See [supported environments](docs/ENVIRONMENT.md) and [release gates](docs/ROADMAP.md#release-gates) for coverage and limitations. If you downloaded a source archive, [prepare the source directory](docs/INSTALL.md#prepare-a-source-archive) before building or verifying a wheel.

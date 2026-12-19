@@ -167,10 +167,13 @@ Review the static example and set `PIN` to its digest. Create `alpha.json` and `
 
 ```sh
 python -m chameleon application import "$private/https-example" --store "$private/objects" --sha256 "$PIN"
-python -m chameleon application plan-shared "$private/group.json" --store "$private/objects"
+umask 077
+python -m chameleon application plan-shared "$private/group.json" --store "$private/objects" \
+  > "$private/reviewed-plan.json"
+cat "$private/reviewed-plan.json"
 ```
 
-Review the environment, every guest plan, total guest memory and service policies. Keep the group `plan_sha256` separately as `GROUP_PLAN`. The plan includes the digest of the exact enrollment bytes. Any change requires a fresh review.
+Save the complete preview under a fresh filename for each plan. Review the environment, every guest plan, total guest memory and service policies. Keep the group `plan_sha256` separately as `GROUP_PLAN`. This digest covers the canonical nested `plan` object. Hashing the preview file would give a different value. The plan includes the digest of the exact enrollment bytes. Any change requires a fresh review.
 
 ```sh
 python -m chameleon application run-shared "$private/group.json" --store "$private/objects" \
@@ -178,6 +181,21 @@ python -m chameleon application run-shared "$private/group.json" --store "$priva
 ```
 
 The runner accepts 1–16 machines per invocation. This is a safety cap. Each VM needs one vCPU and 256 MiB of RAM. The runner checks host and visible cgroup v2 memory headroom before preparing images and again before launch. The check does not reserve resources. Budget separately for concurrent groups, CPU contention, host overhead and evidence storage. All members must pass paused admission before any can resume. Resume and retirement are independent, so a failed group may contain completed runs. Inspect each machine's `outcome`, `cleanup`, `service_complete` and `attempts` when present. Preserve the group result and individual receipt pins privately. Recover each affected run root separately.
+
+### Verify an entire shared session
+
+On Linux, supply the saved preview, its independently retained plan digest and one run directory and receipt digest per machine. Use the run IDs and receipt pins returned for that session. The order of the members is arbitrary. Verification reads the private journals without launching guests or loading the test key.
+
+```sh
+python -m chameleon application verify-shared "$private/reviewed-plan.json" \
+  --plan-sha256 "$GROUP_PLAN" \
+  --member "$private/alpha/$ALPHA_RUN" "$ALPHA_RECEIPT" \
+  --member "$private/beta/$BETA_RUN" "$BETA_RECEIPT"
+```
+
+Every machine needs a recorded admission. The verifier checks the complete roster, exact guest plans, distinct run, process and console identities, common host context and session, and admission before any recorded resume. For a crash before admission, use [individual verification](#verify-a-retained-run).
+
+Check both `ok` for journal integrity and `group_ok` for success across all members. An interrupted group can pass integrity checks. Inspect each machine's outcome, cleanup and service coverage. When every resume and retirement is recorded, `recorded_lifecycle_overlap_ns` gives the nonnegative interval from the last resume acknowledgment to the first retirement. Otherwise the value is `null`. Controller wall-clock observations cannot establish simultaneous application execution.
 
 ### Interpret shaping and TLS
 
@@ -227,6 +245,8 @@ Use a dedicated test group with fresh private run roots and the reviewed example
 3. Use [recovery](#recover-after-interruption) on one root, then repeat it to confirm the second call finds no active run. Leave another root for automatic reconciliation at the next separately authorized launch.
 4. Verify the interrupted receipts using the returned pins. Check `outcome` is `interrupted`, `cleanup` is `absent`, `run_ok` is false and the incomplete service prefix matches the checkpoint files. A final queue sample may be missing. Keep that uncertainty separate from a measured zero.
 5. Verify the fresh group has new run IDs and a new session. Check the original journals still verify and the fresh members retire independently.
+
+To exercise interruption during TLS, use the expanded HTTPS example with packet delay. In step 1 also wait for every member's `active/tls-start-1.json`. After recovery, [verify the entire shared session](#verify-an-entire-shared-session) separately for the interrupted and fresh groups. If a start has no matching durable HTTPS observation, expect `unresolved_tls_start: true`. The checkpoint establishes only that the controller received a first TLS frame. A handshake or reply may have progressed before interruption. If the request checkpoint was already durable, the run did not exercise this interruption window.
 
 ## Guest observations
 

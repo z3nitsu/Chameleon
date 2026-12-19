@@ -38,6 +38,17 @@ Both report types include `manifest_sha256` for each run. The digest covers the 
 
 In the workspace, **Export report JSON** saves the exact successful response. The filename contains the SHA-256 of those bytes. The file preserves full integer precision, cohort provenance, and the report's recorded limits regardless of the displayed filter. Treat reports as private research data because they contain run metadata and observations. [Workspace and service](RESEARCH.md#browser-workspace)
 
+## Application network measurements
+
+For shared application traces with pre-dispatch session records, the workspace and HTML report show **Application network**. The JSON section `application_network` (version 1) names the machine, environment and shaping layer. Its rows follow the baseline runs, then the candidate runs. Each row identifies the session and reviewed group digest. The verifier reconstructs these values from the retained plan and receipt. A session cannot count twice in this comparison. Distinct sessions can still share workload or host conditions.
+
+Read the configured delay, loss and seed alongside two separate observations.
+
+- The simulator records completed requests and counts replies written to the channel or deliberately dropped. TLS starts count connections observed at the first TLS frame. A write cannot prove delivery. For older journals the start count is `null`. Comparisons made entirely from these older journals omit this section.
+- In packet mode, `packet_queue` reports packets sent, dropped and still queued at the final guest sample. A single request can involve many packets. At full loss a guest can report a dropped packet while the simulator records zero requests and zero dropped replies. In response mode the queue field is `null`.
+
+Use [session verification](APPLICATIONS.md#verify-an-entire-shared-session) to check the peers in each launch. Compare the same machine across launches and inspect the individual response codes and application observations before interpreting any differences.
+
 ## Try a comparison without a VM
 
 The [offline example](../chameleon/comparison_demo.py) asks whether a client records a retry after a service failure. All inputs are synthetic. The example uses the same evidence writer, strict comparison, report verification and raw inspection paths as other bundles. It performs no DNS lookup, HTTP request, guest launch or application execution.
