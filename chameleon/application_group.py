@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Plan and run a bounded cohort against one private simulated service environment."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from hashlib import sha256
 import os
 from pathlib import Path
 import sys
-from threading import Barrier
+from threading import Barrier, Event
 from uuid import uuid4
 
 from .application_channel import ServiceChannel
@@ -111,10 +111,17 @@ def shared_applications(path: Path, store: Path, *, key: Path | None = None, pin
 
     session = uuid4().hex
     admission = Barrier(len(guests))
+    ready = Event()
+    submitted = False
     with cancellation_signals() as cancel, ThreadPoolExecutor(max_workers=len(guests)) as workers:
         def run(name: str, image: GuestImage) -> dict:
-            channel = ServiceChannel(service.ports[name], admission, session, digest)
+            ready.wait()
+            if not submitted or cancel.is_set():
+                admission.abort()
+                return {"ok": False, "outcome": "cancelled", "cleanup": "not-started"}
+            channel = None
             try:
+                channel = ServiceChannel(service.ports[name], admission, session, digest)
                 result = _run_prepared(image, store, cancel, channel)
                 attempts = channel.port.attempts
                 return {**result, "service_complete": channel.complete, "attempts": attempts,
@@ -122,10 +129,24 @@ def shared_applications(path: Path, store: Path, *, key: Path | None = None, pin
             except (ValueError, OSError, RuntimeError):
                 return {"ok": False, "outcome": "unresolved", "cleanup": "unconfirmed"}
             finally:
-                if not channel.admitted:
+                if channel is None or not channel.admitted:
                     admission.abort()
 
-        jobs = {name: workers.submit(run, name, image) for name, image in guests.items()}
+        # submit() can enqueue work before thread creation fails. Even a worker
+        # whose future was never returned must leave the run root untouched.
+        try:
+            jobs = {name: workers.submit(run, name, image) for name, image in guests.items()}
+            submitted = True
+        except (OSError, RuntimeError, MemoryError) as exc:
+            raise ConfigurationError("Could not start all shared guest workers") from exc
+        finally:
+            ready.set()
+        pending = set(jobs.values())
+        while pending:
+            if cancel.is_set():
+                admission.abort()
+                break
+            _, pending = wait(pending, timeout=0.2)
         results = {name: future.result() for name, future in jobs.items()}
     return {
         "ok": all(result["ok"] for result in results.values()), "session": session,

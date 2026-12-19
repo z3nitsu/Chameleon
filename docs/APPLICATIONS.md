@@ -182,6 +182,8 @@ python -m chameleon application run-shared "$private/group.json" --store "$priva
 
 The runner accepts 1–16 machines per invocation. This is a safety cap. Each VM needs one vCPU and 256 MiB of RAM. The runner checks host and visible cgroup v2 memory headroom before preparing images and again before launch. The check does not reserve resources. Budget separately for concurrent groups, CPU contention, host overhead and evidence storage. All members must pass paused admission before any can resume. Resume and retirement are independent, so a failed group may contain completed runs. Inspect each machine's `outcome`, `cleanup`, `service_complete` and `attempts` when present. Preserve the group result and individual receipt pins privately. Recover each affected run root separately.
 
+The controller submits all guest workers before allowing any of them to open a run root. If a worker cannot be started during submission, the entire launch is refused. A later failure can leave individual journals. Cancellation releases workers waiting at paused admission and each owner still attempts retirement. Check cleanup before retrying.
+
 ### Verify an entire shared session
 
 On Linux, supply the saved preview, its independently retained plan digest and one run directory and receipt digest per machine. Use the run IDs and receipt pins returned for that session. The order of the members is arbitrary. Verification reads the private journals without launching guests or loading the test key.

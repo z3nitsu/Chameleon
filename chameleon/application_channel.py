@@ -6,8 +6,8 @@ from contextlib import ExitStack
 from hashlib import sha256
 import socket
 from struct import Struct
-from threading import Barrier, Thread
-from time import monotonic_ns
+from threading import Barrier, BrokenBarrierError, Thread
+from time import monotonic, monotonic_ns
 
 from .application_services import LIMITS, MAX_EXCHANGES, ServicePort
 from .controller import Budget
@@ -54,9 +54,14 @@ class ServiceChannel:
         return peer
 
     def start(self, budget: Budget) -> None:
+        budget.check()
         self.worker = Thread(target=self._serve, args=(budget,))
         self.worker.start()
-        self.admission.wait(timeout=15)
+        try:
+            self.admission.wait(timeout=min(15, budget.deadline - monotonic()))
+        except BrokenBarrierError:
+            budget.check()
+            raise
         self.admitted = True
         budget.check()
 
