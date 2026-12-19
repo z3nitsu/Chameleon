@@ -137,6 +137,14 @@ python -m chameleon application capacity
 
 A `null` cgroup reading means there was no visible finite limit for that resource. Shared launches require a readable unified hierarchy under `/sys/fs/cgroup` and reject legacy CPU, memory or task controllers. The estimate cannot see hidden ancestor limits, reserve resources, or predict CPU contention, storage use or exact thread demand. Budget other simultaneous groups separately. Repeat measurements when changing workloads.
 
+To include the filesystem where a guest will record its journal, pass an existing private run root owned by the operator with mode 0700.
+
+```sh
+python -m chameleon application capacity --runs "$private/alpha"
+```
+
+The `journal` section reports available and required bytes and inodes, without directory names. The estimate allows 2 MiB and 64 inodes per guest plus an 8 MiB and 128 inode margin per filesystem for staging and recovery. Planning and launch check every enrolled run root and combine demand from roots on the same device. They reject overlapping directories, symlinks, read-only filesystems and insufficient space. Keep additional space for retained runs and trace exports. A filesystem sample cannot guarantee writes against quotas or concurrent consumption.
+
 ### Prepare a test origin
 
 Build the current supervisor as above with the adjacent [serial relay](../fixtures/application_shared.h). The kernel also needs a second 8250 serial port. The [HTTPS example](../fixtures/application_https_example.c) needs static OpenSSL libraries and their development dependencies. Run the commands from the repository root with `private` pointing to the protected directory outside the checkout from the profile example.

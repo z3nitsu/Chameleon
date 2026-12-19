@@ -9,12 +9,13 @@ import sys
 from threading import Barrier, Event
 from uuid import uuid4
 
-from .application_capacity import MAX_GUESTS, check_capacity as _check_capacity
+from .application_capacity import MAX_GUESTS, check_capacity as _check_capacity, shared_capacity
 from .application_channel import ServiceChannel
 from .application_guest import GuestImage, MEMORY_MIB, prepare_guest
 from .application_packets import read_scheduler
 from .application_run import _run_prepared
 from .application_services import ServicePolicy, SharedInternet, tls_summary
+from .application_storage import journal_capacity
 from .config import ConfigurationError, MAX_CONFIG_BYTES, decode_json_object
 from .evidence_manifest import canonical_json
 from .operator_files import read_operator_file
@@ -26,6 +27,20 @@ _MACHINE = {"id", "profile", "application_sha256", "broken", "delay_ms", "loss_p
 
 def _read(path: Path, size: int, label: str) -> bytes:
     return read_operator_file(path, limit=size, label=label, private=True)
+
+
+def capacity_report(runs: Path | None = None) -> dict:
+    sample = shared_capacity()
+    if runs is not None:
+        storage = journal_capacity([runs.absolute()])
+        sample["journal"] = storage
+        sample["estimated_max_guests"] = min(sample["estimated_max_guests"], storage["estimated_max_guests"])
+    return sample
+
+
+def _check_storage(guests: dict[str, GuestImage]) -> None:
+    if not journal_capacity([image.runs for image in guests.values()])["fits"]:
+        raise ConfigurationError("Insufficient free bytes or inodes for shared guest journals")
 
 
 def _prepare(path: Path, store: Path) -> tuple[dict, dict[str, GuestImage], bytes]:
@@ -58,6 +73,7 @@ def _prepare(path: Path, store: Path) -> tuple[dict, dict[str, GuestImage], byte
             raise ConfigurationError("Each guest needs a separate private run root outside the store")
         roots.append(image.runs)
         guests[policy.machine] = image
+    _check_storage(guests)
     manifest = {
         "version": cfg["version"], "environment": cfg["environment"], "enrollment_sha256": sha256(raw).hexdigest(),
         "guest_memory_mib": len(guests) * MEMORY_MIB,
@@ -77,6 +93,7 @@ def shared_applications(path: Path, store: Path, *, key: Path | None = None, pin
         if authorized is not True or key is None or pin != digest:
             raise ConfigurationError("Shared guest launch requires authorization and the exact reviewed group plan")
         _check_capacity(len(guests))
+        _check_storage(guests)
         service = SharedInternet(tuple(image.port for image in guests.values()), certificate,
                                  _read(key, 16384, "private simulator key"))
     except ConfigurationError:

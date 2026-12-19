@@ -138,6 +138,7 @@ class SharedCapacityTests(unittest.TestCase):
             capacity.shared_capacity()
 
     def test_tighter_second_sample_blocks_launch_before_key_access(self):
+        self.enterContext(patch.object(group, "journal_capacity", return_value={"fits": True}))
         enrollment = {"version": 1, "environment": "team", "certificate": "/cert",
                       "certificate_sha256": "b" * 64, "machines": [
                           dict(id="alpha", profile="/profile", application_sha256="a" * 64,

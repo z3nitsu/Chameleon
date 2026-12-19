@@ -22,6 +22,7 @@ class DispatchTests(unittest.TestCase):
         prepared = ({"environment": "team"}, self.guests, b"certificate")
         self.enterContext(patch.object(group, "_prepare", return_value=prepared))
         self.enterContext(patch.object(group, "_check_capacity"))
+        self.storage = self.enterContext(patch.object(group, "journal_capacity", return_value={"fits": True}))
         self.enterContext(patch.object(group, "_read", return_value=b"key"))
         self.enterContext(patch.object(group, "SharedInternet", return_value=Mock(ports=ports)))
         self.launch = self.enterContext(patch.object(group, "_run_prepared"))
@@ -45,6 +46,12 @@ class DispatchTests(unittest.TestCase):
             self.dispatch()
         self.assertEqual(len(queued), 2)
         self.assertTrue(all(job.done() for job in queued))
+        self.launch.assert_not_called()
+
+    def test_storage_refusal_prevents_dispatch_after_preparation(self):
+        self.storage.return_value = {"fits": False}
+        with self.assertRaisesRegex(ConfigurationError, "inodes"):
+            self.dispatch()
         self.launch.assert_not_called()
 
     def test_complete_submission_dispatches_each_member_once(self):

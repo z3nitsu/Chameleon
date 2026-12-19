@@ -84,9 +84,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.action == "inspect":
                 output = inspect_application(args.source)
             elif args.action == "capacity":
-                from .application_capacity import shared_capacity
+                from .application_group import capacity_report
 
-                output = shared_capacity()
+                if args.runs and len(args.runs) != 1:
+                    raise ConfigurationError("Supply --runs at most once")
+                output = capacity_report(args.runs[0] if args.runs else None)
             elif args.action == "verify-shared":
                 from .application_roster import verify_shared
 
