@@ -169,12 +169,13 @@ def provision(
             stack.callback(os.close, pidfd)
 
             def retire() -> None:
-                _retire_owned_child(child, pidfd)
-                if channel:
-                    services = channel.finish()
-                    record("retired", {"reaped": True, "services": services})
-                else:
-                    record("retired", {"reaped": True})
+                facts = {"reaped": True}
+                try:
+                    _retire_owned_child(child, pidfd)
+                finally:
+                    if channel:
+                        facts["services"] = channel.finish()
+                record("retired", facts)
 
             stack.callback(retire)
             peer.close()

@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier, BrokenBarrierError, Event
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from chameleon.__main__ import main
 from chameleon.application_channel import ServiceChannel
@@ -45,6 +45,16 @@ def channel(barrier):
 
 
 class SharedGuestTests(unittest.TestCase):
+    def test_slow_checkpoint_must_stop_before_service_snapshot(self):
+        service = channel(Barrier(1))
+        service.worker = Mock()
+        service.stream = Mock()
+        service.worker.is_alive.return_value = True
+        service.complete = True
+        self.assertEqual(service.finish(), {"complete": False, "attempts": []})
+        self.assertEqual(service.worker.join.call_args_list, [call(timeout=1), call()])
+        service.stream.close.assert_called_once_with()
+
     def test_launch_rejects_duplicated_or_missing_authorization_before_opening_inputs(self):
         args = ["application", "run-shared", "group", "--store", "objects", "--plan-sha256", "a" * 64,
                 "--private-key", "key"]

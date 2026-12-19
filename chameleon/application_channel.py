@@ -88,6 +88,8 @@ class ServiceChannel:
             self.worker.join(timeout=1)
             if self.worker.is_alive():
                 self.stream.close()
-                self.worker.join(timeout=1)
+                # A checkpoint may still be syncing through the run directory
+                # descriptor. Hold its lease until the final writer has stopped.
+                self.worker.join()
                 self.complete = False
         return {"complete": self.complete, "attempts": list(self.port.attempts)}
