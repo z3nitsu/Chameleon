@@ -34,7 +34,7 @@ _SQLITE = _LIBRARY_DIR + "libsqlite3.so.0"
 _LIBC = _LIBRARY_DIR + "libc.so.6"
 _RELEASE = "7.0.0-44-generic"
 _MODULES = (
-    "chameleon/__init__.py", "chameleon/__main__.py", "chameleon/paired_cli.py",
+    "chameleon/__init__.py", "chameleon/__main__.py", "chameleon/cli_arguments.py", "chameleon/paired_cli.py",
     "chameleon/link_control_evidence.py", "chameleon/link_firewall.py", "chameleon/route_netlink.py",
     "chameleon/link_drop_counters.py", "chameleon/link_drop_evidence.py", "chameleon/nftables_generation.py",
     "chameleon/paired_control_session.py", "chameleon/paired_link_controls.py", "chameleon/host_clock.py",

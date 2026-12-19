@@ -1,0 +1,789 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Command-line syntax and private argument diagnostics."""
+
+import argparse
+from pathlib import Path
+from typing import Never
+
+from .paired_launch import add_qualification_arguments, add_transfer_requirements
+from .worlds import DEFAULT_TIMEOUT_SECONDS
+
+
+def _controller_option(operation: argparse.ArgumentParser) -> None:
+    operation.add_argument(
+        "--measure-controller", action="store_true",
+        help="Record Linux controller CPU, elapsed time and process lifetime peak RSS through publication",
+    )
+
+
+def _workload_options(operation: argparse.ArgumentParser) -> None:
+    operation.add_argument(
+        "--measure-workload-cgroup", action="store_true",
+        help="Measure the controller and guests in an operator-provisioned exclusive cgroup v2 leaf",
+    )
+    operation.add_argument(
+        "--require-leaf-memory-bytes", action="append", metavar="BYTES",
+        help="Require this exact finite memory.max before launch with --measure-workload-cgroup",
+    )
+
+
+def _add_reviewed_provider(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--reviewed-provider", action="append", nargs=4, metavar=("PID", "START_TICKS", "EXE_SHA256", "ARGV_SHA256"),
+        help="Require the independently reviewed libvirtd generation, executable and raw command line",
+    )
+
+
+class _PrivateArgumentParser(argparse.ArgumentParser):
+    """Keep raw argument values out of syntax diagnostics for private enrollments."""
+
+    def error(self, message: str) -> Never:
+        super().error("Invalid arguments. Use --help to review the required options.")
+
+
+def parse_arguments(argv: list[str]) -> argparse.Namespace:
+    # argparse can report unknown options at the root and invalid values in
+    # subparsers. Use the same diagnostic policy throughout this invocation.
+    private = argv[:1] in (["application"], ["export-html"]) or tuple(argv[:2]) in {
+        ("paired", "render-baseline"), ("paired", "prepare-baseline"),
+        ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
+        ("evidence", "verify-device-refusals"),
+    }
+    parser_type = _PrivateArgumentParser if private else argparse.ArgumentParser
+    parser = parser_type(prog="python -m chameleon")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    application = commands.add_parser("application", help="Inspect and retain offline Linux applications without execution")
+    intake = application.add_subparsers(dest="action", required=True)
+    inspect = intake.add_parser("inspect", help="Identify a bounded x86-64 ELF file")
+    inspect.add_argument("source", type=Path)
+    retain = intake.add_parser("import", help="Store a digest-pinned application privately on Linux", allow_abbrev=False)
+    retain.add_argument("source", type=Path)
+    check = intake.add_parser("verify", help="Verify a stored application on Linux", allow_abbrev=False)
+    for operation in (retain, check):
+        operation.add_argument("--store", type=Path, action="append", required=True, help="Existing private directory")
+        operation.add_argument("--sha256", action="append", required=True, help="Expected application SHA-256")
+
+    demo = commands.add_parser("demo", help="Create synthetic teaching data without running a guest")
+    tutorial = demo.add_subparsers(dest="action", required=True).add_parser(
+        "comparison", help="Build five synthetic evidence bundles and verify a differential report",
+    )
+    tutorial.add_argument("destination", type=Path, help="New directory under a private parent")
+
+    world = commands.add_parser("world", help="Validate a world document")
+    actions = world.add_subparsers(dest="action", required=True)
+    validate = actions.add_parser("validate", help="Print the effective settings and SHA-256")
+    validate.add_argument("config", type=Path, help="Path to a versioned JSON world")
+    export = actions.add_parser("export", help="Print a standalone effective world document for sharing")
+    export.add_argument("config", type=Path, help="Path to a versioned JSON world")
+    compile_world = actions.add_parser("compile", help="Print a deterministic simulator configuration export")
+    compile_world.add_argument("config", type=Path, help="Path to a versioned JSON world")
+
+    network = commands.add_parser("network", help="Validate a multi-VM simulation environment")
+    network_actions = network.add_subparsers(dest="action", required=True)
+    validate_network = network_actions.add_parser("validate", help="Print the effective topology and SHA-256")
+    validate_network.add_argument("config", type=Path, help="Path to a versioned JSON network environment")
+    check_adapter = network_actions.add_parser("check-adapter", help="Check whether an adapter implements the topology")
+    check_adapter.add_argument("config", type=Path, help="Path to a versioned JSON network environment")
+    check_adapter.add_argument("--adapter", required=True, choices=("qemu-ethernet", "qemu-dns"))
+    broker_demo = network_actions.add_parser("demo-broker", help="Run the concurrent UDP fixture on local Unix sockets")
+    broker_demo.add_argument("config", metavar="TOPOLOGY", type=Path, help="Path to the reviewed UDP peer topology JSON")
+    broker_demo.add_argument("--instances", metavar="COUNT", type=int, default=2, help="Independent fixture instances (2 to 32, default 2)")
+    verify_demo = network_actions.add_parser("verify-broker-demo", help="Verify or inspect a saved local broker demonstration")
+    verify_demo.add_argument("packet", type=Path, help="Path to the saved demonstration JSON")
+    verify_demo.add_argument("--instance", help="Environment ID, such as alpha, beta or instance-03")
+    verify_demo.add_argument("--outcome", help="Exchange outcome from the verified report")
+    network_actions.add_parser("demo-broker-isolation", help="Record fixed isolation controls on local Unix socketpairs")
+    verify_isolation = network_actions.add_parser("verify-broker-isolation", help="Replay a saved local broker isolation packet")
+    verify_isolation.add_argument("packet", type=Path, help="Path to the saved isolation packet JSON")
+    enterprise_demo = network_actions.add_parser("demo-enterprise", help="Exercise shared services and peer policy on private Unix sockets")
+    enterprise_demo.add_argument("config", metavar="TOPOLOGY", type=Path, help="Path to the reviewed enterprise topology JSON")
+    enterprise_demo.add_argument("--instances", metavar="COUNT", type=int, default=2,
+                                 help="Independent enterprise instances (2 to 32, default 2)")
+    verify_enterprise = network_actions.add_parser("verify-enterprise-demo", help="Verify a saved enterprise demonstration packet")
+    verify_enterprise.add_argument("packet", type=Path, help="Path to the saved enterprise packet JSON")
+    verify_enterprise.add_argument("--packet-sha256", help="Previously recorded SHA-256 of the packet bytes")
+    network_actions.add_parser("check-kvm", help="Check access to the Linux KVM system API without creating a VM")
+    network_actions.add_parser("check-unix-diag", help="Check Linux socket diagnostic prerequisites without opening a socket")
+    check_transports = network_actions.add_parser(
+        "check-native-transports", help="Exercise native Linux transport permissions using owned local resources",
+    )
+    check_transports.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the current lab scope")
+    check_transports.add_argument("--timeout", type=int, default=10, help="Operation deadline in seconds")
+    init_native_state = network_actions.add_parser("init-native-state", help="Initialize one private native QEMU batch journal")
+    init_native_state.add_argument("root", help="New absolute Linux state directory beneath an existing trusted parent")
+    init_native_state.add_argument("--deployment-sha256", required=True, help="Enrolled deployment SHA-256")
+    init_native_state.add_argument(
+        "--member", required=True, action="append", nargs=3, metavar=("INSTANCE", "MACHINE", "DOMAIN_UUID"),
+        help="One enrolled machine and its domain UUID. Repeat for each member.",
+    )
+    init_native_state.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    native_run_status = network_actions.add_parser("status-native-run", help="Inspect an enrolled native QEMU run journal")
+    native_run_status.add_argument("--lab", required=True, type=Path, help="Original protected native deployment enrollment JSON")
+    native_run_status.add_argument(
+        "--profile", required=True, choices=("udp-probe", "udp-probe-batch", "dns-frontend-study", "isolation-study"),
+        help="Type of the enrolled native probe or study",
+    )
+    native_run_status.add_argument("--topology", type=Path, help="Original topology document for the single UDP probe")
+    native_run_status.add_argument("--run", dest="run_id", help="Select an exact retained run ID")
+    native_run_status.add_argument("--rollback-interrupted-write", action="store_true", help="Permit SQLite to roll back a verified interrupted journal write")
+    native_run_status.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    verify_udp_probe = network_actions.add_parser("verify-udp-probe", help="Verify retained UDP probe captures offline")
+    verify_udp_probe.add_argument("config", type=Path, help="Path to the probe's network environment JSON")
+    verify_udp_probe.add_argument("--enrollment", required=True, type=Path, help="Independent adapter enrollment JSON")
+    verify_udp_probe.add_argument("--sender-console", required=True, type=Path, help="Stopped sender console bytes")
+    verify_udp_probe.add_argument("--receiver-console", required=True, type=Path, help="Stopped receiver console bytes")
+    verify_udp_probe.add_argument("--broker-trace", required=True, type=Path, help="Canonical broker trace JSONL")
+    enroll_udp_probe = network_actions.add_parser("enroll-udp-probe", help="Print the private native UDP deployment JSON")
+    enroll_udp_probe.add_argument("config", metavar="TOPOLOGY", type=Path, help="Path to the probe's network environment JSON")
+    enroll_udp_probe.add_argument("--recipe", required=True, type=Path, help="Protected native UDP enrollment recipe")
+    enroll_udp_probe.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    enroll_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
+    enroll_udp_batch = network_actions.add_parser("enroll-udp-probe-batch", help="Print the private native UDP batch enrollment JSON")
+    enroll_udp_batch.add_argument("--recipe", required=True, type=Path, help="Protected native UDP batch enrollment recipe")
+    enroll_udp_batch.add_argument("--images", type=Path, metavar="COMPLETE_JSON", help="Protected build manifest (requires --images-sha256)")
+    enroll_udp_batch.add_argument("--images-sha256", metavar="SHA256", help="SHA-256 of the reviewed build manifest (requires --images)")
+    enroll_udp_batch.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    enroll_udp_batch.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
+    check_udp_probe = network_actions.add_parser("check-udp-probe", help="Check native UDP probe readiness without starting guests")
+    qualify_udp_probe = network_actions.add_parser("qualify-udp-probe", help="Run the enrolled native UDP peer fixture")
+    recover_udp_probe = network_actions.add_parser("recover-udp-probe", help="Retire an enrolled native UDP probe run")
+    resume_udp_probe_publication = network_actions.add_parser(
+        "resume-udp-probe-publication", help="Complete publication of a retired UDP probe packet",
+    )
+    for operation in (check_udp_probe, qualify_udp_probe, recover_udp_probe, resume_udp_probe_publication):
+        operation.add_argument("config", type=Path, help="Path to the probe's network environment JSON")
+        operation.add_argument("--lab", required=True, type=Path, help="Private native UDP deployment enrollment JSON")
+        operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the enrolled deployment")
+    for operation in (qualify_udp_probe, recover_udp_probe):
+        operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
+    check_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Readiness deadline in seconds")
+    qualify_udp_probe.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+    qualify_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Probe deadline in seconds")
+    enrollment_pin = {"metavar": "SHA256", "help": "Require the enrollment digest reported by readiness"}
+    qualify_udp_probe.add_argument("--enrollment-sha256", **enrollment_pin)
+    recover_udp_probe.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    resume_udp_probe_publication.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    resume_udp_probe_publication.add_argument("--output", required=True, type=Path, help="Original private evidence root directory")
+    resume_udp_probe_publication.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Publication deadline in seconds")
+    verify_udp_packet = network_actions.add_parser("verify-udp-probe-packet", help="Verify a completed managed UDP probe packet")
+    verify_udp_packet.add_argument("packet", type=Path, help="Completed probe packet directory")
+    for action, description in (
+        ("check", "Check native UDP batch readiness without starting guests"),
+        ("qualify", "Run the enrolled native UDP batch and retain its packet"),
+        ("qualify-paused", "Check the whole enrolled UDP batch while paused and retire it"),
+        ("recover", "Retire the original native UDP batch"),
+    ):
+        command = "qualify-udp-probe-batch-paused" if action == "qualify-paused" else f"{action}-udp-probe-batch"
+        operation = network_actions.add_parser(command, help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Private native UDP batch enrollment JSON")
+        operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+        if action in ("qualify", "qualify-paused"):
+            operation.add_argument("--enrollment-sha256", **enrollment_pin)
+        if action != "recover":
+            operation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Operation deadline in seconds")
+        if action != "check":
+            operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
+        if action == "qualify":
+            operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+            _workload_options(operation)
+        if action == "recover":
+            operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_udp_batch = network_actions.add_parser(
+        "show-udp-probe-batch-paused", help="Read a retired UDP batch admission report",
+    )
+    show_paused_udp_batch.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_udp_batch.add_argument("--lab", required=True, type=Path, help="Private native UDP batch enrollment JSON")
+    show_paused_udp_batch.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_udp_batch_publication = network_actions.add_parser(
+        "resume-udp-probe-batch-publication", help="Complete publication of a retired UDP batch packet",
+    )
+    resume_udp_batch_publication.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    resume_udp_batch_publication.add_argument("--lab", required=True, type=Path, help="Original protected UDP batch enrollment JSON")
+    resume_udp_batch_publication.add_argument("--output", required=True, type=Path, help="Original private evidence root directory")
+    resume_udp_batch_publication.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_udp_batch_publication.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Publication deadline in seconds")
+    verify_udp_batch_packet = network_actions.add_parser(
+        "verify-udp-probe-batch-packet", help="Verify a completed native UDP batch packet",
+    )
+    verify_udp_batch_packet.add_argument("packet", type=Path, help="Completed batch packet directory")
+    verify_udp_batch_packet.add_argument("--manifest-sha256", help="Previously recorded SHA-256 of the complete marker")
+
+    enroll_dns_study = network_actions.add_parser("enroll-dns-frontend-study", help="Print the protected native DNS enrollment")
+    enroll_dns_study.add_argument("--recipe", required=True, type=Path, help="Protected native DNS study recipe")
+    enroll_dns_study.add_argument("--images", type=Path, metavar="COMPLETE_JSON", help="Protected build manifest (requires --images-sha256)")
+    enroll_dns_study.add_argument("--images-sha256", metavar="SHA256", help="SHA-256 of the reviewed build manifest (requires --images)")
+    enroll_dns_study.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    enroll_dns_study.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
+    for action, description in (
+        ("check", "Check native DNS study readiness without starting guests"),
+        ("qualify", "Run the enrolled native DNS study and retain its packet"),
+        ("qualify-paused", "Check the whole enrolled DNS study while paused and retire it"),
+        ("recover", "Retire the original native DNS study"),
+    ):
+        command = "qualify-dns-frontend-study-paused" if action == "qualify-paused" else f"{action}-dns-frontend-study"
+        operation = network_actions.add_parser(command, help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Protected native DNS study enrollment JSON")
+        operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+        if action in ("qualify", "qualify-paused"):
+            operation.add_argument("--enrollment-sha256", **enrollment_pin)
+        if action != "recover":
+            operation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Operation deadline in seconds")
+        if action != "check":
+            operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
+        if action == "qualify":
+            operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+        if action == "recover":
+            operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_dns = network_actions.add_parser("show-dns-frontend-study-paused", help="Read a retired DNS admission report")
+    show_paused_dns.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_dns.add_argument("--lab", required=True, type=Path, help="Protected native DNS study enrollment JSON")
+    show_paused_dns.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_dns_publication = network_actions.add_parser(
+        "resume-dns-frontend-study-publication", help="Complete publication of a retired DNS study packet",
+    )
+    resume_dns_publication.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    resume_dns_publication.add_argument("--lab", required=True, type=Path, help="Protected native DNS study enrollment JSON")
+    resume_dns_publication.add_argument("--output", required=True, type=Path, help="Original private evidence root directory")
+    resume_dns_publication.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_dns_publication.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Publication deadline in seconds")
+    resume_dns_publication.add_argument("--legacy-manifest-sha256", metavar="SHA256",
+                                        help="Original manifest digest for a legacy DNS publication receipt")
+    verify_dns_study = network_actions.add_parser("verify-dns-frontend-study", help="Verify a completed native DNS study packet")
+    verify_dns_study.add_argument("packet", type=Path, help="Completed DNS study packet directory")
+    inspect_dns_study = network_actions.add_parser("inspect-dns-frontend-study", help="Read original verified DNS study bytes")
+    inspect_dns_study.add_argument("packet", type=Path, help="Completed DNS study packet directory")
+    inspect_dns_study.add_argument("--manifest-sha256", required=True, help="Manifest digest from the verified report")
+    inspect_dns_study.add_argument("--instance", required=True, help="Enrolled environment instance ID")
+    inspect_dns_study.add_argument("--machine", required=True, help="Enrolled machine ID")
+    inspect_dns_study.add_argument("--kind", required=True, choices=("broker", "console"), help="Original broker row or guest receipt")
+    enroll_isolation = network_actions.add_parser("enroll-isolation-study", help="Observe and print the protected isolation lab enrollment")
+    enroll_isolation.add_argument("--recipe", required=True, type=Path, help="Protected isolation study recipe")
+    enroll_isolation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    enroll_isolation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
+    for action, description in (
+        ("check", "Check native isolation study readiness without starting guests"),
+        ("qualify", "Run the fixed native isolation study and retain its packet"),
+        ("qualify-paused", "Check all enrolled isolation guests while paused and retire them"),
+        ("recover", "Retire the original native isolation study"),
+    ):
+        command = "qualify-isolation-study-paused" if action == "qualify-paused" else f"{action}-isolation-study"
+        operation = network_actions.add_parser(command, help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Protected native isolation study enrollment JSON")
+        operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+        if action in ("qualify", "qualify-paused"):
+            operation.add_argument("--enrollment-sha256", **enrollment_pin)
+        if action != "recover":
+            operation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Operation deadline in seconds")
+        if action != "check":
+            operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
+        if action == "qualify":
+            operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+            _workload_options(operation)
+        if action == "recover":
+            operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_isolation = network_actions.add_parser("show-isolation-study-paused", help="Read a retired isolation admission report")
+    show_paused_isolation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_isolation.add_argument("--lab", required=True, type=Path, help="Original protected isolation study enrollment JSON")
+    show_paused_isolation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_isolation_publication = network_actions.add_parser(
+        "resume-isolation-study-publication", help="Complete publication of a retired isolation study packet",
+    )
+    resume_isolation_publication.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    resume_isolation_publication.add_argument("--lab", required=True, type=Path, help="Original protected isolation study enrollment JSON")
+    resume_isolation_publication.add_argument("--output", required=True, type=Path, help="Original private evidence root directory")
+    resume_isolation_publication.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_isolation_publication.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Publication deadline in seconds")
+    verify_isolation_study = network_actions.add_parser("verify-isolation-study", help="Verify a completed native isolation study packet")
+    verify_isolation_study.add_argument("packet", type=Path, help="Completed isolation study packet directory")
+    verify_isolation_study.add_argument("--manifest-sha256", help="Previously recorded SHA-256 of the complete marker")
+    inspect_isolation_study = network_actions.add_parser("inspect-isolation-study", help="Read original verified isolation study bytes")
+    inspect_isolation_study.add_argument("packet", type=Path, help="Completed isolation study packet directory")
+    inspect_isolation_study.add_argument("--manifest-sha256", required=True, help="Manifest digest from the verified report")
+    inspect_isolation_study.add_argument("--kind", required=True, choices=("broker", "console", "workload"), help="Record to inspect")
+    inspect_isolation_study.add_argument("--instance", help="Enrolled environment instance ID for broker and console records")
+    inspect_isolation_study.add_argument("--case", help="Reported control case for a broker record")
+    inspect_isolation_study.add_argument("--role", choices=("sender", "receiver", "witness"), help="Enrolled role for a console record")
+    inspect_isolation_study.add_argument("--phase", choices=("routes", "started", "success", "startup-prefix"),
+                                         help="Reported phase for a console record")
+    packet_storage = network_actions.add_parser("measure-packet-storage", help="Measure the current Linux allocation of a verified native packet")
+    packet_storage.add_argument("packet", type=Path, help="Completed native network packet directory")
+    packet_storage.add_argument("--kind", required=True, choices=("udp-probe", "udp-batch", "dns-study", "isolation-study"))
+    packet_storage.add_argument("--manifest-sha256", required=True, help="Previously recorded SHA-256 of the complete marker")
+    workloads = network_actions.add_parser("compare-workloads", help="Verify and compare repeated native cgroup measurements")
+    workloads.add_argument("--kind", required=True, choices=("udp-batch", "isolation-study"))
+    workloads.add_argument("--require-leaf-memory-bytes", action="append", metavar="BYTES",
+                           help="Require this exact finite leaf memory.max in every verified workload")
+    workloads.add_argument(
+        "--require-observer-namespaces", action="store_true",
+        help="Require matching recorded PID and time namespaces for every measured packet",
+    )
+    workloads.add_argument("--include-storage", action="store_true", help="Also measure current packet allocation on Linux")
+    workloads.add_argument("--packet", required=True, nargs=2, action="append", metavar=("DIRECTORY", "MANIFEST_SHA256"),
+                           help="A completed packet and its recorded digest, repeated once per run")
+
+    preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
+    preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
+    preflight_mode = preflight.add_mutually_exclusive_group()
+    preflight_mode.add_argument("--paused", action="store_true", help="Inspect an already-paused Blackout domain")
+    preflight_mode.add_argument("--storage-policy", type=Path, help="Also verify the enrolled offline QCOW2 file")
+
+    paired = commands.add_parser("paired", help="Inspect and operate an enrolled connected lab")
+    paired_actions = paired.add_subparsers(dest="action", required=True)
+    paired_prepare_link = paired_actions.add_parser("prepare-link", help="Sample enrollment identities in a prepared namespace")
+    paired_prepare_link.add_argument("--recipe", required=True, type=Path, help="Protected recipe with the bridge and reviewed endpoints")
+    paired_prepare_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
+    paired_prepare_provider = paired_actions.add_parser("prepare-provider", help="Observe an already prepared provider and its log mounts")
+    paired_prepare_provider.add_argument("--recipe", required=True, type=Path, help="Protected reviewed provider and log-mount recipe")
+    paired_prepare_provider.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the local endpoint checks")
+    paired_assemble = paired_actions.add_parser("assemble-lab", help="Assemble and validate a paired lab from protected input files")
+    paired_assemble.add_argument("--recipe", required=True, type=Path, help="Protected lab assembly recipe and sidecar references")
+    paired_render_link = paired_actions.add_parser("render-link", help="Render offline firewall or image policy JSON")
+    paired_render_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
+    paired_render_link.add_argument("--format", required=True, choices=("nftables", "image-policy"), help="JSON format to write to stdout")
+    paired_render_baseline = paired_actions.add_parser("render-baseline", help="Render a blank domain template for one paired role")
+    paired_prepare_baseline = paired_actions.add_parser("prepare-baseline", help="Derive role pins from saved XML and an offline disk")
+    for baseline in (paired_render_baseline, paired_prepare_baseline):
+        selection = baseline.add_mutually_exclusive_group(required=True)
+        selection.add_argument("--enrollment", type=Path, help="Private paired topology and sysfs view JSON")
+        selection.add_argument("--refusal-endpoint", type=Path, help="Protected endpoint JSON for an offline device refusal test")
+        baseline.add_argument("--role", choices=("analysis", "simulator"), help="Required only with --enrollment")
+        baseline.add_argument("--disk", required=True, help="Absolute canonical QCOW2 path for this role")
+    paired_render_baseline.add_argument("--name", required=True, help="Name of the dedicated libvirt domain")
+    paired_render_baseline.add_argument("--machine", required=True, help="Exact versioned QEMU Q35 machine type")
+    paired_render_baseline.add_argument("--memory-mib", required=True, type=int)
+    paired_render_baseline.add_argument("--vcpus", type=int, default=1)
+    paired_prepare_baseline.add_argument("--baseline-xml", required=True, type=Path, help="Protected original inactive domain XML")
+    paired_prepare_baseline.add_argument("--snapshot-xml", required=True, type=Path, help="Protected original snapshot XML")
+    paired_prepare_baseline.add_argument("--snapshot-name", required=True, help="Reviewed powered-off internal snapshot name")
+    paired_prepare_baseline.add_argument("--owner-uid", required=True, type=int, help="Expected owner of the enrolled disk")
+    paired_prepare_baseline.add_argument("--max-file-bytes", required=True, type=int)
+    paired_prepare_baseline.add_argument("--max-virtual-bytes", required=True, type=int)
+    device = paired_actions.add_parser(
+        "check-device-refusal", allow_abbrev=False,
+        help="Capture one powered-off control on a dedicated read-only libvirt endpoint",
+    )
+    definition = paired_actions.add_parser(
+        "render-device-refusal", allow_abbrev=False,
+        help="Render private inactive XML for offline review without contacting libvirt",
+    )
+    for selection in (definition, device):
+        selection.add_argument("--baseline", metavar="PATH", required=True, help="Protected clean baseline from prepare-baseline")
+        selection.add_argument("--refusal-endpoint", metavar="PATH", required=True, help="Protected disposable endpoint JSON")
+        selection.add_argument("--case", required=True, choices=("clean", "disabled-nic", "read-only-share"))
+        selection.add_argument("--share", help="Canonical empty 0700 share directory for the read-only-share case only")
+    device.add_argument("--operator-authorized", action="store_true", help="Confirm exclusive use of the disposable provider")
+    _add_reviewed_provider(device)
+    device.add_argument("--socket-id", required=True, metavar="DEVICE:INODE", help="Reviewed read-only provider socket")
+    device.add_argument("--domain-sha256", required=True, help="Independent SHA-256 of the current inactive XML")
+    device.add_argument("--receipt", metavar="PATH", required=True, help="New private receipt file under a 0700 directory")
+    transfers = paired_actions.add_parser("qualify-link-controls", help="Exercise an exclusively held paired link with both guests off")
+    transfers.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
+    transfers.add_argument("--operator-authorized", action="store_true", help="Authorize temporary TAP attachments and fixed local controls")
+    transfers.add_argument("--exclusive-idle-link", action="store_true", help="Confirm the isolated link is idle and reserved for this check")
+    controls = paired_actions.add_parser("verify-link-controls", help="Verify retained paired host transfer controls offline")
+    controls.add_argument("--enrollment", required=True, type=Path, help="Original paired link enrollment")
+    controls.add_argument("--ruleset", required=True, type=Path, help="Original native nftables listing")
+    controls.add_argument("--report", required=True, type=Path, help="Retained paired link control report")
+    controls.add_argument("--report-sha256", required=True, help="Independently retained report SHA-256")
+    controls.add_argument(
+        "--require-transfer-clock", action="store_true", help="Require matching boot and time namespace readings",
+    )
+    paired_link = paired_actions.add_parser("check-link", help="Inspect the enrolled host network without libvirt")
+    paired_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
+    paired_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
+    detail = paired_link.add_mutually_exclusive_group()
+    detail.add_argument("--include-channels", action="store_true", help="Retain both pairs of TAP channel readings")
+    detail.add_argument("--include-observation", action="store_true", help="Retain the entire idle link observation")
+    paired_preflight = paired_actions.add_parser("preflight", help="Verify the enrolled provider, link and idle domains")
+    paired_preflight.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
+    paired_preflight.add_argument("--include-storage", action="store_true", help="Measure both disks and enrolled boot files")
+    paired_paused_report = paired_actions.add_parser("show-paused", help="Read a retained successful paused qualification")
+    paired_paused_report.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+    paired_paused_report.add_argument("--run", help="Run UUID as 32 lowercase hex characters (default: latest retained)")
+    paired_verify_paused = paired_actions.add_parser("verify-paused", help="Verify a retained qualification against the original lab and report digest")
+    paired_verify_paused.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
+    paired_verify_paused.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+    paired_verify_paused.add_argument("--run", required=True, help="Run UUID as 32 lowercase hex characters")
+    paired_verify_paused.add_argument("--report-sha256", required=True, help="Independently retained paused report SHA-256")
+    paired_verify_paused.add_argument(
+        "--ruleset", type=Path, help="Match a protected native nftables listing to all three link observations in a version 3 or 4 report",
+    )
+    paired_verify_paused.add_argument(
+        "--link-controls", nargs=4, metavar=("BEFORE", "BEFORE_SHA256", "AFTER", "AFTER_SHA256"),
+        help="Verify pinned transfer reports around paused admission with --ruleset and --corroborate-journals",
+    )
+    paired_verify_paused.add_argument(
+        "--require-transfer-clock", action="store_true",
+        help="Require both --link-controls reports and paused admission to share a verified host clock",
+    )
+    add_transfer_requirements(paired_verify_paused)
+    paired_verify_paused.add_argument("--corroborate-journals", action="store_true", help="Cross-check the complete paired lifecycle journals")
+    paired_startup = paired_actions.add_parser("verify-startup", help="Match sealed simulator startup to both role journals")
+    add_qualification_arguments(paired_startup, required=False)
+    paired_startup.add_argument(
+        "--require-interruption-reference", action="store_true",
+        help="Require a completed paired run with the original DNS exchange and matching packet totals",
+    )
+    paired_startup.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
+    paired_startup.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+    paired_startup.add_argument("--run", required=True, help="Recorded run UUID as 32 lowercase hex characters")
+    paired_startup.add_argument("--manifest-sha256", required=True, help="Independently retained evidence manifest SHA-256")
+    paired_startup.add_argument("--evidence-root", type=Path, help="Private evidence root for separate storage or a backup")
+    interruption = paired_actions.add_parser(
+        "verify-interruption", allow_abbrev=False, help="Check a pinned interruption receipt against both runs and journals",
+    )
+    interruption.add_argument(
+        "--require-tap-features", action="store_true",
+        help="Require verified host TAP observations from before, during and after the interruption",
+    )
+    interruption.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
+    interruption.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+    interruption.add_argument("--receipt", required=True, type=Path, help="Original saved interruption qualification output")
+    interruption.add_argument("--receipt-sha256", required=True, help="Independently retained SHA-256 of the receipt bytes")
+    interruption.add_argument("--evidence-root", type=Path, help="Private evidence root for separate storage or a backup")
+    for action, description in (
+        ("run", "Run the reviewed paired network fixture"),
+        ("recover", "Recover the paired lab's pending controller record"),
+        ("replay", "Replay a sealed paired run in its original deployment"),
+        ("qualify-paused", "Check both enrolled guests while paused, then restore their baselines"),
+    ):
+        operation = paired_actions.add_parser(action, help=description, allow_abbrev=False)
+        operation.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
+        operation.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+        if action == "replay":
+            operation.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
+            operation.add_argument("--manifest-sha256", help="Expected source manifest SHA-256 from the replay plan")
+        if action == "qualify-paused":
+            operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority to start and restore both enrolled guests")
+        if action in ("run", "replay"):
+            _controller_option(operation)
+            add_qualification_arguments(operation)
+            operation.add_argument("--capture-dns", action="store_true", help="Collect scoped IPv4 UDP DNS packets")
+            operation.add_argument("--capture-tcp", action="store_true", help="Include TCP control evidence with DNS capture")
+            operation.add_argument("--capture-http", action="store_true", help="Collect enrolled simulator HTTP access rows")
+            operation.add_argument("--capture-resources", action="store_true", help="Sample the two enrolled host QEMU processes")
+
+    network_smoke = commands.add_parser("network-smoke", help="Operate the reviewed network fixture in an enrolled zero-NIC lab")
+    network_smoke_actions = network_smoke.add_subparsers(dest="action", required=True)
+    for action, description in (
+        ("preflight", "Inspect the enrolled provider, inactive baseline and boot files"),
+        ("run", "Run the reviewed network fixture in Blackout"),
+        ("recover", "Recover the zero-NIC lab's pending controller record"),
+        ("replay", "Replay a sealed network fixture run in its original zero-NIC lab"),
+    ):
+        operation = network_smoke_actions.add_parser(action, help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Private zero-NIC network smoke enrollment JSON")
+        if action != "preflight":
+            operation.add_argument("--state", required=True, type=Path, help="Private state directory for this deployment")
+        else:
+            operation.add_argument("--include-storage", action="store_true", help="Measure the disk and enrolled boot files")
+        operation.add_argument("--operator-authorized", required=True, action="store_true",
+                               help="Confirm authority over the enrolled deployment")
+        if action == "replay":
+            operation.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
+            operation.add_argument("--manifest-sha256", help="Expected source manifest SHA-256 from the replay plan")
+        elif action != "preflight":
+            operation.add_argument("--world", required=True, type=Path, help="Reviewed Blackout v1 world JSON")
+        if action in ("run", "replay"):
+            _controller_option(operation)
+        if action == "run":
+            operation.add_argument("--capture-resources", action="store_true", help="Sample the enrolled host QEMU process")
+
+    blackout = commands.add_parser("blackout", help="Inspect storage, run or recover an enrolled Blackout fixture")
+    blackout_actions = blackout.add_subparsers(dest="action", required=True)
+    storage = blackout_actions.add_parser("measure-storage", help="Measure the offline disk and verified boot files")
+    storage.add_argument("--lab", required=True, type=Path, help="Private Blackout smoke or quiet enrollment JSON")
+    for action, description in (
+        ("run", "Run the reviewed Blackout smoke through the controller"),
+        ("recover", "Recover the lab's pending controller record"),
+    ):
+        operation = blackout_actions.add_parser(action, help=description)
+        if action == "run":
+            _controller_option(operation)
+        operation.add_argument("--lab", required=True, type=Path, help="Private operator enrollment JSON")
+        operation.add_argument("--state", required=True, type=Path, help="Existing private state directory")
+        operation.add_argument("--world", required=True, type=Path, help="Reviewed Blackout v1 world JSON")
+
+    status = commands.add_parser("status", help="Read an existing managed controller journal")
+    status.add_argument("state", type=Path, help="Private Blackout or paired controller state directory")
+    status.add_argument("--run", metavar="EXPERIMENT_ID", help="Inspect an exact recorded experiment instead of the pending run")
+    status.add_argument("--history", action="store_true", help="Include the selected run's recorded phases and error identifiers")
+
+    evidence = commands.add_parser("evidence", help="Verify and inspect local evidence bundles")
+    operations = evidence.add_subparsers(dest="action", required=True)
+    verify = operations.add_parser("verify", help="Verify integrity and print the experiment manifest")
+    verify.add_argument("root", type=Path, help="Private evidence root directory")
+    verify.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    verify.add_argument("--manifest-sha256", help="Previously recorded digest of the sealed manifest")
+    for command, label, description in (
+        ("process-tree", "process nodes", "Page process lifetimes and parent links from verified events"),
+        ("file-activity", "file observations", "Page file operations and their observed process starts"),
+    ):
+        activity = operations.add_parser(command, help=description)
+        activity.add_argument("root", type=Path, help="Private evidence root directory")
+        activity.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+        activity.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+        activity.add_argument("--after", type=int, default=0, help=f"Number of {label} already read (default 0)")
+        activity.add_argument("--limit", type=int, default=64, help=f"Maximum {label} to return (1 to 64, default 64)")
+    inspect = operations.add_parser("inspect", help="Print one event and its original bytes encoded as base64")
+    inspect.add_argument("root", type=Path, help="Private evidence root directory")
+    inspect.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    inspect.add_argument("event_id", help="Normalized event identifier")
+    inspect.add_argument("--manifest-sha256", help="Previously recorded digest of the sealed manifest")
+    inspect_receipt = operations.add_parser("inspect-fixture-receipt", help="Read original bytes for a reviewed fixture receipt")
+    inspect_receipt.add_argument("root", type=Path, help="Private evidence root directory")
+    inspect_receipt.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    inspect_receipt.add_argument("kind", choices=("dns", "http", "terminal"), help="Fixture receipt kind")
+    inspect_receipt.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    syn_ack = operations.add_parser("inspect-tcp-syn-ack", help="Read the unique SYN-ACK in a verified network smoke handshake")
+    syn_ack.add_argument("root", type=Path, help="Private evidence root directory")
+    syn_ack.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    syn_ack.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    console = operations.add_parser(
+        "inspect-network-smoke-console", help="Inspect retained analysis console bytes even when no fixture events were recorded",
+    )
+    console.add_argument("root", type=Path, help="Private evidence root directory")
+    console.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    console.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    console.add_argument("--offset", type=int, default=0, help="First byte in the retained console (default 0)")
+    console.add_argument("--limit", type=int, default=4096, help="Maximum bytes to return (1 to 32768, default 4096)")
+    packets = operations.add_parser(
+        "inspect-paired-packets", help="Inspect verified paired TAP records, including frames without a normalized event",
+    )
+    packets.add_argument("root", type=Path, help="Private evidence root directory")
+    packets.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    packets.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    packets.add_argument("--record", type=int, help="One-based PCAP record number (default all retained records)")
+    packets.add_argument("--include-raw", action="store_true", help="Include the original PCAP record headers and frames in base64")
+    pending = operations.add_parser("pending", help="Verify raw files indexed before a bundle was sealed")
+    pending.add_argument("root", type=Path, help="Private evidence root directory")
+    pending.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    corroborate = operations.add_parser(
+        "corroborate-network-smoke", help="Check reviewed fixture receipts against independently collected DNS and HTTP evidence",
+    )
+    corroborate.add_argument("root", type=Path, help="Private evidence root directory")
+    corroborate.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    corroborate.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    for operation in (corroborate, packets):
+        operation.add_argument(
+            "--dns-scope", nargs=4, metavar=("BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "ANALYSIS_IFINDEX"),
+            help="Independent analysis TAP and namespace identities from the original paired enrollment",
+        )
+    measurement = operations.add_parser(
+        "verify-paired-dns-measurement", help="Match retained DNS measurement attempts to their original TAP records",
+    )
+    measurement.add_argument("root", type=Path, help="Private evidence root directory")
+    measurement.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    measurement.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    checksums = measurement.add_mutually_exclusive_group()
+    checksums.add_argument("--include-checksums", action="store_true",
+                           help="Report DNS query and reply checksum forms with original capture references")
+    checksums.add_argument("--include-query-checksums", action="store_true",
+                           help="Check the UDP checksum form of every retained queue query at the TAP and simulator")
+    prepare_measurements = operations.add_parser(
+        "prepare-paired-dns-measurements", help="Verify sealed DNS measurement cohorts and emit their portable study plan",
+    )
+    for cohort in ("reference", "shaped"):
+        prepare_measurements.add_argument(
+            f"--{cohort}-run", required=True, action="append", metavar="RUN_ID",
+            help=f"Select one {cohort} experiment. Repeat for each run in the cohort.",
+        )
+    measurement_study = operations.add_parser(
+        "compare-paired-dns-measurements", help="Compare pinned reference and shaped DNS measurement runs",
+    )
+    measurement_study.add_argument("plan", type=Path, help="Versioned JSON plan pinning both worlds and their sealed runs")
+    for operation in (prepare_measurements, measurement_study):
+        operation.add_argument("--reference-root", required=True, type=Path, help="Private evidence root for the unshaped runs")
+        operation.add_argument("--shaped-root", required=True, type=Path, help="Private evidence root for the shaped runs")
+    blackout_observations = operations.add_parser(
+        "verify-blackout-observations", help="Verify retained Blackout observations against their original evidence",
+    )
+    blackout_observations.add_argument("root", type=Path, help="Private evidence root directory")
+    blackout_observations.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    blackout_observations.add_argument(
+        "--manifest-sha256", required=True, metavar="SHA256", help="Previously recorded digest of the sealed manifest",
+    )
+    blackout_observations.add_argument(
+        "--include-collection", action="store_true", help="Show console frame references and collector diagnostics",
+    )
+    usage = operations.add_parser(
+        "verify-controller-usage", help="Check a saved Linux controller measurement against sealed evidence",
+        allow_abbrev=False,
+    )
+    usage.add_argument("root", type=Path, help="Private evidence root directory")
+    usage.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    usage.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    usage.add_argument("--report", required=True, type=Path, help="Original JSON output from the run or replay")
+    usage.add_argument("--report-sha256", required=True, help="SHA-256 of the original report bytes")
+    resources = operations.add_parser("verify-qemu-resources", help="Verify retained QEMU resource samples and their raw evidence")
+    resources.add_argument("root", type=Path, help="Private evidence root directory")
+    resources.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    resources.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    allocation = operations.add_parser("measure-storage", help="Measure the current Linux allocation of a verified evidence bundle")
+    allocation.add_argument("root", type=Path, help="Private evidence root directory")
+    allocation.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    allocation.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    allocation.add_argument("--include-spool", action="store_true", help="Verify and count retained controller inputs")
+    journal_storage = operations.add_parser(
+        "measure-journal-storage", help="Measure a Linux deployment's controller and role journal files", allow_abbrev=False,
+    )
+    journal_storage.add_argument("state", type=Path, help="Private managed controller state directory")
+    journal_storage.add_argument("--deployment-sha256", required=True, help="Previously recorded deployment binding digest")
+    for action, label in (("compare-idle-storage", "idle guest"), ("compare-journal-storage", "managed journal")):
+        comparison = operations.add_parser(action, help=f"Compare two pinned {label} storage reports", allow_abbrev=False)
+        for point in ("before", "after"):
+            comparison.add_argument(f"--{point}", required=True, type=Path, help=f"Original {point} report")
+            comparison.add_argument(f"--{point}-sha256", required=True, help=f"Recorded digest of the {point} report")
+    operations.add_parser("inspect-cgroup", help="Read current Linux cgroup v2 CPU and memory counters")
+    calibration = operations.add_parser("verify-netem-calibration", help="Verify retained guest-local netem calibration evidence")
+    calibration.add_argument("console", type=Path, metavar="CONSOLE", help="Original console from the stopped calibration guest")
+    calibration.add_argument("--sha256", required=True, metavar="DIGEST", help="Previously recorded SHA-256 of the console bytes")
+    device_checks = operations.add_parser(
+        "verify-device-refusals", allow_abbrev=False,
+        help="Recheck a powered-off clean, NIC, clean, share and clean device series",
+    )
+    _add_reviewed_provider(device_checks)
+    device_checks.add_argument(
+        "--reviewed-domains", action="append", nargs=3, metavar=("CLEAN_SHA256", "NIC_SHA256", "SHARE_SHA256"),
+        help="Match every observation to the three independently reviewed inactive XML digests",
+    )
+    device_checks.add_argument(
+        "--receipt", action="append", required=True, nargs=2, metavar=("PATH", "SHA256"),
+        help="Private control receipt and its independently saved digest, repeated five times in observation order",
+    )
+    link = operations.add_parser("verify-link-qualification", help="Verify retained guest bridge qualification records")
+    link.add_argument("console", type=Path, help="Original console from the bridge qualification guest")
+    link.add_argument("--sha256", required=True, help="Previously recorded SHA-256 of the console bytes")
+    link_pin = link.add_mutually_exclusive_group(required=True)
+    link_pin.add_argument("--ruleset-sha256", help="Version 1 or 2 digest of the inspected ruleset")
+    link_pin.add_argument("--rendered-sha256", help="Version 3 or 4 policy digest from the bridge frame image receipt")
+    paired_link = operations.add_parser(
+        "verify-paired-link-qualification", help="Verify the retained guest paired link qualification record",
+    )
+    paired_link.add_argument("console", type=Path, help="Original console from the paired link qualification guest")
+    paired_link.add_argument("--sha256", required=True, help="Previously recorded SHA-256 of the console bytes")
+    paired_link.add_argument(
+        "--require-transfer-clock", action="store_true",
+        help="Require combined guest controls with matching boot and time namespace observations",
+    )
+    prepare_repeatability = operations.add_parser(
+        "prepare-world-repeatability", help="Pin explicit sealed run cohorts in a portable repeatability plan",
+    )
+    prepare_repeatability.add_argument(
+        "--run", required=True, action="append", nargs=2, metavar=("WORLD", "RUN_ID"),
+        help="Select one experiment in a world cohort. Repeat for every run.",
+    )
+    prepare_repeatability.add_argument(
+        "--dns-scope", action="append", nargs=5, metavar=("RUN_ID", "BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "IFINDEX"),
+        help="Independently recorded analysis TAP scope for a selected run with a legacy capture.",
+    )
+    repeatability = operations.add_parser(
+        "verify-world-repeatability", help="Check the recorded outcomes of a sealed network smoke study across worlds",
+    )
+    repeatability.add_argument("plan", type=Path, help="Versioned JSON plan pinning each world and sealed run")
+    repeatability.add_argument("--plan-sha256", action="append", metavar="SHA256",
+                               help="Require the independently recorded canonical plan digest before opening runs")
+    repeatability.add_argument(
+        "--controller-report", action="append", nargs=3, metavar=("RUN_ID", "PATH", "SHA256"),
+        help="Verify saved controller measurements. Repeat once for each selected experiment.",
+    )
+    repeatability.add_argument(
+        "--require-separated-commands", action="store_true",
+        help="Require positive gaps between all selected commands through publication, using pinned controller reports",
+    )
+    repeatability.add_argument("--canonical", action="store_true",
+                               help="Write compact, sorted report JSON with a single trailing line feed")
+    repeatability.add_argument("--include-timing", action="store_true",
+                               help="Report recorded controller durations, gaps and overlaps across the selected runs")
+    repeatability.add_argument("--include-resources", action="store_true",
+                               help="Verify per-role QEMU samples and report retained bytes for each world")
+    repeatability.add_argument(
+        "--require-resource-intervals", action="store_true",
+        help="Require admission-bound QEMU sample intervals for every role and run. With --require-separated-commands, "
+             "also require distinct guest generations in a common PID and time namespace.",
+    )
+    repeatability.add_argument("--include-storage", action="store_true",
+                               help="Include resource observations and measure sealed Linux storage by run, world and study")
+    repeatability.add_argument("--include-spool", action="store_true",
+                               help="Include storage and verify retained recovery inputs for every selected run on Linux")
+    for option, label in (("--idle-storage", "idle preflights"), ("--journal-storage", "journal measurements")):
+        repeatability.add_argument(
+            option, action="append", nargs=5, metavar=("WORLD", "BEFORE", "BEFORE_SHA256", "AFTER", "AFTER_SHA256"),
+            help=f"Verify pinned {label} around the selected runs. Repeat once for each world.",
+        )
+    study_comparison = operations.add_parser(
+        "compare-world-repeatability", help="Compare two pinned studies with one replaced world cohort",
+    )
+    study_comparison.add_argument("baseline_plan", type=Path, help="Original repeatability plan")
+    study_comparison.add_argument("candidate_plan", type=Path, help="Plan retaining the same controls and world hashes")
+    study_comparison.add_argument(
+        "--plan-sha256", action="append", nargs=2, metavar=("BASELINE_SHA256", "CANDIDATE_SHA256"),
+        help="Require both independent canonical plan digests in baseline and candidate order",
+    )
+    study_comparison.add_argument("--candidate-root", type=Path, required=True, help="Root of the replacement cohort only")
+    for operation in (prepare_repeatability, repeatability, study_comparison):
+        operation.add_argument(
+            "--root", required=True, action="append", nargs=2, metavar=("WORLD", "DIRECTORY"),
+            help="Private evidence root for a reviewed world. Repeat once for each world.",
+        )
+
+    compare = commands.add_parser("compare", help="Compare cohorts of sealed evidence bundles")
+    compare.add_argument("root", type=Path, help="Private evidence root for baseline runs and, by default, candidate runs")
+    compare.add_argument("--baseline", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Baseline runs")
+    compare.add_argument("--candidate", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Candidate runs")
+    compare.add_argument("--candidate-root", type=Path, help="Private evidence root for candidate runs")
+    compare.add_argument("--fixture-profiles", action="store_true", help="Report reviewed network fixture observations across deployments")
+
+    verify_report = commands.add_parser("verify-report", help="Reproduce a saved comparison against its sealed source bundles")
+    verify_report.add_argument("report", type=Path, help="Comparison JSON from the CLI or workspace")
+    verify_report.add_argument("root", type=Path, help="Private evidence root for baseline runs and, by default, candidate runs")
+    verify_report.add_argument("--candidate-root", type=Path, help="Private evidence root for candidate runs")
+
+    html = commands.add_parser("export-html", help="Recompute a strict comparison and write private offline HTML",
+                               allow_abbrev=False)
+    html.add_argument("report", type=Path, help="Saved strict comparison JSON")
+    html.add_argument("root", type=Path, help="Private evidence root for baseline and, by default, candidate runs")
+    html.add_argument("destination", type=Path, help="New .html file in a private directory outside the evidence")
+    html.add_argument("--candidate-root", type=Path, action="append", help="Separate candidate evidence root")
+
+    research = commands.add_parser("research", help="Serve the private loopback research API")
+    research_actions = research.add_subparsers(dest="action", required=True)
+    serve = research_actions.add_parser("serve", help="Start the read-only JSON service")
+    serve.add_argument("root", type=Path, help="Private evidence root directory")
+    serve.add_argument("--candidate-root", type=Path, help="Optional second private evidence root for fixture profiles")
+    serve.add_argument("--controller-state", type=Path, help="Optional existing private controller state directory")
+    serve.add_argument("--udp-packet-root", type=Path, help="Optional existing private root for completed UDP probe packets")
+    serve.add_argument("--dns-study-root", type=Path, help="Optional existing private root for completed shared DNS studies")
+    serve.add_argument("--isolation-study-root", type=Path, help="Optional existing private root for completed managed UDP isolation studies")
+    serve.add_argument("--port", type=int, default=0, help="IPv4 loopback port, or 0 for an available port")
+    serve.add_argument("--workspace", action="store_true", help="Serve the built graphical workspace")
+
+    replay = commands.add_parser("replay", help="Prepare, execute, or verify a replay")
+    replay_actions = replay.add_subparsers(dest="action", required=True)
+    prepare = replay_actions.add_parser("prepare", help="Verify and export a replay plan without starting a run")
+    prepare.add_argument("root", type=Path, help="Private evidence root directory")
+    prepare.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    prepare.add_argument("--manifest-sha256", help="Previously recorded source manifest SHA-256")
+    export_topology = replay_actions.add_parser("export-topology", help="Export the effective network topology of a verified replay source instance")
+    export_topology.add_argument("root", type=Path, help="Private evidence root directory")
+    export_topology.add_argument("experiment_id", help="Source UUID as 32 lowercase hex characters")
+    export_topology.add_argument("instance_id", help="Recorded broker environment instance ID")
+    export_topology.add_argument("--manifest-sha256", help="Previously recorded source manifest SHA-256")
+    execute = replay_actions.add_parser("execute", help="Replay an eligible source in its enrolled Blackout lab")
+    _controller_option(execute)
+    execute.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
+    execute.add_argument("--lab", required=True, type=Path, help="Private operator enrollment JSON")
+    execute.add_argument("--state", required=True, type=Path, help="Existing state directory containing source evidence")
+    execute.add_argument("--manifest-sha256", help="Expected source manifest SHA-256 from the replay plan")
+    verify_replay = replay_actions.add_parser("verify", help="Verify a completed replay against its recorded source")
+    verify_replay.add_argument("root", type=Path, help="Private evidence root containing the completed replay")
+    verify_replay.add_argument("experiment_id", help="Replay UUID as 32 lowercase hex characters")
+    verify_replay.add_argument("--source-root", type=Path, help="Separate private evidence root containing the original run")
+    verify_replay.add_argument("--manifest-sha256", help="Previously recorded manifest SHA-256 of the replay")
+
+    args = parser.parse_args(argv)
+    if args.command == "paired" and args.action in ("render-baseline", "prepare-baseline"):
+        if (args.enrollment is None) != (args.role is None):
+            parser.error("Use --enrollment with --role, or --refusal-endpoint alone")
+    return args
