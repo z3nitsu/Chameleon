@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -13,10 +14,11 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 export async function checkWorldStudy(page, session, { python, pythonOptions, primaryRoot, candidateRoot }) {
   // Seed after the inventory checks so these runs cannot change earlier page boundaries.
-  const seeded = spawnSync(python, ['-B', 'tests/workspace_world_study.py', primaryRoot, candidateRoot], {
+  // Let the desktop layout settle while the private study inputs are written.
+  await page.setViewportSize({ width: 1400, height: 950 });
+  const seeded = await promisify(execFile)(python, ['-B', 'tests/workspace_world_study.py', primaryRoot, candidateRoot], {
     ...pythonOptions, encoding: 'utf8', timeout: 30000,
   });
-  assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const seed = JSON.parse(seeded.stdout);
   const studyRoute = url => url.origin === session.origin && url.pathname === studyPath;
   const openStudy = button(page.getByRole('navigation', { name: 'Workspace views' }), 'World study');
@@ -130,7 +132,6 @@ export async function checkWorldStudy(page, session, { python, pythonOptions, pr
     assert.equal(hex, bytes.toString('hex'));
   }
 
-  await page.setViewportSize({ width: 1400, height: 950 });
   await openStudy.click();
   assert.equal(await intervals.isChecked(), false);
   assert.equal(await source.inputValue(), 'primary');
