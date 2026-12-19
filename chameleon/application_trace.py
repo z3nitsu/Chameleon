@@ -9,10 +9,11 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from . import boot_artifacts as boot
-from .application_console import ApplicationTrace, SERIAL_LIMIT, parse_trace
-from .application_guest import PLAN_SETTINGS, _PIN
+from .application_console import ApplicationTrace, SERIAL_LIMIT, parse_trace, parse_world_trace
+from .application_guest import _PIN, plan_settings
 from .application_recovery import STAGES, lock_root
 from .application_run import _validate_receipt, read_verified_run
+from .application_worlds import SERVICE_COLLECTOR, application_world
 from .config import ConfigurationError, decode_json_object
 from .events import Event
 from .evidence import EvidenceBundle, EvidenceError, EvidenceWriter
@@ -20,9 +21,10 @@ from .evidence_manifest import canonical_json
 from .operator_files import private_path
 from .qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
 from .qemu_stream_launch import _native_qemu_machine
-from .worlds import validate_world
 
-_COLLECTOR = {"id": "application-trace", "version": "2"}
+
+_SOURCE = "application-trace"
+_NETWORK = ("dns-query", "dns-response", "http-request", "http-response")
 _ARTIFACTS = {
     "application-console": "console.raw",
     **{"application-" + name: name + ".json" for name in ("plan", "start", "receipt", *STAGES)},
@@ -35,10 +37,11 @@ _DIGESTS = {"application_sha256", "init_sha256", "kernel_sha256", "initramfs_sha
 def _validate_plan(raw: bytes) -> dict:
     plan = decode_json_object(raw)
     firmware = plan["firmware_sha256"]
+    settings = plan_settings(plan["world"] if plan["collector"] == SERVICE_COLLECTOR else None)
     if (
-        plan.keys() != PLAN_SETTINGS.keys() | _DIGESTS | {"machine", "qemu_version", "firmware_sha256"}
+        plan.keys() != settings.keys() | _DIGESTS | {"machine", "qemu_version", "firmware_sha256"}
         or canonical_json(plan) != raw
-        or canonical_json({k: plan[k] for k in PLAN_SETTINGS}) != canonical_json(PLAN_SETTINGS)
+        or canonical_json({k: plan[k] for k in settings}) != canonical_json(settings)
         or type(plan["qemu_version"]) is not list
         or plan["machine"] != _native_qemu_machine(tuple(plan["qemu_version"]))
         or type(firmware) is not dict or firmware.keys() != set(NATIVE_QEMU_FIRMWARE_FILES)
@@ -59,28 +62,68 @@ def _clock(ns: int) -> dict:
     return {"basis": "monotonic", "clock_domain": "guest", "timestamp": ns}
 
 
-def _events(run_id: str, raw: bytes, trace: ApplicationTrace) -> list[dict]:
-    pid = trace.pid
-    status = "exit_code" if trace.result["kind"] == "exit" else "signal"
-    rows = [
-        ("process-start", trace.start_ns, {"pid": pid, "parent_pid": 1, "executable": "/application"}),
-        *(("file-" + action, ns, {"path": path}) for action, ns, path in trace.files),
-        ("resource-sample", trace.finish_ns,
-         {"pid": pid, "scope": "process", "cpu_time_ns": trace.cpu_ns, "memory_bytes": trace.peak_bytes}),
-        ("process-exit", trace.finish_ns, {"pid": pid, status: trace.result["code"]}),
-    ]
+def _events(run_id: str, raw: bytes, trace: ApplicationTrace, collector: dict) -> list[dict]:
     lines = raw.splitlines(keepends=True)
-    offset = len(lines[0])
-    events = []
-    for index, ((kind, ns, payload), line) in enumerate(zip(rows, lines[1:-1], strict=True), 1):
-        events.append({
-            "schema_version": 1, "experiment_id": run_id, "collector": _COLLECTOR,
-            "source_sequence": index, "event_id": f"application-{index}", "event_type": kind,
-            "observed_at": _clock(ns), "payload": payload,
-            "raw_ref": {"artifact_id": "application-console", "offset": offset, "length": len(line)},
-        })
+    offsets = []
+    offset = 0
+    for line in lines:
+        offsets.append(offset)
         offset += len(line)
+    events = []
+
+    def add(kind: str, ns: int, payload: dict, line: int) -> str:
+        index = len(events) + 1
+        event_id = f"application-{index}"
+        events.append({
+            "schema_version": 1, "experiment_id": run_id, "collector": collector,
+            "source_sequence": index, "event_id": event_id, "event_type": kind,
+            "observed_at": _clock(ns), "payload": payload,
+            "raw_ref": {"artifact_id": "application-console", "offset": offsets[line], "length": len(lines[line])},
+        })
+        return event_id
+
+    pid = trace.pid
+    add("process-start", trace.start_ns, {"pid": pid, "parent_pid": 1, "executable": "/application"}, 1)
+    # The supervisor buffers files and exchanges separately. Preserve original
+    # byte ranges when merging the two series on the same guest clock.
+    observations = [(ns, i, None) for i, (_, ns, _) in enumerate(trace.files, 2)]
+    observations.extend((item.time_ns, i, item) for i, item in enumerate(trace.exchanges, len(trace.files) + 3))
+    for ns, line, item in sorted(observations):
+        if item is None:
+            action, _, path = trace.files[line - 2]
+            add("file-" + action, ns, {"path": path}, line)
+        elif item.target is None:
+            question = {"name": item.host, "query_type": 1}
+            add("dns-query", ns, question, line)
+            add("dns-response", ns, {**question, "response_code": item.status,
+                                     "answers": [] if item.status else ["127.0.0.1"]}, line)
+        else:
+            request = add("http-request", ns, {"method": "GET", "host": item.host, "target": item.target}, line)
+            add("http-response", ns, {"request_event_id": request, "status_code": item.status}, line)
+    add("resource-sample", trace.finish_ns, {"pid": pid, "scope": "process",
+        "cpu_time_ns": trace.cpu_ns, "memory_bytes": trace.peak_bytes}, -3)
+    status = "exit_code" if trace.result["kind"] == "exit" else "signal"
+    add("process-exit", trace.finish_ns, {"pid": pid, status: trace.result["code"]}, -2)
     return events
+
+
+def _coverage(trace: ApplicationTrace) -> list[dict]:
+    scopes = sorted((*_SCOPES, *_NETWORK)) if trace.network else _SCOPES
+    records = []
+    for kind in scopes:
+        record = {"collector_id": _SOURCE, "event_type": kind}
+        if kind in _NETWORK and trace.network == "disabled":
+            records.append({**record, "status": "unsupported", "artifact_id": None,
+                            "window_start": None, "window_end": None})
+            continue
+        status = "complete"
+        if kind.startswith("file-"):
+            status = trace.coverage
+        elif kind in _NETWORK and trace.network == "partial":
+            status = "partial"
+        records.append({**record, "status": status, "artifact_id": "application-console",
+                        "window_start": _clock(trace.start_ns), "window_end": _clock(trace.finish_ns + 1)})
+    return records
 
 
 def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], dict]:
@@ -91,7 +134,9 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     _validate_receipt(run_id, receipt, records.__getitem__)
     stages = receipt["stages"]
     raw = records["console.raw"]
-    trace = parse_trace(raw)
+    explicit = plan["collector"] == SERVICE_COLLECTOR
+    collector = {"id": _SOURCE, "version": "3" if explicit else "2"}
+    trace = parse_world_trace(raw, plan["world"]) if explicit else parse_trace(raw)
     times = [receipt["started_ns"], *(stages[name]["time_ns"] for name in STAGES), receipt["finished_ns"]]
     if (
         canonical_json(receipt) != records["receipt.json"]
@@ -103,13 +148,14 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     ):
         raise ValueError
 
-    world = validate_world({
-        "version": 1, "name": "blackout",
-        "network": {"external_access": False, "dns": {"mode": "disabled"}, "http": {"enabled": False}},
-        "experiment": {"timeout_seconds": 3, "restore_snapshot": True},
-    })
+    world = application_world(plan["world"])
+    # The reviewed plan pin is unique to the selected world. Derive a
+    # comparison identity from exactly the same validated, non-world inputs.
+    template = receipt["plan_sha256"]
+    if explicit:
+        template = sha256(canonical_json({**plan, **plan_settings("blackout")})).hexdigest()
     binding = sha256(canonical_json({
-        "plan_sha256": receipt["plan_sha256"], "boot_id": stages["owner"]["facts"]["boot_id"],
+        "plan_sha256": template, "boot_id": stages["owner"]["facts"]["boot_id"],
     })).hexdigest()
     metadata = {
         "experiment_id": run_id, "started_at": _utc(receipt["started_ns"]), "replay_of": None,
@@ -118,8 +164,8 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
             "binding_sha256": binding, "vm_uuid": str(uuid5(NAMESPACE_URL, "chameleon:diskless:" + binding)),
             "snapshot_name": "diskless-initramfs", "baseline_sha256": plan["initramfs_sha256"],
         },
-        "world": world.settings(), "world_sha256": world.sha256, "collectors": [_COLLECTOR],
-        "required_coverage": [{"collector_id": _COLLECTOR["id"], "event_type": kind} for kind in _REQUIRED],
+        "world": world.settings(), "world_sha256": world.sha256, "collectors": [collector],
+        "required_coverage": [{"collector_id": _SOURCE, "event_type": kind} for kind in _REQUIRED],
     }
     limitations = [
         "The lab UUID identifies a diskless template on one host boot. Each run starts from its pinned initramfs.",
@@ -128,17 +174,19 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     ]
     if trace.coverage == "partial":
         limitations.append("File collection stopped early. Missing file events cannot establish absence.")
+    if explicit:
+        limitations.append({
+            "disabled": "Blackout leaves guest loopback down. DNS and HTTP collection is unsupported.",
+            "enabled": "Guest service records cover supported replies sent on loopback. Delivery is unverified.",
+            "partial": "Guest service records are partial due to unsupported, unfinished or excess requests.",
+        }[trace.network])
     final = {
         "ended_at": _utc(receipt["finished_ns"]), "cleanup": "verified", "limitations": limitations,
         "outcome": "completed" if receipt["ok"] else "failed",
         "exit_code": trace.result["code"] if trace.result["kind"] == "exit" else None,
-        "coverage": [{
-            "collector_id": _COLLECTOR["id"], "event_type": kind, "artifact_id": "application-console",
-            "status": "complete" if kind in _REQUIRED else trace.coverage,
-            "window_start": _clock(trace.start_ns), "window_end": _clock(trace.finish_ns + 1),
-        } for kind in _SCOPES],
+        "coverage": _coverage(trace),
     }
-    return metadata, _events(run_id, raw, trace), final
+    return metadata, _events(run_id, raw, trace, collector), final
 
 
 def verify_application_trace(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
@@ -183,7 +231,7 @@ def export_trace(directory: Path, root: Path, receipt_sha256: str) -> dict:
             chain, _, _ = lock_root(stack, root)
             writer = EvidenceWriter(root, metadata)
             for artifact, name in _ARTIFACTS.items():
-                writer.add_artifact(artifact, _COLLECTOR["id"], BytesIO(records[name]))
+                writer.add_artifact(artifact, _SOURCE, BytesIO(records[name]))
             for event in rows:
                 writer.add_event(event)
             manifest = writer.seal(**final)
@@ -193,5 +241,7 @@ def export_trace(directory: Path, root: Path, receipt_sha256: str) -> dict:
     return {
         "ok": True, "experiment_id": directory.name, "receipt_sha256": receipt_sha256,
         "manifest_sha256": manifest.sha256, "events": len(rows), "run_ok": receipt["ok"],
-        "file_coverage": final["coverage"][0]["status"],
+        "file_coverage": next(row["status"] for row in final["coverage"] if row["event_type"] == "file-create"),
+        "world": metadata["world"]["name"],
+        "service_exchanges": sum(row["event_type"] in ("dns-response", "http-response") for row in rows),
     }

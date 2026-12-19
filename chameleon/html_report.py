@@ -83,7 +83,20 @@ def _render(report: dict[str, Any], digest: str) -> bytes:
 This offline copy does not recheck evidence when opened. Treat its contents as sensitive.</p><ul>""")
     for limitation in report["limitations"]:
         emit(f"<li>{_text(limitation)}</li>")
-    emit("</ul></aside><h2>Retained findings</h2><dl>")
+    emit("</ul></aside>")
+    if "application_responses" in report:
+        emit("<h2>Guest service responses</h2><p>Codes reported for the same request. "
+             "A missing observation leaves the comparison unresolved.</p>")
+        for row in report["application_responses"]:
+            emit(f"<article><h3>{_text(row['event_type'])}</h3>")
+            emit(_record(row["request"]))
+            for side in _COHORTS:
+                codes = ", ".join(str(item["code"]) for item in row[side]) or "No observation"
+                emit(f"<p>{side.capitalize()} ({_text(report[side]['world']['name'])}) &middot; {_text(codes)}</p>")
+            emit("<details><summary>Run counts and response references</summary>")
+            emit(_record(row))
+            emit("</details></article>")
+    emit("<h2>Retained findings</h2><dl>")
     counts = Counter(row["classification"] for row in report["findings"])
     for key, label in _LABELS.items():
         emit(f"<div><dt>{label}</dt><dd>{counts[key]}</dd></div>")

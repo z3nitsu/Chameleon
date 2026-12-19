@@ -507,6 +507,38 @@ def _finding(
     }
 
 
+def _application_responses(before: Sequence[_Run], after: Sequence[_Run]) -> list[dict]:
+    """Pair positive observations by request. An empty side cannot establish absence."""
+    pairs: dict[tuple[str, bytes], dict[str, dict[int, list[dict]]]] = {}
+    for side, cohort in (("baseline", before), ("candidate", after)):
+        for run in cohort:
+            for ((_, kind), key), occurrences in run.groups.items():
+                if kind == EventType.DNS_RESPONSE:
+                    data = json.loads(key)
+                    request = {"name": data["name"], "query_type": data["query_type"]}
+                    code = data["response_code"]
+                elif kind == EventType.HTTP_RESPONSE:
+                    data = json.loads(key)
+                    request, code = data["request"], data["status_code"]
+                else:
+                    continue
+                pair = pairs.setdefault((kind.value, canonical_json(request)), {"baseline": {}, "candidate": {}})
+                pair[side].setdefault(code, []).append({
+                    "experiment_id": run.experiment_id, "observations": occurrences.count,
+                    "example": occurrences.references[0],
+                })
+    results = []
+    for (kind, request_bytes), pair in sorted(pairs.items()):
+        left, right = pair["baseline"], pair["candidate"]
+        results.append({
+            "event_type": kind, "request": json.loads(request_bytes),
+            "observed_codes_differ": left.keys() != right.keys() if left and right else None,
+            **{side: [{"code": code, "runs": values[code]} for code in sorted(values)]
+               for side, values in pair.items()},
+        })
+    return results
+
+
 def _resource_reports(runs: Sequence[_Run]) -> Iterable[dict[str, object]]:
     for run in runs:
         for (collector, scope, name), summary in sorted(run.resources.items()):
@@ -607,6 +639,9 @@ def compare_bundles(
         "scopes": [],
         "resource_measurements": [],
     }
+    if baseline[0].manifest.run.collectors == (("application-trace", "3"),):
+        limitations.append("Response codes describe sends inside the guest. Missing replies do not establish absence.")
+        report["application_responses"] = _application_responses(before, after)
     if version == 2:
         report["broker_measurements"] = []
     # Retain bounded deterministic prefixes. Reserve space for truncation counts.

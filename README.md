@@ -89,7 +89,7 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 ## Project status
 
-The v0.2 development CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. The next authorized launch [checks interrupted runs](docs/APPLICATIONS.md#recover-after-interruption) before provisioning. [Compare application traces](docs/APPLICATIONS.md#compare-application-traces) to review process exits, scratch file activity, CPU time and peak memory against the retained console.
+The v0.2 development CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. Use [guest-only DNS and HTTP](docs/APPLICATIONS.md#isolated-application-worlds) to [compare behavior across Blackout, Ghost Internet and Broken Internet](docs/APPLICATIONS.md#compare-behavior-across-worlds). The next authorized launch [checks interrupted runs](docs/APPLICATIONS.md#recover-after-interruption) before provisioning. [Compare application traces](docs/APPLICATIONS.md#compare-application-traces) to review process exits, scratch file activity, CPU time and peak memory against the retained console.
 
 On Linux, use [HTML export](docs/COMPARISON.md#export-a-verified-html-comparison) to save a verified strict comparison as a standalone offline report.
 

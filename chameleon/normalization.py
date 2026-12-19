@@ -144,7 +144,8 @@ def _normalize_event(
         if event is blackout_root and payload.executable is not None:
             process = _bounded_lineage((payload.executable,), anchor="reviewed-blackout-fixture-root")
         elif (
-            fixture_id == "application-guest" and (event.collector.id, event.collector.version) == ("application-trace", "2")
+            fixture_id == "application-guest" and event.collector.id == "application-trace"
+            and event.collector.version in ("2", "3")
             and event.source_sequence == 1 and payload.parent_pid == 1 and payload.executable == "/application"
         ):
             process = _Process((payload.executable,), anchor="supervised-application-root")

@@ -156,9 +156,9 @@ python -m chameleon application export-trace "$private/runs/$RUN" "$private/evid
 
 Keep the returned `manifest_sha256` separately. The experiment ID equals the run ID. Each bundle includes the plan, start and lifecycle records, receipt and console. These contain sensitive host identifiers, filenames and application output. Keep them on private storage outside the repository. Export refuses to replace an existing bundle. After a storage failure preserve any incomplete directory and retry in a separate evidence root.
 
-Only a retired version two run with a consistent controller timeline and an observed exit or signal qualifies. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
+Export requires a retired run with a version two receipt, a version two or three console trace, a consistent controller timeline and an observed exit or signal. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
 
-After exporting two baselines and a candidate from the same reviewed plan on the same host boot, set `BASE1`, `BASE2` and `CANDIDATE` to the corresponding run IDs. Use a new path for the report.
+After exporting two baselines and a candidate with the same profile, application, supervisor, boot image and host boot, set `BASE1`, `BASE2` and `CANDIDATE` to the corresponding run IDs. Use a new path for the report.
 
 ```sh
 python -m chameleon compare "$private/evidence" --baseline "$BASE1" "$BASE2" \
@@ -166,4 +166,14 @@ python -m chameleon compare "$private/evidence" --baseline "$BASE1" "$BASE2" \
 python -m chameleon verify-report "$private/comparison.json" "$private/evidence"
 ```
 
-The report matches the supervised process across guest PID changes. It shows per-run CPU nanoseconds and peak resident bytes, plus file activity by exact path. The example should yield process start and exit, three file events and one resource sample. File coverage is optional and reported separately. Missing observations remain indeterminate because the guest monotonic clocks lack a common controller window. These Blackout repeats measure variation under one plan. [Comparison rules](COMPARISON.md)
+The report matches the supervised process across guest PID changes. It shows per-run CPU nanoseconds and peak resident bytes, plus file activity by exact path. The example should yield process start and exit, three file events and one resource sample. File coverage is optional and reported separately. Missing observations remain indeterminate because the guest monotonic clocks lack a common controller window. [Comparison rules](COMPARISON.md)
+
+### Compare behavior across worlds
+
+Use two independent `--world ghost-internet` runs as baselines, then select one `--world broken-internet` run as the candidate. Export each receipt and use the same comparison commands above. Repeat the comparison with an explicit `--world blackout` candidate. Runs within each cohort must use one world. Version two Blackout bundles remain comparable with each other.
+
+The `application_responses` section groups observed responses by DNS question or HTTP request. For the example, Ghost returns DNS code 0 and HTTP 200. Broken returns DNS code 3 and HTTP 503. The request for `/` uses the literal loopback address, so it can succeed as an exchange even when the DNS lookup fails. Blackout has no listener. An empty side sets `observed_codes_differ` to `null`. Each observed code links to a console record per run. Check the file findings separately to see how the application reacted.
+
+The supervisor records up to eight exchanges. The query and response share a raw line and a guest timestamp taken after the reply was sent. The record describes one supported service exchange. It cannot establish packet-level behavior or client receipt. Unsupported, unfinished or excess requests mark service coverage partial. The helper can continue serving after recording stops. The process result and file coverage remain separate.
+
+Open the verified comparison in the workspace or [export a private HTML report](COMPARISON.md#export-a-verified-html-comparison) to inspect **Guest service responses** alongside the findings and raw references.

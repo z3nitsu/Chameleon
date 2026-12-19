@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 
-from chameleon.application_guest import PLAN_SETTINGS
+from chameleon.application_guest import PLAN_SETTINGS, plan_settings
 from chameleon.application_recovery import STAGES
 from chameleon.application_trace import _ARTIFACTS, _project, export_trace
 from chameleon.comparison import ComparisonError, compare_bundles
@@ -17,10 +17,12 @@ from chameleon.comparison_verification import verify_comparison_report
 from chameleon.config import ConfigurationError
 from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter
 from chameleon.evidence_manifest import canonical_json
+from chameleon.html_report import _verified_html
 from chameleon.qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
 from chameleon.qemu_stream_launch import _native_qemu_machine
 from test_application_console_v2 import console
 from test_application_run import stage_facts
+from test_application_worlds import world_console
 
 
 def journal(raw, *, run_id, boot_id="6840b104-2af1-4c25-8f53-bfea46f7876f", signal=False, **settings):
@@ -49,6 +51,21 @@ def journal(raw, *, run_id, boot_id="6840b104-2af1-4c25-8f53-bfea46f7876f", sign
     }
 
 
+def write_bundle(evidence, raw, **kwargs):
+    from io import BytesIO
+
+    run = uuid4().hex
+    records = journal(raw, run_id=run, **kwargs)
+    metadata, rows, final = _project(run, records)
+    writer = EvidenceWriter(evidence, metadata)
+    for key, name in _ARTIFACTS.items():
+        writer.add_artifact(key, "application-trace", BytesIO(records[name]))
+    for row in rows:
+        writer.add_event(row)
+    writer.seal(**final)
+    return EvidenceBundle.open(evidence, run)
+
+
 class TraceTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -56,18 +73,7 @@ class TraceTests(unittest.TestCase):
         self.evidence.mkdir(mode=0o700)
 
     def bundle(self, raw, **kwargs):
-        from io import BytesIO
-
-        run = uuid4().hex
-        records = journal(raw, run_id=run, **kwargs)
-        metadata, rows, final = _project(run, records)
-        writer = EvidenceWriter(self.evidence, metadata)
-        for key, name in _ARTIFACTS.items():
-            writer.add_artifact(key, "application-trace", BytesIO(records[name]))
-        for row in rows:
-            writer.add_event(row)
-        writer.seal(**final)
-        return EvidenceBundle.open(self.evidence, run)
+        return write_bundle(self.evidence, raw, **kwargs)
 
     def test_projection_preserves_raw_references_and_matches_across_pids(self):
         def trace(pid):
@@ -97,6 +103,65 @@ class TraceTests(unittest.TestCase):
         saved = self.root / "comparison.json"
         saved.write_bytes(canonical_json(report))
         verify_comparison_report(saved, self.evidence)
+
+    def test_response_contrasts_recompute_from_exact_exchange_lines(self):
+        def boot(name):
+            return self.bundle(world_console(name, files=b"CHAMELEON FILE create 13 61\n"), **plan_settings(name))
+
+        a, b, c = boot("ghost-internet"), boot("ghost-internet"), boot("broken-internet")
+        events = a.verify()
+        self.assertEqual([e.observed_at.timestamp for e in events], [10, 12, 12, 13, 14, 14, 20, 20])
+        self.assertEqual(a.inspect(events[2].raw_ref), b"DNS 12 fixture.test 0\n")
+        self.assertEqual(a.inspect(events[4].raw_ref), b"HTTP 14 fixture.test / 200\n")
+        self.assertEqual(events[4].raw_ref, events[5].raw_ref)
+        self.assertEqual(events[5].payload.request_event_id, events[4].event_id)
+        self.assertEqual(events[2].payload.answers, ("127.0.0.1",))
+        self.assertEqual(c.verify()[2].payload.answers, ())
+        report = compare_bundles([a, b], [c]).to_dict()
+        dns, http = report["application_responses"]
+        for row, baseline, candidate in ((dns, 0, 3), (http, 200, 503)):
+            self.assertTrue(row["observed_codes_differ"])
+            self.assertEqual(row["baseline"][0]["code"], baseline)
+            self.assertEqual(len(row["baseline"][0]["runs"]), 2)
+            self.assertEqual(row["candidate"][0]["code"], candidate)
+        self.assertEqual(http["request"], {"method": "GET", "host": "fixture.test", "target": "/"})
+        saved = self.root / "comparison.json"
+        saved.write_bytes(canonical_json(report))
+        verify_comparison_report(saved, self.evidence)
+        _, html = _verified_html(saved, self.evidence, None)
+        self.assertIn(b"Guest service responses", html)
+        self.assertIn(b"broken-internet", html)
+        dns["baseline"][0]["code"] = 3
+        saved.write_bytes(canonical_json(report))
+        with self.assertRaises(ConfigurationError):
+            _verified_html(saved, self.evidence, None)
+
+    def test_service_coverage_and_empty_side_are_explicit(self):
+        a = self.bundle(world_console("blackout"), **plan_settings("blackout"))
+        b = self.bundle(world_console(exchanges=b"DNS 12 a 0\nPARTIAL\n"), **plan_settings("ghost-internet"))
+        for bundle, status in ((a, "unsupported"), (b, "partial")):
+            scopes = [c for c in bundle.manifest.coverage if c.event_type.value.startswith(("dns-", "http-"))]
+            self.assertEqual([c.status.value for c in scopes], [status] * 4)
+        report = compare_bundles([a], [b]).to_dict()
+        self.assertIsNone(report["application_responses"][0]["observed_codes_differ"])
+        self.assertEqual(report["application_responses"][0]["baseline"], [])
+        for finding in report["findings"]:
+            if finding["event_type"].startswith("dns-"):
+                self.assertEqual(finding["classification"], "indeterminate")
+
+    def test_world_variation_does_not_relax_other_plan_checks(self):
+        a = self.bundle(world_console(), **plan_settings("ghost-internet"))
+        broken = plan_settings("broken-internet")
+        for mutation in ({"nics": 1}, {"kernel_arguments": "other"}, {"world_sha256": "a" * 64},
+                         {"world": "custom"}, {"world": "ghost-internet"}):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self.bundle(world_console("broken-internet"), **(broken | mutation))
+        for field in ("application_sha256", "initramfs_sha256", "profile_sha256", "qemu_sha256", "kernel_sha256"):
+            b = self.bundle(world_console("broken-internet"), **(broken | {field: "f" * 64}))
+            with self.assertRaises(ComparisonError):
+                compare_bundles([a], [b])
+        with self.assertRaises(ComparisonError):
+            compare_bundles([a], [self.bundle(console())])
 
     def test_missing_notifications_do_not_imply_absence_and_signal_is_preserved(self):
         a = self.bundle(console(b"create 12 61"))
