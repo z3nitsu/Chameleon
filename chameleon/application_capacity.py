@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Conservative admission estimates for concurrent diskless application guests."""
 
+import os
 from pathlib import Path
 import re
 import sys
@@ -25,7 +26,7 @@ def _membership() -> Path:
             if not path.startswith("/") or path.startswith("//") or ".." in Path(path).parts:
                 raise ValueError
             paths.append(Path(path[1:]))
-        elif {"memory", "pids"}.intersection(controllers.split(",")):
+        elif {"cpu", "memory", "pids"}.intersection(controllers.split(",")):
             raise ConfigurationError("Shared guest capacity requires visible cgroup v2 resource controls")
     relative, = paths
     return relative
@@ -38,6 +39,19 @@ def _counter(path: Path) -> int | None:
     if not re.fullmatch("[0-9]{1,20}", raw):
         raise ValueError
     return int(raw)
+
+
+def _cpu_millicores(directory: Path) -> int | None:
+    try:
+        raw = (directory / "cpu.max").read_text()
+    except FileNotFoundError:
+        # The root and levels without CPU control may have no cpu.max.
+        return None
+    match = re.fullmatch(r"(max|[1-9][0-9]{0,19})[ \t]+([1-9][0-9]{0,19})\n?", raw)
+    if not match:
+        raise ValueError
+    quota, period = match.groups()
+    return None if quota == "max" else int(quota) * 1000 // int(period)
 
 
 def _remaining(directory: Path, controller: str) -> int | None:
@@ -68,28 +82,38 @@ def shared_capacity() -> dict:
         available, = re.findall(r"^MemAvailable:[ \t]+([0-9]+)[ \t]+kB$", meminfo, re.MULTILINE)
         host = int(available) * 1024
         relative = _membership()
-        memory, tasks = [], []
+        affinity = len(os.sched_getaffinity(0))
+        if not affinity:
+            raise ValueError
+        memory, tasks, quotas = [], [], []
         for level in (relative, *relative.parents):
             directory = _CGROUP / level
             if not (directory / "cgroup.controllers").is_file():
                 raise ValueError
+            quota = _cpu_millicores(directory)
+            if quota is not None:
+                quotas.append(quota)
             for name, samples in (("memory", memory), ("pids", tasks)):
                 remaining = _remaining(directory, name)
                 if remaining is not None:
                     samples.append(remaining)
         if _membership() != relative:
             raise ValueError
-    except (OSError, ValueError) as exc:
+    except (AttributeError, OSError, ValueError) as exc:
         raise ConfigurationError("Could not verify visible shared guest resource limits") from exc
 
     usable = min([host, *memory]) // 2
-    maximum = min(MAX_GUESTS, usable // _MEMORY_PER_GUEST)
+    quota = min(quotas, default=None)
+    cpu_limit = affinity if quota is None else min(affinity, quota // 1000)
+    maximum = min(MAX_GUESTS, cpu_limit, usable // _MEMORY_PER_GUEST)
     if tasks:
         maximum = min(maximum, min(tasks) // _TASKS_PER_GUEST)
     return {
         "ok": True, "execution_allowed": False, "version": 1,
         "host_available_bytes": host, "cgroup_remaining_bytes": min(memory, default=None),
         "cgroup_remaining_tasks": min(tasks, default=None),
+        "cpu_affinity_count": affinity, "cpu_quota_millicores": quota,
+        "cpu_guest_limit": cpu_limit,
         "memory_budget_bytes": usable, "bytes_per_guest": _MEMORY_PER_GUEST,
         "tasks_per_guest": _TASKS_PER_GUEST, "group_limit": MAX_GUESTS,
         "estimated_max_guests": maximum,
@@ -100,6 +124,6 @@ def check_capacity(count: int) -> None:
     sample = shared_capacity()
     if count > sample["estimated_max_guests"]:
         raise ConfigurationError(
-            f"Insufficient memory or task headroom for {count} concurrent guests "
+            f"Insufficient CPU, memory or task headroom for {count} concurrent guests "
             f"(estimated maximum {sample['estimated_max_guests']}). Check application capacity."
         )

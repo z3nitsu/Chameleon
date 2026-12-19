@@ -128,13 +128,14 @@ Run the following command as the lab operator in the same Linux cgroup as the in
 python -m chameleon application capacity
 ```
 
-`ok` means the measurement succeeded. `estimated_max_guests` can be zero. The estimate uses the smallest of three limits.
+`ok` means the measurement succeeded. `estimated_max_guests` can be zero. The estimate uses the smallest of the following limits.
 
 - Half the available memory divided by 384 MiB per guest. This budgets 256 MiB of guest RAM and 128 MiB for QEMU and temporary image copies. The runner takes the minimum of host `MemAvailable` and remaining memory at each visible cgroup v2 level. At each level it subtracts `memory.current` from the tighter finite value of `memory.high` and `memory.max`, flooring the result at zero. The estimator treats the throttling threshold as a ceiling.
 - Remaining tasks divided by 12, a planning allowance for controller workers and QEMU threads. Each visible ancestor's `pids.current` is charged against its own `pids.max`.
+- One logical CPU per guest. The controller takes the smaller of its CPU affinity count and the tightest visible `cpu.max` quota divided by its period, rounded down. A quota of 1500 millicores admits one guest. This check measures configured capacity, without pinning vCPUs or measuring other workloads.
 - The per-invocation safety cap of 16 machines.
 
-A `null` cgroup reading means there was no visible finite limit for that resource. Shared launches require a readable unified hierarchy under `/sys/fs/cgroup` and reject legacy memory or task controllers. The estimate cannot see hidden ancestor limits, reserve resources, or predict CPU contention, storage use or exact thread demand. Budget other simultaneous groups separately. Repeat measurements when changing workloads.
+A `null` cgroup reading means there was no visible finite limit for that resource. Shared launches require a readable unified hierarchy under `/sys/fs/cgroup` and reject legacy CPU, memory or task controllers. The estimate cannot see hidden ancestor limits, reserve resources, or predict CPU contention, storage use or exact thread demand. Budget other simultaneous groups separately. Repeat measurements when changing workloads.
 
 ### Prepare a test origin
 
