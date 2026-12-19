@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Shared service engine for private application channels. No IP transport or upstream resolver."""
+
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import os
+import re
+import ssl
+from time import monotonic_ns, sleep
+
+from .config import ConfigurationError
+from .network_ethernet_shaping import _seeded_ethernet_drop
+from .network_policy import NetworkImpairment
+from .network_service_wire import dns_reply, http_reply
+from .simulation import FIXTURE_ZONE
+from .worlds import WorldPlan, validate_world
+
+SHARED_COLLECTOR = "application-console-v4"
+MAX_EXCHANGES = 8
+MAX_RECORDS = 64
+LIMITS = {b"D": 512, b"H": 1024, b"T": 2048, b"R": 0}
+_ID = re.compile("[a-z][a-z0-9-]{0,31}")
+
+
+@dataclass(frozen=True, slots=True)
+class ServicePolicy:
+    environment: str
+    machine: str
+    certificate_sha256: str
+    delay_ms: int
+    loss_percent: int
+    seed: int
+    broken: bool
+
+    def __post_init__(self) -> None:
+        if (
+            any(type(x) is not str or not _ID.fullmatch(x) for x in (self.environment, self.machine))
+            or type(self.certificate_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", self.certificate_sha256)
+            or type(self.delay_ms) is not int or not 0 <= self.delay_ms <= 250
+            or type(self.loss_percent) is not int or not 0 <= self.loss_percent <= 100
+            or type(self.seed) is not int or not 1 <= self.seed < 2**32
+            or (not self.loss_percent and self.seed != 1) or type(self.broken) is not bool
+        ):
+            raise ConfigurationError("Invalid shared application service policy")
+
+    def world(self) -> WorldPlan:
+        shaped = self.delay_ms or self.loss_percent
+        name = "broken-internet" if self.broken else "ghost-internet"
+        if shaped:
+            name = "custom" if self.broken else "slow-internet"
+        return validate_world({
+            "name": name, "version": 1,
+            "experiment": {"timeout_seconds": 3, "restore_snapshot": True},
+            "network": {
+                "external_access": False,
+                "dns": {"mode": "simulated", "response": "nxdomain" if self.broken else "address"},
+                "http": {"enabled": True, "status_code": 503 if self.broken else 200},
+                "latency_ms": self.delay_ms, "packet_loss_percent": self.loss_percent,
+                **({"loss_seed": self.seed} if self.loss_percent else {}),
+            },
+        })
+
+    def drops(self, attempt: int) -> bool:
+        profile = NetworkImpairment(self.delay_ms, self.loss_percent, self.seed if self.loss_percent else None)
+        return _seeded_ethernet_drop(self.machine, profile, attempt)
+
+    def settings(self) -> dict:
+        return asdict(self)
+
+
+def check_certificate(pem: bytes, pin: str) -> None:
+    # Copy exactly one public certificate into the guest, never a combined PEM.
+    if (not 0 < len(pem) <= 8192 or sha256(pem).hexdigest() != pin
+            or not re.fullmatch(rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\r?\n?", pem)):
+        raise ConfigurationError("Require a pinned public simulator certificate")
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem.decode("ascii"))
+    except (ssl.SSLError, ValueError) as exc:
+        raise ConfigurationError("Invalid public simulator certificate") from exc
+
+
+def server_context(pem: bytes, pin: str, key: bytes) -> ssl.SSLContext:
+    check_certificate(pem, pin)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.num_tickets = 0
+    context.sni_callback = lambda _, host, __: None if host == FIXTURE_ZONE else ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+    with ExitStack() as stack:
+        paths = []
+        for data in (pem, key):
+            fd = os.memfd_create("simulator", os.MFD_CLOEXEC)
+            stack.callback(os.close, fd)
+            if os.write(fd, data) != len(data):
+                raise ConfigurationError("Incomplete TLS material")
+            paths.append(f"/proc/self/fd/{fd}")
+        context.load_cert_chain(*paths, password=lambda: b"")
+    return context
+
+
+def _response(policy: ServicePolicy, kind: str, request: bytes) -> tuple[bytes, int]:
+    if kind == "dns":
+        response = dns_reply(request, response="nxdomain" if policy.broken else "address",
+                             answer_address=None if policy.broken else "127.0.0.1")
+        status = 3 if policy.broken else 0
+    else:
+        status = 503 if policy.broken else 200
+        response = http_reply(request, status_code=status, frontend_address="127.0.0.1")
+        # Permit one exact origin. The TLS connection additionally requires this SNI.
+        if not re.search(rb"\r\nHost:[ \t]*fixture\.test[ \t]*\r\n", request, re.I):
+            response = None
+    if response is None:
+        raise ValueError("Unsupported simulated request")
+    return response, status
+
+
+class _TLS:
+    """One finite HTTP transaction over a guest-originated TLS stream."""
+
+    def __init__(self, context: ssl.SSLContext):
+        self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.peer = context.wrap_bio(self.incoming, self.outgoing, server_side=True)
+        self.request = bytearray()
+
+    def accept(self, data: bytes) -> bytes | None:
+        self.incoming.write(data)
+        try:
+            self.peer.do_handshake()
+            while b"\r\n\r\n" not in self.request:
+                part = self.peer.read(1025)
+                if not part or len(self.request) + len(part) > 1024:
+                    raise ValueError("Invalid HTTPS request length")
+                self.request.extend(part)
+        except ssl.SSLWantReadError:
+            return None
+        return bytes(self.request)
+
+    def finish(self, reply: bytes) -> bytes:
+        if self.peer.write(reply) != len(reply):
+            raise ValueError("Short simulated response")
+        try:
+            self.peer.unwrap()
+        except ssl.SSLWantReadError:
+            pass
+        return self.outgoing.read()
+
+
+class SharedInternet:
+    """A single environment's service implementation, with independent sessions per assigned port."""
+
+    def __init__(self, policies: tuple[ServicePolicy, ...], certificate: bytes, key: bytes):
+        if (not policies or len({p.machine for p in policies}) != len(policies)
+                or len({(p.environment, p.certificate_sha256) for p in policies}) != 1):
+            raise ConfigurationError("Require unique machines in one pinned service environment")
+        context = server_context(certificate, policies[0].certificate_sha256, key)
+        self.ports = {p.machine: ServicePort(p, context) for p in policies}
+
+
+class ServicePort:
+    """Only the controller selects the policy. A guest never supplies a destination or port identity."""
+
+    def __init__(self, policy: ServicePolicy, context: ssl.SSLContext):
+        self.policy = policy
+        self.context = context
+        self.tls: _TLS | None = None
+        self.attempts: list[dict] = []
+        self.frames = 0
+
+    def exchange(self, opcode: bytes, payload: bytes) -> tuple[bytes, bytes]:
+        self.frames += 1
+        if (self.frames > MAX_RECORDS or opcode not in LIMITS or len(payload) > LIMITS[opcode]
+                or (not payload) != (opcode == b"R")):
+            raise ValueError("Invalid shared service frame")
+        if opcode == b"R":
+            self.tls = None
+            return b"R", b""
+        kind = {b"D": "dns", b"H": "http", b"T": "https"}[opcode]
+        if opcode == b"T":
+            if self.tls is None:
+                self.tls = _TLS(self.context)
+            request = self.tls.accept(payload)
+            if request is None:
+                return b"T", self.tls.outgoing.read()
+        else:
+            request = payload
+        if len(self.attempts) >= MAX_EXCHANGES:
+            raise ValueError("Shared service exchange limit reached")
+        reply, code = _response(self.policy, kind, request)
+        attempt = len(self.attempts) + 1
+        drop = self.policy.drops(attempt)
+        start = monotonic_ns()
+        if not drop and self.policy.delay_ms:
+            sleep(self.policy.delay_ms / 1000)
+        ready = monotonic_ns()
+        if opcode == b"T":
+            if not drop:
+                reply = self.tls.finish(reply)
+            self.tls = None
+            opcode = b"F"
+        self.attempts.append({
+            "protocol": kind, "attempt": attempt, "code": None if drop else code,
+            "outcome": "dropped" if drop else "prepared", "started_ns": start, "ready_ns": ready,
+            "request_sha256": sha256(request).hexdigest(),
+            "response_sha256": None if drop else sha256(reply).hexdigest(),
+        })
+        return (b"X", b"") if drop else (opcode, reply)
