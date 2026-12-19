@@ -83,6 +83,12 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.action == "inspect":
                 output = inspect_application(args.source)
+            elif args.action == "verify-shared":
+                from .application_roster import verify_shared
+
+                if len(args.plan_sha256) != 1:
+                    raise ConfigurationError("Supply --plan-sha256 exactly once")
+                output = verify_shared(args.plan, args.plan_sha256[0], [(Path(path), pin) for path, pin in args.member])
             elif args.action in ("plan-shared", "run-shared"):
                 from .application_group import shared_applications
 
