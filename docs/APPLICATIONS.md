@@ -128,14 +128,14 @@ Run the following command as the lab operator in the same Linux cgroup as the in
 python -m chameleon application capacity
 ```
 
-`ok` means the measurement succeeded. `estimated_max_guests` can be zero. The estimate uses the smallest of the following limits.
+`ok` means the measurement succeeded. `estimated_max_guests` is the number of additional shared guests the current sample allows. It can be zero. Before subtracting the other controllers' reservations, the runner takes the smallest of the following limits.
 
 - Half the available memory divided by 384 MiB per guest. This budgets 256 MiB of guest RAM and 128 MiB for QEMU and temporary image copies. The runner takes the minimum of host `MemAvailable` and remaining memory at each visible cgroup v2 level. At each level it subtracts `memory.current` from the tighter finite value of `memory.high` and `memory.max`, flooring the result at zero. The estimator treats the throttling threshold as a ceiling.
 - Remaining tasks divided by 12, a planning allowance for controller workers and QEMU threads. Each visible ancestor's `pids.current` is charged against its own `pids.max`.
 - One logical CPU per guest. The controller takes the smaller of its CPU affinity count and the tightest visible `cpu.max` quota divided by its period, rounded down. A quota of 1500 millicores admits one guest. This check measures configured capacity, without pinning vCPUs or measuring other workloads.
-- The per-invocation safety cap of 16 machines.
+- The safety cap of 16 machines across the cooperating controllers.
 
-A `null` cgroup reading means there was no visible finite limit for that resource. Shared launches require a readable unified hierarchy under `/sys/fs/cgroup` and reject legacy CPU, memory or task controllers. The estimate cannot see hidden ancestor limits, reserve resources, or predict CPU contention, storage use or exact thread demand. Budget other simultaneous groups separately. Repeat measurements when changing workloads.
+A `null` cgroup reading means there was no visible finite limit for that resource. Shared launches require a readable unified hierarchy under `/sys/fs/cgroup` and reject legacy CPU, memory or task controllers. The estimate cannot see hidden ancestor limits or predict CPU contention, storage use or exact thread demand. Repeat measurements when changing workloads.
 
 To include the filesystem where a guest will record its journal, pass an existing private run root owned by the operator with mode 0700.
 
@@ -144,6 +144,16 @@ python -m chameleon application capacity --runs "$private/alpha"
 ```
 
 The `journal` section reports available and required bytes and inodes, without directory names. The estimate allows 2 MiB and 64 inodes per guest plus an 8 MiB and 128 inode margin per filesystem for staging and recovery. Planning and launch check every enrolled run root and combine demand from roots on the same device. They reject overlapping directories, symlinks, read-only filesystems and insufficient space. Keep additional space for retained runs and trace exports. A filesystem sample cannot guarantee writes against quotas or concurrent consumption.
+
+### Coordinate independent groups
+
+Run each group with its own enrollment, test key, certificate and run roots. Use the same unprivileged Linux account and the same local `/tmp` filesystem for controllers sharing a resource budget. The application stores can differ. Each `run-shared` process creates its own simulator and session. The only shared coordination state consists of locks on empty directories under `/tmp/.chameleon-guests-<uid>`. Keep this directory private and stable. Exclude it from temporary directory cleanup while controllers are running. Keep all application data and journals outside it.
+
+`application capacity` reports the number of slots already held as `reserved_guests`. Planning and capacity inspection never retain slots. A launch claims the whole group before preparing images, checks capacity again before dispatch and holds its slots until all its workers finish. Under a four-CPU limit, two groups of two can use the full CPU budget. Another pair must wait until at least two slots are available. A refused launch exits without queueing or retrying.
+
+Each controller charges every other reserved guest against its local estimate and every selected journal filesystem. This deliberately leaves extra headroom when groups use separate devices or cgroups, or when a running guest is already reflected in memory and task counters. Claims coordinate `run-shared` processes only. Use external resource limits for different accounts, separate temporary namespaces, standalone runs and other workloads.
+
+If a controller dies, Linux releases its locks. Empty directories can remain and carry no guest identity or run data. Released slots alone cannot prove that a guest has exited. [Recover interrupted journals](#recover-after-interruption) and check retirement before reusing the affected roots.
 
 ### Prepare a test origin
 

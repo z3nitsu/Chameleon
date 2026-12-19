@@ -17,6 +17,8 @@ from chameleon.controller import Budget, RunCancelled
 
 class DispatchTests(unittest.TestCase):
     def setUp(self):
+        self.reservations = self.enterContext(patch.object(group, "GuestReservations")).return_value
+        self.reservations.other_guests.return_value = 0
         self.guests = {name: Mock(port=name) for name in ("alpha", "beta")}
         ports = {name: Mock(attempts=[]) for name in self.guests}
         prepared = ({"environment": "team"}, self.guests, b"certificate")

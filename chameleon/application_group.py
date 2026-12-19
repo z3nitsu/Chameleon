@@ -2,6 +2,7 @@
 """Plan and run a bounded cohort against one private simulated service environment."""
 
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from uuid import uuid4
 from .application_capacity import MAX_GUESTS, check_capacity as _check_capacity, shared_capacity
 from .application_channel import ServiceChannel
 from .application_guest import GuestImage, MEMORY_MIB, prepare_guest
+from .application_leases import GuestReservations
 from .application_packets import read_scheduler
 from .application_run import _run_prepared
 from .application_services import ServicePolicy, SharedInternet, tls_summary
@@ -31,19 +33,23 @@ def _read(path: Path, size: int, label: str) -> bytes:
 
 def capacity_report(runs: Path | None = None) -> dict:
     sample = shared_capacity()
+    reserved = GuestReservations().other_guests()
+    sample["reserved_guests"] = reserved
+    sample["estimated_max_guests"] = max(0, sample["estimated_max_guests"] - reserved)
     if runs is not None:
-        storage = journal_capacity([runs.absolute()])
+        storage = journal_capacity([runs.absolute()], reserved)
         sample["journal"] = storage
         sample["estimated_max_guests"] = min(sample["estimated_max_guests"], storage["estimated_max_guests"])
     return sample
 
 
-def _check_storage(guests: dict[str, GuestImage]) -> None:
-    if not journal_capacity([image.runs for image in guests.values()])["fits"]:
+def _check_storage(guests: dict[str, GuestImage], reserved: int) -> None:
+    if not journal_capacity([image.runs for image in guests.values()], reserved)["fits"]:
         raise ConfigurationError("Insufficient free bytes or inodes for shared guest journals")
 
 
-def _prepare(path: Path, store: Path) -> tuple[dict, dict[str, GuestImage], bytes]:
+def _prepare(path: Path, store: Path, reservations: GuestReservations,
+             owner: ExitStack | None) -> tuple[dict, dict[str, GuestImage], bytes]:
     if sys.platform != "linux" or not os.geteuid():
         raise ConfigurationError("Shared application guests require an unprivileged Linux operator")
     raw = _read(path, MAX_CONFIG_BYTES, "shared service enrollment")
@@ -53,7 +59,11 @@ def _prepare(path: Path, store: Path) -> tuple[dict, dict[str, GuestImage], byte
             or type(cfg["machines"]) is not list or not 1 <= len(cfg["machines"]) <= MAX_GUESTS
             or type(cfg["certificate"]) is not str or not cfg["certificate"].startswith("/")):
         raise ValueError
-    _check_capacity(len(cfg["machines"]))
+    count = len(cfg["machines"])
+    if owner is None:
+        _check_capacity(count + reservations.other_guests())
+    else:
+        reservations.claim(owner, count)
     scheduler, module = read_scheduler(cfg["netem"]) if cfg["version"] == 2 else (None, b"")
     certificate = _read(Path(cfg["certificate"]), 8192, "public simulator certificate")
     guests = {}
@@ -73,7 +83,7 @@ def _prepare(path: Path, store: Path) -> tuple[dict, dict[str, GuestImage], byte
             raise ConfigurationError("Each guest needs a separate private run root outside the store")
         roots.append(image.runs)
         guests[policy.machine] = image
-    _check_storage(guests)
+    _check_storage(guests, reservations.other_guests())
     manifest = {
         "version": cfg["version"], "environment": cfg["environment"], "enrollment_sha256": sha256(raw).hexdigest(),
         "guest_memory_mib": len(guests) * MEMORY_MIB,
@@ -85,22 +95,32 @@ def _prepare(path: Path, store: Path) -> tuple[dict, dict[str, GuestImage], byte
 
 def shared_applications(path: Path, store: Path, *, key: Path | None = None, pin: str | None = None,
                         authorized: bool = False) -> dict:
-    try:
-        manifest, guests, certificate = _prepare(path, store)
-        digest = sha256(canonical_json(manifest)).hexdigest()
-        if key is None and pin is None and authorized is False:
-            return {"ok": True, "execution_allowed": False, "plan_sha256": digest, "plan": manifest}
-        if authorized is not True or key is None or pin != digest:
-            raise ConfigurationError("Shared guest launch requires authorization and the exact reviewed group plan")
-        _check_capacity(len(guests))
-        _check_storage(guests)
-        service = SharedInternet(tuple(image.port for image in guests.values()), certificate,
-                                 _read(key, 16384, "private simulator key"))
-    except ConfigurationError:
-        raise
-    except (ValueError, TypeError, OSError, KeyError, StopIteration, RecursionError) as exc:
-        raise ConfigurationError("Invalid shared service enrollment, host capacity or TLS material") from exc
+    preview = key is None and pin is None and authorized is False
+    if not preview and (authorized is not True or key is None or pin is None):
+        raise ConfigurationError("Shared guest launch requires authorization and the exact reviewed group plan")
+    reservations = GuestReservations()
+    with ExitStack() as owner:
+        try:
+            manifest, guests, certificate = _prepare(path, store, reservations, None if preview else owner)
+            digest = sha256(canonical_json(manifest)).hexdigest()
+            if preview:
+                return {"ok": True, "execution_allowed": False, "plan_sha256": digest, "plan": manifest}
+            if pin != digest or key is None:
+                raise ConfigurationError("Shared guest launch requires the exact reviewed group plan")
+            reserved = reservations.other_guests()
+            _check_capacity(len(guests) + reserved)
+            _check_storage(guests, reserved)
+            service = SharedInternet(tuple(image.port for image in guests.values()), certificate,
+                                     _read(key, 16384, "private simulator key"))
+        except ConfigurationError:
+            raise
+        except (ValueError, TypeError, OSError, KeyError, StopIteration, RecursionError) as exc:
+            raise ConfigurationError("Invalid shared service enrollment, host capacity or TLS material") from exc
+        return _dispatch(guests, service, digest, manifest["environment"], store)
 
+
+def _dispatch(guests: dict[str, GuestImage], service: SharedInternet, digest: str,
+              environment: str, store: Path) -> dict:
     session = uuid4().hex
     admission = Barrier(len(guests))
     ready = Event()
@@ -142,5 +162,5 @@ def shared_applications(path: Path, store: Path, *, key: Path | None = None, pin
         results = {name: future.result() for name, future in jobs.items()}
     return {
         "ok": all(result["ok"] for result in results.values()), "session": session,
-        "plan_sha256": digest, "environment": manifest["environment"], "machines": results,
+        "plan_sha256": digest, "environment": environment, "machines": results,
     }

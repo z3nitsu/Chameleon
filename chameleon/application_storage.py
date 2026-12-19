@@ -8,6 +8,7 @@ import stat
 
 from . import boot_artifacts
 from .application_capacity import MAX_GUESTS
+from .application_leases import pool_path
 from .config import ConfigurationError
 
 _GUEST_BYTES = 2 * 1024**2
@@ -44,6 +45,8 @@ def journal_capacity(roots: list[Path], reserved: int = 0) -> dict:
             chains = []
             identities = set()
             for root in roots:
+                if root.is_relative_to(pool_path(uid)):
+                    raise ConfigurationError("Keep guest journals outside the shared reservation directory")
                 chain = boot_artifacts._directory_chain(root.as_posix(), uid, flags, stack)
                 chains.append(chain)
                 leaf = chain[-1]

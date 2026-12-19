@@ -21,6 +21,8 @@ _MIB = 1024**2
 
 class SharedCapacityTests(unittest.TestCase):
     def setUp(self):
+        self.reservations = self.enterContext(patch.object(group, "GuestReservations")).return_value
+        self.reservations.other_guests.return_value = 0
         root = Path(self.enterContext(TemporaryDirectory()))
         self.proc = root / "proc"
         self.cgroup = root / "cgroup"

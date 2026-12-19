@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from . import boot_artifacts as boot
 from .application_guest import SERIAL_LIMIT, scheduler_from_plan
+from .application_leases import pool_path
 from .application_packets import SERVICE_COLLECTORS, journal_policy
 from .application_services import MAX_EXCHANGES, validate_attempts
 from .config import ConfigurationError, decode_json_object
@@ -66,6 +67,8 @@ def publish_record(directory: int, flags: int, name: str, raw: bytes) -> None:
 def lock_root(stack: ExitStack, root: Path) -> tuple[list[boot._Directory], int, int]:
     import fcntl
 
+    if root.is_relative_to(pool_path(os.geteuid())):
+        raise ConfigurationError("Keep guest journals outside the shared reservation directory")
     dirs, flags = boot._linux_flags()
     chain = boot._directory_chain(str(root), os.geteuid(), dirs, stack)
     if stat.S_IMODE(chain[-1].initial.st_mode) != 0o700:
