@@ -8,6 +8,8 @@ dist/
 /runs/
 /comparison-demo/
 /lab/
+*.cham
+.receipt-*.pending
 /.evidence-test-*/
 /.paired-test-*/
 /.quota-test-*/

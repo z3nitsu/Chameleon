@@ -86,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         argv = sys.argv[1:]
     # argparse can report unknown options at the root and invalid values in
     # subparsers. Use the same diagnostic policy throughout this invocation.
-    private = tuple(argv[:2]) in {
+    private = argv[:1] == ["application"] or tuple(argv[:2]) in {
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
         ("evidence", "verify-device-refusals"),
@@ -94,6 +94,17 @@ def main(argv: list[str] | None = None) -> int:
     parser_type = _PrivateArgumentParser if private else argparse.ArgumentParser
     parser = parser_type(prog="python -m chameleon")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    application = commands.add_parser("application", help="Inspect and retain offline Linux applications without execution")
+    intake = application.add_subparsers(dest="action", required=True)
+    inspect = intake.add_parser("inspect", help="Identify a bounded x86-64 ELF file")
+    inspect.add_argument("source", type=Path)
+    retain = intake.add_parser("import", help="Store a digest-pinned application privately on Linux", allow_abbrev=False)
+    retain.add_argument("source", type=Path)
+    check = intake.add_parser("verify", help="Verify a stored application on Linux", allow_abbrev=False)
+    for operation in (retain, check):
+        operation.add_argument("--store", type=Path, action="append", required=True, help="Existing private directory")
+        operation.add_argument("--sha256", action="append", required=True, help="Expected application SHA-256")
 
     demo = commands.add_parser("demo", help="Create synthetic teaching data without running a guest")
     tutorial = demo.add_subparsers(dest="action", required=True).add_parser(
@@ -836,6 +847,17 @@ def main(argv: list[str] | None = None) -> int:
             return exit_code
         if args.command == "blackout" and args.action == "measure-storage":
             output = _blackout_storage(args.lab)
+        elif args.command == "application":
+            from .applications import import_application, inspect_application, verify_application
+
+            if args.action == "inspect":
+                output = inspect_application(args.source)
+            elif len(args.store) != 1 or len(args.sha256) != 1:
+                raise ConfigurationError("Supply --store and --sha256 exactly once each")
+            elif args.action == "import":
+                output = import_application(args.source, args.store[0], args.sha256[0])
+            else:
+                output = verify_application(args.store[0], args.sha256[0])
         elif args.command == "demo":
             from .comparison_demo import create_comparison_demo
 

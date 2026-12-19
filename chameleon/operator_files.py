@@ -17,7 +17,7 @@ def private_path(path: Path, label: str) -> Path:
     return absolute
 
 
-def read_operator_file(path: Path, *, limit: int, label: str) -> bytes:
+def read_operator_file(path: Path, *, limit: int, label: str, private: bool = False) -> bytes:
     absolute = private_path(path, label)
     account_uid = os.geteuid()
     try:
@@ -30,6 +30,11 @@ def read_operator_file(path: Path, *, limit: int, label: str) -> bytes:
             chain = boot_artifacts._directory_chain(parent_path, parent_uid, directory_flags, stack)
             parent = chain[-1]
             initial = boot_artifacts._entry_stat(absolute.name, parent.fd)
+            if private and (
+                parent_uid != account_uid or stat.S_IMODE(parent.initial.st_mode) != 0o700
+                or initial.st_uid != account_uid or stat.S_IMODE(initial.st_mode) != 0o600
+            ):
+                raise ConfigurationError(f"The {label} requires a private operator directory and file")
             if (
                 not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1 or initial.st_dev != parent.initial.st_dev
                 or initial.st_uid not in (0, account_uid) or initial.st_mode & 0o022 or not 0 < initial.st_size <= limit

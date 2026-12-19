@@ -16,6 +16,8 @@ The trusted computing base includes the host kernel, KVM, QEMU, libvirt and its 
 
 The [comparison tutorial](COMPARISON.md#try-a-comparison-without-a-vm) reserves the fixture ID `synthetic-comparison-demo`. The controller refuses new reservations with that ID, and replay preparation rejects it. The workspace labels its records and linked evidence. Keep the example in a fresh directory under a trusted private parent, separate from live evidence. These labels communicate provenance supplied by the writer. A digest can detect changed bytes against a trusted pin, but cannot prove that a record represents a real execution.
 
+The [offline application store](APPLICATIONS.md) holds untrusted bytes separately from enrolled fixtures. A digest binds the bytes to an independently supplied identity. It confers no execution authority. Keep the store on exclusive local storage with a quota. A trusted operator controls mounts and directory contents. The non-executable framing and mode prevent accidental direct launch, while a user with read access can still recover the original program. No controller or workspace endpoint accepts these objects as boot or replay inputs.
+
 ## Threats and required controls
 
 | Threat | Required defense | Qualification evidence |

@@ -89,6 +89,8 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 ## Project status
 
+The v0.2 development CLI adds [offline application intake](docs/APPLICATIONS.md). It can identify a Linux ELF file and verify a private stored copy. Imported files cannot be run by the controller.
+
 Version 0.1.0 supports reviewed harmless fixtures on qualified Linux deployments. See [supported environments](docs/ENVIRONMENT.md) and [release gates](docs/ROADMAP.md#release-gates) for coverage and limitations. If you downloaded a source archive, [prepare the source directory](docs/INSTALL.md#prepare-a-source-archive) before building or verifying a wheel.
 
 - [Vision](docs/VISION.md), [prior art](docs/PRIOR_ART.md), and [architecture](docs/ARCHITECTURE.md)
