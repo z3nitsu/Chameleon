@@ -405,6 +405,50 @@ function RecordedTiming({ report }: { report: ComparisonReport }) {
   );
 }
 
+function ApplicationNetwork({ report }: { report: ComparisonReport }) {
+  const network = report.application_network;
+  if (!network) return null;
+  const packet = network.layer === "packet";
+  return <section className="panel" aria-labelledby="application-network-title">
+    <div className="section-head"><h3 id="application-network-title">Application network</h3></div>
+    <p className="subtle compare-section-note">
+      {packet ? "Packet shaping" : "Response shaping"} · Environment <code>{network.environment}</code> · Machine <code>{network.machine}</code>
+    </p>
+    <p className="subtle compare-section-note">
+      Simulator writes do not confirm delivery.{" "}
+      {packet ? "Delay and loss apply to all guest loopback packets. Packets still queued at the final sample have unknown outcomes."
+        : "Delay and loss apply to simulator replies only."}
+    </p>
+    <div className="compare-table-scroll" role="region" aria-label="Application network measurements" tabIndex={0}>
+      <table className="data-table" aria-label="Application network by run">
+        <thead><tr>
+          <th scope="col">Run</th><th scope="col">Configured shaping</th>
+          <th scope="col">Simulator</th><th scope="col">Simulator replies</th>
+          {packet && <th scope="col">Guest packet queue</th>}
+        </tr></thead>
+        <tbody>{network.runs.map((row, index) => (
+          <tr key={row.experiment_id}>
+            <th scope="row">
+              {index < report.baseline.runs.length ? "Baseline" : "Candidate"} · <code>{row.experiment_id.slice(0, 8)}</code>
+              <details><summary>Run identifiers</summary>
+                <div>Run <code>{row.experiment_id}</code></div>
+                <div>Session <code>{row.session}</code></div>
+                <div>Group SHA-256 <code>{row.group_sha256}</code></div>
+              </details>
+            </th>
+            <td>{row.delay_ms} ms delay · {row.loss_percent}% loss<div className="subtle">Seed {row.seed}</div></td>
+            <td>{row.requests} requests<div className="subtle">TLS starts · {row.tls_starts ?? "Unrecorded"}</div></td>
+            <td>{row.written} written · {row.dropped} dropped</td>
+            {row.packet_queue && <td>{row.packet_queue.sent} sent · {row.packet_queue.dropped} dropped
+              <div className="subtle">{row.packet_queue.queued} still queued</div>
+            </td>}
+          </tr>
+        ))}</tbody>
+      </table>
+    </div>
+  </section>;
+}
+
 function BrokerMeasurements({ report, onEvidence }: { report: ComparisonReport; onEvidence: EvidenceHandler }) {
   if (report.schema_version !== 2) return null;
   const { broker_measurements: rows, omitted_broker_measurements: omitted } = report;
@@ -639,6 +683,7 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
       </section>
       <RunTimelines client={client} report={report} candidateSource={candidateSource} onEvidence={onEvidence} focus={timelineFocus}
         sectionRef={timelineSection} onClearFocus={() => showTimeline(null)} />
+      <ApplicationNetwork report={report} />
       {report.application_responses && <section className="panel">
         <div className="section-head"><h3>Guest service responses</h3></div>
         <p className="subtle compare-section-note">

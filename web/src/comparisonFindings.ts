@@ -213,15 +213,53 @@ function validResources(report: ComparisonReport, runs: Run[], collectors: Set<s
   return true;
 }
 
+function validApplicationNetwork(report: ComparisonReport, version: string): boolean {
+  const network = report.application_network;
+  if (network === undefined) return true;
+  const serviceId = (value: unknown) => typeof value === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(value);
+  const packet = version === '5';
+  if ((!packet && version !== '4') || network?.version !== 1 || network.layer !== (packet ? 'packet' : 'response')
+    || !serviceId(network.environment) || !serviceId(network.machine) || !Array.isArray(network.runs)
+    || network.runs.length !== report.baseline.runs.length + report.candidate.runs.length) return false;
+  const sessions = new Set<string>();
+  let index = 0;
+  for (const cohort of [report.baseline, report.candidate]) {
+    const policy = cohort.world.network;
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return false;
+    for (const run of cohort.runs) {
+      const row = network.runs[index++];
+      if (row?.experiment_id !== run.experiment_id
+        || typeof row.session !== 'string' || !/^[0-9a-f]{32}$/.test(row.session) || sessions.has(row.session)
+        || typeof row.group_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(row.group_sha256)
+        || !integer(row.delay_ms, 0, 250) || row.delay_ms !== (policy.latency_ms ?? 0)
+        || !integer(row.loss_percent, 0, 100) || row.loss_percent !== (policy.packet_loss_percent ?? 0)
+        || !integer(row.seed, 1, row.loss_percent ? 0xffff_ffff : 1)
+        || row.seed !== (row.loss_percent ? policy.loss_seed : policy.loss_seed ?? 1)
+        || !integer(row.requests, 0, 8) || !integer(row.written, 0, 8) || !integer(row.dropped, 0, packet ? 0 : 8)
+        || row.written + row.dropped !== row.requests
+        || (row.tls_starts !== null && !integer(row.tls_starts, 0, row.requests))) return false;
+      sessions.add(row.session);
+      const queue = row.packet_queue;
+      if (packet ? !queue || !integer(queue.sent, row.requests ? 1 : 0, 0xffff_ffff)
+        || (row.loss_percent === 100 && (queue.sent !== 0 || queue.queued !== 0))
+        || !integer(queue.dropped, 0, 0xffff_ffff) || !integer(queue.queued, 0, 128)
+        : queue !== null) return false;
+    }
+  }
+  return true;
+}
+
 function validApplicationResponses(report: ComparisonReport, scopes: Map<string, Scope>): boolean {
   const rows = report.application_responses;
   const { fixture, collectors } = report.comparison_identity;
   const traced = fixture.id === 'application-guest' && collectors.length === 1
     && collectors[0].id === 'application-trace' && ['3', '4', '5'].includes(collectors[0].version);
-  if (!traced) return rows === undefined;
+  if (!traced) return rows === undefined && report.application_network === undefined;
+  if (!validApplicationNetwork(report, collectors[0].version)) return false;
   const shared = ['4', '5'].includes(collectors[0].version);
   if (!Array.isArray(rows) || rows.length > 128) return false;
   const totals = new Map<string, number>();
+  const secure = new Map<string, number>();
   const seen = new Set<string>();
   const runs = [...report.baseline.runs, ...report.candidate.runs];
   for (const row of rows) {
@@ -263,11 +301,19 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
         ids.add(run.experiment_id);
         seen.add(identity);
         totals.set(run.experiment_id, count);
+        if ('host' in request && request.host.endsWith(':443')) {
+          secure.set(run.experiment_id, (secure.get(run.experiment_id) ?? 0) + item.observations);
+        }
       }
     }
     if (!row.baseline.length && !row.candidate.length) return false;
     const differ = row.baseline.length && row.candidate.length ? row.baseline[0].code !== row.candidate[0].code : null;
     if (row.observed_codes_differ !== differ) return false;
+  }
+  for (const row of report.application_network?.runs ?? []) {
+    const tlsWrites = secure.get(row.experiment_id) ?? 0;
+    if (row.written !== (totals.get(row.experiment_id) ?? 0)
+      || (row.tls_starts !== null && (row.tls_starts < tlsWrites || row.tls_starts > tlsWrites + row.dropped))) return false;
   }
   return true;
 }

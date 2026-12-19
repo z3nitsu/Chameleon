@@ -3101,6 +3101,16 @@ sys.stdout.buffer.write(canonical_json(result.to_dict()))
 `, primaryRoot], { ...pythonOptions, timeout: 15000 });
   assert.equal(shared.status, 0, shared.error?.message ?? shared.stderr?.toString('utf8'));
   await verifiedSavedReport(await submitSavedReport('shared.json', shared.stdout), shared.stdout, 'strict', 'primary');
+  await comparison.getByRole('heading', { name: 'Application network', exact: true }).waitFor();
+  const queueTable = comparison.getByRole('table', { name: 'Application network by run' });
+  assert.equal(await queueTable.getByText('1 written · 0 dropped', { exact: true }).count(), 2);
+  assert.equal(await queueTable.getByText('TLS starts · 1', { exact: true }).count(), 2);
+  await queueTable.locator('summary').first().click();
+  await queueTable.getByText(JSON.parse(shared.stdout).application_network.runs[0].session, { exact: true }).waitFor();
+  await page.setViewportSize({ width: 390, height: 850 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'Application network measurements overflowed the mobile viewport.');
+  await page.setViewportSize({ width: 1400, height: 950 });
   await services.getByText('HTTPS GET api.fixture.test:443/health', { exact: true }).waitFor();
   assert.equal(await services.getByText('Different', { exact: true }).count(), 1);
   assert.equal(await services.getByRole('button').count(), 2);

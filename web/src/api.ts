@@ -696,6 +696,25 @@ interface ApplicationResponse {
 }
 
 interface ComparisonReportFields {
+  application_network?: {
+    version: 1;
+    layer: 'packet' | 'response';
+    environment: string;
+    machine: string;
+    runs: {
+      experiment_id: string;
+      session: string;
+      group_sha256: string;
+      delay_ms: number;
+      loss_percent: number;
+      seed: number;
+      requests: number;
+      written: number;
+      dropped: number;
+      tls_starts: number | null;
+      packet_queue: { sent: number; dropped: number; queued: number } | null;
+    }[];
+  };
   application_responses?: {
     event_type: 'dns-response' | 'http-response';
     request: { name: string; query_type: number } | { host: string; method: string; target: string };

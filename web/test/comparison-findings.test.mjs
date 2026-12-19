@@ -49,6 +49,64 @@ function report(version) {
   };
 }
 
+function networkReport(layer = 'packet') {
+  const input = report(layer === 'packet' ? '5' : '4');
+  input.baseline.world = { name: 'ghost-internet', network: {} };
+  input.candidate.world = { name: 'slow-internet', network: { latency_ms: 250, packet_loss_percent: 50, loss_seed: 42 } };
+  input.application_network = {
+    version: 1, layer, environment: 'test-lab', machine: 'guest-1',
+    runs: [input.baseline, input.candidate].map(({ runs, world }, i) => ({
+      experiment_id: runs[0].experiment_id, session: (i ? 'a' : 'b').repeat(32), group_sha256: digest,
+      delay_ms: world.network.latency_ms ?? 0, loss_percent: world.network.packet_loss_percent ?? 0,
+      seed: world.network.loss_seed ?? 1, requests: 8, written: 8, dropped: 0, tls_starts: i ? 8 : null,
+      packet_queue: layer === 'packet' ? { sent: 0xffff_ffff, dropped: 0, queued: 128 } : null,
+    })),
+  };
+  function writes({ runs }) {
+    const { experiment_id } = runs[0];
+    const example = reference(experiment_id, 'application-7');
+    example.observed_at.clock_domain = 'simulator';
+    example.raw_ref.artifact_id = 'application-retired';
+    return [{ code: 200, runs: [{ experiment_id, observations: 8, example }] }];
+  }
+  input.application_responses = [{
+    event_type: 'http-response', request: { method: 'GET', host: 'fixture.test:443', target: '/fixture' },
+    baseline: writes(input.baseline), candidate: writes(input.candidate), observed_codes_differ: false,
+  }];
+  return input;
+}
+
+test('application network binds the shaping layer, run order, session and world policy', () => {
+  assert.ok(validComparisonFindings(networkReport()));
+  const response = networkReport('response');
+  Object.assign(response.application_network.runs[1], { written: 5, dropped: 3 });
+  assert.equal(validComparisonFindings(response), false);
+  response.application_responses[0].candidate[0].runs[0].observations = 5;
+  assert.ok(validComparisonFindings(response));
+  response.application_network.runs[0].packet_queue = { sent: 0, dropped: 0, queued: 0 };
+  assert.equal(validComparisonFindings(response), false);
+  for (const change of [
+    (_, n) => { n.version++; }, (_, n) => { n.layer = 'response'; },
+    input => { input.comparison_identity.collectors[0].version = '3'; },
+    (_, n) => { n.environment = 'bad/name'; }, (_, n) => { n.machine = '1'; },
+    (_, n) => n.runs.reverse(), (_, n) => n.runs.pop(),
+    (_, n, r) => { r.session = n.runs[0].session; }, (_, n, r) => { r.session = digest; },
+    (_, n, r) => { r.group_sha256 = 'A'.repeat(64); },
+    (_, n, r) => { r.delay_ms--; }, (_, n, r) => { r.loss_percent++; },
+    (_, n, r) => { r.seed++; }, input => { delete input.candidate.world.network.loss_seed; },
+    (_, n) => { n.runs[0].seed++; }, (_, n, r) => { r.tls_starts = 9; },
+    (_, n, r) => { r.requests--; }, (_, n, r) => { r.requests++; r.written++; },
+    (_, n, r) => { r.written--; r.dropped++; }, (_, n, r) => { r.packet_queue = null; },
+    (_, n, r) => { r.packet_queue.sent++; }, (_, n, r) => { r.packet_queue.dropped = -1; },
+    (_, n, r) => { r.packet_queue.queued++; },
+    (_, n, r) => { r.packet_queue.sent = 0; }, (_, n, r) => { r.tls_starts--; },
+  ]) {
+    const input = networkReport();
+    change(input, input.application_network, input.application_network.runs[1]);
+    assert.equal(validComparisonFindings(input), false, change.toString());
+  }
+});
+
 test('process extrema require the supervised trace and one consistent terminal sample', () => {
   for (const version of ['2', '3', '4', '5']) assert.ok(validComparisonFindings(report(version)));
   for (const change of [
