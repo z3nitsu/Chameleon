@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Closed diskless Blackout boot format and bounded guest result protocol."""
+"""Closed diskless application boot format and bounded guest result protocol."""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -9,6 +9,7 @@ import stat
 import sys
 
 from .application_console import SERIAL_LIMIT, parse_console as parse_console
+from .application_worlds import SERVICE_COLLECTOR, application_world
 from .applications import _HEADER, _PROGRAM, _identify, _read_application
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
@@ -38,15 +39,30 @@ def _static_executable(data: bytes) -> None:
         raise ConfigurationError("Guest execution requires a static x86-64 ET_EXEC without a dynamic segment")
 
 
-def build_initramfs(init: bytes, application: bytes) -> bytes:
+def plan_settings(world: str | None) -> dict:
+    if world is None:
+        return PLAN_SETTINGS.copy()
+    policy = application_world(world)
+    return {
+        **PLAN_SETTINGS, "world": world, "world_sha256": policy.sha256,
+        "collector": SERVICE_COLLECTOR, "kernel_arguments": f"{BOOT_ARGS} -- {world}",
+    }
+
+
+def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False) -> bytes:
     """Create a deterministic newc image. No archive names come from input files."""
     _static_executable(init)
     _static_executable(application)
     image = bytearray()
+    resolver_files = (
+        ("etc", stat.S_IFDIR | 0o755, b"", 0, 0),
+        ("etc/resolv.conf", stat.S_IFREG | 0o444, b"nameserver 127.0.0.1\noptions attempts:1 timeout:1\n", 0, 0),
+    ) if resolver else ()
     entries = (
         *((name, stat.S_IFDIR | 0o755, b"", 0, 0) for name in ("dev", "proc", "sys", "tmp")),
         ("dev/console", stat.S_IFCHR | 0o600, b"", 5, 1),
         ("dev/null", stat.S_IFCHR | 0o666, b"", 1, 3),
+        *resolver_files,
         ("init", stat.S_IFREG | 0o700, init, 0, 0),
         ("application", stat.S_IFREG | 0o555, application, 0, 0),
         ("TRAILER!!!", 0, b"", 0, 0),
@@ -70,16 +86,18 @@ class GuestImage:
     qemu_sha256: str
     manifest: bytes
     runs: Path
+    world: str | None = None
 
     @property
     def digest(self) -> str:
         return sha256(self.manifest).hexdigest()
 
 
-def prepare_guest(profile: Path, store: Path, pin: str) -> GuestImage:
+def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = None) -> GuestImage:
     """Snapshot verified file contents once for a deterministic, reviewable boot plan."""
     if sys.platform != "linux":
         raise ConfigurationError("Guest provisioning requires Linux")
+    settings = plan_settings(world)
     raw = read_operator_file(profile, limit=MAX_CONFIG_BYTES, label="guest profile", private=True)
     try:
         cfg = decode_json_object(raw)
@@ -102,11 +120,11 @@ def prepare_guest(profile: Path, store: Path, pin: str) -> GuestImage:
     kernel = read_operator_file(Path(cfg["kernel"]), limit=64 * 1024 * 1024, label="guest kernel")
     if sha256(init).hexdigest() != cfg["init_sha256"] or sha256(kernel).hexdigest() != cfg["kernel_sha256"]:
         raise ConfigurationError("Guest boot input digest mismatch")
-    image = build_initramfs(init, application)
+    image = build_initramfs(init, application, resolver=world is not None)
     manifest = canonical_json({
-        **PLAN_SETTINGS, "profile_sha256": sha256(raw).hexdigest(),
+        **settings, "profile_sha256": sha256(raw).hexdigest(),
         "application_sha256": pin, "init_sha256": cfg["init_sha256"], "kernel_sha256": cfg["kernel_sha256"],
         "initramfs_sha256": sha256(image).hexdigest(), "qemu_sha256": cfg["qemu_sha256"],
         "machine": machine, "qemu_version": list(version), "firmware_sha256": dict(firmware.files),
     })
-    return GuestImage(kernel, image, firmware, version, cfg["qemu_sha256"], manifest, runs)
+    return GuestImage(kernel, image, firmware, version, cfg["qemu_sha256"], manifest, runs, world)

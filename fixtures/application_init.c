@@ -7,12 +7,14 @@
 #include <grp.h>
 #include <inttypes.h>
 #include <linux/rtnetlink.h>
+#include <net/if.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/reboot.h>
@@ -212,6 +214,85 @@ static int64_t nanoseconds(void)
     return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
+#include "application_services.h"
+
+static const char *world;
+static pid_t server;
+static int service_pipe, stop_pipe;
+static char exchanges[2048];
+
+// Ask the guest kernel for a route without sending any packet.
+static int unreachable(const struct sockaddr *addr, socklen_t length)
+{
+    int fd = socket(addr->sa_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return 0;
+    int denied = connect(fd, addr, length) < 0 && errno == ENETUNREACH;
+    return close(fd) == 0 && denied;
+}
+
+static int start_services(void)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct ifreq lo = {.ifr_name = "lo"};
+    if (fd < 0 || ioctl(fd, SIOCGIFFLAGS, &lo) ||
+        !(lo.ifr_flags & IFF_LOOPBACK) || (lo.ifr_flags & IFF_UP))
+        return 0;
+    lo.ifr_flags |= IFF_UP;
+    if (ioctl(fd, SIOCSIFFLAGS, &lo) || close(fd))
+        return 0;
+    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons(80),
+                             .sin_addr.s_addr = htonl(0xc0000201)};
+    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = htons(80),
+                              .sin6_addr.s6_addr = {0x20, 1, 0x0d, 0xb8, [15] = 1}};
+    int channel[2], stop[2];
+    if (!unreachable((struct sockaddr *)&v4, sizeof v4) ||
+        !unreachable((struct sockaddr *)&v6, sizeof v6) ||
+        services_bind() || pipe2(channel, O_NONBLOCK | O_CLOEXEC) || pipe2(stop, O_CLOEXEC) ||
+        fcntl(channel[1], F_GETPIPE_SZ) < (int)sizeof exchanges)
+        return 0;
+    server = fork();
+    if (server < 0)
+        return 0;
+    if (!server) {
+        int null = open("/dev/null", O_RDWR | O_NOFOLLOW);
+        if (null < 0 || close(channel[0]) || close(stop[1]) || dup2(null, 0) || dup2(null, 1) != 1 ||
+            dup2(null, 2) != 2 || close(null) || limit(RLIMIT_CORE, 0) ||
+            limit(RLIMIT_AS, 32 * 1024 * 1024) || limit(RLIMIT_CPU, 4) ||
+            limit(RLIMIT_FSIZE, 0) || limit(RLIMIT_NOFILE, 16) || limit(RLIMIT_NPROC, 1) ||
+            setgroups(0, NULL) || setresgid(65533, 65533, 65533) ||
+            setresuid(65533, 65533, 65533) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+            write(channel[1], "R", 1) != 1)
+            _exit(1);
+        services_loop(channel[1], stop[0], !strcmp(world, "broken-internet"));
+        _exit(0);
+    }
+    services_close();
+    service_pipe = channel[0];
+    stop_pipe = stop[1];
+    struct pollfd ready = {service_pipe, POLLIN, 0};
+    char byte;
+    return !close(channel[1]) && !close(stop[0]) && poll(&ready, 1, 500) == 1 && ready.revents == POLLIN &&
+           read(service_pipe, &byte, 1) == 1 && byte == 'R';
+}
+
+static int finish_services(void)
+{
+    int status;
+    struct pollfd done = {service_pipe, 0, 0};
+    if (close(stop_pipe) || poll(&done, 1, 500) != 1 || done.revents != POLLHUP ||
+        waitpid(server, &status, 0) != server || !WIFEXITED(status) || WEXITSTATUS(status))
+        return 0;
+    ssize_t n = read(service_pipe, exchanges, sizeof exchanges);
+    char extra;
+    if (n < 0 || n == sizeof exchanges || memchr(exchanges, 0, (size_t)n) ||
+        read(service_pipe, &extra, 1) != 0 || close(service_pipe))
+        return 0;
+    // The final exchange may be recorded after the application closes its sockets.
+    finish = nanoseconds();
+    return 1;
+}
+
 static int record_file(const struct inotify_event *event)
 {
     if (file_count == sizeof files / sizeof files[0] || event->wd != watch_id)
@@ -379,6 +460,9 @@ static void report(void)
     for (size_t i = 0; i < file_count; i++)
         if (!send_line(files[i]))
             return;
+    if (world && (!send_line(server ? "CHAMELEON NETWORK enabled\n" : "CHAMELEON NETWORK disabled\n") ||
+                  !send_line(exchanges)))
+        return;
     int64_t cpu = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000000LL +
                   (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) * 1000LL;
     int64_t rss = (int64_t)usage.ru_maxrss * 1024;
@@ -397,11 +481,11 @@ static void report(void)
         line[n++] = '-';
     line[n++] = '\n';
     line[n] = '\0';
-    if (send_line(line) && send_line("CHAMELEON END 2\n"))
+    if (send_line(line) && send_line(world ? "CHAMELEON END 3\n" : "CHAMELEON END 2\n"))
         tcdrain(1);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     if (getpid() != 1 || getuid() != 0)
         return 1;
@@ -417,14 +501,21 @@ int main(void)
     cfmakeraw(&term);
     if (tcsetattr(1, TCSANOW, &term))
         goto poweroff;
-    if (!preflight() || !scratch_ready()) {
+    if (argc == 2)
+        world = argv[1];
+    if (argc > 2 || (world && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&
+                     strcmp(world, "broken-internet")) || !preflight() ||
+        (world && strcmp(world, "blackout") && !start_services()) || !scratch_ready()) {
         if (send_line("CHAMELEON REFUSED 1\n"))
             tcdrain(1);
         goto poweroff;
     }
-    if (!send_line("CHAMELEON READY 2\n"))
+    if (world ? (!send_line("CHAMELEON READY 3 ") || !send_line(world) || !send_line("\n"))
+              : !send_line("CHAMELEON READY 2\n"))
         goto poweroff;
     supervise();
+    if (server && (finish <= 0 || !finish_services()))
+        goto poweroff;
     report();
 
 poweroff:

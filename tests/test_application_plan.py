@@ -51,6 +51,15 @@ class ApplicationPlanTests(unittest.TestCase):
         self.assertNotEqual(self.prepare(qemu_sha256="1" * 64).digest, image.digest)
         self.assertNotEqual(self.prepare(runs="/different").digest, image.digest)
 
+    def test_explicit_world_plans_share_one_image_and_require_distinct_approvals(self):
+        legacy = self.prepare()
+        images = [prepare_guest(self.profile, self.store, self.pin, world=name)
+                  for name in ("blackout", "ghost-internet", "broken-internet")]
+        self.assertEqual(len({item.digest for item in [legacy, *images]}), 4)
+        self.assertEqual(len({item.initramfs for item in images}), 1)
+        self.assertEqual(len({json.loads(item.manifest)["profile_sha256"] for item in images}), 1)
+        self.assertNotEqual(images[0].initramfs, legacy.initramfs)
+
     def test_rejects_unapproved_boot_and_runtime_options(self):
         for changes in ({"kernel_sha256": "0" * 64}, {"init_sha256": "0" * 64}, {"kernel": "relative"},
                         {"application_sha256": "0" * 64}, {"qemu_version": [10, 2, True]},

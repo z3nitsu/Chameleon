@@ -1,6 +1,6 @@
 # Application intake and disposable guests
 
-The v0.2 development CLI identifies and retains an authorized, harmless Linux application as data. Inspection, import, verification and planning never invoke the program, its interpreter or a dependency resolver. A separate command runs an approved static executable only inside a new diskless Blackout guest. The existing fixture controllers and workspace have no application launch endpoint.
+The v0.2 development CLI identifies and retains an authorized, harmless Linux application as data. Inspection, import, verification and planning never invoke the program, its interpreter or a dependency resolver. A separate command runs an approved static executable only inside a fresh diskless guest. The existing fixture controllers and workspace have no application launch endpoint.
 
 ## Inspect a file
 
@@ -92,6 +92,29 @@ python -m chameleon application run --store "$private/objects" --sha256 "$PIN" \
 The command constructs a fresh in-memory boot image and starts one paused KVM guest with one vCPU and 256 MiB memory. There is no persistent domain, disk, NIC, shared folder or host command fallback. The [host admission checks](THREAT_MODEL.md#assets-and-trust-boundaries) precede resume. The supervisor checks guest mounts, interfaces and routes. It runs `/application` with UID and GID 65534, cleared supplementary groups, no new privileges, no command arguments, `LANG=C` and null stdin. It limits execution to three seconds and retains at most 4096 combined stdout and stderr bytes. Overflow ends the run with a guest error. The host enforces a 16 KiB console cap and a separate 45-second provider budget. Use a host quota for aggregate storage.
 
 Exit status zero requires a successful guest exit, complete console protocol and confirmed QEMU retirement. A timeout, nonzero exit, signal, cancellation or uncertain result returns a nonzero CLI status. A lost resume acknowledgement never triggers automatic redispatch. A new invocation is a new run.
+
+## Isolated application worlds
+
+Build the current supervisor with its adjacent [service implementation](../fixtures/application_services.h). To exercise DNS and HTTP, substitute the [world example](../fixtures/application_world_example.c) for `application_example.c` in the build steps. Review the resulting hashes, update the private profile and import the new example. The example checks its guest privileges, requests an A record for `fixture.test` and then requests `/` directly from loopback even if DNS failed. It creates, truncates and unlinks an empty file named for the outcome.
+
+| Explicit world | Guest DNS on UDP 53 | Guest HTTP on TCP 80 | Expected file |
+| --- | --- | --- | --- |
+| `blackout` | Disabled | Disabled | `/tmp/offline.tmp` |
+| `ghost-internet` | 127.0.0.1 | 200 | `/tmp/online.tmp` |
+| `broken-internet` | NXDOMAIN | 503 | `/tmp/unavailable.tmp` |
+
+Use the same profile and binary for every world. Select the world in **both** commands and independently review each returned plan digest before assigning `PLAN`. Omitting `--world` selects the earlier Blackout protocol for compatibility. Explicit selection requires the version three supervisor protocol.
+
+```sh
+WORLD=ghost-internet
+python -m chameleon application plan --store "$private/objects" --sha256 "$PIN" \
+  --profile "$private/guest.json" --world "$WORLD"
+# After reviewing this world's plan and setting PLAN
+python -m chameleon application run --store "$private/objects" --sha256 "$PIN" \
+  --profile "$private/guest.json" --world "$WORLD" --plan-sha256 "$PLAN" --authorize-guest
+```
+
+Each explicit world boots the same image with a loopback-only resolver file. Blackout leaves loopback down. The other worlds start a separate unprivileged service inside the guest. It has no upstream resolver, proxy or route to another machine. This provider supports plain single-question IPv4 A lookups without extensions and HTTP/1.0 or HTTP/1.1 GET with one Host header, no body, and a simple path. Hostnames use ASCII letters, digits, dots and hyphens up to 63 characters. Paths use letters, digits, dots, underscores, slashes and hyphens up to 64 characters. HTTP requests have a 2048-byte limit and a 250 ms header deadline. Responses have empty bodies. HTTPS, arbitrary IP interception, shaped worlds and shared services across guests are outside this provider.
 
 ## Guest observations
 

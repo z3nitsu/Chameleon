@@ -103,6 +103,9 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "import":
                 output = import_application(args.source, args.store[0], args.sha256[0])
             elif args.action in ("plan", "run"):
+                if args.world and len(args.world) != 1:
+                    raise ConfigurationError("Supply --world at most once")
+                world = args.world[0] if args.world else None
                 if len(args.profile) != 1:
                     raise ConfigurationError("Supply --profile exactly once")
                 if args.action == "run":
@@ -112,13 +115,13 @@ def main(argv: list[str] | None = None) -> int:
                         raise ConfigurationError("Supply the guest authorization and plan digest once")
                     output = run_application(
                         args.profile[0], args.store[0], args.sha256[0],
-                        plan_sha256=args.plan_sha256[0], authorized=True,
+                        plan_sha256=args.plan_sha256[0], authorized=True, world=world,
                     )
                     print(json.dumps(output, indent=2, sort_keys=True))
                     return 0 if output["ok"] else 1
                 from .application_guest import prepare_guest
 
-                image = prepare_guest(args.profile[0], args.store[0], args.sha256[0])
+                image = prepare_guest(args.profile[0], args.store[0], args.sha256[0], world=world)
                 output = {"ok": True, "plan_sha256": image.digest, "plan": json.loads(image.manifest),
                           "execution_allowed": False}
             else:

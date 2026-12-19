@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Provision and retire one directly owned, initially paused Blackout guest."""
+"""Provision and retire one directly owned, initially paused zero-NIC guest."""
 
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -10,7 +10,7 @@ import signal
 import socket
 from uuid import UUID
 
-from .application_guest import BOOT_ARGS, MEMORY_MIB, SERIAL_LIMIT, GuestImage
+from .application_guest import MEMORY_MIB, SERIAL_LIMIT, GuestImage, plan_settings
 from .connected_qemu_runtime import _thread_ids
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .host_link_identity import _open_directory, _read_entry, _require_procfs, pin_network_namespace
@@ -55,7 +55,8 @@ def _argv(image: GuestImage, run_id: str, kernel: int, initrd: int, serial: int,
         "-machine", f"{machine},usb=off,vmport=off,dump-guest-core=off,acpi=on",
         "-accel", "kvm", "-cpu", "host", "-m", f"{MEMORY_MIB}M", "-smp", "1",
         "-sandbox", _SANDBOX, "-L", image.firmware.directory, "-bios", NATIVE_QEMU_BIOS,
-        "-kernel", f"/proc/self/fd/{kernel}", "-initrd", f"/proc/self/fd/{initrd}", "-append", BOOT_ARGS,
+        "-kernel", f"/proc/self/fd/{kernel}", "-initrd", f"/proc/self/fd/{initrd}",
+        "-append", plan_settings(image.world)["kernel_arguments"],
         "-add-fd", f"set=0,fd={serial},opaque=serial0-source",
         "-chardev", "file,id=charserial0,path=/dev/fdset/0,append=on",
         "-device", "isa-serial,id=serial0,chardev=charserial0",

@@ -16,6 +16,7 @@ from . import boot_artifacts as boot
 from .application_guest import SERIAL_LIMIT, parse_console, prepare_guest
 from .application_recovery import ACTIVE as _ACTIVE, STAGES as _STAGES, _validate_prefix, lock_root, publish_record, reconcile
 from .application_vm import provision
+from .application_worlds import SERVICE_COLLECTOR
 from .config import ConfigurationError, decode_json_object
 from .controller import Budget, RunCancelled
 from .evidence_manifest import canonical_json
@@ -33,7 +34,14 @@ def _guest_outcome(raw: bytes, plan: bytes = b"{}") -> tuple[str, dict[str, obje
     if raw in (b"CHAMELEON REFUSED 1\n", b"CHAMELEON REFUSED 1\r\n"):
         return "guest-refused", None
     try:
-        result = parse_console(raw, require_trace=decode_json_object(plan).get("collector") == "application-console-v2")
+        settings = decode_json_object(plan)
+        collector = settings.get("collector")
+        if collector == SERVICE_COLLECTOR:
+            from .application_console import parse_world_trace
+
+            result = parse_world_trace(raw, settings.get("world")).result
+        else:
+            result = parse_console(raw, require_trace=collector == "application-console-v2")
     except ConfigurationError:
         return "invalid-console", None
     if result["kind"] == "exit":
@@ -63,11 +71,11 @@ def _capture(directory: int, writer: int, flags: int) -> bytes:
 
 
 def run_application(
-    profile: Path, store: Path, pin: str, *, plan_sha256: str, authorized: bool,
+    profile: Path, store: Path, pin: str, *, plan_sha256: str, authorized: bool, world: str | None = None,
 ) -> dict[str, object]:
     if authorized is not True or sys.platform != "linux":
         raise ConfigurationError("Explicit authorization for a Linux guest run is required")
-    image = prepare_guest(profile, store, pin)
+    image = prepare_guest(profile, store, pin, world=world)
     if plan_sha256 != image.digest:
         raise ConfigurationError("The reviewed guest plan does not match")
     root = image.runs

@@ -5,6 +5,7 @@ import argparse
 from pathlib import Path
 from typing import Never
 
+from .application_worlds import APPLICATION_WORLDS
 from .paired_launch import add_qualification_arguments, add_transfer_requirements
 from .worlds import DEFAULT_TIMEOUT_SECONDS
 
@@ -75,6 +76,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     recover = intake.add_parser("recover", help="Reconcile an interrupted run without starting a guest", allow_abbrev=False)
     recover.add_argument("runs", type=Path, help="Private run root from the guest profile")
     for operation in (plan, guest):
+        operation.add_argument("--world", choices=APPLICATION_WORLDS, action="append",
+                               help="Select a zero-NIC application world. Omit for legacy Blackout.")
         operation.add_argument("--profile", type=Path, required=True, action="append", help="Private approved guest profile")
     for operation in (retain, check, plan, guest):
         operation.add_argument("--store", type=Path, action="append", required=True, help="Existing private directory")
