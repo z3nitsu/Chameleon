@@ -25,11 +25,13 @@ from .qemu_guard_retirement import prove_qemu_guard_absent
 STAGES = ("dispatch", "owner", "admitted", "resumed", "retired")
 ACTIVE = "active"
 CHECKPOINTS = tuple(f"service-{i}.json" for i in range(1, MAX_EXCHANGES + 1))
+TLS_CHECKPOINTS = tuple(f"tls-start-{i}.json" for i in range(1, MAX_EXCHANGES + 1))
 
 
-def partial_services(read: Callable[[str], bytes], run_id: str, count: int) -> dict:
+def partial_services(read: Callable[[str], bytes], run_id: str, count: int, tls_count: int = 0) -> dict:
     plan = decode_json_object(read("plan.json"))
-    if plan.get("collector") not in SERVICE_COLLECTORS or not 1 <= count <= MAX_EXCHANGES:
+    if (plan.get("collector") not in SERVICE_COLLECTORS or not 1 <= max(count, tls_count) <= MAX_EXCHANGES
+            or min(count, tls_count) < 0):
         raise ConfigurationError("Unexpected service checkpoints")
     attempts = []
     for name in CHECKPOINTS[:count]:
@@ -39,6 +41,15 @@ def partial_services(read: Callable[[str], bytes], run_id: str, count: int) -> d
             raise ConfigurationError("Invalid service checkpoint")
         attempts.append(attempt)
     partial = {"complete": False, "attempts": attempts}
+    if tls_count:
+        starts = []
+        for name in TLS_CHECKPOINTS[:tls_count]:
+            data = read(name)
+            start = decode_json_object(data)["tls_start"]
+            if data != canonical_json({"run_id": run_id, "tls_start": start}):
+                raise ConfigurationError("Invalid TLS checkpoint")
+            starts.append(start)
+        partial["tls_starts"] = starts
     validate_attempts(journal_policy(plan), partial)
     return partial
 
@@ -151,7 +162,8 @@ def reconcile(
             or initial.st_dev != os.fstat(parent).st_dev or stat.S_IMODE(initial.st_mode) != 0o700
         ):
             raise ConfigurationError("Unsafe recovery directory")
-        allowed = {"plan.json", "start.json", "receipt.json", "console.raw", *CHECKPOINTS, *(s + ".json" for s in STAGES)}
+        allowed = {"plan.json", "start.json", "receipt.json", "console.raw",
+                   *CHECKPOINTS, *TLS_CHECKPOINTS, *(s + ".json" for s in STAGES)}
         names = set()
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -176,14 +188,18 @@ def reconcile(
             raise ConfigurationError("Recovery console identity differs")
         stages = _validate_prefix(read, names, run_id)
         saved = names.intersection(CHECKPOINTS)
+        tls = names.intersection(TLS_CHECKPOINTS)
         extra = {}
-        if saved:
-            if "admitted" not in stages or saved != set(CHECKPOINTS[:len(saved)]):
+        if saved or tls:
+            if ("admitted" not in stages or saved != set(CHECKPOINTS[:len(saved)])
+                    or tls != set(TLS_CHECKPOINTS[:len(tls)])):
                 raise ConfigurationError("Unexpected service checkpoint sequence")
-            partial = partial_services(read, run_id, len(saved))
+            partial = partial_services(read, run_id, len(saved), len(tls))
             if "retired" in stages:
-                attempts = stages["retired"]["facts"]["services"]["attempts"]
-                if canonical_json(attempts[:len(saved)]) != canonical_json(partial["attempts"]):
+                services = stages["retired"]["facts"]["services"]
+                if (canonical_json(services["attempts"][:len(saved)]) != canonical_json(partial["attempts"])
+                        or canonical_json(services.get("tls_starts", [])[:len(tls)])
+                        != canonical_json(partial.get("tls_starts", []))):
                     raise ConfigurationError("Service checkpoints differ from retirement")
             else:
                 extra["partial_services"] = partial
@@ -209,6 +225,7 @@ def reconcile(
                 "ok": False, "outcome": "interrupted", "cleanup": cleanup, "result": None,
                 "console_bytes": len(raw), "console_sha256": sha256(raw).hexdigest(), "console_lease": lease,
                 "stages": stages, "started_ns": start["time_ns"], "finished_ns": time_ns(), **extra,
+                **({"service_session": start["service_session"]} if "service_session" in start else {}),
             }
             validate(run_id, receipt, read)
             data = canonical_json(receipt)

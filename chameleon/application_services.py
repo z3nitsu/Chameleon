@@ -75,8 +75,36 @@ class ServicePolicy:
         return asdict(self)
 
 
+def _validate_tls_starts(data: dict) -> None:
+    starts, attempts = data["tls_starts"], data["attempts"]
+    if type(starts) is not list or not 1 <= len(starts) <= MAX_EXCHANGES:
+        raise ValueError("Invalid TLS journal")
+    expected = [item["attempt"] for item in attempts if item["protocol"] == "https"]
+    if not data["complete"] and len(starts) == len(expected) + 1 and len(attempts) < MAX_EXCHANGES:
+        expected.append(len(attempts) + 1)
+    for start, index in zip(starts, expected, strict=True):
+        if (type(start) is not dict or start.keys() != {"attempt", "started_ns", "frame_bytes", "frame_sha256"}
+                or type(start["attempt"]) is not int or start["attempt"] != index
+                or type(start["frame_bytes"]) is not int or not 1 <= start["frame_bytes"] <= LIMITS[b"T"]
+                or type(start["frame_sha256"]) is not str or not re.fullmatch("[0-9a-f]{64}", start["frame_sha256"])):
+            raise ValueError("Invalid TLS start")
+        earliest = attempts[index - 2].get("finished_ns") if index > 1 else 0
+        latest = attempts[index - 1]["started_ns"] if index <= len(attempts) else 2**63 - 2
+        if earliest is None or type(start["started_ns"]) is not int or not earliest <= start["started_ns"] <= latest:
+            raise ValueError("TLS start is outside its exchange interval")
+
+
+def tls_summary(services: dict) -> dict:
+    """Only attribute a start to a request when an HTTPS observation follows it."""
+    starts = services.get("tls_starts")
+    if not starts:
+        return {}
+    return {"tls_starts": len(starts), "unresolved_tls_start": starts[-1]["attempt"] > len(services["attempts"])}
+
+
 def validate_attempts(policy: ServicePolicy, data: dict) -> None:
-    if (type(data) is not dict or data.keys() != {"complete", "attempts"} or type(data["complete"]) is not bool
+    if (type(data) is not dict or data.keys() - {"tls_starts"} != {"complete", "attempts"}
+            or type(data["complete"]) is not bool
             or type(data["attempts"]) is not list or len(data["attempts"]) > MAX_EXCHANGES):
         raise ValueError("Invalid service journal")
     previous = 0
@@ -113,6 +141,8 @@ def validate_attempts(policy: ServicePolicy, data: dict) -> None:
                 or (not lost and ready - start < policy.delay_ms * 1_000_000)):
             raise ValueError("Inconsistent service timing")
         previous = end
+    if "tls_starts" in data:
+        _validate_tls_starts(data)
 
 
 def check_certificate(pem: bytes, pin: str) -> None:

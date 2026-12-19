@@ -3,12 +3,13 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack
+from hashlib import sha256
 import socket
 from struct import Struct
 from threading import Barrier, Thread
 from time import monotonic_ns
 
-from .application_services import LIMITS, ServicePort
+from .application_services import LIMITS, MAX_EXCHANGES, ServicePort
 from .controller import Budget
 from .virtualization import PreflightError
 
@@ -42,6 +43,8 @@ class ServiceChannel:
         self.complete = False
         self.admitted = False
         self.checkpoint: Callable[[dict], None] | None = None
+        self.tls_checkpoint: Callable[[int, dict], None] | None = None
+        self.tls_starts: list[dict] = []
 
     def attach(self, stack: ExitStack) -> socket.socket:
         self.stream, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -65,11 +68,30 @@ class ServiceChannel:
                     raise PreflightError("Invalid service channel request")
                 payload = _read(self.stream, size, budget)
                 previous = len(self.port.attempts)
+                if self.port.tls is not None and op not in (b"T", b"R"):
+                    raise PreflightError("Interleaved service request during TLS")
+                if op == b"R" and self.port.tls is None:
+                    raise PreflightError("Unexpected service reset")
+                if op == b"T" and self.port.tls is None:
+                    if not size or previous >= MAX_EXCHANGES:
+                        raise PreflightError("Invalid TLS start")
+                    # Persist only a fingerprint of the first input frame, before
+                    # returning any handshake bytes. It need not be a full ClientHello.
+                    start = {"attempt": previous + 1, "started_ns": monotonic_ns(),
+                             "frame_bytes": size, "frame_sha256": sha256(payload).hexdigest()}
+                    self.tls_starts.append(start)
+                    if self.tls_checkpoint:
+                        self.tls_checkpoint(len(self.tls_starts), start)
+                    budget.check()
                 out, reply = self.port.exchange(op, payload)
                 if len(reply) > 8192:
                     raise PreflightError("Service reply exceeds channel limit")
                 budget.check()
                 self.stream.sendall(_FRAME.pack(out, len(reply)) + reply)
+                if op == b"R":
+                    # The guest closed a TLS stream without a complete request.
+                    # End collection with an unresolved start, never a clean EOF.
+                    return
                 if len(self.port.attempts) != previous:
                     observation = self.port.attempts[-1]
                     if observation["outcome"] == "prepared":
@@ -92,4 +114,5 @@ class ServiceChannel:
                 # descriptor. Hold its lease until the final writer has stopped.
                 self.worker.join()
                 self.complete = False
-        return {"complete": self.complete, "attempts": list(self.port.attempts)}
+        return {"complete": self.complete, "attempts": list(self.port.attempts),
+                **({"tls_starts": list(self.tls_starts)} if self.tls_starts else {})}

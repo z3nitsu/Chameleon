@@ -11,7 +11,7 @@ from .application_guest import MEMORY_MIB
 from .application_packets import PACKET_COLLECTOR
 from .application_recovery import STAGES
 from .application_run import read_verified_run
-from .application_services import SHARED_COLLECTOR
+from .application_services import SHARED_COLLECTOR, tls_summary
 from .application_trace import _validate_plan
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
@@ -69,6 +69,7 @@ def _summarize(receipt: dict, pin: str) -> dict:
             "requests": len(attempts),
             "responses_written": sum(x["outcome"] == "written" for x in attempts),
             "responses_dropped": sum(x["outcome"] == "dropped" for x in attempts),
+            **tls_summary(services),
         }
     if receipt["result"] and "packet_queue" in receipt["result"]:
         result["packet_queue"] = receipt["result"]["packet_queue"]

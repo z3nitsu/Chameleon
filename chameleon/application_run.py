@@ -16,9 +16,9 @@ from . import boot_artifacts as boot
 from .application_channel import ServiceChannel
 from .application_guest import SERIAL_LIMIT, GuestImage, parse_console, prepare_guest
 from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
-from .application_services import SHARED_COLLECTOR, ServicePolicy
+from .application_services import SHARED_COLLECTOR, ServicePolicy, tls_summary
 from .application_recovery import (
-    ACTIVE as _ACTIVE, CHECKPOINTS, STAGES as _STAGES, _validate_prefix, lock_root,
+    ACTIVE as _ACTIVE, CHECKPOINTS, TLS_CHECKPOINTS, STAGES as _STAGES, _validate_prefix, lock_root,
     partial_services, publish_record, reconcile,
 )
 from .application_vm import provision
@@ -156,8 +156,10 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             fcntl.flock(serial, fcntl.LOCK_EX | fcntl.LOCK_NB)
             info = os.fstat(serial)
             lease = {"device": info.st_dev, "inode": info.st_ino}
+            binding = {"service_session": {"version": 1, "session": channel.identity["session"],
+                                           "group_sha256": channel.identity["group_sha256"]}} if channel else {}
             save("start.json", canonical_json({"run_id": run_id, "plan_sha256": plan_sha256, "time_ns": started,
-                                               "console_lease": lease}))
+                                               "console_lease": lease, **binding}))
             rename_noreplace(parent.fd, current, _ACTIVE)
             current = _ACTIVE
             os.fsync(parent.fd)
@@ -168,6 +170,9 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                 if channel:
                     channel.checkpoint = lambda item: save(
                         CHECKPOINTS[item["attempt"] - 1], canonical_json({"run_id": run_id, "observation": item})
+                    )
+                    channel.tls_checkpoint = lambda index, item: save(
+                        TLS_CHECKPOINTS[index - 1], canonical_json({"run_id": run_id, "tls_start": item})
                     )
                     provision(image, serial, budget, record, channel)
                 else:
@@ -193,7 +198,7 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                 "schema_version": 2, "run_id": run_id, "plan_sha256": plan_sha256, "console_lease": lease,
                 "ok": ok, "outcome": outcome, "cleanup": cleanup, "result": result,
                 "console_bytes": len(raw), "console_sha256": sha256(raw).hexdigest(),
-                "stages": stages, "started_ns": started, "finished_ns": time_ns(),
+                "stages": stages, "started_ns": started, "finished_ns": time_ns(), **binding,
             }
             data = canonical_json(receipt)
             save("receipt.json", data)
@@ -239,11 +244,22 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
     if version == 2:
         lease = receipt["console_lease"]
         fields = _RECEIPT_FIELDS
+        if "service_session" in receipt:
+            fields = fields | {"service_session"}
+            binding = receipt["service_session"]
+            if (decode_json_object(read("plan.json")).get("collector") not in SERVICE_COLLECTORS
+                    or type(binding) is not dict or binding.keys() != {"version", "session", "group_sha256"}
+                    or type(binding["version"]) is not int or binding["version"] != 1
+                    or not re.fullmatch("[a-f0-9]{32}", binding["session"])
+                    or not re.fullmatch("[a-f0-9]{64}", binding["group_sha256"])):
+                raise ValueError
+            start["service_session"] = binding
         if "partial_services" in receipt:
             fields = fields | {"partial_services"}
             partial = receipt["partial_services"]
+            saved = partial_services(read, run_id, len(partial["attempts"]), len(partial.get("tls_starts", [])))
             if (receipt["outcome"] != "interrupted" or "retired" in stages or "admitted" not in stages
-                    or canonical_json(partial) != canonical_json(partial_services(read, run_id, len(partial["attempts"])))):
+                    or canonical_json(partial) != canonical_json(saved)):
                 raise ValueError
         if (
             receipt.keys() != fields or type(lease) is not dict or lease.keys() != {"device", "inode"}
@@ -255,6 +271,13 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
         observed = _validate_prefix(read, {name + ".json" for name in stages}, run_id)
         if canonical_json(observed) != canonical_json(stages):
             raise ValueError
+        if "service_session" in start and "admitted" in observed:
+            facts = observed["admitted"]["facts"]
+            if any(start["service_session"][k] != facts[k] for k in ("session", "group_sha256")):
+                raise ValueError
+            services = observed.get("retired", {}).get("facts", {}).get("services", receipt.get("partial_services"))
+            if services and "tls_starts" not in services and any(a["protocol"] == "https" for a in services["attempts"]):
+                raise ValueError
     if plan != receipt["plan_sha256"] or read("start.json") != canonical_json(start):
         raise ValueError
     if version == 1:
@@ -331,8 +354,11 @@ def verify_run(directory: Path, receipt_sha256: str) -> dict[str, object]:
     """Check retained records without opening the store, boot files or KVM."""
     receipt, _ = read_verified_run(directory, receipt_sha256)
     result = receipt["result"] or {}
+    services = receipt["stages"].get("retired", {}).get("facts", {}).get("services", receipt.get("partial_services"))
     return {
         "ok": True, "run_id": directory.name, "receipt_sha256": receipt_sha256, "plan_sha256": receipt["plan_sha256"],
         "run_ok": receipt["ok"], "outcome": receipt["outcome"], "cleanup": receipt["cleanup"],
         **({"packet_queue": result["packet_queue"]} if "packet_queue" in result else {}),
+        **({"service_session": receipt["service_session"]} if "service_session" in receipt else {}),
+        **({"service_complete": services["complete"], **tls_summary(services)} if services else {}),
     }

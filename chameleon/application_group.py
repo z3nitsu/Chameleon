@@ -13,7 +13,7 @@ from .application_channel import ServiceChannel
 from .application_guest import GuestImage, MEMORY_MIB, prepare_guest
 from .application_packets import read_scheduler
 from .application_run import _run_prepared
-from .application_services import ServicePolicy, SharedInternet
+from .application_services import ServicePolicy, SharedInternet, tls_summary
 from .config import ConfigurationError, MAX_CONFIG_BYTES, decode_json_object
 from .evidence_manifest import canonical_json
 from .operator_files import read_operator_file
@@ -117,7 +117,8 @@ def shared_applications(path: Path, store: Path, *, key: Path | None = None, pin
             try:
                 result = _run_prepared(image, store, cancel, channel)
                 attempts = channel.port.attempts
-                return {**result, "service_complete": channel.complete, "attempts": attempts}
+                return {**result, "service_complete": channel.complete, "attempts": attempts,
+                        **tls_summary({"attempts": attempts, "tls_starts": channel.tls_starts})}
             except (ValueError, OSError, RuntimeError):
                 return {"ok": False, "outcome": "unresolved", "cleanup": "unconfirmed"}
             finally:
