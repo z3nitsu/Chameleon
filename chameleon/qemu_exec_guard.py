@@ -65,6 +65,36 @@ try:
         os.fchdir(firmware_fd)
     finally:
         os.close(firmware_fd)
+    if sys.argv[-2:] == ["-nic", "none"]:
+        # Keep the already connected QMP socketpair. Prohibit new endpoints
+        # before the emulator or any of its worker threads can run.
+        import errno
+        import socket
+        lib = ctypes.CDLL("libseccomp.so.2")
+        lib.seccomp_init.argtypes = [ctypes.c_uint32]
+        lib.seccomp_init.restype = ctypes.c_void_p
+        lib.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+        lib.seccomp_load.argtypes = [ctypes.c_void_p]
+        lib.seccomp_release.argtypes = [ctypes.c_void_p]
+        lib.seccomp_release.restype = None
+        ctx = lib.seccomp_init(0x7fff0000)  # SCMP_ACT_ALLOW
+        if not ctx:
+            os._exit(126)
+        for syscall in (b"socket", b"bind", b"connect", b"listen", b"accept", b"accept4", b"io_uring_setup"):
+            nr = lib.seccomp_syscall_resolve_name(syscall)
+            if nr < 0 or lib.seccomp_rule_add(ctx, 0x00050000 | errno.EPERM, nr, 0):
+                os._exit(126)
+        if lib.seccomp_load(ctx):
+            os._exit(126)
+        lib.seccomp_release(ctx)
+        for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX, socket.AF_PACKET, socket.AF_NETLINK):
+            try:
+                socket.socket(family, socket.SOCK_DGRAM).close()
+            except OSError as exc:
+                if exc.errno == errno.EPERM:
+                    continue
+            os._exit(126)
+        resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
     os.execve(executable, sys.argv[8:], {})
     os._exit(126)
 except Exception:
@@ -105,7 +135,7 @@ def require_qemu_guard_preflight(*, source_uid: int, serial_limit_bytes: int) ->
 def spawn_guarded_qemu(
     argv: tuple[str, ...], *, executable_fd: int, inherited: tuple[int, ...],
     release_fd: int, firmware_fd: int, serial_limit_bytes: int, source_uid: int, budget: Budget,
-    claim_dispatch: Callable[[], None], executable_path: str = _QEMU_EMULATOR,
+    claim_dispatch: Callable[[], None], executable_path: str = _QEMU_EMULATOR, blackout: bool = False,
 ) -> subprocess.Popen[bytes]:
     """Launch the caller's prevalidated QEMU argv as a directly owned child.
 
@@ -123,16 +153,18 @@ def spawn_guarded_qemu(
     if not callable(claim_dispatch):
         raise QemuExecGuardError("Guarded QEMU launch requires a durable dispatch claim")
     gid = _checked_guard_gid(source_uid=source_uid, serial_limit_bytes=serial_limit_bytes)
-    if type(inherited) is not tuple or len(inherited) != 5:
-        raise QemuExecGuardError("Guarded QEMU launch requires exactly five inherited guest descriptors")
+    if type(blackout) is not bool or type(inherited) is not tuple or len(inherited) != (4 if blackout else 5):
+        raise QemuExecGuardError("Guarded QEMU launch requires the exact inherited guest descriptors")
     descriptors = (executable_fd, *inherited, release_fd, firmware_fd)
-    if any(type(fd) is not int or not 3 <= fd <= _MAX_NUMBER for fd in descriptors) or len(set(descriptors)) != 8:
+    if any(type(fd) is not int or not 3 <= fd <= _MAX_NUMBER for fd in descriptors) or len(set(descriptors)) != len(descriptors):
         raise QemuExecGuardError("Guarded QEMU launch requires distinct inherited descriptors")
     if (
         not _is_canonical_executable_path(executable_path)
         or type(argv) is not tuple or not 4 <= len(argv) <= _MAX_ARGV // 2
         or any(type(arg) is not str or not arg or len(arg) > _MAX_ARGV or not arg.isascii() or not arg.isprintable() for arg in argv)
         or argv[:4] != (executable_path, "-S", "-nodefaults", "-no-user-config")
+        or (argv[-2:] == ("-nic", "none")) != blackout
+        or (blackout and (argv.count("-nic") != 1 or "-netdev" in argv or "-net" in argv))
         or sum(len(arg) + 1 for arg in argv) > _MAX_ARGV
     ):
         raise QemuExecGuardError("Guarded QEMU launch requires the bounded, paused QEMU executable argv")

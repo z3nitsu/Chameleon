@@ -41,6 +41,8 @@ class QmpStatus:
 class _Command(StrEnum):
     CAPABILITIES = "qmp_capabilities"
     QUERY_STATUS = "query-status"
+    QUERY_PCI = "query-pci"
+    QUERY_BLOCK = "query-block"
     CONTINUE = "cont"
     QUIT = "quit"
 
@@ -194,6 +196,12 @@ class _QmpMonitor:
             remaining = remaining[sent:]
 
     def _command(self, command: _Command, budget: Budget) -> dict[str, object]:
+        result = self._request(command, budget)
+        if type(result) is not dict:
+            raise QmpMonitorError("QMP reply does not contain a valid success object")
+        return result
+
+    def _request(self, command: _Command, budget: Budget) -> object:
         if type(command) is not _Command or self._request_id == _MAX_INTEGER:
             raise QmpMonitorError("QMP command or request sequence is outside the reviewed profile")
         events = 0
@@ -215,7 +223,7 @@ class _QmpMonitor:
                 raise QmpMonitorError("QMP reply does not match the outstanding request")
             if reply.keys() == {"error", "id"}:
                 raise QmpMonitorError("QMP rejected the requested operation")
-            if reply.keys() != {"return", "id"} or type(reply["return"]) is not dict:
+            if reply.keys() != {"return", "id"}:
                 raise QmpMonitorError("QMP reply does not contain a valid success object")
             # Keep a fully parsed matching ACK even if cancellation arrives now.
             return reply["return"]
@@ -250,6 +258,29 @@ class _QmpMonitor:
         """Return the monitor's reported run state."""
         with self._operation(budget):
             return self._status(budget)
+
+    def require_diskless_q35(self, budget: Budget) -> None:
+        """Require just the Q35 host, ISA, SATA and SMBus controllers on bus zero."""
+        with self._operation(budget):
+            if self._status(budget).status != "prelaunch" or self._request(_Command.QUERY_BLOCK, budget) != []:
+                raise QmpMonitorError("Expected a prelaunch guest without block devices")
+            buses = self._request(_Command.QUERY_PCI, budget)
+            if (
+                type(buses) is not list or len(buses) != 1 or type(buses[0]) is not dict
+                or type(buses[0].get("bus")) is not int or buses[0]["bus"] != 0
+                or type(buses[0].get("devices")) is not list
+            ):
+                raise QmpMonitorError("Unexpected guest PCI bus inventory")
+            remaining = {(0, 0, 0x0600), (31, 0, 0x0601), (31, 2, 0x0106), (31, 3, 0x0c05)}
+            for entry in buses[0]["devices"]:
+                if type(entry) is not dict or type(entry.get("class_info")) is not dict or "pci_bridge" in entry:
+                    raise QmpMonitorError("Unexpected guest PCI device")
+                key = (entry.get("slot"), entry.get("function"), entry["class_info"].get("class"))
+                if any(type(n) is not int for n in key) or key not in remaining:
+                    raise QmpMonitorError("Unexpected guest PCI function")
+                remaining.remove(key)
+            if remaining:
+                raise QmpMonitorError("Incomplete guest PCI inventory")
 
     def resume_paused(self, budget: Budget) -> None:
         """Require a fresh paused observation before sending one continue request."""

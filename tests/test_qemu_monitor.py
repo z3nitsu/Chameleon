@@ -101,6 +101,29 @@ class QmpMonitorTests(unittest.TestCase):
     def monitor(self, channel, *, budget=None):
         return open_qmp_monitor(channel, expected_version=VERSION, budget=budget or self.budget(), operator_authorized=True)
 
+    def test_diskless_admission_requires_prelaunch_no_blocks_and_exact_pci_inventory(self):
+        devices = [{"slot": s, "function": f, "class_info": {"class": c}}
+                   for s, f, c in ((0, 0, 0x600), (31, 0, 0x601), (31, 2, 0x106), (31, 3, 0xc05))]
+        nic = {"slot": 1, "function": 0, "class_info": {"class": 0x200}}
+        for mode, inventory in (("ok", devices), ("paused", None), ("disk", None), ("nic", devices + [nic]),
+                                ("missing", devices[1:]), ("duplicate", devices + devices[:1]), ("bad", [None]),
+                                ("bridge", [dict(devices[0], pci_bridge={}), *devices[1:]])):
+            def scenario(peer):
+                peer.negotiate()
+                peer.status("paused" if mode == "paused" else "prelaunch")
+                if mode != "paused":
+                    peer.reply(peer.command("query-block"), [{}] if mode == "disk" else [])
+                if inventory is not None:
+                    peer.reply(peer.command("query-pci"), [{"bus": 0, "devices": inventory}])
+                peer.expect_closed()
+
+            with self.subTest(mode=mode), self.script(scenario) as channel, self.monitor(channel) as monitor:
+                if mode == "ok":
+                    monitor.require_diskless_q35(self.budget())
+                else:
+                    with self.assertRaises(QmpMonitorError):
+                        monitor.require_diskless_q35(self.budget())
+
     def test_negotiates_without_oob_and_correlates_fragmented_status_resume_and_quit(self):
         for paused in ("prelaunch", "paused"):
             with self.subTest(paused=paused):

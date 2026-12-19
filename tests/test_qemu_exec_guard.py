@@ -70,6 +70,16 @@ class GuardedQemuSpawnTests(unittest.TestCase):
             stdin=guard.subprocess.DEVNULL, stdout=guard.subprocess.DEVNULL, stderr=guard.subprocess.DEVNULL,
         )
 
+    def test_blackout_requires_four_descriptors_and_an_explicit_network_refusal(self):
+        argv = (*_ARGV, "-nic", "none")
+        for args, fds in ((_ARGV, _INHERITED[:4]), (argv, _INHERITED), (argv, _INHERITED[:3]),
+                          ((*_ARGV, "-netdev", "user", "-nic", "none"), _INHERITED[:4])):
+            with self.assertRaises(guard.QemuExecGuardError):
+                self._spawn(args, inherited=fds, blackout=True)
+        self.popen.assert_not_called()
+        self._spawn(argv, inherited=_INHERITED[:4], blackout=True)
+        self.assertEqual(self.popen.call_args.kwargs["pass_fds"], (_EXEC, *_INHERITED[:4], _RELEASE, _FIRMWARE))
+
     def test_alternate_argv0_must_exactly_match_the_enrolled_path_before_dispatch(self):
         alternate_argv = (_ALTERNATE_PATH, *_ARGV[1:])
         for argv, path in (
