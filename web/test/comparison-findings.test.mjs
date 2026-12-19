@@ -36,7 +36,7 @@ function report(version) {
   const baseline = cohort('1'.repeat(32)), candidate = cohort('2'.repeat(32));
   return {
     comparison_identity: { fixture: { id: 'application-guest', sha256: digest }, collectors: [{ id: collector_id, version }] },
-    ...(version === '3' ? { application_responses: [] } : {}),
+    ...(['3', '4'].includes(version) ? { application_responses: [] } : {}),
     baseline, candidate, limitations: [], findings: [], omitted_findings: 0, scopes: [], omitted_scopes: 0,
     omitted_resource_measurements: 0,
     resource_measurements: [...baseline.runs, ...candidate.runs].flatMap(({ experiment_id }) =>
@@ -50,10 +50,10 @@ function report(version) {
 }
 
 test('process extrema require the supervised trace and one consistent terminal sample', () => {
-  for (const version of ['2', '3']) assert.ok(validComparisonFindings(report(version)));
+  for (const version of ['2', '3', '4']) assert.ok(validComparisonFindings(report(version)));
   for (const change of [
     identity => { identity.fixture.id = 'other'; },
-    identity => { identity.collectors[0].version = '4'; },
+    identity => { identity.collectors[0].version = '5'; },
     (identity, row) => { identity.collectors.push({ id: 'other', version: '2' }); row.collector_id = 'other'; },
     (_, row) => { row.scope = 'thread'; },
     (_, row) => { row.metric = 'read_bytes'; },
@@ -106,4 +106,28 @@ test('application response codes require a supported world and evidence from the
   assert.equal(validComparisonFindings(input), false);
   row.observed_codes_differ = null;
   assert.ok(validComparisonFindings(input));
+});
+
+test('shared HTTPS evidence must reference a simulator observation', () => {
+  const input = report('4');
+  input.baseline.world.name = 'slow-internet';
+  input.candidate.world.name = 'custom';
+  const observed = (code, cohort) => {
+    const { experiment_id } = cohort.runs[0];
+    const example = reference(experiment_id, 'application-7');
+    example.observed_at.clock_domain = 'simulator';
+    example.raw_ref.artifact_id = 'application-retired';
+    return [{ code, runs: [{ experiment_id, observations: 1, example }] }];
+  };
+  const row = {
+    event_type: 'http-response', request: { method: 'GET', host: 'fixture.test:443', target: '/fixture' },
+    baseline: observed(200, input.baseline), candidate: observed(503, input.candidate), observed_codes_differ: true,
+  };
+  input.application_responses = [row];
+  assert.ok(validComparisonFindings(input));
+  row.request.host = 'other.test:443';
+  assert.equal(validComparisonFindings(input), false);
+  row.request.host = 'fixture.test:443';
+  row.candidate[0].runs[0].example.raw_ref.artifact_id = 'application-console';
+  assert.equal(validComparisonFindings(input), false);
 });

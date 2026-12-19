@@ -176,7 +176,7 @@ function validResources(report: ComparisonReport, runs: Run[], collectors: Set<s
   const metrics = new Set(['cpu_time_ns', 'memory_bytes', 'read_bytes', 'written_bytes']);
   const identity = report.comparison_identity;
   const applicationTrace = identity.fixture.id === 'application-guest' && identity.collectors.some(
-    collector => collector.id === 'application-trace' && ['2', '3'].includes(collector.version)
+    collector => collector.id === 'application-trace' && ['2', '3', '4'].includes(collector.version)
   );
   const capacity = runs.length * collectors.size * 2 * metrics.size;
   if (!Array.isArray(measurements) || measurements.length > 128
@@ -217,8 +217,9 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
   const rows = report.application_responses;
   const { fixture, collectors } = report.comparison_identity;
   const traced = fixture.id === 'application-guest' && collectors.length === 1
-    && collectors[0].id === 'application-trace' && collectors[0].version === '3';
+    && collectors[0].id === 'application-trace' && ['3', '4'].includes(collectors[0].version);
   if (!traced) return rows === undefined;
+  const shared = collectors[0].version === '4';
   if (!Array.isArray(rows) || rows.length > 128) return false;
   const totals = new Map<string, number>();
   const seen = new Set<string>();
@@ -227,6 +228,9 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
     const dns = row?.event_type === 'dns-response';
     if ((!dns && row?.event_type !== 'http-response') || !row.request || typeof row.request !== 'object') return false;
     const request = row.request;
+    if (shared && (dns ? !('name' in request && request.name === 'fixture.test')
+      : !('host' in request && ['fixture.test', 'fixture.test:443'].includes(request.host)
+          && request.target === '/fixture'))) return false;
     if (dns ? !('name' in request && typeof request.name === 'string' && request.query_type === 1)
       : !('host' in request && typeof request.host === 'string' && request.method === 'GET'
           && typeof request.target === 'string')) return false;
@@ -236,7 +240,9 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
       if (!Array.isArray(results) || results.length > 1) return false;
       if (!results.length) continue;
       const world = report[side].world.name;
-      const code = world === 'ghost-internet' ? (dns ? 0 : 200) : world === 'broken-internet' ? (dns ? 3 : 503) : null;
+      const normal = world === 'ghost-internet' || (shared && world === 'slow-internet');
+      const broken = world === 'broken-internet' || (shared && world === 'custom');
+      const code = normal ? (dns ? 0 : 200) : broken ? (dns ? 3 : 503) : null;
       const result = results[0];
       if (code === null || result?.code !== code || !Array.isArray(result.runs)
         || !integer(result.runs.length, 1, report[side].runs.length)) return false;
@@ -245,7 +251,9 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
         const run = report[side].runs.find(r => r.experiment_id === item?.experiment_id);
         if (!run || ids.has(run.experiment_id) || !integer(item.observations, 1, 8)
           || !validReference(run, item.example, scope?.runs[runs.indexOf(run)].coverage)
-          || item.example.raw_ref.artifact_id !== 'application-console') return false;
+          || item.example.observed_at.basis !== 'monotonic'
+          || item.example.observed_at.clock_domain !== (shared ? 'simulator' : 'guest')
+          || item.example.raw_ref.artifact_id !== (shared ? 'application-retired' : 'application-console')) return false;
         const identity = run.experiment_id + '/' + item.example.event_id;
         const count = (totals.get(run.experiment_id) ?? 0) + item.observations;
         if (seen.has(identity) || count > 8) return false;

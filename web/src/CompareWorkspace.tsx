@@ -653,7 +653,8 @@ function ComparisonResults({ client, report, candidateSource, onEvidence: openEv
             <tbody>{report.application_responses.map((row, index) => (
               <tr key={index}>
                 <th scope="row" className="mono">{"name" in row.request
-                  ? `DNS A ${row.request.name}` : `GET ${row.request.host}${row.request.target}`}</th>
+                  ? `DNS A ${row.request.name}`
+                  : `${row.request.host.endsWith(":443") ? "HTTPS " : ""}GET ${row.request.host}${row.request.target}`}</th>
                 {ROLES.map(role => <td key={role}>{row[role].length ? row[role].map(result => (
                   <div key={result.code}><strong>{result.code}</strong>
                     {result.runs.map(run => <div key={run.experiment_id}>

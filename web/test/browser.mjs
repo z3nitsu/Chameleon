@@ -3083,6 +3083,24 @@ sys.stdout.buffer.write(canonical_json(result.to_dict()))
   assert.equal(await services.getByRole('button').count(), 4);
   await services.getByText('503', { exact: true }).waitFor();
   await comparison.getByRole('heading', { name: 'Resource measurements', exact: true }).waitFor();
+  const shared = spawnSync(python, ['-B', '-c', `
+import sys
+from dataclasses import replace
+from pathlib import Path
+sys.path.insert(0, 'tests')
+from test_application_shared_trace import shared_bundle, BASE
+from chameleon.comparison import compare_bundles
+from chameleon.evidence_manifest import canonical_json
+root = Path(sys.argv[1])
+result = compare_bundles([shared_bundle(root, replace(BASE, delay_ms=25))],
+                         [shared_bundle(root, replace(BASE, broken=True, delay_ms=5))])
+sys.stdout.buffer.write(canonical_json(result.to_dict()))
+`, primaryRoot], { ...pythonOptions, timeout: 15000 });
+  assert.equal(shared.status, 0, shared.error?.message ?? shared.stderr?.toString('utf8'));
+  await verifiedSavedReport(await submitSavedReport('shared.json', shared.stdout), shared.stdout, 'strict', 'primary');
+  await services.getByText('HTTPS GET fixture.test:443/fixture', { exact: true }).waitFor();
+  assert.equal(await services.getByText('Different', { exact: true }).count(), 1);
+  assert.equal(await services.getByRole('button').count(), 2);
   const demoReport = await readFile(join(demo, 'comparison.json'));
   await verifiedSavedReport(await submitSavedReport('comparison.json', demoReport), demoReport, 'strict', 'primary');
   await comparison.locator('p').filter({ hasText: 'Synthetic demo · No VM ran.' }).waitFor();
