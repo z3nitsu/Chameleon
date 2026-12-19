@@ -1,14 +1,18 @@
 # Chameleon
 
-Chameleon runs reviewed test programs in controlled, offline virtual worlds and compares their behaviour across experiments. Reports link observations to raw evidence and identify where telemetry was incomplete.
+**How does the same application behave when the network changes?** Chameleon compares repeated runs in isolated virtual environments. Follow a difference in process, file or network activity back to the bytes that support it.
+
+[Download v0.1.0](https://github.com/z3nitsu/Chameleon/releases/tag/v0.1.0) · [Offline demo](#start-without-a-vm) · [Live experiments](#live-experiments) · [Threat model](docs/THREAT_MODEL.md)
+
+![Synthetic Broken Internet run with a DNS error, HTTP 503 and a retry process in the evidence timeline](docs/media/runs.png)
+
+The timeline above uses synthetic evidence. Live v0.1.0 experiments run reviewed, harmless Linux fixtures on a separately qualified deployment.
 
 **[Why did HTTP succeed when DNS timed out?](docs/CASE_STUDY.md)** Follow a five-world KVM study from application receipts to packet records and server logs. Compare two sets of Slow Internet runs while keeping seven control runs fixed.
 
-Start on your own computer with the offline tools. Live v0.1 experiments target Intel and AMD x86-64 Linux systems with KVM/QEMU. Each operator enrolls and qualifies their own dedicated environment. Ubuntu 26.04 LTS is the reference distribution for release testing. [Installation](docs/INSTALL.md) · [Host requirements and test coverage](docs/ENVIRONMENT.md) · [Release gates](docs/ROADMAP.md#release-gates)
-
 ## Start without a VM
 
-Use Python 3.12 or newer with SQLite support. Run these commands from the reviewed source checkout, or install a local wheel for the CLI and optional browser workspace. [Wheel installation](docs/INSTALL.md#install-and-verify)
+Use Python 3.12 or newer with SQLite support. Run the commands from the source checkout or install the [verified workspace wheel](docs/INSTALL.md#install-and-verify) in a fresh virtual environment. The core wheel provides the CLI and API. The workspace wheel also includes the browser interface.
 
 Try a [guided comparison](docs/COMPARISON.md#try-a-comparison-without-a-vm) in a new directory. It creates three synthetic Ghost Internet baselines and two synthetic Broken Internet candidates. No application, VM or network service runs during generation.
 
@@ -18,6 +22,32 @@ python -m chameleon verify-report comparison-demo/comparison.json comparison-dem
 ```
 
 With the [workspace assets](docs/RESEARCH.md#browser-workspace) installed or built, run `python -m chameleon research serve comparison-demo/evidence --workspace`. In **Compare**, choose `comparison-demo/comparison.json` under **Saved report** and select **Open saved report**. Follow the HTTP 503 response to its raw record. The missing file deletion trace shows when a difference must remain indeterminate.
+
+<details>
+<summary>Watch the comparison and inspect the HTTP response</summary>
+
+![The comparison shows two HTTP 503 responses in the candidate runs and none in the three baselines. The evidence graph opens the raw response.](docs/media/comparison.gif)
+
+</details>
+
+## How the experiment works
+
+```mermaid
+flowchart LR
+    W[World and fixture] --> C[Controller]
+    C --> P{Host checks}
+    P -->|Refused| S[Stop before execution]
+    P -->|Admitted| G[Analysis guest]
+    G <-->|Connected worlds only| N[Isolated simulator]
+    G --> E[Evidence bundle]
+    N --> E
+    E --> D[Compare verified runs]
+    D --> I[Inspect original bytes]
+```
+
+Blackout has no guest network interface. Connected worlds use simulated services without an external uplink. The controller checks the host configuration and guest identity before execution and verifies reset afterward. [Architecture](docs/ARCHITECTURE.md) · [Host requirements](docs/ENVIRONMENT.md)
+
+## Configure a world
 
 To validate or compile a world from the checkout, use the example documents.
 
@@ -29,6 +59,15 @@ python -m chameleon world compile examples/broken-internet.v1.json
 World validation prints the effective configuration and its SHA-256. Compilation prints deterministic provider files and shaping parameters for the dedicated simulator. See the [world schema and presets](docs/WORLDS.md).
 
 On Linux, run the local broker demos over private Unix sockets. The enterprise demo exercises shared DNS and HTTP services, independent workstation profiles, and a directed cross-segment rule across concurrent copies of the same network. [Enterprise demo](docs/WORLDS.md#local-enterprise-network-demonstration) · [UDP demo](docs/WORLDS.md#local-broker-demonstration)
+
+<details>
+<summary>See the enterprise example in the topology editor</summary>
+
+![Topology preview showing two staff workstations with different profiles, an application server, shared offline DNS and HTTP, and a detached machine](docs/media/topology.png)
+
+</details>
+
+## Inspect evidence
 
 For a sealed local evidence bundle, `python -m chameleon evidence verify <root> <experiment_id>` verifies integrity and prints the manifest. Use `python -m chameleon evidence inspect <root> <experiment_id> <event_id>` to inspect an event and read its original bytes in base64. See the [bundle and coverage format](docs/EVIDENCE.md).
 
