@@ -88,7 +88,8 @@ This offline copy does not recheck evidence when opened. Treat its contents as s
         emit("<h2>Guest service responses</h2><p>Codes reported for the same request. "
              "A missing observation leaves the comparison unresolved.</p>")
         for row in report["application_responses"]:
-            emit(f"<article><h3>{_text(row['event_type'])}</h3>")
+            label = "HTTPS response" if row["request"].get("host") == "fixture.test:443" else row["event_type"]
+            emit(f"<article><h3>{_text(label)}</h3>")
             emit(_record(row["request"]))
             for side in _COHORTS:
                 codes = ", ".join(str(item["code"]) for item in row[side]) or "No observation"

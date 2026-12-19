@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Cross-world comparison of observations from independent simulator ports."""
+
+from dataclasses import replace
+from io import BytesIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
+import unittest
+from uuid import uuid4
+
+from chameleon.application_guest import plan_settings
+from chameleon.application_trace import _ARTIFACTS, _project
+from chameleon.comparison import ComparisonError, compare_bundles
+from chameleon.evidence import EvidenceBundle, EvidenceWriter
+from chameleon.evidence_manifest import canonical_json
+from test_application_group import channel, observation
+from test_application_services import BASE
+from test_application_trace import journal
+from test_application_worlds import world_console
+
+
+def shared_bundle(root, policy, protocol="https"):
+    run = uuid4().hex
+    raw = (world_console("blackout").replace(b"3 blackout", b"4 shared")
+           .replace(b"NETWORK disabled", b"NETWORK shared").replace(b"END 3", b"END 4"))
+    records = journal(raw, run_id=run, **plan_settings(None, policy))
+    receipt = json.loads(records["receipt.json"])
+    stages = receipt["stages"]
+    stages["admitted"]["facts"].update(channel(Barrier(1)).identity)
+    attempts = [observation(policy, protocol)] if protocol else []
+    stages["retired"]["facts"]["services"] = dict(complete=True, attempts=attempts)
+    for name, event in stages.items():
+        records[name + ".json"] = canonical_json(event)
+    records["receipt.json"] = canonical_json(receipt)
+    metadata, rows, final = _project(run, records)
+    writer = EvidenceWriter(root, metadata)
+    for key, name in _ARTIFACTS.items():
+        writer.add_artifact(key, "application-trace", BytesIO(records[name]))
+    for row in rows:
+        writer.add_event(row)
+    writer.seal(**final)
+    return EvidenceBundle.open(root, run)
+
+
+class SharedTraceTests(unittest.TestCase):
+    def test_service_evidence_is_bound_to_machine_environment_and_certificate(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        a = shared_bundle(root, replace(BASE, delay_ms=10))
+        b = shared_bundle(root, replace(BASE, broken=True, delay_ms=5))
+        response = a.verify()[-1]
+        self.assertEqual(response.observed_at.clock_domain, "simulator")
+        self.assertEqual(json.loads(a.inspect(response.raw_ref))["protocol"], "https")
+        row, = compare_bundles([a], [b]).to_dict()["application_responses"]
+        self.assertEqual(row["request"]["host"], "fixture.test:443")
+        self.assertTrue(row["observed_codes_differ"])
+        for change in (dict(machine="beta"), dict(environment="green"), dict(certificate_sha256="2" * 64)):
+            with self.assertRaises(ComparisonError):
+                compare_bundles([a], [shared_bundle(root, replace(BASE, **change))])
+
+    def test_dropped_or_unobserved_reply_never_becomes_a_response(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        a = shared_bundle(root, BASE, "dns")
+        for other in (shared_bundle(root, replace(BASE, loss_percent=100), "dns"), shared_bundle(root, BASE, None)):
+            row, = compare_bundles([a], [other]).to_dict()["application_responses"]
+            self.assertEqual(row["candidate"], [])
+            self.assertIsNone(row["observed_codes_differ"])

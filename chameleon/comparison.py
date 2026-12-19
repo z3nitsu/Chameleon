@@ -639,7 +639,7 @@ def compare_bundles(
         "scopes": [],
         "resource_measurements": [],
     }
-    if baseline[0].manifest.run.collectors == (("application-trace", "3"),):
+    if baseline[0].manifest.run.collectors in ((("application-trace", "3"),), (("application-trace", "4"),)):
         limitations.append("Response codes describe sends inside the guest. Missing replies do not establish absence.")
         report["application_responses"] = _application_responses(before, after)
     if version == 2:

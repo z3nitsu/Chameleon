@@ -9,10 +9,11 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from . import boot_artifacts as boot
-from .application_console import ApplicationTrace, SERIAL_LIMIT, parse_trace, parse_world_trace
+from .application_console import ApplicationTrace, SERIAL_LIMIT, parse_shared_trace, parse_trace, parse_world_trace
 from .application_guest import _PIN, plan_settings
 from .application_recovery import STAGES, lock_root
 from .application_run import _validate_receipt, read_verified_run
+from .application_services import SHARED_COLLECTOR, ServicePolicy
 from .application_worlds import SERVICE_COLLECTOR, application_world
 from .config import ConfigurationError, decode_json_object
 from .events import Event
@@ -21,6 +22,7 @@ from .evidence_manifest import canonical_json
 from .operator_files import private_path
 from .qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
 from .qemu_stream_launch import _native_qemu_machine
+from .simulation import FIXTURE_ZONE, HTTP_TARGET
 
 
 _SOURCE = "application-trace"
@@ -37,7 +39,10 @@ _DIGESTS = {"application_sha256", "init_sha256", "kernel_sha256", "initramfs_sha
 def _validate_plan(raw: bytes) -> dict:
     plan = decode_json_object(raw)
     firmware = plan["firmware_sha256"]
-    settings = plan_settings(plan["world"] if plan["collector"] == SERVICE_COLLECTOR else None)
+    if plan["collector"] == SHARED_COLLECTOR:
+        settings = plan_settings(None, ServicePolicy(**plan["service"]))
+    else:
+        settings = plan_settings(plan["world"] if plan["collector"] == SERVICE_COLLECTOR else None)
     if (
         plan.keys() != settings.keys() | _DIGESTS | {"machine", "qemu_version", "firmware_sha256"}
         or canonical_json(plan) != raw
@@ -107,11 +112,22 @@ def _events(run_id: str, raw: bytes, trace: ApplicationTrace, collector: dict) -
     return events
 
 
-def _coverage(trace: ApplicationTrace) -> list[dict]:
+def _coverage(trace: ApplicationTrace, attempts: list[dict]) -> list[dict]:
     scopes = sorted((*_SCOPES, *_NETWORK)) if trace.network else _SCOPES
     records = []
     for kind in scopes:
         record = {"collector_id": _SOURCE, "event_type": kind}
+        if kind in _NETWORK and trace.network == "shared":
+            if attempts:
+                records.append({
+                    **record, "status": "partial", "artifact_id": "application-retired",
+                    "window_start": _host_clock(attempts[0]["started_ns"]),
+                    "window_end": _host_clock(attempts[-1]["finished_ns"] + 1),
+                })
+            else:
+                records.append({**record, "status": "unavailable", "artifact_id": None,
+                                "window_start": None, "window_end": None})
+            continue
         if kind in _NETWORK and trace.network == "disabled":
             records.append({**record, "status": "unsupported", "artifact_id": None,
                             "window_start": None, "window_end": None})
@@ -126,6 +142,40 @@ def _coverage(trace: ApplicationTrace) -> list[dict]:
     return records
 
 
+def _host_clock(ns: int) -> dict:
+    return {"basis": "monotonic", "clock_domain": "simulator", "timestamp": ns}
+
+
+def _service_events(events: list[dict], attempts: list[dict], raw: bytes) -> None:
+    """Keep server observations on their own clock. Loss never synthesizes a reply."""
+    for item in attempts:
+        encoded = canonical_json(item)
+        offset = raw.index(encoded)
+
+        def add(kind: str, payload: dict, timestamp: int) -> str:
+            sequence = len(events) + 1
+            event_id = f"application-{sequence}"
+            events.append({
+                "schema_version": 1, "experiment_id": events[0]["experiment_id"], "collector": events[0]["collector"],
+                "source_sequence": sequence, "event_id": event_id, "event_type": kind,
+                "observed_at": _host_clock(timestamp), "payload": payload,
+                "raw_ref": {"artifact_id": "application-retired", "offset": offset, "length": len(encoded)},
+            })
+            return event_id
+
+        if item["protocol"] == "dns":
+            question = {"name": FIXTURE_ZONE, "query_type": 1}
+            add("dns-query", question, item["started_ns"])
+            if item["outcome"] == "written":
+                add("dns-response", {**question, "response_code": item["code"],
+                                     "answers": [] if item["code"] else ["127.0.0.1"]}, item["finished_ns"])
+        else:
+            host = FIXTURE_ZONE + (":443" if item["protocol"] == "https" else "")
+            request = add("http-request", {"method": "GET", "host": host, "target": HTTP_TARGET}, item["started_ns"])
+            if item["outcome"] == "written":
+                add("http-response", {"request_event_id": request, "status_code": item["code"]}, item["finished_ns"])
+
+
 def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], dict]:
     if set(records) != set(_ARTIFACTS.values()):
         raise ValueError
@@ -135,8 +185,12 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     stages = receipt["stages"]
     raw = records["console.raw"]
     explicit = plan["collector"] == SERVICE_COLLECTOR
-    collector = {"id": _SOURCE, "version": "3" if explicit else "2"}
-    trace = parse_world_trace(raw, plan["world"]) if explicit else parse_trace(raw)
+    service = ServicePolicy(**plan["service"]) if plan["collector"] == SHARED_COLLECTOR else None
+    collector = {"id": _SOURCE, "version": "4" if service else "3" if explicit else "2"}
+    if service:
+        trace = parse_shared_trace(raw)
+    else:
+        trace = parse_world_trace(raw, plan["world"]) if explicit else parse_trace(raw)
     times = [receipt["started_ns"], *(stages[name]["time_ns"] for name in STAGES), receipt["finished_ns"]]
     if (
         canonical_json(receipt) != records["receipt.json"]
@@ -148,12 +202,17 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     ):
         raise ValueError
 
-    world = application_world(plan["world"])
+    world = service.world() if service else application_world(plan["world"])
     # The reviewed plan pin is unique to the selected world. Derive a
     # comparison identity from exactly the same validated, non-world inputs.
     template = receipt["plan_sha256"]
     if explicit:
         template = sha256(canonical_json({**plan, **plan_settings("blackout")})).hexdigest()
+    attempts = []
+    if service:
+        baseline = ServicePolicy(service.environment, service.machine, service.certificate_sha256, 0, 0, 1, False)
+        template = sha256(canonical_json({**plan, **plan_settings(None, baseline)})).hexdigest()
+        attempts = stages["retired"]["facts"]["services"]["attempts"]
     binding = sha256(canonical_json({
         "plan_sha256": template, "boot_id": stages["owner"]["facts"]["boot_id"],
     })).hexdigest()
@@ -172,6 +231,13 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
         "Guest times bound launch and collection. CPU time and peak resident bytes describe the single supervised child.",
         "Top-level /tmp notifications may coalesce and lack writer PIDs. Moves count as departures or arrivals.",
     ]
+    if service:
+        dropped = sum(item["outcome"] == "dropped" for item in attempts)
+        limitations.append(
+            f"Simulator {service.environment}/{service.machine} applied {service.delay_ms} ms delay and "
+            f"{service.loss_percent}% loss ({dropped} of {len(attempts)} replies dropped). "
+            "Service writes use the simulator clock. Port 443 denotes TLS. Delivery remains unverified."
+        )
     if trace.coverage == "partial":
         limitations.append("File collection stopped early. Missing file events cannot establish absence.")
     if explicit:
@@ -184,9 +250,11 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
         "ended_at": _utc(receipt["finished_ns"]), "cleanup": "verified", "limitations": limitations,
         "outcome": "completed" if receipt["ok"] else "failed",
         "exit_code": trace.result["code"] if trace.result["kind"] == "exit" else None,
-        "coverage": _coverage(trace),
+        "coverage": _coverage(trace, attempts),
     }
-    return metadata, _events(run_id, raw, trace, collector), final
+    events = _events(run_id, raw, trace, collector)
+    _service_events(events, attempts, records["retired.json"])
+    return metadata, events, final
 
 
 def verify_application_trace(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
