@@ -22,7 +22,8 @@ from test_application_trace import journal
 from test_application_worlds import world_console
 
 
-def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(12, 0, 0), route=None):
+def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(12, 0, 0), route=None,
+                  session=None, legacy=False):
     run = uuid4().hex
     raw = (world_console("blackout").replace(b"3 blackout", b"4 shared")
            .replace(b"NETWORK disabled", b"NETWORK shared").replace(b"END 3", b"END 4"))
@@ -41,6 +42,16 @@ def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(1
     if route:
         attempts[0].update(route)
     stages["retired"]["facts"]["services"] = dict(complete=True, attempts=attempts)
+    if not legacy:
+        admission = stages["admitted"]["facts"]
+        admission["session"] = session or uuid4().hex
+        binding = {"version": 1, "session": admission["session"], "group_sha256": admission["group_sha256"]}
+        receipt["service_session"] = binding
+        records["start.json"] = canonical_json({**json.loads(records["start.json"]), "service_session": binding})
+        if protocol == "https":
+            stages["retired"]["facts"]["services"]["tls_starts"] = [
+                {"attempt": 1, "started_ns": 75, "frame_bytes": 50, "frame_sha256": "c" * 64}
+            ]
     for name, event in stages.items():
         records[name + ".json"] = canonical_json(event)
     records["receipt.json"] = canonical_json(receipt)
@@ -55,6 +66,22 @@ def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(1
 
 
 class SharedTraceTests(unittest.TestCase):
+    def test_network_measurements_distinguish_response_drops_and_legacy_coverage(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        baseline = shared_bundle(root, BASE, legacy=True)
+        old = shared_bundle(root, BASE, legacy=True)
+        self.assertNotIn("application_network", compare_bundles([baseline], [old]).to_dict())
+        dropped = shared_bundle(root, replace(BASE, loss_percent=100))
+        network = compare_bundles([baseline], [dropped]).to_dict()["application_network"]
+        self.assertEqual(network["layer"], "response")
+        first, last = network["runs"]
+        self.assertIsNone(first["tls_starts"])
+        self.assertEqual((last["tls_starts"], last["requests"], last["written"], last["dropped"]), (1, 1, 0, 1))
+        self.assertIsNone(last["packet_queue"])
+        repeated = shared_bundle(root, BASE, session=last["session"])
+        with self.assertRaises(ComparisonError):
+            compare_bundles([repeated], [dropped])
+
     def test_service_evidence_is_bound_to_machine_environment_and_certificate(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         a = shared_bundle(root, replace(BASE, delay_ms=10))

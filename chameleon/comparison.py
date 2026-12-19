@@ -507,6 +507,23 @@ def _finding(
     }
 
 
+def _application_network(runs: Sequence[_Run], layer: str) -> dict | None:
+    from .application_trace import network_measurement
+
+    try:
+        observations = [network_measurement(run.bundle) for run in runs]
+    except EvidenceError as exc:
+        raise ComparisonError("Could not reproduce application network measurements") from exc
+    policy = observations[0][0]
+    rows = [row for _, row in observations]
+    # Preserve the exact report for journals predating pre-dispatch session binding.
+    if all(row["tls_starts"] is None for row in rows):
+        return None
+    if len({row["session"] for row in rows}) != len(rows):
+        raise ComparisonError("A shared application session cannot count as multiple independent runs")
+    return {"version": 1, "layer": layer, "environment": policy.environment, "machine": policy.machine, "runs": rows}
+
+
 def _application_responses(before: Sequence[_Run], after: Sequence[_Run]) -> list[dict]:
     """Pair positive observations by request. An empty side cannot establish absence."""
     pairs: dict[tuple[str, bytes], dict[str, dict[int, list[dict]]]] = {}
@@ -645,6 +662,10 @@ def compare_bundles(
             limitations.append("Response codes describe sends inside the guest. Missing replies do not establish absence.")
         else:
             limitations.append("Response codes describe simulator writes to private channels. Guest delivery is unverified.")
+            network = _application_network(runs, "packet" if collectors[0][1] == "5" else "response")
+            if network:
+                report["application_network"] = network
+                limitations.append("Each session identifies a separate launch. Check the group plans for changes to other guests.")
         report["application_responses"] = _application_responses(before, after)
     if version == 2:
         report["broker_measurements"] = []

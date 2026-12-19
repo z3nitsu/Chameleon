@@ -84,6 +84,21 @@ This offline copy does not recheck evidence when opened. Treat its contents as s
     for limitation in report["limitations"]:
         emit(f"<li>{_text(limitation)}</li>")
     emit("</ul></aside>")
+    if "application_network" in report:
+        network = report["application_network"]
+        emit(f"<h2>Application network</h2><p>{_text(network['environment'])} / {_text(network['machine'])}"
+             f" &middot; {_text(network['layer'])} shaping</p>")
+        emit("<p>Simulator writes do not establish guest delivery. Queue counts include all guest loopback traffic.</p>")
+        for index, row in enumerate(network["runs"]):
+            role = "Baseline" if index < len(report["baseline"]["runs"]) else "Candidate"
+            emit(f"<article><h3>{role} &middot; {_text(row['experiment_id'])}</h3>")
+            emit(f"<p>{row['delay_ms']} ms delay &middot; {row['loss_percent']}% loss &middot; seed {row['seed']}</p>")
+            starts = "unavailable" if row["tls_starts"] is None else row["tls_starts"]
+            emit(f"<p>Simulator &middot; {row['requests']} requests, {row['written']} responses written, "
+                 f"{row['dropped']} responses dropped &middot; TLS starts {starts}</p>")
+            if queue := row["packet_queue"]:
+                emit(f"<p>Guest queue &middot; {queue['sent']} sent, {queue['dropped']} dropped, {queue['queued']} queued</p>")
+            emit("<details><summary>Session and group plan</summary>" + _record(row) + "</details></article>")
     if "application_responses" in report:
         emit("<h2>Guest service responses</h2><p>Codes reported for the same request. "
              "A missing observation leaves the comparison unresolved.</p>")

@@ -13,8 +13,10 @@ from chameleon.application_packets import PacketScheduler, journal_policy, read_
 from chameleon.application_run import _guest_outcome
 from chameleon.application_vm import _argv
 from chameleon.comparison import ComparisonError, compare_bundles
+from chameleon.comparison_verification import ReportVerificationError, verify_comparison_report
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
+from chameleon.html_report import _verified_html
 from test_application_run import image
 from test_application_services import BASE
 from test_application_shared_trace import shared_bundle
@@ -85,7 +87,23 @@ class PacketTests(unittest.TestCase):
         route = {"host": "api.fixture.test", "target": "/version"}
         control = shared_bundle(root, BASE, scheduler=scheduler, route=route)
         lost = shared_bundle(root, replace(BASE, loss_percent=100), None, scheduler=scheduler, counters=(0, 1, 0))
-        row, = compare_bundles([control], [lost]).to_dict()["application_responses"]
+        report = compare_bundles([control], [lost]).to_dict()
+        row, = report["application_responses"]
+        network = report["application_network"]
+        self.assertEqual(network["layer"], "packet")
+        first, last = network["runs"]
+        self.assertEqual((first["written"], first["tls_starts"], first["packet_queue"]["sent"]), (1, 1, 12))
+        self.assertEqual((last["requests"], last["dropped"], last["packet_queue"]["dropped"]), (0, 0, 1))
+        saved = root / "report.json"
+        saved.write_bytes(canonical_json(report))
+        verify_comparison_report(saved, root)
+        _, html = _verified_html(saved, root, None)
+        self.assertIn(b"Application network", html)
+        self.assertIn(b"0 sent, 1 dropped, 0 queued", html)
+        last["packet_queue"]["dropped"] = 0
+        saved.write_bytes(canonical_json(report))
+        with self.assertRaises(ReportVerificationError):
+            verify_comparison_report(saved, root)
         self.assertIsNone(row["observed_codes_differ"])
         self.assertEqual(row["candidate"], [])
         self.assertEqual(row["request"], {"method": "GET", "host": "api.fixture.test:443", "target": "/version"})

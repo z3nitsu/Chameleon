@@ -21,7 +21,7 @@ from .application_worlds import SERVICE_COLLECTOR, application_world
 from .config import ConfigurationError, decode_json_object
 from .events import Event
 from .evidence import EvidenceBundle, EvidenceError, EvidenceWriter
-from .evidence_manifest import canonical_json
+from .evidence_manifest import ArtifactRecord, canonical_json
 from .operator_files import private_path
 from .qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
 from .qemu_stream_launch import _native_qemu_machine
@@ -273,23 +273,43 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     return metadata, events, final
 
 
+def _artifact_bytes(bundle: EvidenceBundle, artifact: ArtifactRecord) -> bytes:
+    maximum = SERIAL_LIMIT if artifact.artifact_id == "application-console" else 32768
+    if artifact.size_bytes > maximum:
+        raise EvidenceError("Application journal exceeds its size limit")
+    with bundle.open_artifact(artifact.artifact_id) as stream:
+        data = stream.read(maximum + 1)
+    if sha256(data).hexdigest() != artifact.sha256:
+        raise EvidenceError("Application journal digest changed")
+    return data
+
+
+def network_measurement(bundle: EvidenceBundle) -> tuple[ServicePolicy, dict]:
+    """Read the immutable plan and receipt after semantic trace verification."""
+    records = {a.artifact_id: decode_json_object(_artifact_bytes(bundle, a))
+               for a in bundle.manifest.artifacts if a.artifact_id in ("application-plan", "application-receipt")}
+    policy = ServicePolicy(**records["application-plan"]["service"])
+    receipt = records["application-receipt"]
+    admission = receipt["stages"]["admitted"]["facts"]
+    journal = receipt["stages"]["retired"]["facts"]["services"]
+    attempts = journal["attempts"]
+    return policy, {
+        "experiment_id": receipt["run_id"], "session": admission["session"], "group_sha256": admission["group_sha256"],
+        "delay_ms": policy.delay_ms, "loss_percent": policy.loss_percent, "seed": policy.seed,
+        "requests": len(attempts), "written": sum(a["outcome"] == "written" for a in attempts),
+        "dropped": sum(a["outcome"] == "dropped" for a in attempts),
+        "tls_starts": len(journal.get("tls_starts", [])) if "service_session" in receipt else None,
+        "packet_queue": receipt["result"].get("packet_queue"),
+    }
+
+
 def verify_application_trace(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
     """Re-derive every claim from the retained records. Manifest hashes alone do not bind semantics."""
     manifest = bundle.manifest
     try:
         if {a.artifact_id for a in manifest.artifacts} != _ARTIFACTS.keys():
             raise ValueError
-        records = {}
-        for artifact in manifest.artifacts:
-            name = _ARTIFACTS[artifact.artifact_id]
-            maximum = SERIAL_LIMIT if name == "console.raw" else 32768
-            if artifact.size_bytes > maximum:
-                raise ValueError
-            with bundle.open_artifact(artifact.artifact_id) as stream:
-                data = stream.read(maximum + 1)
-            if sha256(data).hexdigest() != artifact.sha256:
-                raise ValueError
-            records[name] = data
+        records = {_ARTIFACTS[a.artifact_id]: _artifact_bytes(bundle, a) for a in manifest.artifacts}
         metadata, rows, final = _project(manifest.run.experiment_id, records)
         actual = manifest.to_dict()
         if (
