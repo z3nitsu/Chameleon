@@ -107,6 +107,24 @@ class RosterTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             verify_shared(self.path, "0" * 64, [self.alpha, beta])
 
+    def test_retirement_and_installed_checkpoints_must_agree(self):
+        beta = self.member()
+        directory = beta[0]
+        receipt = json.loads((directory / "receipt.json").read_bytes())
+        record = {"run_id": directory.name, "observation": observation(BASE)}
+        saved = directory / "service-1.json"
+        save(saved, canonical_json(record))
+        self.assertTrue(verify_shared(self.path, self.pin, [self.alpha, beta])["group_ok"])
+        record["observation"]["request_sha256"] = "e" * 64
+        save(saved, canonical_json(record))
+        with self.assertRaises(ConfigurationError):
+            verify_run(*beta)
+        saved.unlink()
+        start = {"attempt": 2, "started_ns": 10**10, "frame_bytes": 1, "frame_sha256": "a" * 64}
+        save(directory / "tls-start-1.json", canonical_json({"run_id": receipt["run_id"], "tls_start": start}))
+        with self.assertRaises(ConfigurationError):
+            verify_shared(self.path, self.pin, [self.alpha, beta])
+
     def test_individually_valid_receipts_cannot_be_combined_across_groups(self):
         for change in (dict(session=uuid4().hex), dict(boot=str(uuid4())), dict(group_sha256="d" * 64),
                        dict(name="gamma"), dict(name="alpha"), dict(late=True)):

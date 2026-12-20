@@ -109,6 +109,20 @@ class TLSRecoveryTests(unittest.TestCase):
         self.assertEqual(result["service_session"]["session"], self.service.identity["session"])
         self.assertNotIn("service_complete", result)
 
+    def test_retirement_cannot_claim_service_activity_before_admission(self):
+        def interrupt(image, serial, budget, record, channel):
+            record("dispatch", stage_facts()["dispatch"])
+            record("retired", {"reaped": True, "services": {
+                "complete": False, "attempts": [], "tls_starts": [START],
+            }})
+            raise KeyboardInterrupt
+
+        with patch("chameleon.application_run.provision", interrupt), self.assertRaises(KeyboardInterrupt):
+            _run_prepared(self.guest, self.store, Event(), self.service)
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        self.assertFalse((self.runs / "active" / "receipt.json").exists())
+
     def test_checkpoint_sync_error_survives_worker_shutdown_and_retirement(self):
         active = self.runs / "active"
         sync = os.fsync
@@ -155,6 +169,14 @@ class TLSRecoveryTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "interrupted")
         self.assertEqual(result["cleanup"], "absent")
         self.assertIsNone(recover_application(self.runs)["recovered"])
+        # The digest still matches. A second installed start must not disappear
+        # merely because it is absent from the receipt.
+        extra = directory / "tls-start-2.json"
+        extra.write_bytes((directory / "tls-start-1.json").read_bytes())
+        extra.chmod(0o600)
+        with self.assertRaises(ConfigurationError):
+            verify_run(directory, old["receipt_sha256"])
+        extra.unlink()
         record = directory / "tls-start-1.json"
         data = json.loads(record.read_bytes())
         data["tls_start"]["frame_bytes"] += 1

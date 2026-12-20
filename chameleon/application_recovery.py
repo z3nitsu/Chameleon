@@ -164,10 +164,45 @@ def _validate_prefix(read: Callable[[str], bytes], names: set[str], run_id: str)
                 raise ConfigurationError("Invalid guest resume acknowledgement")
         elif shared and stages and facts.keys() == {"reaped", "services"} and facts["reaped"] is True:
             validate_attempts(journal_policy(plan), facts["services"])
+            if "admitted" not in stages and facts["services"] != {"complete": False, "attempts": []}:
+                raise ConfigurationError("Service activity requires guest admission")
         elif not stages or canonical_json(facts) != b'{"reaped":true}' or (shared and "resumed" in stages):
             raise ConfigurationError("Invalid guest retirement")
         stages[name] = event
     return stages
+
+
+def journal_names(directory: int) -> set[str]:
+    allowed = {"plan.json", "start.json", "receipt.json", "console.raw",
+               *CHECKPOINTS, *TLS_CHECKPOINTS, *(s + ".json" for s in STAGES)}
+    names = set()
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if len(names) >= 32 or (entry.name not in allowed and not re.fullmatch(r"\.writing-[0-9a-f]{32}", entry.name)):
+                raise ConfigurationError("Unexpected recovery inventory")
+            names.add(entry.name)
+    return names
+
+
+def checkpoint_records(read: Callable[[str], bytes], names: set[str], run_id: str, stages: dict) -> dict:
+    """Check the entire installed prefix, even when retirement has a later observation."""
+    saved = names.intersection(CHECKPOINTS)
+    tls = names.intersection(TLS_CHECKPOINTS)
+    extra = {}
+    if saved or tls:
+        if ("admitted" not in stages or saved != set(CHECKPOINTS[:len(saved)])
+                or tls != set(TLS_CHECKPOINTS[:len(tls)])):
+            raise ConfigurationError("Unexpected service checkpoint sequence")
+        partial = partial_services(read, run_id, len(saved), len(tls))
+        if "retired" in stages:
+            services = stages["retired"]["facts"]["services"]
+            if (canonical_json(services["attempts"][:len(saved)]) != canonical_json(partial["attempts"])
+                    or canonical_json(services.get("tls_starts", [])[:len(tls)])
+                    != canonical_json(partial.get("tls_starts", []))):
+                raise ConfigurationError("Service checkpoints differ from retirement")
+        else:
+            extra["partial_services"] = partial
+    return extra
 
 
 def reconcile(
@@ -191,14 +226,7 @@ def reconcile(
             or initial.st_dev != os.fstat(parent).st_dev or stat.S_IMODE(initial.st_mode) != 0o700
         ):
             raise ConfigurationError("Unsafe recovery directory")
-        allowed = {"plan.json", "start.json", "receipt.json", "console.raw",
-                   *CHECKPOINTS, *TLS_CHECKPOINTS, *(s + ".json" for s in STAGES)}
-        names = set()
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if len(names) >= 32 or (entry.name not in allowed and not re.fullmatch(r"\.writing-[0-9a-f]{32}", entry.name)):
-                    raise ConfigurationError("Unexpected recovery inventory")
-                names.add(entry.name)
+        names = journal_names(directory)
 
         def read(name: str) -> bytes:
             return _read(directory, flags, name)
@@ -216,22 +244,7 @@ def reconcile(
         if canonical_json(start["console_lease"]) != canonical_json(lease):
             raise ConfigurationError("Recovery console identity differs")
         stages = _validate_prefix(read, names, run_id)
-        saved = names.intersection(CHECKPOINTS)
-        tls = names.intersection(TLS_CHECKPOINTS)
-        extra = {}
-        if saved or tls:
-            if ("admitted" not in stages or saved != set(CHECKPOINTS[:len(saved)])
-                    or tls != set(TLS_CHECKPOINTS[:len(tls)])):
-                raise ConfigurationError("Unexpected service checkpoint sequence")
-            partial = partial_services(read, run_id, len(saved), len(tls))
-            if "retired" in stages:
-                services = stages["retired"]["facts"]["services"]
-                if (canonical_json(services["attempts"][:len(saved)]) != canonical_json(partial["attempts"])
-                        or canonical_json(services.get("tls_starts", [])[:len(tls)])
-                        != canonical_json(partial.get("tls_starts", []))):
-                    raise ConfigurationError("Service checkpoints differ from retirement")
-            else:
-                extra["partial_services"] = partial
+        extra = checkpoint_records(read, names, run_id, stages)
         if "owner" in stages and "retired" not in stages:
             identity = QemuGuardIdentity(**stages["owner"]["facts"])
             if prove_qemu_guard_absent(identity, Budget(run_id, monotonic() + 5)) is not True:

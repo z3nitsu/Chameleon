@@ -19,8 +19,8 @@ from .application_guest import SERIAL_LIMIT, GuestImage, parse_console, prepare_
 from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
 from .application_services import SHARED_COLLECTOR, ServicePolicy, tls_summary
 from .application_recovery import (
-    ACTIVE as _ACTIVE, CHECKPOINTS, TLS_CHECKPOINTS, STAGES as _STAGES, _validate_prefix, lock_root,
-    partial_services, publish_record, reconcile,
+    ACTIVE as _ACTIVE, CHECKPOINTS, TLS_CHECKPOINTS, STAGES as _STAGES, _read, _validate_prefix, lock_root,
+    checkpoint_records, journal_names, partial_services, publish_record, reconcile,
 )
 from .application_vm import provision
 from .application_worlds import SERVICE_COLLECTOR
@@ -336,21 +336,19 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
             raise ValueError
 
 
-def _check_omitted_stages(directory: Path, stages: dict) -> None:
-    # A receipt pin covers the listed records, but cannot prove that a failed
-    # sync left no additional lifecycle record installed in the journal.
-    omitted = set(_STAGES) - stages.keys()
-    if not omitted:
-        return
-    dirs, _ = boot._linux_flags()
+def _check_journal(directory: Path, receipt: dict) -> None:
+    # Check installed checkpoints separately from the records exported in a trace.
+    dirs, flags = boot._linux_flags()
     with ExitStack() as stack:
         chain = boot._directory_chain(str(directory.absolute()), os.geteuid(), dirs, stack)
-        for stage in omitted:
-            try:
-                boot._entry_stat(stage + ".json", chain[-1].fd)
-            except FileNotFoundError:
-                continue
-            raise ConfigurationError("Receipt omits an installed guest lifecycle record")
+        fd = chain[-1].fd
+        names = journal_names(fd)
+        stages = receipt["stages"]
+        if any((stage + ".json" in names) != (stage in stages) for stage in _STAGES):
+            raise ConfigurationError("Receipt differs from installed guest lifecycle records")
+        extra = checkpoint_records(lambda name: _read(fd, flags, name), names, directory.name, stages)
+        if extra.get("partial_services") != receipt.get("partial_services"):
+            raise ConfigurationError("Receipt differs from installed service checkpoints")
         boot._check_chain(chain)
 
 
@@ -376,7 +374,7 @@ def read_verified_run(directory: Path, receipt_sha256: str) -> tuple[dict, dict[
             raise ValueError
         _validate_receipt(directory.name, receipt, read)
         if receipt["schema_version"] == 2:
-            _check_omitted_stages(directory, receipt["stages"])
+            _check_journal(directory, receipt)
         return receipt, records
     except (KeyError, OSError, TypeError, ValueError, RecursionError) as exc:
         raise ConfigurationError("The guest run records are incomplete or inconsistent") from exc
