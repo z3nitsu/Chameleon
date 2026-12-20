@@ -32,6 +32,15 @@ A failed publication can leave a private staging file or an installed entry if t
 
 Use a dedicated, unprivileged Linux x86-64 KVM account with CPython 3.12 or later, modern pidfd and pidfs support, sealed memory files, libseccomp, IPv4 and IPv6 loopback, and a protected local filesystem supporting directory locks and atomic no-replace rename. Check access with `python -m chameleon network check-kvm`. The fixed provider uses `/usr/bin/qemu-system-x86_64`. The machine table recognizes QEMU 10.2.1 and 11.0.0. Qualify the deployed binary and host independently.
 
+| Exact profile `qemu_version` | Required machine |
+| --- | --- |
+| `[10, 2, 1]` | `pc-q35-10.2` |
+| `[11, 0, 0]` | `pc-q35-11.0` |
+
+The runner derives the versioned machine from the profile and checks the executable digest, version banner, KVM support and machine listing before dispatch. Never substitute the moving `q35` alias. When switching versions, review the new binary and firmware, update the profile, generate fresh plan pins and repeat the control runs. Comparisons require the same provider even if the application and guest image are unchanged.
+
+For nested KVM qualification the outer VM needs working KVM access for the unprivileged controller, a protected `/dev/kvm` device and both IPv4 and IPv6 loopback addresses for the guard's negative controls. The outer VM can have zero network adapters. First check the [reviewed example](#run-one-reviewed-application), its [receipt](#verify-a-retained-run) and [trace](#compare-application-traces). Then test the [shared origin](#shared-services-for-isolated-guests) with independent healthy and unavailable profiles, separately for response and packet shaping. Verify each complete roster and compare the same machine across launches.
+
 Use a trusted x86-64 Linux bzImage supporting direct boot, uncompressed initramfs, serial console, procfs, sysfs, tmpfs, inotify, IPv6, routing netlink and ACPI poweroff. Prepare a separate protected firmware directory containing only `bios-256k.bin`, `kvmvapic.bin` and `linuxboot_dma.bin`. Each must be a single-link regular file with mode 0444 owned by the enrolled directory owner. Review their package provenance and SHA-256 values.
 
 From the repository root, build the [guest supervisor](../fixtures/application_init.c) and [harmless example](../fixtures/application_example.c) into a new private directory. A static C toolchain is required. The example checks the guest credentials and writes `guest-only-ok` followed by a newline.

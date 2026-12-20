@@ -184,6 +184,20 @@ class TraceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.bundle(console(), **changes)
 
+    def test_qemu_11_worlds_require_the_reviewed_machine_and_matching_provider(self):
+        provider = {"machine": "pc-q35-11.0", "qemu_version": [11, 0, 0]}
+        healthy = self.bundle(world_console(), **plan_settings("ghost-internet"), **provider)
+        broken = self.bundle(world_console("broken-internet"), **plan_settings("broken-internet"), **provider)
+        report = compare_bundles([healthy], [broken]).to_dict()
+        self.assertEqual(len(report["application_responses"]), 2)
+        self.assertTrue(all(row["observed_codes_differ"] for row in report["application_responses"]))
+        old = self.bundle(world_console(), **plan_settings("ghost-internet"))
+        with self.assertRaises(ComparisonError):
+            compare_bundles([old], [broken])
+        for change in ({"machine": "q35"}, {"machine": "pc-q35-10.2"}, {"qemu_version": [10, 2, 1]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.bundle(console(), **(provider | change))
+
     def test_rehashed_event_or_coverage_change_never_verifies(self):
         a = self.bundle(console())
         for change in ("path", "locator", "coverage", "limitations"):

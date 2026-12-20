@@ -60,6 +60,17 @@ class ApplicationPlanTests(unittest.TestCase):
         self.assertEqual(len({json.loads(item.manifest)["profile_sha256"] for item in images}), 1)
         self.assertNotEqual(images[0].initramfs, legacy.initramfs)
 
+    def test_versioned_machine_changes_the_plan_but_not_the_guest_image(self):
+        previous = self.prepare()
+        current = self.prepare(qemu_version=[11, 0, 0])
+        self.assertEqual(json.loads(previous.manifest)["machine"], "pc-q35-10.2")
+        self.assertEqual(json.loads(current.manifest)["machine"], "pc-q35-11.0")
+        self.assertEqual(current.initramfs, previous.initramfs)
+        self.assertNotEqual(current.digest, previous.digest)
+        for version in ([11, 0, 1], [11, 0, False], [11, 0], [11, 0, 0, 0]):
+            with self.subTest(version=version), self.assertRaises(ConfigurationError):
+                self.prepare(qemu_version=version)
+
     def test_rejects_unapproved_boot_and_runtime_options(self):
         for changes in ({"kernel_sha256": "0" * 64}, {"init_sha256": "0" * 64}, {"kernel": "relative"},
                         {"application_sha256": "0" * 64}, {"qemu_version": [10, 2, True]},

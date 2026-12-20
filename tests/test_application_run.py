@@ -2,7 +2,7 @@
 """Application run storage and refusal paths. No hypervisor is started here."""
 
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from io import StringIO
 import json
@@ -63,6 +63,11 @@ class GuestCommandTests(unittest.TestCase):
 
     def test_argv_is_fixed_and_boot_inputs_use_only_descriptors(self):
         argv = _argv(image(), "a" * 32, 7, 8, 9, 10)
+        current = _argv(replace(image(), version=(11, 0, 0)), "a" * 32, 7, 8, 9, 10)
+        machine = argv.index("-machine") + 1
+        self.assertTrue(argv[machine].startswith("pc-q35-10.2,"))
+        self.assertEqual(current[machine], argv[machine].replace("pc-q35-10.2,", "pc-q35-11.0,"))
+        self.assertEqual(current[:machine] + current[machine + 1:], argv[:machine] + argv[machine + 1:])
         self.assertEqual(argv[1:4], ("-S", "-nodefaults", "-no-user-config"))
         self.assertEqual(argv[-2:], ("-nic", "none"))
         self.assertEqual(argv[argv.index("-kernel") + 1], "/proc/self/fd/7")
