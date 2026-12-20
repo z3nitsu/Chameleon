@@ -79,8 +79,13 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     shared_run.add_argument("--authorize-guests", required=True, action="count")
     roster = intake.add_parser("verify-shared", help="Verify admitted guest journals against a saved group plan",
                                allow_abbrev=False)
-    roster.add_argument("plan", type=Path, help="Saved JSON output of plan-shared")
-    roster.add_argument("--plan-sha256", required=True, action="append")
+    recovery = intake.add_parser("recover-shared", help="Recover an admitted session across private run roots",
+                                 allow_abbrev=False)
+    for operation in (roster, recovery):
+        operation.add_argument("plan", type=Path, help="Saved JSON output of plan-shared")
+        operation.add_argument("--plan-sha256", required=True, action="append")
+    recovery.add_argument("--session", required=True, action="append")
+    recovery.add_argument("--member", required=True, action="append", nargs=2, metavar=("RUN_ROOT", "RUN_ID"))
     roster.add_argument("--member", required=True, action="append", nargs=2, metavar=("RUN_DIRECTORY", "RECEIPT_SHA256"))
     verified = intake.add_parser("verify-run", help="Check a completed guest run against a trusted receipt digest",
                                  allow_abbrev=False)

@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Shared recovery with private journals and real Linux file leases."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
+from io import StringIO
+import json
+import sys
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from chameleon.__main__ import main
+from chameleon.application_roster import recover_shared, verify_shared
+from chameleon.config import ConfigurationError
+from chameleon.evidence_manifest import canonical_json
+from chameleon.linux_file_publication import rename_noreplace
+import test_application_roster as roster
+
+
+SESSION = "b" * 32
+
+
+def pending(pair):
+    directory, _ = pair
+    root = directory.parent / ("runs-" + directory.name)
+    root.mkdir(mode=0o700)
+    active = root / "active"
+    directory.rename(active)
+    (active / "receipt.json").unlink()
+    facts = json.loads((active / "admitted.json").read_bytes())["facts"]
+    start = json.loads((active / "start.json").read_bytes())
+    start["service_session"] = dict(version=1, session=facts["session"], group_sha256=facts["group_sha256"])
+    console = (active / "console.raw").stat()
+    start["console_lease"] = dict(device=console.st_dev, inode=console.st_ino)
+    roster.save(active / "start.json", canonical_json(start))
+    return root, directory.name
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux directory and console leases")
+class SharedRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = roster.RosterTests()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        self.alpha = pending(self.fixture.alpha)
+        self.beta = pending(self.fixture.member())
+        self.members = [self.alpha, self.beta]
+
+    def recover(self, members, session=SESSION):
+        return recover_shared(self.fixture.path, self.fixture.pin, session, members)
+
+    def refused(self, members, session=SESSION):
+        with self.assertRaises(ConfigurationError):
+            self.recover(members, session)
+        for root, _ in members:
+            self.assertTrue((root / "active").is_dir())
+            self.assertFalse((root / "active" / "receipt.json").exists())
+
+    def test_recover_interrupted_and_verify_finalized_retry(self):
+        report = self.recover(self.members)
+        self.assertCountEqual(report.pop("recovered"), [run for _, run in self.members])
+        pins = [(root / run, sha256((root / run / "receipt.json").read_bytes()).hexdigest())
+                for root, run in self.members]
+        self.assertEqual(report, verify_shared(self.fixture.path, self.fixture.pin, pins))
+        self.assertFalse(report["group_ok"])
+        for row in report["machines"].values():
+            self.assertEqual((row["outcome"], row["cleanup"]), ("interrupted", "retired"))
+        self.assertEqual(self.recover(self.members[::-1]), dict(report, recovered=[]))
+
+    def test_preflight_refuses_crossed_rosters_before_publication(self):
+        self.refused([self.alpha])
+        self.refused([self.alpha, self.alpha])
+        self.refused([self.alpha, (self.beta[0], uuid4().hex)])
+        self.refused(self.members, uuid4().hex)
+        for change in (dict(session=uuid4().hex), dict(group_sha256="d" * 64), dict(name="alpha"),
+                       dict(boot=str(uuid4())), dict(index=0), dict(late=True)):
+            with self.subTest(change=change):
+                self.refused([self.alpha, pending(self.fixture.member(**change))])
+
+    def test_busy_last_console_or_occupied_destination_blocks_publication(self):
+        import fcntl
+
+        root, run_id = self.beta
+        with (root / "active" / "console.raw").open("rb") as console:
+            fcntl.flock(console, fcntl.LOCK_EX)
+            self.refused(self.members)
+        (root / run_id).mkdir(mode=0o700)
+        self.refused(self.members)
+
+    def test_last_member_must_have_room_for_its_receipt_before_publication(self):
+        directory = self.beta[0] / "active"
+        leftovers = [directory / (".writing-" + uuid4().hex) for _ in range(32 - len(list(directory.iterdir())))]
+        for path in leftovers:
+            path.touch()
+        self.refused(self.members)
+        leftovers.pop().unlink()
+        self.assertEqual(len(self.recover(self.members)["recovered"]), 2)
+        self.assertEqual(self.recover(self.members)["recovered"], [])
+
+    def test_cli_rejects_duplicate_session_and_returns_idempotent_report(self):
+        args = ["application", "recover-shared", str(self.fixture.path), "--plan-sha256", self.fixture.pin,
+                "--session", SESSION]
+        for path, run_id in self.members:
+            args.extend(["--member", str(path), run_id])
+        with redirect_stderr(StringIO()), redirect_stdout(StringIO()):
+            self.assertNotEqual(main([*args, "--session", SESSION]), 0)
+        for count in (2, 0):
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(main(args), 0)
+            report = json.loads(output.getvalue())
+            self.assertTrue(report["ok"])
+            self.assertFalse(report["group_ok"])
+            self.assertEqual(len(report["recovered"]), count)
+            self.assertEqual(report["session"], SESSION)
+
+    def test_second_member_requires_matching_start_and_console(self):
+        path = self.beta[0] / "active" / "start.json"
+        original = path.read_bytes()
+        for key in ("session", "inode", "device"):
+            with self.subTest(key=key):
+                start = json.loads(original)
+                if key == "session":
+                    start["service_session"][key] = uuid4().hex
+                else:
+                    start["console_lease"][key] += 1
+                roster.save(path, canonical_json(start))
+                self.refused(self.members)
+
+    def test_retry_after_second_directory_rename_fails(self):
+        attempts = []
+
+        def fail_second(fd, source, destination):
+            if source == "active":
+                attempts.append(destination)
+                if len(attempts) == 2:
+                    raise OSError("interrupted rename")
+            rename_noreplace(fd, source, destination)
+
+        with patch("chameleon.application_recovery.rename_noreplace", side_effect=fail_second):
+            with self.assertRaises(ConfigurationError):
+                self.recover(self.members)
+        self.assertCountEqual(attempts, [run for _, run in self.members])
+        roots = {run: root for root, run in self.members}
+        first, second = attempts
+        self.assertTrue((roots[first] / first).is_dir())
+        receipt = (roots[second] / "active" / "receipt.json").read_bytes()
+        self.assertEqual(self.recover(self.members)["recovered"], [second])
+        self.assertEqual((roots[second] / second / "receipt.json").read_bytes(), receipt)

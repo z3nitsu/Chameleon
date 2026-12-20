@@ -89,12 +89,18 @@ def main(argv: list[str] | None = None) -> int:
                 if args.runs and len(args.runs) != 1:
                     raise ConfigurationError("Supply --runs at most once")
                 output = capacity_report(args.runs[0] if args.runs else None)
-            elif args.action == "verify-shared":
-                from .application_roster import verify_shared
+            elif args.action in ("verify-shared", "recover-shared"):
+                from .application_roster import recover_shared, verify_shared
 
                 if len(args.plan_sha256) != 1:
                     raise ConfigurationError("Supply --plan-sha256 exactly once")
-                output = verify_shared(args.plan, args.plan_sha256[0], [(Path(path), pin) for path, pin in args.member])
+                members = [(Path(path), value) for path, value in args.member]
+                if args.action == "recover-shared":
+                    if len(args.session) != 1:
+                        raise ConfigurationError("Supply --session exactly once")
+                    output = recover_shared(args.plan, args.plan_sha256[0], args.session[0], members)
+                else:
+                    output = verify_shared(args.plan, args.plan_sha256[0], members)
             elif args.action in ("plan-shared", "run-shared"):
                 from .application_group import shared_applications
 

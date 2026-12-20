@@ -224,7 +224,7 @@ python -m chameleon application run-shared "$private/group.json" --store "$priva
   --private-key "$private/key.pem" --plan-sha256 "$GROUP_PLAN" --authorize-guests
 ```
 
-The runner checks [capacity](#estimate-shared-guest-capacity) before preparing images and again before launch. Each VM uses one vCPU. All members must pass paused admission before any can resume. Resume and retirement are independent, so a failed group may contain completed runs. Inspect each machine's `outcome`, `cleanup`, `service_complete` and `attempts` when present. Preserve the group result and individual receipt pins privately. Recover each affected run root separately.
+The runner checks [capacity](#estimate-shared-guest-capacity) before preparing images and again before launch. Each VM uses one vCPU. All members must pass paused admission before any can resume. Resume and retirement are independent, so a failed group may contain completed runs. Inspect each machine's `outcome`, `cleanup`, `service_complete` and `attempts` when present. Preserve the group result and individual receipt pins privately. Use [shared recovery](#recover-an-admitted-session) for a fully admitted group.
 
 The controller submits all guest workers before allowing any of them to open a run root. If a worker cannot be started during submission, the entire launch is refused. A later failure can leave individual journals. Cancellation releases workers waiting at paused admission and each owner still attempts retirement. Check cleanup before retrying.
 
@@ -244,6 +244,23 @@ Every machine needs a recorded admission. The verifier checks the complete roste
 Keep each journal in its own directory. Version 2 verification checks the bounded directory inventory and compares installed service and TLS checkpoints with the receipt. A retired service may have recorded more observations than its last durable checkpoint. Every installed checkpoint must agree with that prefix. A first TLS frame without a corresponding request remains unresolved.
 
 Check both `ok` for journal integrity and `group_ok` for success across all members. An interrupted group can pass integrity checks. Inspect each machine's outcome, cleanup and service coverage. When every resume and retirement is recorded, `recorded_lifecycle_overlap_ns` gives the nonnegative interval from the last resume acknowledgment to the first retirement. Otherwise the value is `null`. Controller wall-clock observations cannot establish simultaneous application execution.
+
+### Recover an admitted session
+
+Use one invocation per independent group. Supply the saved preview, independently retained group digest, session ID and one private run **root** and expected run ID per machine. The run ID is the directory name after finalization. If the controller crashed before returning, inspect each private `active/start.json` for `run_id`, `service_session.session` and `service_session.group_sha256`. Check these against the approved group and any independently recorded identities. Do not select runs by machine name or modification time.
+
+```sh
+python -m chameleon application recover-shared "$private/reviewed-plan.json" \
+  --plan-sha256 "$GROUP_PLAN" --session "$SESSION" \
+  --member "$private/alpha" "$ALPHA_RUN" \
+  --member "$private/beta" "$BETA_RUN"
+```
+
+The command needs no application store, TLS key or live simulator. It locks all selected roots, holds active console leases and checks membership, admissions, host identities and retirement evidence before publishing any receipt. Missing admissions, a different active run, a busy lease or an unproven owner block the operation. After a reboot, an active guest with a recorded owner and no trusted retirement record stays quarantined. For a group interrupted before admission, use [individual recovery](#recover-after-interruption) on each affected root.
+
+Each member is finalized independently. A storage fault or another crash can leave a mix of active and finalized members. Preserve all directories and repeat the same command. The `recovered` list contains the IDs finalized by this invocation and is empty on an idle retry. Recovery reads back and checks each receipt, including members already finalized. Digests reconstructed from local files cannot authenticate the original bytes. Compare with previously retained pins when available, protect the returned pins separately and use [verify-shared](#verify-an-entire-shared-session) for independent verification.
+
+An exit status of zero means recovery and verification succeeded. Inspect `group_ok` and each machine's `run_ok`, `cleanup`, `service_complete` and `observations`. An interrupted HTTPS exchange can retain a TLS start and earlier requests without establishing whether a response reached the guest. Recovery never replays a request.
 
 ### Interpret shaping and TLS
 
@@ -295,6 +312,18 @@ Use a dedicated test group with fresh private run roots and the reviewed example
 5. Verify the fresh group has new run IDs and a new session. Check the original journals still verify and the fresh members retire independently.
 
 To exercise interruption during TLS, use the expanded HTTPS example with packet delay. In step 1 also wait for every member's `active/tls-start-1.json`. After recovery, [verify the entire shared session](#verify-an-entire-shared-session) separately for the interrupted and fresh groups. If a start has no matching durable HTTPS observation, expect `unresolved_tls_start: true`. The checkpoint establishes only that the controller received a first TLS frame. A handshake or reply may have progressed before interruption. If the request checkpoint was already durable, the run did not exercise this interruption window.
+
+### Test independent groups across restarts
+
+Use the [disposable controller VM](#qualify-recovery-after-a-controller-vm-loses-power) with capacity for both groups. Assign separate stores, run roots, certificates and reviewed plans. Reuse a machine name across groups to test attribution. Wait until both groups have reached their first TLS checkpoints. If a test barrier holds the service workers, require each worker to acknowledge arrival before cutting power or terminating a controller. A visible checkpoint can precede that acknowledgment. Interrupt one group while letting the other finish. Keep the original session, run and plan identities, durable checkpoint hashes and available receipt pins outside the VM.
+
+| Fault in the selected group | Expected result |
+| --- | --- |
+| Terminate its controller while TLS is pending | After the guest processes disappear, recover on the same boot. Require incomplete service coverage and `cleanup: absent`. Restart the VM and verify the same pins again. |
+| Cut VM power during TLS without a retirement record | Recovery after reboot must refuse the unproven owners and leave their journals unchanged. |
+| Close the channel after a durable TLS start, wait for retirement and cut power before receipt publication | Recover after restart. Interrupt recovery again after one member is finalized. Retry the same roster and require unchanged installed receipts, `cleanup: retired` and no inferred HTTPS reply. |
+
+In every trial independently verify the unaffected group's complete observations and receipt pins. Confirm an idle retry for each finalized group, no stale reservations and no invented packet counters for interrupted runs. Repeat with response shaping and guest packet shaping. The [shared recovery tests](../tests/test_application_shared_recovery.py) cover journal faults without booting a VM.
 
 ## Guest observations
 

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reconcile a diskless guest journal without interacting with a live process."""
 
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -178,9 +179,12 @@ def journal_names(directory: int) -> set[str]:
     names = set()
     with os.scandir(directory) as entries:
         for entry in entries:
-            if len(names) >= 32 or (entry.name not in allowed and not re.fullmatch(r"\.writing-[0-9a-f]{32}", entry.name)):
+            if entry.name not in allowed and not re.fullmatch(r"\.writing-[0-9a-f]{32}", entry.name):
                 raise ConfigurationError("Unexpected recovery inventory")
             names.add(entry.name)
+            # The finalized directory must still fit after installing a receipt.
+            if len(names) + int("receipt.json" not in names) > 32:
+                raise ConfigurationError("Guest journal exceeds the recovery inventory limit")
     return names
 
 
@@ -205,10 +209,19 @@ def checkpoint_records(read: Callable[[str], bytes], names: set[str], run_id: st
     return extra
 
 
-def reconcile(
+@dataclass(frozen=True)
+class PendingRecovery:
+    plan: bytes
+    receipt: dict
+    digest: str
+    publish: Callable[[], None]
+
+
+@contextmanager
+def prepare_recovery(
     chain: list[boot._Directory], dirs: int, flags: int, validate: Callable[[str, dict, Callable[[str], bytes]], None],
-) -> dict[str, object] | None:
-    """Only the run-root lease holder may publish the interrupted attempt."""
+) -> Iterator[PendingRecovery | None]:
+    """Hold the console lock until the caller has checked the entire session."""
     import fcntl
 
     parent = chain[-1].fd
@@ -217,7 +230,8 @@ def reconcile(
     except FileNotFoundError:
         # A previous final rename may have succeeded before its parent sync failed.
         os.fsync(parent)
-        return None
+        yield None
+        return
     with ExitStack() as stack:
         directory = os.open(ACTIVE, dirs, dir_fd=parent)
         stack.callback(os.close, directory)
@@ -233,7 +247,8 @@ def reconcile(
 
         start = decode_json_object(read("start.json"))
         run_id = start["run_id"]
-        plan = sha256(read("plan.json")).hexdigest()
+        manifest = read("plan.json")
+        plan = sha256(manifest).hexdigest()
         if not re.fullmatch("[0-9a-f]{32}", run_id) or plan != start["plan_sha256"]:
             raise ConfigurationError("Recovery plan identity differs")
         serial = os.open("console.raw", flags, dir_fd=directory)
@@ -273,15 +288,35 @@ def reconcile(
             }
             validate(run_id, receipt, read)
             data = canonical_json(receipt)
-            publish_record(directory, flags, "receipt.json", data)
-        boot._check_chain(chain, exact_private=False)
-        if boot._identity(initial) != boot._identity(boot._entry_stat(ACTIVE, parent)):
-            raise ConfigurationError("Active run identity changed")
-        rename_noreplace(parent, ACTIVE, run_id)
-        os.fsync(parent)
-        if not os.path.samestat(initial, boot._entry_stat(run_id, parent)):
-            raise ConfigurationError("Recovered run identity changed")
+
+        def check_active() -> None:
+            boot._check_chain(chain, exact_private=False)
+            if boot._identity(initial) != boot._identity(boot._entry_stat(ACTIVE, parent)):
+                raise ConfigurationError("Active run identity changed")
+
+        def publish() -> None:
+            check_active()
+            if "receipt.json" not in names:
+                publish_record(directory, flags, "receipt.json", data)
+                check_active()
+            rename_noreplace(parent, ACTIVE, run_id)
+            os.fsync(parent)
+            if not os.path.samestat(initial, boot._entry_stat(run_id, parent)):
+                raise ConfigurationError("Recovered run identity changed")
+
+        yield PendingRecovery(manifest, receipt, sha256(data).hexdigest(), publish)
+
+
+def reconcile(
+    chain: list[boot._Directory], dirs: int, flags: int, validate: Callable[[str, dict, Callable[[str], bytes]], None],
+) -> dict[str, object] | None:
+    """Only the run-root lease holder may publish the interrupted attempt."""
+    with prepare_recovery(chain, dirs, flags, validate) as pending:
+        if pending is None:
+            return None
+        pending.publish()
+        receipt = pending.receipt
         return {
-            "run_id": run_id, "outcome": receipt["outcome"], "cleanup": receipt["cleanup"],
-            "run_ok": receipt["ok"], "receipt_sha256": sha256(data).hexdigest(),
+            "run_id": receipt["run_id"], "outcome": receipt["outcome"], "cleanup": receipt["cleanup"],
+            "run_ok": receipt["ok"], "receipt_sha256": pending.digest,
         }
