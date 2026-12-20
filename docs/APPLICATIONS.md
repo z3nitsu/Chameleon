@@ -332,6 +332,20 @@ Retry `application recover` after storage is available. If a receipt was already
 
 If the lock is busy, retry after the current owner exits. An occupied PID, changed boot context without retirement proof, ambiguous journal, legacy active run or unconfirmed final receipt can block recovery. Preserve the complete directory and keep it quarantined until an authorized operator independently confirms retirement. Never signal a process using a saved PID alone. A leftover `.starting-*` directory predates launch and is ignored.
 
+### Test recovery on a disposable filesystem
+
+The [opt-in storage tests](../tests/test_application_exhaustion.py) deliberately consume all available blocks or inodes. Run them only inside an isolated disposable Linux VM with no shared storage. Never point them at a host filesystem or an existing journal. They interrupt a synthetic run before provider dispatch and exercise real journal writes, renames and recovery.
+
+Prepare a fresh mount at `/mnt/chameleon-pressure` inside the VM. Use a 4 MiB tmpfs with 128 inodes or a 24 MiB ext4 loop device with 256 inodes, 4096-byte blocks and `nodelalloc` for synchronous allocation. Keep the loop backing file on disposable guest storage. The mount root must be mode 0700, owned by the unprivileged test account and empty except for ext4's optional `lost+found`. The tests reject root, aliases visible in the mount table, filesystems outside 2–32 MiB or 64–512 inodes, and block sizes other than 4096 bytes.
+
+Run from the checkout as the test account, once per filesystem.
+
+```sh
+CHAMELEON_STORAGE_PRESSURE_TEST=1 python3 -B -m unittest discover -s tests -p 'test_application_exhaustion.py' -v
+```
+
+Require two passing tests per filesystem. Each must observe `ENOSPC` with the other resource still available, preserve every journal entry through 36 retries, release its own padding and verify an interrupted receipt followed by idle recovery. Skips provide no storage qualification. These checks do not simulate power loss or prove crash durability on other filesystems.
+
 ## Compare application traces
 
 Create a separate private directory once. Export each run using its own independently retained receipt digest. Export reads only the journal. It never boots a guest or reopens the application.
