@@ -2,6 +2,7 @@
 """Crash cut points under a real directory lease, with simulated guest ownership."""
 
 from dataclasses import asdict
+import errno
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from chameleon.application_run import recover_application, run_application, verify_run
 from chameleon.config import ConfigurationError
 from chameleon.qemu_guard_identity import QemuGuardIdentity
-from test_application_run import image
+from test_application_run import image, stage_facts
 
 
 class Crash(BaseException):
@@ -93,6 +94,61 @@ class RecoveryTests(unittest.TestCase):
                 recover_application(self.runs)
         self.assertTrue(self.active.exists())
         self.assertEqual(recover_application(self.runs)["recovered"]["run_id"], run)
+
+    def test_console_sync_failure_prevents_activation_and_dispatch(self):
+        sync = os.fsync
+
+        def fail_console(fd):
+            for console in self.runs.glob(".starting-*/console.raw"):
+                if os.path.samestat(console.stat(), os.fstat(fd)):
+                    raise OSError(errno.EIO, "empty console sync")
+            sync(fd)
+
+        with patch("os.fsync", side_effect=fail_console), self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.launch.assert_not_called()
+        self.assertFalse(self.active.exists())
+        self.assertIsNone(recover_application(self.runs)["recovered"])
+
+    def test_failed_directory_sync_after_each_stage_never_seals_a_stale_receipt(self):
+        sync = os.fsync
+        facts = stage_facts()
+
+        def provider(image, serial, budget, record):
+            record("dispatch", facts["dispatch"])
+            try:
+                for name in ("owner", "admitted", "resumed"):
+                    record(name, facts[name])
+            finally:
+                record("retired", facts["retired"])
+
+        self.launch.side_effect = provider
+        for stage in facts:
+            with self.subTest(stage=stage):
+                failed = False
+
+                def fail_once(fd):
+                    nonlocal failed
+                    if (not failed and (self.active / (stage + ".json")).exists()
+                            and os.path.samestat(self.active.stat(), os.fstat(fd))):
+                        failed = True
+                        raise OSError(errno.EIO, "stage directory sync")
+                    sync(fd)
+
+                with patch("os.fsync", side_effect=fail_once), self.assertRaises(ConfigurationError):
+                    self.run_guest()
+                self.assertTrue(failed)
+                self.assertFalse((self.active / "receipt.json").exists())
+                expected = {name for name in facts if (self.active / (name + ".json")).exists()}
+                self.assertIn(stage, expected)
+                recovered = recover_application(self.runs)["recovered"]
+                path = self.runs / recovered["run_id"]
+                self.assertEqual(set(json.loads((path / "receipt.json").read_bytes())["stages"]), expected)
+                verified = verify_run(path, recovered["receipt_sha256"])
+                self.assertEqual(verified["outcome"], "interrupted")
+                self.assertEqual(verified["cleanup"], "not-started" if stage == "dispatch" else "retired")
+                self.assertIsNone(recover_application(self.runs)["recovered"])
+        self.prove.assert_not_called()
 
     def test_durable_receipt_wins_over_crash_during_final_publication(self):
         run = self.crash("start")

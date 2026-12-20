@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+from threading import Event
 from time import monotonic, time_ns
 from uuid import uuid4
 
@@ -133,10 +134,18 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             if boot._identity(boot._entry_stat(current, parent.fd)) != boot._identity(identity):
                 raise ConfigurationError("Guest run directory changed")
 
+        journal_failed = Event()
+
         def save(name: str, data: bytes) -> None:
-            recheck()
-            publish_record(directory, flags, name, data)
-            recheck()
+            try:
+                recheck()
+                publish_record(directory, flags, name, data)
+                recheck()
+            except (OSError, ValueError):
+                # A rename may be visible even though its directory sync failed.
+                # Let teardown record retirement, then reconcile from disk.
+                journal_failed.set()
+                raise
 
         stages: dict[str, dict[str, object]] = {}
 
@@ -154,6 +163,7 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                              os.O_NOFOLLOW, 0o600, dir_fd=directory)
             stack.callback(os.close, serial)
             fcntl.flock(serial, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fsync(serial)
             info = os.fstat(serial)
             lease = {"device": info.st_dev, "inode": info.st_ino}
             binding = {"service_session": {"version": 1, "session": channel.identity["session"],
@@ -185,6 +195,8 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             except (OSError, RuntimeError, ValueError):
                 outcome = "provider-error"
             raw = _capture(directory, serial, flags)
+            if journal_failed.is_set():
+                raise ConfigurationError("Journal publication failed during guest execution")
             result = None
             retired = "retired" in stages
             if tuple(stages) == _STAGES and outcome == "completed":

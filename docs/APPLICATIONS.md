@@ -324,6 +324,8 @@ A capacity refusal happens before automatic recovery. The interrupted journals r
 
 ### Recover from storage exhaustion
 
+The runner syncs the empty console before making a run active. If publishing a lifecycle or service record fails, teardown can still record retirement. The runner then leaves the journal active for recovery. A failed directory sync can leave a record visible on disk even when the caller received an error. Recovery checks the surviving records before sealing any result.
+
 Keep the run root on its original filesystem and stop new launches there. Check both available blocks and free inodes with `df -h "$private/runs"` and `df -i "$private/runs"`. Restore headroom outside the run journals. Do not delete lifecycle records, console files or leftover staging files to force a retry.
 
 The publisher keeps the new staging inode open until installation. On a handled write or installation failure it removes only its own unpublished, single-link file if the directory entry still names that inode. A crash or a failed cleanup can leave a private `.writing-*` file. Recovery ignores those files as evidence and retains its bounded directory inventory. An excessive or unexpected inventory requires operator inspection.

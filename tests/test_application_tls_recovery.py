@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from struct import pack
 import sys
@@ -107,6 +108,42 @@ class TLSRecoveryTests(unittest.TestCase):
         self.assertEqual(result["cleanup"], "not-started")
         self.assertEqual(result["service_session"]["session"], self.service.identity["session"])
         self.assertNotIn("service_complete", result)
+
+    def test_checkpoint_sync_error_survives_worker_shutdown_and_retirement(self):
+        active = self.runs / "active"
+        sync = os.fsync
+        failed = Event()
+
+        def fail_once(fd):
+            if (not failed.is_set() and (active / "tls-start-1.json").exists()
+                    and os.path.samestat(active.stat(), os.fstat(fd))):
+                failed.set()
+                raise OSError("checkpoint directory sync")
+            sync(fd)
+
+        def provider(image, serial, budget, record, channel):
+            facts = stage_facts()
+            facts["admitted"].update(channel.identity)
+            with ExitStack() as stack:
+                peer = channel.attach(stack)
+                for name in ("dispatch", "owner", "admitted", "resumed"):
+                    record(name, facts[name])
+                channel.start(budget)
+                peer.settimeout(3)
+                peer.sendall(pack("!cH", b"T", 1) + b"\x16")
+                self.assertEqual(peer.recv(3), b"")
+                record("retired", {"reaped": True, "services": channel.finish()})
+
+        with patch("os.fsync", side_effect=fail_once), patch("chameleon.application_run.provision", provider):
+            with self.assertRaises(ConfigurationError):
+                _run_prepared(self.guest, self.store, Event(), self.service)
+        self.assertTrue(failed.is_set())
+        self.assertFalse((active / "receipt.json").exists())
+        old = recover_application(self.runs)["recovered"]
+        result = verify_run(self.runs / old["run_id"], old["receipt_sha256"])
+        self.assertTrue(result["unresolved_tls_start"])
+        self.assertFalse(result["service_complete"])
+        self.assertEqual((result["outcome"], result["cleanup"]), ("interrupted", "retired"))
 
     def test_pending_tls_only_is_preserved_and_rechecked(self):
         self.crash()
