@@ -174,6 +174,20 @@ class GuestRunTests(unittest.TestCase):
         self.assertFalse(verification["run_ok"])
         self.assertEqual(verification["cleanup"], "not-started")
 
+    def test_pinned_failure_receipt_cannot_hide_installed_lifecycle_entries(self):
+        self.launch.side_effect = ConfigurationError("preflight failed")
+        result = self.start()
+        directory = self.runs / result["run_id"]
+        for name in STAGES:
+            with self.subTest(name=name):
+                path = directory / (name + ".json")
+                path.write_bytes(b"{}")
+                path.chmod(0o600)
+                with self.assertRaises(ConfigurationError):
+                    verify_run(directory, result["receipt_sha256"])
+                path.unlink()
+        self.assertTrue(verify_run(directory, result["receipt_sha256"])["ok"])
+
     def test_cancel_and_lost_ack_do_not_retry_or_lose_partial_console(self):
         for count, (error, outcome) in enumerate(((RunCancelled(), "cancelled"), (OSError(), "provider-error"),
                                                   (TimeoutError(), "deadline")), 1):

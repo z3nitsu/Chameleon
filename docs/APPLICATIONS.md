@@ -308,7 +308,7 @@ Retain the CLI's `receipt_sha256` independently as `RECEIPT` and the returned `r
 python -m chameleon application verify-run "$private/runs/$RUN" --receipt-sha256 "$RECEIPT"
 ```
 
-Verification reads only the retained records. `ok` reports integrity and `run_ok` reports the original execution result. For example, an intact timeout record has `ok: true`, `run_ok: false` and outcome `guest-timeout`. Keep failed and partial records. Legacy result-only receipts remain verifiable.
+Verification reads only the retained records. `ok` reports integrity and `run_ok` reports the original execution result. For example, an intact timeout record has `ok: true`, `run_ok: false` and outcome `guest-timeout`. Version 2 verification rejects any installed lifecycle record omitted by the receipt, even if the receipt digest matches. Keep failed and partial records. Legacy result-only receipts remain verifiable.
 
 ## Recover after interruption
 

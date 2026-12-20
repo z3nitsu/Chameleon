@@ -336,6 +336,24 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
             raise ValueError
 
 
+def _check_omitted_stages(directory: Path, stages: dict) -> None:
+    # A receipt pin covers the listed records, but cannot prove that a failed
+    # sync left no additional lifecycle record installed in the journal.
+    omitted = set(_STAGES) - stages.keys()
+    if not omitted:
+        return
+    dirs, _ = boot._linux_flags()
+    with ExitStack() as stack:
+        chain = boot._directory_chain(str(directory.absolute()), os.geteuid(), dirs, stack)
+        for stage in omitted:
+            try:
+                boot._entry_stat(stage + ".json", chain[-1].fd)
+            except FileNotFoundError:
+                continue
+            raise ConfigurationError("Receipt omits an installed guest lifecycle record")
+        boot._check_chain(chain)
+
+
 def read_verified_run(directory: Path, receipt_sha256: str) -> tuple[dict, dict[str, bytes]]:
     """Keep the exact bytes verified against the external pin, without reopening files for export."""
     if sys.platform != "linux" or not re.fullmatch("[0-9a-f]{64}", receipt_sha256):
@@ -357,8 +375,10 @@ def read_verified_run(directory: Path, receipt_sha256: str) -> tuple[dict, dict[
         if canonical_json(receipt) != encoded:
             raise ValueError
         _validate_receipt(directory.name, receipt, read)
+        if receipt["schema_version"] == 2:
+            _check_omitted_stages(directory, receipt["stages"])
         return receipt, records
-    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+    except (KeyError, OSError, TypeError, ValueError, RecursionError) as exc:
         raise ConfigurationError("The guest run records are incomplete or inconsistent") from exc
 
 
