@@ -30,7 +30,10 @@ def rename_noreplace(directory_fd: int, source: str, destination: str) -> None:
         raise OSError(ctypes.get_errno() or errno.EIO, "Atomic no-replace rename failed")
 
 
-def write_private_file(directory_fd: int, file_flags: int, name: str, raw: bytes, uid: int) -> os.stat_result:
+def write_private_file(
+    directory_fd: int, file_flags: int, name: str, raw: bytes, uid: int,
+    *, on_create: Callable[[int], None] | None = None,
+) -> os.stat_result:
     """Write one new, operator-owned file under a pinned directory descriptor."""
     if not name or name in (".", "..") or "/" in name or "\x00" in name:
         raise EvidenceError("Private output requires a single filename")
@@ -43,6 +46,8 @@ def write_private_file(directory_fd: int, file_flags: int, name: str, raw: bytes
             or initial.st_nlink != 1 or initial.st_size != 0 or initial.st_dev != os.fstat(directory_fd).st_dev
         ):
             raise EvidenceError("A new file is outside the private output policy")
+        if on_create is not None:
+            on_create(descriptor)
         pending = memoryview(raw)
         while pending:
             written = os.write(descriptor, pending)

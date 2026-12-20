@@ -58,10 +58,34 @@ def partial_services(read: Callable[[str], bytes], run_id: str, count: int, tls_
 def publish_record(directory: int, flags: int, name: str, raw: bytes) -> None:
     # A killed publisher may leave an uncommitted private temporary file.
     pending = f".writing-{uuid4().hex}"
-    write_private_file(directory, flags, pending, raw, os.geteuid())
-    os.fsync(directory)
-    rename_noreplace(directory, pending, name)
-    os.fsync(directory)
+    with ExitStack() as handles:
+        pinned = None
+
+        def created(fd: int) -> None:
+            nonlocal pinned
+            pinned = os.dup(fd)
+            handles.callback(os.close, pinned)
+
+        try:
+            written = write_private_file(directory, flags, pending, raw, os.geteuid(), on_create=created)
+            os.fsync(directory)
+            if boot._state(boot._entry_stat(pending, directory), exact=True) != boot._state(written, exact=True):
+                raise ConfigurationError("Staged guest journal changed")
+            rename_noreplace(directory, pending, name)
+        except (OSError, ValueError):
+            # Keep the inode open through cleanup so a replacement cannot reuse
+            # its number. Never sweep leftovers from a different publication.
+            if pinned is not None:
+                try:
+                    current = boot._entry_stat(pending, directory)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if current.st_nlink == 1 and os.path.samestat(current, os.fstat(pinned)):
+                        os.unlink(pending, dir_fd=directory)
+                        os.fsync(directory)
+            raise
+        os.fsync(directory)
 
 
 def lock_root(stack: ExitStack, root: Path) -> tuple[list[boot._Directory], int, int]:
@@ -156,6 +180,8 @@ def reconcile(
     try:
         initial = boot._entry_stat(ACTIVE, parent)
     except FileNotFoundError:
+        # A previous final rename may have succeeded before its parent sync failed.
+        os.fsync(parent)
         return None
     with ExitStack() as stack:
         directory = os.open(ACTIVE, dirs, dir_fd=parent)
@@ -221,6 +247,8 @@ def reconcile(
                     or extra and receipt.get("partial_services") != extra["partial_services"]):
                 raise ConfigurationError("Incomplete final guest receipt")
             validate(run_id, receipt, read)
+            # A visible receipt may be the result of an interrupted directory sync.
+            os.fsync(directory)
         else:
             cleanup = "retired" if "retired" in stages else ("absent" if "owner" in stages else "not-started")
             receipt = {

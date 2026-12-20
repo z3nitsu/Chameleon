@@ -313,6 +313,14 @@ Recovery checks the journal, console inode and inherited lock. When a recorded o
 
 A capacity refusal happens before automatic recovery. The interrupted journals remain in their original run roots. Use `application recover` on each root to reconcile them without needing enough headroom to boot another group. Keep the returned receipt pins together with the interrupted plan. Verify that session separately from any subsequent launch.
 
+### Recover from storage exhaustion
+
+Keep the run root on its original filesystem and stop new launches there. Check both available blocks and free inodes with `df -h "$private/runs"` and `df -i "$private/runs"`. Restore headroom outside the run journals. Do not delete lifecycle records, console files or leftover staging files to force a retry.
+
+The publisher keeps the new staging inode open until installation. On a handled write or installation failure it removes only its own unpublished, single-link file if the directory entry still names that inode. A crash or a failed cleanup can leave a private `.writing-*` file. Recovery ignores those files as evidence and retains its bounded directory inventory. An excessive or unexpected inventory requires operator inspection.
+
+Retry `application recover` after storage is available. If a receipt was already installed, recovery checks its contents and synchronizes the directory before finalizing. If the guest retired before a receipt could be installed, recovery can report `cleanup: retired` with `outcome: interrupted`. Keep that distinction even if the console appears complete. When a final rename succeeded but synchronizing the run root failed, retrying synchronizes the root again. An idle result cannot reconstruct a lost receipt pin. Check retained run IDs against independent records before using their results.
+
 If the lock is busy, retry after the current owner exits. An occupied PID, changed boot context without retirement proof, ambiguous journal, legacy active run or unconfirmed final receipt can block recovery. Preserve the complete directory and keep it quarantined until an authorized operator independently confirms retirement. Never signal a process using a saved PID alone. A leftover `.starting-*` directory predates launch and is ignored.
 
 ## Compare application traces
