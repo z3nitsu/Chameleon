@@ -348,6 +348,26 @@ CHAMELEON_STORAGE_PRESSURE_TEST=1 python3 -B -m unittest discover -s tests -p 't
 
 Require two passing tests per filesystem. Each must observe `ENOSPC` with the other resource still available, preserve every journal entry through 36 retries, release its own padding and verify an interrupted receipt followed by idle recovery. Skips provide no storage qualification. These checks do not simulate power loss or prove crash durability on other filesystems.
 
+### Qualify recovery after a controller VM loses power
+
+Use a disposable controller VM with no network adapters or shared directories. Give it a fresh, private journal disk for each trial. For example, use a preallocated 64 MiB raw image with ext4, direct host I/O and flushes enabled. Boot the controller from trusted read-only inputs and mount only that disk as persistent state. Keep its device number stable across boots because the console lease includes both device and inode. The nested [application guest](#run-one-reviewed-application) must still pass the normal diskless, zero-NIC admission checks.
+
+Use the reviewed example and pause the test controller at one boundary per trial. Record the boot ID, run ID, hashes of installed lifecycle records and any installed receipt digest outside the VM. Keep this test instrumentation separate from the production runner. Abruptly terminate only the disposable controller VM without a guest shutdown or an extra sync. Boot a fresh controller on the same disk. Confirm a new boot ID and check the recorded identities before recovery.
+
+| Cut point | Required result after restart |
+| --- | --- |
+| Active directory synced, before dispatch | Recover as `interrupted` with cleanup `not-started`. |
+| Resume recorded, no retirement | A changed boot prevents proof of guard absence. Repeated recovery must leave the active journal quarantined and unchanged. |
+| Retirement recorded, before receipt | Preserve surviving console bytes and record `interrupted` with cleanup `retired`. Never infer success from the console. |
+| Receipt staged, before installation | Ignore the staged receipt. Cut power again after the recovery receipt is synced. A third boot must preserve the recovery receipt and its digest. |
+| Receipt installed and directory synced | Finalize the same receipt with its original digest. |
+| Final rename before parent sync | Either name may survive. Require exactly one matching directory and verify its pinned receipt after recovery. |
+| Successful command returned | Recovery must be idle and the retained run must verify against the original pin. |
+
+After each successful recovery, repeat it to check for an idle result. Verify the run, export and verify complete traces, and check that interrupted attempts cannot produce completed traces. Shut down the recovery VM, then check the unmounted image read-only. Preserve failed cases for investigation. Never clear quarantine by editing a journal or accepting a PID from another boot.
+
+The [regression tests](../tests/test_application_recovery.py) exercise interruption and replay logic with a simulated provider. A VM cut additionally discards the controller's in-memory filesystem state. Neither test establishes durability against a physical drive losing acknowledged writes or a host power failure.
+
 ## Compare application traces
 
 Create a separate private directory once. Export each run using its own independently retained receipt digest. Export reads only the journal. It never boots a guest or reopens the application.

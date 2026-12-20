@@ -3,6 +3,7 @@
 
 from dataclasses import asdict
 import errno
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -13,12 +14,19 @@ from unittest.mock import patch
 
 from chameleon.application_run import recover_application, run_application, verify_run
 from chameleon.config import ConfigurationError
-from chameleon.qemu_guard_identity import QemuGuardIdentity
+from chameleon.linux_file_publication import rename_noreplace
+from chameleon.qemu_guard_identity import QemuGuardIdentity, QemuGuardIdentityError
 from test_application_run import image, stage_facts
 
 
 class Crash(BaseException):
     pass
+
+
+def before_final_rename(fd, source, destination):
+    if source == "active":
+        raise Crash
+    rename_noreplace(fd, source, destination)
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux directory and serial locks")
@@ -152,18 +160,54 @@ class RecoveryTests(unittest.TestCase):
 
     def test_durable_receipt_wins_over_crash_during_final_publication(self):
         run = self.crash("start")
-        from chameleon.linux_file_publication import rename_noreplace
-
-        def stop(fd, source, destination):
-            if source == "active":
-                raise Crash
-            rename_noreplace(fd, source, destination)
-
-        with patch("chameleon.application_recovery.rename_noreplace", side_effect=stop), self.assertRaises(Crash):
+        with patch("chameleon.application_recovery.rename_noreplace", before_final_rename), self.assertRaises(Crash):
             recover_application(self.runs)
         original = (self.active / "receipt.json").read_bytes()
         self.assertEqual(recover_application(self.runs)["recovered"]["run_id"], run)
         self.assertEqual((self.runs / run / "receipt.json").read_bytes(), original)
+
+    def test_second_crash_keeps_interrupted_receipt_over_staged_success(self):
+        def completed(image, serial, budget, record):
+            for name, facts in stage_facts().items():
+                record(name, facts)
+            os.write(serial, b"CHAMELEON READY 1\nCHAMELEON RESULT exit 0 -\nCHAMELEON END 1\n")
+
+        def stop(fd, source, destination):
+            if destination == "receipt.json":
+                raise Crash
+            rename_noreplace(fd, source, destination)
+
+        self.launch.side_effect = completed
+        with patch("chameleon.application_recovery.rename_noreplace", side_effect=stop), self.assertRaises(Crash):
+            self.run_guest()
+        pending, = self.active.glob(".writing-*")
+        staged = pending.read_bytes()
+        self.assertTrue(json.loads(staged)["ok"])
+        self.assertFalse((self.active / "receipt.json").exists())
+
+        with patch("chameleon.application_recovery.rename_noreplace", before_final_rename), self.assertRaises(Crash):
+            recover_application(self.runs)
+        installed = (self.active / "receipt.json").read_bytes()
+        old = recover_application(self.runs)["recovered"]
+        path = self.runs / old["run_id"]
+        self.assertEqual(old["receipt_sha256"], sha256(installed).hexdigest())
+        self.assertEqual((path / pending.name).read_bytes(), staged)
+        result = verify_run(path, old["receipt_sha256"])
+        self.assertEqual((result["outcome"], result["cleanup"]), ("interrupted", "retired"))
+        self.assertFalse(result["run_ok"])
+        self.assertIsNone(recover_application(self.runs)["recovered"])
+        self.launch.assert_called_once()
+
+    def test_unproven_owner_after_boot_change_blocks_recovery_and_new_launch(self):
+        self.crash("owner")
+        self.prove.side_effect = QemuGuardIdentityError("different boot")
+        before = {p.name: p.read_bytes() for p in self.active.iterdir()}
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        with self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.assertEqual({p.name: p.read_bytes() for p in self.active.iterdir()}, before)
+        self.launch.assert_called_once()
 
     def test_torn_or_legacy_identity_and_untrusted_console_are_quarantined(self):
         self.crash("owner")
