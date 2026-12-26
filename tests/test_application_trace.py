@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Synthetic journals exercise evidence projection without starting a VM."""
 
+from dataclasses import replace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from chameleon.application_guest import PLAN_SETTINGS, plan_settings
 from chameleon.application_recovery import STAGES
+from chameleon.application_run import _run_prepared
 from chameleon.application_trace import _ARTIFACTS, _project, export_trace
 from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.comparison_verification import verify_comparison_report
@@ -21,7 +26,7 @@ from chameleon.html_report import _verified_html
 from chameleon.qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
 from chameleon.qemu_stream_launch import _native_qemu_machine
 from test_application_console_v2 import console
-from test_application_run import stage_facts
+from test_application_run import image, stage_facts
 from test_application_worlds import world_console
 
 
@@ -251,6 +256,32 @@ class TraceTests(unittest.TestCase):
         records["receipt.json"] = canonical_json(receipt)
         with self.assertRaises(ValueError):
             _project(run, records)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux private journal files")
+    def test_new_checksummed_journal_compares_with_legacy_trace(self):
+        raw = console(b"create 11 61")
+        legacy = self.bundle(raw)
+        runs, store = self.root / "runs", self.root / "store"
+        for directory in (runs, store):
+            directory.mkdir(mode=0o700)
+        guest = replace(image(runs), manifest=journal(raw, run_id=uuid4().hex)["plan.json"])
+
+        def provider(image, serial, budget, record):
+            for stage, facts in stage_facts().items():
+                if stage == "retired":
+                    os.write(serial, raw)
+                record(stage, facts)
+
+        with patch("chameleon.application_run.provision", provider):
+            result = _run_prepared(guest, store, Event())
+        directory = runs / result["run_id"]
+        self.assertIn("integrity", json.loads((directory / "receipt.json").read_bytes()))
+        exported = export_trace(directory, self.evidence, result["receipt_sha256"])
+        current = EvidenceBundle.open(self.evidence, exported["experiment_id"])
+        self.assertEqual(len(current.verify()), len(legacy.verify()))
+        report = compare_bundles([legacy], [current]).to_dict()
+        self.assertTrue(report["findings"])
+        self.assertEqual({entry["classification"] for entry in report["findings"]}, {"observed-in-both"})
 
     @unittest.skipUnless(sys.platform == "linux", "Linux private journal files")
     def test_export_pins_all_inputs_and_never_replaces_evidence(self):
