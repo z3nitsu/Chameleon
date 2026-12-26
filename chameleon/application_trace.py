@@ -13,7 +13,7 @@ from . import boot_artifacts as boot
 from .application_console import (
     ApplicationTrace, SERIAL_LIMIT, parse_packet_trace, parse_shared_trace, parse_trace, parse_world_trace,
 )
-from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS, PacketScheduler
+from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
 from .application_guest import RUNTIME_PINS, _PIN, plan_settings, scheduler_from_plan, with_world
 from .application_recovery import STAGES, lock_root
 from .application_run import _validate_receipt, read_verified_run
@@ -188,6 +188,13 @@ def _service_events(events: list[dict], attempts: list[dict], raw: bytes) -> Non
                 add("http-response", {"request_event_id": request, "status_code": item["code"]}, item["finished_ns"])
 
 
+def shared_template(plan: dict) -> str:
+    """Identity shared by a machine's validated plans when only its network policy changes."""
+    service = ServicePolicy(**plan["service"])
+    baseline = ServicePolicy(service.environment, service.machine, service.certificate_sha256, 0, 0, 1, False)
+    return sha256(canonical_json(with_world(plan, None, baseline, scheduler_from_plan(plan)))).hexdigest()
+
+
 def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], dict]:
     if set(records) != set(_ARTIFACTS.values()):
         raise ValueError
@@ -225,9 +232,7 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
         template = sha256(canonical_json(with_world(plan, "blackout"))).hexdigest()
     attempts = []
     if service:
-        baseline = ServicePolicy(service.environment, service.machine, service.certificate_sha256, 0, 0, 1, False)
-        scheduler = PacketScheduler(plan["scheduler"]["module_sha256"]) if packets else None
-        template = sha256(canonical_json(with_world(plan, None, baseline, scheduler))).hexdigest()
+        template = shared_template(plan)
         attempts = stages["retired"]["facts"]["services"]["attempts"]
     binding = sha256(canonical_json({
         "plan_sha256": template, "boot_id": stages["owner"]["facts"]["boot_id"],

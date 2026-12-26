@@ -116,16 +116,17 @@ def shared_applications(path: Path, store: Path, *, key: Path | None = None, pin
             raise
         except (ValueError, TypeError, OSError, KeyError, StopIteration, RecursionError) as exc:
             raise ConfigurationError("Invalid shared service enrollment, host capacity or TLS material") from exc
-        return _dispatch(guests, service, digest, manifest["environment"], store)
+        with cancellation_signals() as cancel:
+            return _dispatch(guests, service, digest, manifest["environment"], store, cancel=cancel)
 
 
 def _dispatch(guests: dict[str, GuestImage], service: SharedInternet, digest: str,
-              environment: str, store: Path) -> dict:
+              environment: str, store: Path, *, cancel: Event) -> dict:
     session = uuid4().hex
     admission = Barrier(len(guests))
     ready = Event()
     submitted = False
-    with cancellation_signals() as cancel, ThreadPoolExecutor(max_workers=len(guests)) as workers:
+    with ThreadPoolExecutor(max_workers=len(guests)) as workers:
         def run(name: str, image: GuestImage) -> dict:
             ready.wait()
             if not submitted or cancel.is_set():

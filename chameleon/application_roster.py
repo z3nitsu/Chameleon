@@ -34,6 +34,11 @@ def _reviewed_plan(path: Path, pin: str) -> dict:
             or preview["ok"] is not True or preview["execution_allowed"] is not False
             or preview["plan_sha256"] != pin or sha256(canonical_json(plan)).hexdigest() != pin):
         raise ConfigurationError("Shared plan does not match the reviewed digest")
+    return validate_group_plan(plan)
+
+
+def validate_group_plan(plan: dict) -> dict:
+    """Validate every guest identity and its shared origin without opening profile paths."""
     if (type(plan) is not dict or plan.keys() != {
             "version", "environment", "enrollment_sha256", "guest_memory_mib", "machines"}
             or type(plan["version"]) is not int or plan["version"] not in (1, 2)
@@ -82,6 +87,8 @@ def _summarize(receipt: dict, pin: str) -> dict:
 
 
 def _report(plan: dict, pin: str, members: list[tuple[dict, bytes, str]]) -> dict:
+    if len(members) != len(plan["machines"]):
+        raise ConfigurationError("Require exactly one journal for every enrolled guest")
     summaries = {}
     sessions, contexts, pids, leases, runs = set(), set(), set(), set(), set()
     admissions, resumes, retirements = [], [], []

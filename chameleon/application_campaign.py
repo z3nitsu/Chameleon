@@ -92,13 +92,13 @@ def _inventory(fd: int, expected: set[str]) -> None:
         raise ConfigurationError("Campaign records are incomplete")
 
 
-def _destinations(stack: ExitStack, output: Path, evidence: Path, runs: Path, store: Path) -> list[list[boot._Directory]]:
+def _destinations(stack: ExitStack, output: Path, evidence: Path, *sources: Path) -> list[list[boot._Directory]]:
     # Both empty destinations stay leased until the index is committed.
     # Individual runs still take their own journal lease.
     reports, flags, _ = lock_root(stack, output)
     bundles, _, _ = lock_root(stack, evidence)
     chains = [reports, bundles, *(boot._directory_chain(str(root), os.geteuid(), flags, stack)
-                                  for root in (runs, store))]
+                                  for root in sources)]
     _distinct(chains)
     _inventory(bundles[-1].fd, set())
     _inventory(reports[-1].fd, set())
@@ -142,22 +142,27 @@ def _records(output: Path, evidence: Path, plan: dict) -> tuple[list[dict], dict
     return runs, cohorts
 
 
+def _comparison(path: Path, baseline: list[EvidenceBundle], candidate: list[EvidenceBundle], *, publish: bool) -> dict:
+    """Strict comparison replays the application trace verifier for every bundle."""
+    report = compare_bundles(baseline, candidate).to_dict()
+    data = canonical_json(report)
+    digest = _digest(data)
+    html = _render(report, digest)
+    for suffix, content in ((".json", data), (".html", html)):
+        target = path.with_suffix(suffix)
+        if publish:
+            _write(target, content)
+        if _read(target, len(content)) != content:
+            raise ConfigurationError("Campaign report differs from the retained evidence")
+    return {"report_sha256": digest, "html_sha256": _digest(html)}
+
+
 def _reports(output: Path, cohorts: dict[str, list[EvidenceBundle]], *, publish: bool) -> list[dict]:
     baseline, *candidates = cohorts
     comparisons = []
     for world in candidates:
-        # Strict comparison replays the application trace verifier for every bundle.
-        report = compare_bundles(cohorts[baseline], cohorts[world]).to_dict()
-        data = canonical_json(report)
-        digest = _digest(data)
-        html = _render(report, digest)
-        for suffix, content in (("json", data), ("html", html)):
-            path = output / f"comparison-{world}.{suffix}"
-            if publish:
-                _write(path, content)
-            if _read(path, len(content)) != content:
-                raise ConfigurationError("Campaign report differs from the retained evidence")
-        comparisons.append({"baseline": baseline, "candidate": world, "report_sha256": digest, "html_sha256": _digest(html)})
+        pins = _comparison(output / f"comparison-{world}", cohorts[baseline], cohorts[world], publish=publish)
+        comparisons.append({"baseline": baseline, "candidate": world, **pins})
     return comparisons
 
 
