@@ -458,6 +458,19 @@ For standalone campaigns use the original standalone directories and `campaign v
 
 If a write fails, the deadline expires or the reply is lost, preserve the destination. An index may have been installed even when publication was unconfirmed. Verify it against the original trusted campaign digest when available. For another attempt use a new empty destination and the original inputs.
 
+### Qualify interrupted report publication
+
+The [shared campaign regression](../tests/test_shared_campaign.py) exercises abrupt controller exit with scripted guests and real file publication. For a live trial, use an authorized disposable [isolated controller VM](#qualify-recovery-after-a-controller-vm-loses-power) and harmless fixtures. Test process termination and controller VM power loss separately.
+
+1. Use independent private virtual disks for journals and evidence, reports, and the export receipt. Enable flushes, verify disk identities, and sync newly created directories before launch. Run at least two comparisons so the controller can be stopped after the first pair.
+2. Retain the reviewed plan digest outside the VM. Launch with `--records-receipt` and monitor the first comparison pair. Seeing the receipt filename alone is too early. The controller still has to sync its directory and verify the installed bytes before generating comparisons.
+3. Pause the owned controller process after the first pair appears. Require all scheduled checkpoints, sealed bundles, confirmed retirement, and no `campaign.json`. If the controller finishes first, discard the timing result. Record the receipt digest, `records_sha256`, boot ID, and hashes of the input records outside the VM.
+4. For the process trial, terminate only that child using its owned handle and confirm its exit. For the power-loss trial, stop only the disposable controller VM abruptly without a shutdown or extra sync. Preserve the original disks and their hashes. Use fresh copies for recovery because mounting a journaled filesystem can replay metadata even with a read-only mount.
+5. Boot a clean offline reader with a new boot ID, no guest runtime, application inputs, TLS private keys or network adapters. Present the recovered copies read-only. Verify the saved identities and [diagnose](#diagnose-an-interrupted-campaign) the records. Require complete evidence and a missing index. A wrong export digest must leave a fresh destination empty.
+6. [Rebuild](#rebuild-missing-campaign-reports) using the trusted export digest. Verify every run ID, receipt and manifest, the ordered cohorts and the surviving report bytes. Repeat into another empty directory using the returned campaign digest. Require byte-identical trees, unchanged original inputs and clean offline filesystem checks on the recovered copies.
+
+Report an incomplete export or unconfirmed retirement separately. Reconstruction cannot repair missing evidence. Abrupt VM termination tests the configured virtual storage stack and cannot establish physical power-loss guarantees.
+
 ### Verify an entire shared session
 
 On Linux, supply the saved preview, its independently retained plan digest and one run directory and receipt digest per machine. Use the run IDs and receipt pins returned for that session. The order of the members is arbitrary. Verification reads the private journals without launching guests or loading the test key.

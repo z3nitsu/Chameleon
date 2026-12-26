@@ -5,6 +5,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import json
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import sys
@@ -281,6 +282,54 @@ class SharedCampaignTests(unittest.TestCase):
                                    records_sha256=result["records_sha256"])
         self.assertTrue(verify_shared_campaign(dest, self.evidence, rebuilt["campaign_sha256"])["ok"])
         self.assertFalse((self.output / "campaign.json").exists())
+
+    def test_rebuild_from_separate_receipt_after_controller_exits_during_publication(self):
+        plan = self.preview()["plan_sha256"]
+        receipt = self.output.parent / "receipts" / "records.json"
+        receipt.parent.mkdir(mode=0o700)
+
+        def controller():
+            def crash_after_install(*args, **kwargs):
+                self.assertTrue(receipt.is_file())
+                _comparison(*args, **kwargs)
+                os._exit(37)
+
+            with patch("chameleon.shared_campaign_records._comparison", crash_after_install):
+                self.start(plan_sha256=plan, records_receipt=receipt)
+
+        # Inherit the scripted guest providers and keep the abrupt exit confined to this child.
+        child = get_context("fork").Process(target=controller)
+        child.start()
+        try:
+            child.join(60)
+            self.assertEqual(child.exitcode, 37)
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(5)
+            child.close()
+
+        self.assertFalse((self.output / "campaign.json").exists())
+        self.assertEqual({p.name for p in self.output.glob("comparison-*")},
+                         {"comparison-02-alpha.json", "comparison-02-alpha.html"})
+        saved = json.loads(receipt.read_bytes())
+        self.assertEqual(saved["plan_sha256"], plan)
+
+        def originals():
+            return {p: (p.stat().st_mtime_ns, sha256(p.read_bytes()).digest())
+                    for root in (self.output, self.evidence, receipt.parent, *self.runs.values())
+                    for p in root.rglob("*") if p.is_file()}
+
+        before = originals()
+        dest = self.output.parent / "rebuilt"
+        dest.mkdir(mode=0o700)
+        rebuilt = rebuild_campaign(self.output, self.evidence, dest, plan, records_sha256=saved["records_sha256"])
+        verified = verify_shared_campaign(dest, self.evidence, rebuilt["campaign_sha256"])
+        self.assertTrue(verified["ok"])
+        self.assertEqual(len(verified["comparisons"]), 2)
+        sealed = {"schema_version": 1, "plan_sha256": plan, "sessions": verified["sessions"]}
+        self.assertEqual(saved["records_sha256"], sha256(canonical_json(sealed)).hexdigest())
+        self.assertEqual(originals(), before)
 
     def test_receipt_facts_are_checked_even_when_artifact_hash_matches(self):
         pin = self.start()["campaign_sha256"]
