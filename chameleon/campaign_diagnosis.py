@@ -10,8 +10,9 @@ from . import boot_artifacts as boot
 from .application_campaign import _ERRORS, _digest, _distinct, _read, load_attempt
 from .application_capacity import MAX_GUESTS
 from .application_deadline import DEFAULT_TIMEOUT, Deadline
+from .application_integrity import StorageQuarantined
 from .application_recovery import lock_root
-from .application_storage import journal_capacity
+from .application_storage import ReadOnlyJournal, journal_capacity
 from .campaign_journals import inspect_journals
 from .campaign_progress import _DIGEST, checked_plan, needs_attention, present, read_checkpoints, sessions_for_plan
 from .config import ConfigurationError
@@ -118,6 +119,10 @@ def _inspect(output: Path, evidence: Path, pin: str, journals: dict[str, Path]) 
             # through the launch controller would change coordination state.
             try:
                 storage = journal_capacity([journals[name].absolute() for name in sorted(journals)])
+            except ReadOnlyJournal:
+                storage = {"fits": None, "reason": "read-only"}
+            except StorageQuarantined:
+                storage = {"fits": None, "reason": "quarantined"}
             except ConfigurationError:
                 storage = {"fits": None}
         if (_read(output / "plan.json", PLAN_LIMIT) != raw or read_checkpoints(output, shared, total) != checkpoints

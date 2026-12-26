@@ -422,10 +422,12 @@ The JSON field `ok` describes the inspection itself. A successful inspection can
 | `groups` | Group digests derived from the pinned shared plan, with the status of each saved preview. Use only a matching preview. |
 | `sessions` | Recorded outcomes, service coverage, cleanup and evidence status. A complete set of bundles must match its checkpoint and guest plans to report `matched`. A missing or partial set identifies machines without bundle directories. An unreadable or inconsistent set is `unverifiable`. |
 | `journals` | `null` when omitted. Otherwise each machine reports whether an active directory was found. Active rows include the recorded stage and identities. A null `checkpoint` means no exact run match. Another invocation can use the same plan. |
-| `journal_capacity` | Current storage estimate for one roster on the supplied filesystems. Compare free and required bytes and inodes. This estimate excludes competing reservations and cannot establish historical capacity. A null `fits` means the check was unavailable. |
+| `journal_capacity` | Current storage estimate for one roster on the supplied filesystems. Compare free and required bytes and inodes. This estimate excludes competing reservations and cannot establish historical capacity. A null `fits` means the check was unavailable. The optional `reason` identifies a detected `read-only` filesystem or `quarantined` storage. |
 | `index_present` | Whether the index file exists. Diagnosis always returns `campaign_verified: false` and `execution_allowed: false`. |
 
 Diagnosis does not read active console contents, prove process exit, change quarantine, publish receipts or start guests. Preserve unresolved records. Check the run and session identities against independent records before using [individual recovery](#recover-after-interruption) or [shared recovery](#recover-an-admitted-session). Verify completed campaigns with `campaign verify` or `campaign verify-shared` and the independently retained `campaign_sha256`. An interrupted schedule cannot be resumed from the diagnosis.
+
+On a deliberately read-only copy, `journal-capacity-unavailable` with `reason: read-only` is expected. You can still verify complete evidence and reconstruct reports in a separate writable directory. A `quarantined` result requires [storage inspection](#coordinate-recovery-across-groups) before reuse. The first detected condition can hide others. A capacity result alone cannot establish storage health.
 
 ### Rebuild missing campaign reports
 

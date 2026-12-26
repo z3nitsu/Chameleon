@@ -18,13 +18,19 @@ _MARGIN_BYTES = 8 * 1024**2
 _MARGIN_INODES = 128
 
 
+class ReadOnlyJournal(ConfigurationError):
+    """A valid filesystem sample cannot be used to admit journal writes."""
+
+
 def _available(fd: int) -> tuple[int, int, int]:
     info = os.fstatvfs(fd)
     counters = (info.f_flag, info.f_frsize, info.f_bavail, info.f_blocks, info.f_favail, info.f_files)
     if (any(type(value) is not int or not 0 <= value < 2**64 - 1 for value in counters)
-            or info.f_flag & os.ST_RDONLY or not info.f_frsize
+            or not info.f_frsize
             or info.f_bavail > info.f_blocks or info.f_favail > info.f_files):
-        raise ConfigurationError("Journal filesystem is read-only or has invalid capacity counters")
+        raise ConfigurationError("Journal filesystem has invalid capacity counters")
+    if info.f_flag & os.ST_RDONLY:
+        raise ReadOnlyJournal("Journal filesystem is read-only")
     return info.f_bavail * info.f_frsize, info.f_favail, info.f_frsize
 
 

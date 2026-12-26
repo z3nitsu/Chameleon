@@ -122,6 +122,17 @@ class JournalCapacityTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             storage.journal_capacity(self.roots[:1])
 
+    def test_read_only_requires_valid_counters_and_still_blocks_admission(self):
+        sample = _sample()
+        sample.f_flag = self.os.ST_RDONLY
+        self.os.fstatvfs.return_value = sample
+        with self.assertRaises(storage.ReadOnlyJournal):
+            storage.journal_capacity(self.roots[:1])
+        sample.f_bavail = -1
+        with self.assertRaises(ConfigurationError) as failure:
+            storage.journal_capacity(self.roots[:1])
+        self.assertNotIsInstance(failure.exception, storage.ReadOnlyJournal)
+
     def test_alias_nested_mode_and_recheck(self):
         with self.assertRaises(ConfigurationError):
             storage.journal_capacity(self.roots[:2])

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from chameleon.__main__ import _campaign, parse_arguments
 from chameleon.application_recovery import lock_root
+from chameleon.application_storage import ReadOnlyJournal
 from chameleon.campaign_diagnosis import diagnose_campaign
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
@@ -97,6 +98,21 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual([s["evidence"] for s in result["sessions"]], ["unverifiable"] + ["matched"] * 3)
         self.assertIn("evidence-incomplete", result["issues"])
 
+    def test_complete_evidence_is_independent_of_journal_writability(self):
+        pin, _ = standalone_fixture(self.evidence, self.reports)
+        root = self.root / "journals"
+        root.mkdir(mode=0o700)
+        roots = [("application", str(root))]
+        with patch("chameleon.application_storage._available", side_effect=ReadOnlyJournal("private")):
+            readonly = self.inspect(pin, journals=roots)
+        self.assertEqual(readonly["journal_capacity"], {"fits": None, "reason": "read-only"})
+        self.assertEqual(readonly["issues"], ["journal-capacity-unavailable"])
+        self.assertTrue(all(row["evidence"] == "matched" for row in readonly["sessions"]))
+        (root / ".quarantine.json").write_bytes(b"preserve")
+        quarantined = self.inspect(pin, journals=roots)
+        self.assertEqual(quarantined["journal_capacity"], {"fits": None, "reason": "quarantined"})
+        self.assertEqual(quarantined["sessions"], readonly["sessions"])
+
     def test_wrong_review_busy_and_unexpected_entries(self):
         pin, _ = standalone_fixture(self.evidence, self.reports)
         with self.assertRaises(ConfigurationError):
@@ -133,7 +149,7 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual((device["free_inodes"], device["required_inodes"]), (150, 256))
         with patch("chameleon.campaign_diagnosis.journal_capacity", side_effect=ConfigurationError("private")):
             unavailable = self.inspect(pin, journals=roots)
-            self.assertIsNone(unavailable["journal_capacity"]["fits"])
+            self.assertEqual(unavailable["journal_capacity"], {"fits": None})
             self.assertIn("journal-capacity-unavailable", unavailable["issues"])
         self.assertEqual(result["journals"][0]["stage"], "resumed")
         self.assertIsNone(result["journals"][0]["checkpoint"])
