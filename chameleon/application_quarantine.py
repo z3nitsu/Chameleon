@@ -5,7 +5,6 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import errno
-from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -14,26 +13,20 @@ from . import boot_artifacts as boot
 from .application_integrity import JournalDamage, StorageQuarantined, checked, protected
 from .application_leases import operator_pool
 from .application_recovery import _read, publish_record
+from .application_registry import Storage, _MARKER, _fallback, _present, open_registry
 from .evidence_manifest import canonical_json
 
-_MARKER = ".quarantine.json"
 _BLOCKED = "Guest storage is quarantined. Check storage and evidence, then run explicit recovery"
-
-
-def _fallback(root: Path) -> str:
-    return "quarantine-" + sha256(os.fsencode(root)).hexdigest()
-
-
-def _present(fd: int, name: str) -> bool:
-    try:
-        boot._entry_stat(name, fd)
-    except FileNotFoundError:
-        return False
-    return True
 
 
 def require_healthy(root: Path, parent: int) -> None:
     with ExitStack() as stack:
+        _, flags = boot._linux_flags()
+        storage = open_registry(stack, root, parent, flags)
+        if storage:
+            storage.require_finished()
+            if _present(storage.state, storage.fence) or _present(storage.state, storage.ready):
+                raise StorageQuarantined(_BLOCKED)
         _, pool = operator_pool(stack, create=False)
         if _present(parent, _MARKER) or (pool is not None and _present(pool, _fallback(root))):
             raise StorageQuarantined(_BLOCKED)
@@ -65,16 +58,26 @@ class JournalGuard:
         self.digest = digest or self.digest
 
 
-def _mark(root: Path, parent: int, flags: int, guard: JournalGuard) -> None:
+def _mark(root: Path, parent: int, flags: int, guard: JournalGuard, storage: Storage | None) -> None:
     try:
         inode = boot._entry_stat("active", parent).st_ino
     except FileNotFoundError:
         inode = None
     except OSError:
         inode = 0
-    raw = canonical_json(protected({"run_id": guard.run_id, "receipt_sha256": guard.digest,
-                                    "active_inode": inode}))
+    record = {"run_id": guard.run_id, "receipt_sha256": guard.digest, "active_inode": inode}
+    if storage:
+        try:
+            raw = canonical_json(protected({**record, "enrollment": storage.enrollment}))
+            publish_record(storage.state, flags, storage.fence, raw)
+            return
+        except FileExistsError:
+            return
+        except (OSError, JournalDamage):
+            # Preserve a local fence too if the independent device is failing.
+            pass
 
+    raw = canonical_json(protected(record))
     try:
         publish_record(parent, flags, _MARKER, raw)
     except FileExistsError:
@@ -104,6 +107,7 @@ def _renamed_run(parent: int, inode: int) -> str:
 @contextmanager
 def _fence_errors(
     root: Path, parent: int, flags: int, guard: JournalGuard, markers: dict[tuple[int, str], bytes],
+    storage: Storage | None,
 ) -> Iterator[None]:
     try:
         yield
@@ -111,10 +115,19 @@ def _fence_errors(
         if _unhealthy(exc):
             try:
                 if not any(_present(fd, name) for fd, name in markers):
-                    _mark(root, parent, flags, guard)
+                    _mark(root, parent, flags, guard, storage)
             except (ValueError, OSError) as marker_error:
                 raise StorageQuarantined("Cannot persist quarantine. Isolate this run root for inspection") from marker_error
         raise
+
+
+def guarded_registry(
+    stack: ExitStack, root: Path, parent: int, flags: int, *, create: bool = False,
+) -> Storage | None:
+    # Until the independent directory has been authenticated, only the
+    # already locked root and operator pool can hold a trustworthy marker.
+    with _fence_errors(root, parent, flags, JournalGuard(), {}, None):
+        return open_registry(stack, root, parent, flags, create=create)
 
 
 @contextmanager
@@ -124,16 +137,30 @@ def guard_storage(
     """Run under the root lease. Only explicit, successful reconciliation may clear a fence."""
     guard = JournalGuard()
     markers: dict[tuple[int, str], bytes] = {}
-    with ExitStack() as stack, _fence_errors(root, parent, flags, guard, markers):
-        _, pool = operator_pool(stack, create=False)
-        for fd, name in ((parent, _MARKER), (pool, _fallback(root))):
+    with ExitStack() as stack:
+        storage = guarded_registry(stack, root, parent, flags)
+        pool_handles = stack.enter_context(ExitStack())
+        stack.enter_context(_fence_errors(root, parent, flags, guard, markers, storage))
+        _, pool = operator_pool(pool_handles, create=False)
+        locations = [(parent, _MARKER), (pool, _fallback(root))]
+        if storage:
+            storage.require_finished()
+            locations.extend([(storage.state, storage.fence), (storage.state, storage.ready)])
+        for fd, name in locations:
             if fd is None or not _present(fd, name):
                 continue
             if verify is None:
                 raise StorageQuarantined(_BLOCKED)
-            raw = _read(fd, flags, name)
+            repaired = storage is not None and name == storage.ready
+            raw = storage.record(name) if repaired else _read(fd, flags, name)
             markers[fd, name] = raw
             record = checked(raw, required=True)
+            external = storage is not None and fd == storage.state
+            if external and record.pop("enrollment", None) != storage.enrollment:
+                raise JournalDamage("Quarantine enrollment changed")
+            if repaired:
+                record.pop("repair_id")
+                record.update(run_id=None, receipt_sha256=None)
             run_id, digest = record["run_id"], record["receipt_sha256"]
             inode = record["active_inode"]
             if (record.keys() != {"run_id", "receipt_sha256", "active_inode", "integrity"}
@@ -142,7 +169,7 @@ def guard_storage(
                     or digest is not None and (not run_id or not re.fullmatch("[a-f0-9]{64}", digest))):
                 raise JournalDamage("Invalid quarantine record")
             if _present(parent, "active"):
-                if inode and boot._entry_stat("active", parent).st_ino != inode:
+                if (repaired and inode is None) or (inode and boot._entry_stat("active", parent).st_ino != inode):
                     raise JournalDamage("Quarantined journal was replaced")
             else:
                 if inode is not None and not run_id:
@@ -151,9 +178,18 @@ def guard_storage(
                     verify(root / run_id, digest)
             if run_id:
                 guard.identify(run_id, digest)
+        if storage:
+            storage.probe()
         yield guard
+        if storage and markers:
+            storage.probe()
         for (fd, name), raw in markers.items():
             if _read(fd, flags, name) != raw:
                 raise JournalDamage("Quarantine record changed")
-            os.unlink(name, dir_fd=fd)
-            os.fsync(fd)
+            try:
+                os.unlink(name, dir_fd=fd)
+                os.fsync(fd)
+            except OSError as exc:
+                # Even a space or quota error here can leave the last marker
+                # absent. Re-establish the fence before returning the failure.
+                raise JournalDamage("Quarantine clearance was not synchronized") from exc

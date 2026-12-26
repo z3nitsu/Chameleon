@@ -114,6 +114,17 @@ def main(argv: list[str] | None = None) -> int:
                     print(json.dumps(output, indent=2, sort_keys=True))
                     return 0 if output["ok"] else 1
                 output = shared_applications(args.enrollment, args.store[0])
+            elif args.action in ("enroll-storage", "storage-health", "begin-repair", "finish-repair"):
+                from .application_repair import begin_repair, enroll_storage, finish_repair, storage_health
+
+                if args.action == "finish-repair":
+                    if len(args.repair_sha256) != 1:
+                        raise ConfigurationError("Supply --repair-sha256 exactly once")
+                    output = finish_repair(args.runs, args.repair_sha256[0])
+                else:
+                    operation = {"enroll-storage": enroll_storage, "storage-health": storage_health,
+                                 "begin-repair": begin_repair}[args.action]
+                    output = operation(args.runs)
             elif args.action == "recover":
                 from .application_run import recover_application
 

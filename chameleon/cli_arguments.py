@@ -96,6 +96,16 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     export.add_argument("evidence", type=Path, help="Separate private evidence root")
     recover = intake.add_parser("recover", help="Reconcile an interrupted run without starting a guest", allow_abbrev=False)
     recover.add_argument("runs", type=Path, help="Private run root from the guest profile")
+    for action, description in (
+        ("enroll-storage", "Bind a run root to CHAMELEON_STORAGE_STATE on a separate volume"),
+        ("storage-health", "Probe both enrolled filesystems without clearing quarantine"),
+        ("begin-repair", "Block admission and record intent before external filesystem repair"),
+        ("finish-repair", "Check the repaired volume before explicit journal recovery"),
+    ):
+        storage = intake.add_parser(action, help=description, allow_abbrev=False)
+        storage.add_argument("runs", type=Path, help="Private run root from the guest profile")
+        if action == "finish-repair":
+            storage.add_argument("--repair-sha256", required=True, action="append", help="Pinned begin-repair digest")
     for operation in (plan, guest):
         operation.add_argument("--world", choices=APPLICATION_WORLDS, action="append",
                                help="Select a zero-NIC application world. Omit for legacy Blackout.")
