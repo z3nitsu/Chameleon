@@ -45,9 +45,9 @@ class CampaignRebuildTests(unittest.TestCase):
         self.expected = _files(self.output)
         (self.output / "campaign.json").unlink()
 
-    def check_rebuild(self, verify):
+    def check_rebuild(self, verify, **options):
         before = _snapshot(self.output), _snapshot(self.evidence)
-        result = rebuild_campaign(self.output, self.evidence, self.destination, self.plan, campaign_sha256=self.pin)
+        result = self.rebuild(**options)
         self.assertIs(result["ok"], True)
         self.assertIs(result["execution_allowed"], False)
         self.assertEqual(result["campaign_sha256"], self.pin)
@@ -524,6 +524,68 @@ class CampaignRebuildTests(unittest.TestCase):
         with patch.object(campaign_rebuild, "_mount_id", side_effect=[4, 3, 4]):
             self.assertEqual(self.rebuild(destination_mount=self.root)["campaign_sha256"], self.pin)
         self.assertEqual(_files(self.destination), self.expected)
+
+    def test_identified_volume_pin_does_not_change_campaign_bytes(self):
+        self.interrupt(shared_fixture)
+        before = _snapshot(self.root)
+        volume = "a" * 64
+
+        def identify(target, mount):
+            self.assertEqual(mount, self.root)
+            self.assertTrue(os.path.samestat(os.fstat(target[-1].fd), self.destination.stat()))
+            return volume
+
+        with patch.object(campaign_rebuild, "_volume", identify):
+            identity = campaign_rebuild.identify_volume(self.destination, self.root)
+            self.assertIs(identity["ok"], True)
+            self.assertIs(identity["execution_allowed"], False)
+            self.assertEqual(identity["destination_volume_sha256"], volume)
+            self.assertEqual(_snapshot(self.root), before)
+            result = self.check_rebuild(verify_shared_campaign, destination_mount=self.root,
+                                        destination_volume_sha256=identity["destination_volume_sha256"])
+        self.assertEqual(result["destination_volume_sha256"], volume)
+
+    def test_wrong_volume_at_open_or_before_grant_leaves_destination_empty(self):
+        self.interrupt()
+        pin, other = "a" * 64, "b" * 64
+        before = _snapshot(self.root)
+        for identities in ([other], [pin, other]):
+            with self.subTest(identities=identities), patch.object(campaign_rebuild, "_volume", side_effect=identities):
+                with self.assertRaisesRegex(ConfigurationError, "volume differs"):
+                    self.rebuild(destination_mount=self.root, destination_volume_sha256=pin)
+                self.assertEqual(_snapshot(self.root), before)
+
+    def test_changed_volume_before_or_after_index_install_is_unconfirmed(self):
+        self.interrupt()
+        pin, other = "a" * 64, "b" * 64
+        before = _snapshot(self.output), _snapshot(self.evidence)
+        for installed, checks in ((False, [pin, pin, other]), (True, [pin, pin, pin, other])):
+            with self.subTest(installed=installed), patch.object(campaign_rebuild, "_volume", side_effect=checks):
+                if installed:
+                    self.destination = self.root / "second"
+                    self.destination.mkdir(mode=0o700)
+                with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+                    self.rebuild(destination_mount=self.root, destination_volume_sha256=pin)
+                expected = self.expected.copy()
+                if not installed:
+                    del expected["campaign.json"]
+                self.assertEqual(_files(self.destination), expected)
+                self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+
+    def test_identify_volume_timeout_never_authorizes_writes(self):
+        parent = os.getpid()
+
+        def stall(*_):
+            self.assertNotEqual(os.getpid(), parent)
+            time.sleep(30)
+
+        with patch.object(campaign_rebuild, "_volume", stall):
+            start = time.monotonic()
+            with self.assertRaisesRegex(RecoveryTimeout, "before publication") as timeout:
+                campaign_rebuild.identify_volume(self.destination, self.root, timeout=1)
+            self.assertLess(time.monotonic() - start, 6)
+        self.assertNotIsInstance(timeout.exception, WriteTimeout)
+        self.assertEqual(_files(self.destination), {})
 
     def test_overlapping_roots(self):
         self.interrupt()

@@ -61,12 +61,17 @@ def _recovery_limits(**options: list[int] | None) -> dict[str, int]:
 
 
 def _campaign(args: argparse.Namespace) -> dict[str, object]:
+    if args.action == "identify-volume":
+        from .campaign_rebuild import identify_volume
+
+        return identify_volume(args.destination, args.destination_mount, **_recovery_limits(timeout=args.timeout))
     if args.action == "rebuild":
         from .campaign_rebuild import rebuild_campaign
 
         return rebuild_campaign(args.output, args.evidence, args.destination, args.plan_sha256,
                                 records_sha256=args.records_sha256, campaign_sha256=args.campaign_sha256,
                                 destination_mount=args.destination_mount,
+                                destination_volume_sha256=args.destination_volume_sha256,
                                 **_recovery_limits(timeout=args.timeout))
     if args.action == "diagnose":
         from .campaign_diagnosis import diagnose_campaign
@@ -1024,7 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigurationError(str(exc)) from exc
     except ConfigurationError as exc:
         failure = {"ok": False, "error": str(exc)}
-        if args.command == "campaign" and args.action == "rebuild":
+        if args.command == "campaign" and args.action in ("rebuild", "identify-volume"):
             from .application_deadline import RecoveryTimeout, WriteTimeout
 
             if isinstance(exc, RecoveryTimeout):

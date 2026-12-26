@@ -473,18 +473,31 @@ If you retained the original campaign digest, use it to verify an installed inde
 
 If the failed disk cannot be brought back online, retire the old controller or otherwise ensure it cannot resume writing. Preserve the failed disk separately. Start a clean controller with protected copies of the original campaign records, evidence and independent digests. A report rebuild does not require access to an earlier destination. Missing source checkpoints or evidence still prevent recovery.
 
-Verify the replacement volume's identity and health independently. Set `REPLACEMENT` to its exact Linux mountpoint. After checking that the volume is mounted, create a new private directory on it and require the mount during reconstruction.
+At provisioning time, verify the replacement disk and its health against trusted inventory. Give each virtual disk a distinct persistent serial and preserve it across controller boots. Set `REPLACEMENT` to the exact Linux mountpoint. Create a private directory on the known good disk, then read its identity as the unprivileged operator.
 
 ```sh
 mountpoint -q -- "$REPLACEMENT" &&
 mkdir -m 700 "$REPLACEMENT/rebuilt" &&
+python -m chameleon campaign identify-volume --destination-mount "$REPLACEMENT" \
+  --destination "$REPLACEMENT/rebuilt" --timeout 30
+```
+
+Save the returned `destination_volume_sha256` in a protected inventory outside the controller and the replacement disk. Identification takes a directory lease and never grants write permission. After a reboot, set `VOLUME` from the saved value. **Never derive the expected value from an unverified mount during recovery.** Use the existing directory so that a missing mount cannot cause a new directory to be created on the controller's root filesystem.
+
+```sh
 python -m chameleon campaign rebuild --plan-sha256 "$PLAN" \
   --records-sha256 "$RECORDS" --output "$private/shared-reports" \
   --evidence "$private/shared-evidence" --destination "$REPLACEMENT/rebuilt" \
-  --destination-mount "$REPLACEMENT" --timeout 300
+  --destination-mount "$REPLACEMENT" --destination-volume-sha256 "$VOLUME" --timeout 300
 ```
 
-With `--destination-mount`, the worker checks the Linux mount IDs of the opened directories before authorizing writes. The named path must be a non-root mountpoint containing the destination on that same mount. The check rejects an ordinary directory exposed by a missing mount, a nested mount redirecting the destination, or unavailable mount information. It cannot identify a different disk mounted at the expected path. Keep the mount namespace stable during the command. Omitting the option retains the normal private-directory checks.
+The worker checks the volume when leasing the destination, before authorizing writes and on both sides of index publication. An unavailable or mismatched identity before authorization stops the rebuild without writing. A subsequent mismatch leaves publication unconfirmed. A successful reply includes the volume digest. It stays out of the campaign files so identical evidence can be reproduced on another disk.
+
+The digest covers the filesystem type, filesystem UUID, persistent device identifier and partition number (zero for a whole disk). It survives changes to Linux device names and mount IDs. Reformatting, changing devices or moving to a different partition requires a fresh inventory check. A legitimate replacement needs its own independently saved digest.
+
+Identification requires a single visible mount of the root of an ext4 or XFS filesystem, a kernel supporting `FS_IOC_GETFSUUID`, and readable device metadata in sysfs. Supported identifiers are a printable 1–20 byte virtio-blk serial without spaces or a recognized NAA, EUI or UUID world-wide identifier. Unsupported stacks, missing identifiers, multiple mounts of the device and bind mounts of subdirectories fail closed. See the [trust assumptions](THREAT_MODEL.md#assets-and-trust-boundaries).
+
+Using only `--destination-mount` checks the mount boundary on the opened directories. It rejects a missing mount and a nested mount redirecting the destination, but a different disk at the expected path can pass. Omitting both options retains the normal private-directory checks. Keep the mount namespace and device configuration stable throughout the command.
 
 Verify the rebuilt reports with `campaign verify` or `campaign verify-shared` and the original evidence. If the old disk returns later, inspect a separate copy before considering reuse.
 
@@ -529,6 +542,10 @@ Repeat each condition during staging of the plan, a comparison and the index, th
 For both error cases, require a failed sync and an unconfirmed publication result. Retain the fault type and command outcome independently. Stop the disposable controller, confirm its exit, and preserve the failed disk without mounting or repairing it.
 
 Start a clean offline controller with the original protected inputs and a new destination disk. Check the attached devices before resuming the VM. Confirm a different boot ID, the expected replacement volume and the absence of the old device. An exposed private directory at the old mountpoint must fail the mount check without receiving any files. Require refusal for an incorrect digest on the healthy volume. Rebuild separately with each trusted digest, verify both results and compare every published file against the reference. Confirm the source and failed disk hashes are unchanged and check the replacement filesystem after unmounting it.
+
+To qualify cross-boot identity, record the replacement digest on a known good controller. Shut it down before making a byte-for-byte copy of the empty volume. On separate fresh boots present the copy with a different serial, a new filesystem with the original serial, an unrelated disk, and a device without a usable identity at the same mountpoint. Also try a bind mount of a subdirectory. Require a nonzero exit and an unchanged empty destination in each case. Finally move the original disk to another slot, retain its serial and use the original saved digest. Confirm successful verification, identical report bytes and unchanged source disks.
+
+For partitioned storage, repeat with a SCSI disk that exposes a world-wide identifier. On separate disposable copies change only the identifier, then only the partition number while preserving the filesystem's start and length. Both copies must be refused. Change only the SCSI target address of the original and require a successful rebuild. Check each unmounted filesystem in read-only mode.
 
 ### Qualify interrupted report publication
 

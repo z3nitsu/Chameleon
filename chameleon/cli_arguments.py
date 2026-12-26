@@ -62,12 +62,18 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
     diagnose.add_argument("--journal", nargs=2, action="append", metavar=("MACHINE", "ROOT"),
                           help="Optional private run root for every machine. Use application for standalone runs")
     diagnose.add_argument("--timeout", action="append", type=int, help="Overall diagnostic deadline in seconds")
+    identify = actions.add_parser("identify-volume", help="Read a replacement volume identity without writing",
+                                  allow_abbrev=False)
     rebuild = actions.add_parser("rebuild", help="Reconstruct reports offline in a fresh directory", allow_abbrev=False)
-    rebuild.add_argument("--destination", type=Path, action=_Once, required=True, help="Empty private report destination")
-    rebuild.add_argument("--destination-mount", type=Path, action=_Once,
-                         help="Require the destination to be on this exact non-root Linux mount")
+    for command in (identify, rebuild):
+        command.add_argument("--destination", type=Path, action=_Once, required=True,
+                             help="Private report directory, empty for reconstruction")
+        command.add_argument("--destination-mount", type=Path, action=_Once, required=command is identify,
+                             help="Require the destination to be on this exact non-root Linux mount")
+        command.add_argument("--timeout", action="append", type=int, help="Overall deadline in seconds")
+    rebuild.add_argument("--destination-volume-sha256", action=_Once,
+                         help="Independently retained volume digest, requires --destination-mount")
     rebuild.add_argument("--plan-sha256", action=_Once, required=True, help="Reviewed campaign plan digest")
-    rebuild.add_argument("--timeout", action="append", type=int, help="Overall reconstruction deadline in seconds")
     pins = rebuild.add_mutually_exclusive_group(required=True)
     pins.add_argument("--records-sha256", action=_Once, help="Independently saved digest of the complete exports")
     pins.add_argument("--campaign-sha256", action=_Once, help="Independently saved original campaign digest")

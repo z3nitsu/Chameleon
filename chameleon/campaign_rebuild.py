@@ -15,6 +15,7 @@ from .application_campaign import (
 from .application_deadline import DEFAULT_TIMEOUT, Deadline, Grant
 from .application_recovery import lock_root
 from .campaign_progress import _DIGEST, checked_plan, needs_attention, read_checkpoints, sessions_for_plan
+from .campaign_volume import VolumeIdentityError, volume_sha256
 from .config import MAX_CONFIG_BYTES, ConfigurationError
 from .evidence_manifest import canonical_json
 from .linux_file_publication import private_receipt_output
@@ -37,7 +38,7 @@ def _mount_id(fd: int) -> int:
     raise _DestinationMountError("Cannot verify the required mount for the destination")
 
 
-def _require_mount(target: list[boot._Directory], mount: Path) -> None:
+def _require_mount(target: list[boot._Directory], mount: Path) -> int:
     # Compare the opened chain, without a second lookup through a possibly
     # uncovered mountpoint. A nested mount must not redirect the destination.
     parts = mount.absolute().parts
@@ -45,8 +46,39 @@ def _require_mount(target: list[boot._Directory], mount: Path) -> None:
     if depth > 1 and tuple(entry.name for entry in target[:depth]) == parts:
         boundary = _mount_id(target[depth - 1].fd)
         if boundary != _mount_id(target[depth - 2].fd) and boundary == _mount_id(target[-1].fd):
-            return
+            return boundary
     raise _DestinationMountError("Destination is not on the required mount. Check the replacement volume")
+
+
+def _volume(target: list[boot._Directory], mount: Path) -> str:
+    return volume_sha256(target[-1].fd, _require_mount(target, mount), mount)
+
+
+def identify_volume(destination: Path, destination_mount: Path, *, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Read an operator-selected volume without granting publication rights."""
+    if sys.platform != "linux" or not os.geteuid():
+        raise ConfigurationError("Volume identification requires an unprivileged Linux operator")
+
+    def inspect(_: Grant) -> dict:
+        try:
+            with ExitStack() as stack:
+                target = lock_root(stack, private_path(destination, "destination"))[0]
+                pin = _volume(target, destination_mount)
+                boot._check_chain(target)
+                return {"schema_version": 1, "ok": True, "execution_allowed": False,
+                        "destination_volume_sha256": pin}
+        except (_DestinationMountError, VolumeIdentityError):
+            raise
+        except (*_ERRORS, AttributeError) as exc:
+            if isinstance(exc, BlockingIOError):
+                raise ConfigurationError("Campaign directory is busy") from None
+            raise ConfigurationError("Cannot identify the private destination volume") from None
+
+    try:
+        deadline = Deadline(timeout, timeout)
+        return deadline.report(deadline.run(inspect))
+    except OSError:
+        raise ConfigurationError("Volume identification supervision failed") from None
 
 
 def _metadata(root: Path, plan: dict, shared: bool) -> dict[str, bytes]:
@@ -98,12 +130,20 @@ def _install(target: Path, data: bytes, parent: os.stat_result) -> None:
 
 
 def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan_pin: str,
-             records_pin: str | None, campaign_pin: str | None, destination_mount: Path | None) -> dict:
+             records_pin: str | None, campaign_pin: str | None, destination_mount: Path | None,
+             volume_pin: str | None) -> dict:
     with ExitStack() as stack:
         source, bundles, target = [lock_root(stack, path)[0] for path in (output, evidence, destination)]
         _distinct([source, bundles, target])
-        if destination_mount is not None:
+
+        def check_volume() -> None:
+            if volume_pin is not None:
+                if destination_mount is None or _volume(target, destination_mount) != volume_pin:
+                    raise VolumeIdentityError("The destination volume differs from the retained identity")
+
+        if destination_mount is not None and volume_pin is None:
             _require_mount(target, destination_mount)
+        check_volume()
         _inventory(target[-1].fd, set())
         plan = checked_plan(_read(output / "plan.json", PLAN_LIMIT), plan_pin)
         shared = "groups" in plan
@@ -133,6 +173,7 @@ def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan
         for chain in (source, bundles, target):
             boot._check_chain(chain)
 
+        check_volume()
         grant()
         boot._check_chain(target)
         for name, content in metadata.items():
@@ -154,24 +195,32 @@ def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan
             raise ConfigurationError("Source inventory changed during reconstruction")
         boot._check_chain(source)
         boot._check_chain(bundles)
+        check_volume()
         _install(destination / "campaign.json", raw, target[-1].initial)
         _inventory(target[-1].fd, files | {"campaign.json"})
         boot._check_chain(target, exact_private=False)
+        check_volume()
         return {
             "schema_version": 1, "ok": True, "execution_allowed": False,
             "kind": "shared" if shared else "standalone", "plan_sha256": plan_pin,
             "campaign_sha256": digest, "records_sha256": records,
             "comparison_count": len(index["comparisons"]), "session_count": len(rows),
             "source_staging_file": original[1] is not None,
+            **({"destination_volume_sha256": volume_pin} if volume_pin is not None else {}),
         }
 
 
 def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha256: str, *,
                      records_sha256: str | None = None, campaign_sha256: str | None = None,
-                     destination_mount: Path | None = None, timeout: int = DEFAULT_TIMEOUT) -> dict:
+                     destination_mount: Path | None = None, destination_volume_sha256: str | None = None,
+                     timeout: int = DEFAULT_TIMEOUT) -> dict:
     """Check independent pins before granting a bounded worker permission to publish."""
     if sys.platform != "linux" or not os.geteuid():
         raise ConfigurationError("Campaign reconstruction requires an unprivileged Linux operator")
+    if destination_volume_sha256 is not None and (
+            destination_mount is None or type(destination_volume_sha256) is not str
+            or not _DIGEST.fullmatch(destination_volume_sha256)):
+        raise ConfigurationError("Supply the destination mount and a valid volume digest together")
     if ((records_sha256 is None) == (campaign_sha256 is None)
             or any(type(pin) is not str or not _DIGEST.fullmatch(pin)
                    for pin in (plan_sha256, records_sha256 if records_sha256 is not None else campaign_sha256))):
@@ -188,12 +237,12 @@ def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha25
         try:
             return _rebuild(authorize, private_path(output, "reports"), private_path(evidence, "evidence"),
                             private_path(destination, "destination"), plan_sha256, records_sha256, campaign_sha256,
-                            destination_mount)
-        except _DestinationMountError:
-            raise
+                            destination_mount, destination_volume_sha256)
         except (*_ERRORS, AttributeError) as exc:
             if writing:
                 raise ConfigurationError("Publication unconfirmed. Preserve the destination and verify it before reuse") from None
+            if isinstance(exc, (_DestinationMountError, VolumeIdentityError)):
+                raise
             if isinstance(exc, BlockingIOError):
                 raise ConfigurationError("Campaign directories are busy") from None
             raise ConfigurationError("Cannot rebuild campaign. Check pins, complete records and separate private directories") from None

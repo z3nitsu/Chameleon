@@ -12,7 +12,7 @@ from chameleon.__main__ import main
 from chameleon.application_deadline import RecoveryTimeout, WriteTimeout
 from chameleon.config import ConfigurationError
 
-_APP, _PLAN, _CAMPAIGN = "a" * 64, "b" * 64, "c" * 64
+_APP, _PLAN, _CAMPAIGN, _VOLUME = "a" * 64, "b" * 64, "c" * 64, "d" * 64
 _WORLDS = ("ghost-internet", "blackout", "broken-internet")
 _SCHEDULE = {
     "--profile": "private-profile", "--store": "private-store", "--sha256": _APP,
@@ -77,16 +77,39 @@ class CampaignCliTests(unittest.TestCase):
         self.assertEqual(self.invoke(*args, "--records-receipt", "other")[0], 2)
         self.assertEqual(self.backends["run"].call_count, 1)
 
+    def test_identify_volume_requires_both_paths_and_forwards_timeout(self):
+        mount = ["--destination-mount", "private-mount"]
+        destination = ["--destination", "private-new"]
+        args = ["identify-volume", *mount, *destination]
+        result = {"ok": True, "destination_volume_sha256": _VOLUME}
+        with patch("chameleon.campaign_rebuild.identify_volume", return_value=result) as identify:
+            code, out, err = self.invoke(*args, "--timeout", "12")
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out), result)
+            identify.assert_called_once_with(Path("private-new"), Path("private-mount"), timeout=12)
+            for paths in (mount, destination):
+                self.assert_syntax_error("identify-volume", *paths)
+                self.assert_syntax_error(*args, *paths)
+            self.assert_syntax_error(*args, "--destination-volume-sha256", _VOLUME)
+            self.assert_syntax_error(*args, "--timeout", "private-invalid")
+            self.assertEqual(self.invoke(*args, "--timeout", "1", "--timeout", "2")[0], 1)
+            identify.assert_called_once()
+            identify.side_effect = ConfigurationError("Volume identity unavailable")
+            code, out, err = self.invoke(*args)
+            self.assertEqual((code, out), (1, ""))
+            self.assertEqual(json.loads(err), {"ok": False, "error": "Volume identity unavailable"})
+
     def test_rebuild_requires_exactly_one_independent_pin_and_no_launch_options(self):
         args = ["rebuild", *_args(_ROOTS), "--plan-sha256", _PLAN, "--destination", "private-new"]
         with patch("chameleon.campaign_rebuild.rebuild_campaign", return_value={"ok": True}) as rebuild:
             self.assertEqual(self.invoke(*args, "--records-sha256", _CAMPAIGN, "--timeout", "90")[0], 0)
             rebuild.assert_called_once_with(Path("private-report"), Path("private-bundles"), Path("private-new"), _PLAN,
                                             records_sha256=_CAMPAIGN, campaign_sha256=None, destination_mount=None,
-                                            timeout=90)
+                                            destination_volume_sha256=None, timeout=90)
             pin = ["--campaign-sha256", _CAMPAIGN]
             self.assertEqual(self.invoke(*args, *pin, "--destination-mount", "replacement")[0], 0)
             self.assertEqual(rebuild.call_args.kwargs["destination_mount"], Path("replacement"))
+            self.assertIsNone(rebuild.call_args.kwargs["destination_volume_sha256"])
             self.assertEqual(self.invoke(*args)[0], 2)
             for flags in (pin, ["--destination-mount", "a", "--destination-mount", "b"],
                           ["--records-sha256", _PLAN], ["--authorize-guests"], ["--private-key", "private-key"],
@@ -96,6 +119,29 @@ class CampaignCliTests(unittest.TestCase):
             self.assertEqual(rebuild.call_count, 2)
         for backend in self.backends.values():
             backend.assert_not_called()
+
+    def test_rebuild_forwards_one_volume_digest_alongside_mount_and_campaign_pin(self):
+        args = ["rebuild", *_args(_ROOTS), "--plan-sha256", _PLAN, "--destination", "private-new",
+                "--campaign-sha256", _CAMPAIGN, "--destination-mount", "private-mount"]
+        volume = ["--destination-volume-sha256", _VOLUME]
+        with patch("chameleon.campaign_rebuild.rebuild_campaign", return_value={"ok": True}) as rebuild:
+            self.assertEqual(self.invoke(*args, *volume)[0], 0)
+            self.assert_syntax_error(*args, *volume, *volume)
+            self.assert_syntax_error(*args, "--destination-volume-sha256")
+            self.assert_syntax_error(*args, "--destination-volume-sha", _VOLUME)
+            rebuild.assert_called_once_with(Path("private-report"), Path("private-bundles"), Path("private-new"),
+                                            _PLAN, records_sha256=None, campaign_sha256=_CAMPAIGN,
+                                            destination_mount=Path("private-mount"), destination_volume_sha256=_VOLUME)
+
+    def test_rebuild_invalid_volume_options_keep_paths_and_digests_private(self):
+        args = ["rebuild", *_args(_ROOTS), "--plan-sha256", _PLAN, "--destination", "private-new",
+                "--campaign-sha256", _CAMPAIGN, "--destination-volume-sha256"]
+        for options in ([_VOLUME], [_VOLUME.upper(), "--destination-mount", "private-mount"]):
+            code, out, err = self.invoke(*args, *options)
+            self.assertEqual((code, out), (1, ""))
+            self.assertFalse(json.loads(err)["ok"])
+            for pin in (_PLAN, _CAMPAIGN, options[0]):
+                self.assertNotIn(pin, err)
 
     def test_rebuild_timeout_reports_publication_and_worker_exit_separately(self):
         args = ["rebuild", *_args(_ROOTS), "--plan-sha256", _PLAN, "--destination", "private-new",
@@ -129,7 +175,7 @@ class CampaignCliTests(unittest.TestCase):
         code, out, err = self.invoke(*args)
         self.assertEqual((code, out), (2, ""))
         self.assertIn("Invalid arguments", err)
-        for pin in (_APP, _PLAN, _CAMPAIGN):
+        for pin in (_APP, _PLAN, _CAMPAIGN, _VOLUME):
             self.assertNotIn(pin, err)
         for backend in self.backends.values():
             backend.assert_not_called()
