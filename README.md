@@ -89,6 +89,8 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 ## Project status
 
+Run `python -m chameleon application check-host` as the intended Linux operator to [check application guest prerequisites](docs/APPLICATIONS.md#check-the-application-host). The diagnostic skips QEMU by default. It never starts a guest or authorizes a launch.
+
 The v0.2 development CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. Use [guest-only DNS and HTTP](docs/APPLICATIONS.md#isolated-application-worlds) to [compare behavior across Blackout, Ghost Internet and Broken Internet](docs/APPLICATIONS.md#compare-behavior-across-worlds). The next authorized launch [checks interrupted runs](docs/APPLICATIONS.md#recover-after-interruption) before provisioning. [Compare application traces](docs/APPLICATIONS.md#compare-application-traces) to review process exits, scratch file activity, CPU time and peak memory against the retained console.
 
 For concurrent experiments, [share a simulated origin across isolated guests](docs/APPLICATIONS.md#shared-services-for-isolated-guests). Each machine has a private channel and independent delay, loss and failure settings. Choose response shaping or [guest packet shaping](docs/APPLICATIONS.md#shape-packets-inside-each-guest). Compare DNS, HTTP and TLS 1.3 HTTPS observations with the application's file and exit behavior.

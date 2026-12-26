@@ -28,6 +28,27 @@ Import checks the bytes in memory and atomically installs a new mode 0600 file n
 
 A failed publication can leave a private staging file or an installed entry if the final readback failed. Preserve unexpected entries for investigation. Verify any installed entry before relying on it. Use an operator-managed storage quota to limit total space across imports.
 
+## Check the application host
+
+Run the diagnostic as the dedicated, unprivileged operator in the intended Linux environment. It checks native x86-64 support, operator and guard restrictions, KVM access, sealed memory files, IPv4 and IPv6 loopback and [available capacity](#estimate-shared-guest-capacity). The default is one guest. Use `--guests` for a group of 1 to 16.
+
+```sh
+python -m chameleon application check-host
+python -m chameleon application check-host --guests 2
+```
+
+By default, `qemu` is `not-exercised`. To include the provider, set `QEMU_SHA256` to the independently reviewed lowercase SHA-256 of `/usr/bin/qemu-system-x86_64` and supply its exact version. After the host checks pass and the digest matches, the diagnostic runs QEMU only to query its version, KVM accelerator listing and versioned q35 machine listing.
+
+```sh
+python -m chameleon application check-host --qemu-version 11.0.0 --qemu-sha256 "$QEMU_SHA256"
+```
+
+Exit zero means all requested checks passed. The JSON always reports `guest_started: false` and `execution_allowed: false`. The check neither reserves resources nor authorizes a launch. Resolve each `fail` using its hint, then retry any `blocked` checks.
+
+- For operator or guard failures, use an unprivileged CPython process without elevated capabilities and check access to procfs and the intended network namespace.
+- For KVM failures, check hardware virtualization, nested virtualization if applicable and the operator's access to `/dev/kvm`. The same KVM interface applies to Intel and AMD x86-64. [Recorded live deployments](ENVIRONMENT.md#live-linux-deployments) used AMD. Intel still needs live testing.
+- For loopback failures, check that both `127.0.0.1` and `::1` are available in the controller namespace. For capacity failures, review CPU, memory and task limits or request fewer guests.
+
 ## Prepare a guest profile
 
 Use a dedicated, unprivileged Linux x86-64 KVM account with CPython 3.12 or later, modern pidfd and pidfs support, sealed memory files, libseccomp, IPv4 and IPv6 loopback, and a protected local filesystem supporting directory locks and atomic no-replace rename. Check access with `python -m chameleon network check-kvm`. The fixed provider uses `/usr/bin/qemu-system-x86_64`. The machine table recognizes QEMU 10.2.1 and 11.0.0. Qualify the deployed binary and host independently.

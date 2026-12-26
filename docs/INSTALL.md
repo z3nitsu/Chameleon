@@ -55,7 +55,11 @@ The receipt reports `wheel_sha256_pinned` as true when the independent digest wa
 
 The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata and licenses. It accepts a single [core metadata version](https://packaging.python.org/en/latest/specifications/core-metadata/) of 2.4, 2.5 or 2.6. It requires the GPL license expression and rejects a second license declaration in the legacy `License` field, runtime dependency declarations and optional extras. For a workspace wheel it matches the HTML, CSS and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh temporary virtual environment outside the checkout.
 
-Before importing Chameleon, the verifier checks the installed package directories and each file against the reviewed inventory and digests. An isolated interpreter confirms the import location. For workspace builds it also loads all three browser routes and checks their bytes. Finally, the installed console launcher must validate the canonical Blackout configuration. The receipt includes the wheel and world digests, `installed_module_count` and the digest of each selected workspace asset. Run the [installed browser suite](RESEARCH.md#browser-workspace) to exercise the interactive features.
+Before importing Chameleon, the verifier checks the installed package directories and each file against the reviewed inventory and digests. An isolated interpreter confirms the import location. For workspace builds it also loads all three browser routes and checks their bytes.
+
+For both variants the installed console launcher must validate the canonical Blackout configuration, [inspect](APPLICATIONS.md#inspect-a-file) a synthetic header-only ELF file and reject a copy with invalid ELF magic. The verifier checks the exact identity, `execution_allowed: false` and the expected refusal on stderr with exit code 1. It never runs the fixture or starts a guest.
+
+The receipt includes `application_inspection`, `invalid_application_rejected`, the wheel and world digests, `installed_module_count` and the digest of each selected workspace asset. Run the [installed browser suite](RESEARCH.md#browser-workspace) to exercise the interactive features.
 
 On Windows, use `TMPDIR` to select a short private temporary directory outside the checkout if the default path exceeds pip's path limits or contains `#!`. Pip's Windows console launcher embeds the virtual environment's interpreter path, and `#!` in that path can prevent it from starting.
 
@@ -96,6 +100,8 @@ chameleon network check-kvm
 The command verifies that the account can open the registered KVM device and read system API version 12. It prints JSON and exits 0 on success or nonzero on refusal. It requires no lab and creates no VM. Passing this check establishes system API access for the current account. Provider admission and containment require the deployment checks below.
 
 Enroll a dedicated KVM/QEMU deployment with reviewed guest boot artifacts. Use libvirt for Blackout or paired connected worlds, or the diskless native provider for the fixed UDP, DNS, and isolation studies. The reviewed checkout includes the fixture and image builders. Qualify the intended provider and deployment before running a guest. [Host requirements](ENVIRONMENT.md) · [Release gates](ROADMAP.md#release-gates)
+
+For disposable application guests, run [`chameleon application check-host`](APPLICATIONS.md#check-the-application-host) to check the operator, kernel facilities and capacity before preparing a profile. The default check skips QEMU and never authorizes execution.
 
 ### Blackout
 

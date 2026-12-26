@@ -93,6 +93,16 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.action == "inspect":
                 output = inspect_application(args.source)
+            elif args.action == "check-host":
+                from .application_host import check_host
+
+                if any(values and len(values) != 1 for values in (args.guests, args.qemu_version, args.qemu_sha256)):
+                    raise ConfigurationError("Supply each host check option at most once")
+                output = check_host(guests=args.guests[0] if args.guests else 1,
+                                    qemu_version=args.qemu_version[0] if args.qemu_version else None,
+                                    qemu_sha256=args.qemu_sha256[0] if args.qemu_sha256 else None)
+                print(json.dumps(output, indent=2, sort_keys=True))
+                return 0 if output["ok"] else 1
             elif args.action == "capacity":
                 from .application_group import capacity_report
 

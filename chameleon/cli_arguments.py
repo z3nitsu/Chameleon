@@ -56,6 +56,10 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
 
     application = commands.add_parser("application", help="Inspect, retain and provision reviewed Linux applications")
     intake = application.add_subparsers(dest="action", required=True)
+    host = intake.add_parser("check-host", help="Check local prerequisites without starting a guest", allow_abbrev=False)
+    host.add_argument("--guests", type=int, action="append", help="Required concurrent guest capacity (default 1)")
+    host.add_argument("--qemu-version", action="append", help="Check a reviewed QEMU version with --qemu-sha256")
+    host.add_argument("--qemu-sha256", action="append", help="Expected SHA-256 of the trusted QEMU executable")
     capacity = intake.add_parser("capacity", help="Estimate shared guest capacity without preparing or starting VMs",
                                  allow_abbrev=False)
     capacity.add_argument("--runs", type=Path, action="append", help="Include a private guest journal filesystem")
