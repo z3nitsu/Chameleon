@@ -45,7 +45,7 @@ python -m chameleon application check-host --qemu-version 11.0.0 --qemu-sha256 "
 
 Exit zero means all requested checks passed. The JSON always reports `guest_started: false` and `execution_allowed: false`. The check neither reserves resources nor authorizes a launch. Resolve each `fail` using its hint, then retry any `blocked` checks.
 
-- For operator or guard failures, use an unprivileged CPython process without elevated capabilities and check access to procfs and the intended network namespace.
+- For operator or guard failures, use an unprivileged CPython process without elevated capabilities and check access to procfs and the intended network namespace. The hard CPU and file size limits must permit at least 30 seconds and 16,384 bytes respectively. A separate interpreter checks the required libseccomp symbols and syscall names with an empty environment. Only the launch guard installs the filter and verifies enforcement.
 - For KVM failures, check hardware virtualization, nested virtualization if applicable and the operator's access to `/dev/kvm`. The same KVM interface applies to Intel and AMD x86-64. [Recorded live deployments](ENVIRONMENT.md#live-linux-deployments) used AMD. Intel still needs live testing.
 - For loopback failures, check that both `127.0.0.1` and `::1` are available in the controller namespace. For capacity failures, review CPU, memory and task limits or request fewer guests.
 

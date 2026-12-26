@@ -6,21 +6,41 @@ from contextlib import ExitStack
 import os
 import re
 import socket
+import subprocess
 from time import monotonic
 from uuid import uuid4
 
 from .application_capacity import MAX_GUESTS
 from .application_group import capacity_report
+from .application_guest import SERIAL_LIMIT
 from .application_vm import _sealed
 from .config import ConfigurationError
 from .controller import Budget
 from .host_link_identity import _open_directory, _read_entry, _require_procfs, pin_network_namespace
+from .qemu_exec_guard import require_qemu_guard_preflight
 from .qemu_executable import _native_abi, open_qemu_launch_executable
 from .qemu_executable_version import _controller_gid, require_qemu_executable_profile
 from .qemu_guard_identity import _require_no_launch_capabilities, require_current_qemu_guard_identity
 from .qemu_kvm import require_kvm_api
 from .qemu_runtime import _MAX_STATUS
 from .qemu_stream_launch import _NATIVE_QEMU_MACHINES
+
+
+# Match the exec shim's clean loader environment. Only the actual launcher
+# installs a filter and checks its effect on socket operations.
+_SECCOMP_PROBE = """\
+import ctypes
+
+lib = ctypes.CDLL("libseccomp.so.2")
+for symbol in ("seccomp_init", "seccomp_rule_add", "seccomp_load", "seccomp_release"):
+    getattr(lib, symbol)
+resolve = lib.seccomp_syscall_resolve_name
+resolve.argtypes = [ctypes.c_char_p]
+resolve.restype = ctypes.c_int
+for syscall in (b"socket", b"bind", b"connect", b"listen", b"accept", b"accept4", b"io_uring_setup"):
+    if resolve(syscall) < 0:
+        raise SystemExit(1)
+"""
 
 
 def _budget() -> Budget:
@@ -37,8 +57,23 @@ def _operator() -> None:
 
 
 def _guard() -> None:
+    import resource
+
+    require_qemu_guard_preflight(source_uid=os.geteuid(), serial_limit_bytes=SERIAL_LIMIT)
+    _, hard_cpu = resource.getrlimit(resource.RLIMIT_CPU)
+    if hard_cpu != resource.RLIM_INFINITY and hard_cpu < 30:
+        raise ConfigurationError("Insufficient hard CPU limit for guarded QEMU")
     with pin_network_namespace() as namespace:
         require_current_qemu_guard_identity(namespace, _budget())
+    try:
+        subprocess.run(
+            ("python3", "-I", "-S", "-B", "-c", _SECCOMP_PROBE),
+            executable="/proc/self/exe", cwd="/", env={}, close_fds=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5, check=True,
+        )
+    except subprocess.SubprocessError as exc:
+        raise ConfigurationError("Could not verify the required libseccomp API") from exc
 
 
 def _kvm() -> None:
@@ -102,7 +137,8 @@ def check_host(*, guests: int = 1, qemu_version: str | None = None, qemu_sha256:
     checks["native_abi"] = {"status": "pass"}
     if not probe("operator", _operator, "Use unprivileged CPython with pidfds, waitable children and no capabilities."):
         return report
-    probe("guard", _guard, "Check procfs, network namespace identity and the controller process restrictions.")
+    probe("guard", _guard, "Check procfs, namespace identity, libseccomp.so.2 and hard limits "
+          f"of at least 30 CPU seconds and {SERIAL_LIMIT} bytes per file.")
     probe("kvm", _kvm, "Check virtualization support and operator access to /dev/kvm.")
     probe("memory", _memory, "Check kernel support for sealed memory files.")
     probe("loopback", _loopback, "Check local IPv4 and IPv6 loopback bindings.")

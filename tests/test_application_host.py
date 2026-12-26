@@ -4,10 +4,14 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import subprocess
+import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon import application_host as host
+from chameleon import qemu_exec_guard
 from chameleon.__main__ import main
 from chameleon.application_capacity import MAX_GUESTS
 from chameleon.config import ConfigurationError
@@ -16,6 +20,80 @@ from chameleon.config import ConfigurationError
 _PIN = "ab" * 32
 _PAIR = ("--qemu-version", "11.0.0", "--qemu-sha256", _PIN)
 _CHECKS = ("native_abi", "operator", "guard", "kvm", "memory", "loopback", "capacity", "qemu")
+
+
+class GuardReadinessTests(unittest.TestCase):
+    def setUp(self):
+        execve = Mock()
+        operator = SimpleNamespace(
+            execve=execve, supports_fd={execve}, geteuid=lambda: 1001,
+            getresuid=lambda: (1001,) * 3, getresgid=lambda: (1002,) * 3,
+        )
+        self.limits = {"cpu": (1, 30), "file": (0, host.SERIAL_LIMIT)}
+        self.resource = SimpleNamespace(RLIMIT_CPU="cpu", RLIMIT_FSIZE="file", RLIM_INFINITY=-1,
+                                        getrlimit=self.limits.__getitem__, setrlimit=Mock())
+        self.enterContext(patch.dict(sys.modules, {"resource": self.resource}))
+        self.enterContext(patch.object(host, "os", operator))
+        self.enterContext(patch.object(qemu_exec_guard, "os", operator))
+        self.enterContext(patch.object(qemu_exec_guard, "_native_abi", return_value=True))
+        self.enterContext(patch.object(host, "pin_network_namespace"))
+        self.enterContext(patch.object(host, "require_current_qemu_guard_identity"))
+        self.run = self.enterContext(patch.object(host.subprocess, "run"))
+
+    def test_hard_limits_at_minimum_or_unlimited_do_not_change_caller(self):
+        for limit in (30, -1):
+            self.limits["cpu"] = (1, limit)
+            host._guard()
+        self.resource.setrlimit.assert_not_called()
+        self.assertEqual(self.run.call_count, 2)
+        argv, = self.run.call_args.args
+        self.assertEqual(argv[:5], ("python3", "-I", "-S", "-B", "-c"))
+        options = self.run.call_args.kwargs
+        self.assertEqual((options["executable"], options["cwd"], options["env"]), ("/proc/self/exe", "/", {}))
+        self.assertTrue(options["close_fds"] and options["check"])
+        self.assertGreater(options["timeout"], 0)
+        for stream in ("stdin", "stdout", "stderr"):
+            self.assertEqual(options[stream], subprocess.DEVNULL)
+
+    def test_low_hard_limits_block_the_library_probe(self):
+        for name, minimum in (("cpu", 30), ("file", host.SERIAL_LIMIT)):
+            with self.subTest(name=name), patch.dict(self.limits, {name: (0, minimum - 1)}):
+                with self.assertRaises(ValueError):
+                    host._guard()
+        self.run.assert_not_called()
+        self.resource.setrlimit.assert_not_called()
+
+    def test_library_probe_requires_guard_symbols_and_syscalls_without_installing_a_filter(self):
+        with patch("ctypes.CDLL") as library:
+            lib = library.return_value
+            resolve = lib.seccomp_syscall_resolve_name
+            resolve.return_value = 1
+            exec(host._SECCOMP_PROBE, {})
+            library.assert_called_once_with("libseccomp.so.2")
+            self.assertIn((b"io_uring_setup",), [item.args for item in resolve.call_args_list])
+            lib.seccomp_load.assert_not_called()
+            resolve.return_value = -1
+            with self.assertRaises(SystemExit) as failure:
+                exec(host._SECCOMP_PROBE, {})
+            self.assertNotEqual(failure.exception.code, 0)
+            del lib.seccomp_load
+            with self.assertRaises(AttributeError):
+                exec(host._SECCOMP_PROBE, {})
+
+    def test_library_failure_and_timeout_block_pinned_provider_without_exposing_diagnostics(self):
+        for name in ("native_abi", "operator", "memory", "loopback", "kvm", "provider"):
+            self.enterContext(patch.object(host, "_" + name, return_value=True))
+        self.enterContext(patch.object(host, "capacity_report", return_value={"estimated_max_guests": 1}))
+        for failure in (subprocess.CalledProcessError(1, "private-marker"),
+                        subprocess.TimeoutExpired("private-marker", 5), OSError("private-marker")):
+            with self.subTest(error=type(failure).__name__):
+                self.run.side_effect = failure
+                report = host.check_host(qemu_version="11.0.0", qemu_sha256=_PIN)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["checks"]["guard"]["status"], "fail")
+                self.assertEqual(report["checks"]["qemu"]["status"], "blocked")
+                self.assertNotIn("private-marker", json.dumps(report))
+                host._provider.assert_not_called()
 
 
 class ApplicationHostTests(unittest.TestCase):
