@@ -3,6 +3,7 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -97,8 +98,15 @@ def _metadata(root: Path, plan: dict, shared: bool) -> dict[str, bytes]:
     return files
 
 
-def _source_inventory(root: Path, directory: int, required: dict[str, bytes],
-                      optional: dict[str, tuple[int, str]]) -> tuple[set[str], tuple | None]:
+@dataclass(frozen=True)
+class _StagedFile:
+    name: str
+    size: int
+    state: tuple[int, ...]
+
+
+def _checked_inventory(root: Path, directory: int, required: dict[str, bytes],
+                       optional: dict[str, tuple[int, str]]) -> tuple[set[str], _StagedFile | None]:
     """Check every surviving published byte. A private staging file is never opened or copied."""
     found = set()
     pending = None
@@ -114,9 +122,10 @@ def _source_inventory(root: Path, directory: int, required: dict[str, bytes],
             elif pending is None and re.fullmatch(r"\.receipt-[0-9a-f]{32}\.pending", name):
                 info = entry.stat(follow_symlinks=False)
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                        or info.st_dev != os.fstat(directory).st_dev
                         or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > max(size for size, _ in optional.values())):
                     raise ConfigurationError("Unexpected staged file")
-                pending = boot._state(info, exact=True)
+                pending = _StagedFile(name, info.st_size, boot._state(info, exact=True))
             else:
                 raise ConfigurationError("Unexpected campaign output")
             found.add(name)
@@ -125,12 +134,29 @@ def _source_inventory(root: Path, directory: int, required: dict[str, bytes],
     return found, pending
 
 
+def _inspect_destination(destination: Path, fd: int, expected: dict[str, tuple[int, str]]) -> tuple[dict, _StagedFile | None]:
+    # The producer installs metadata first, then emits each comparison pair in
+    # assembly order, and publishes the index last. An interruption leaves a prefix.
+    order = list(expected)
+    found, pending = _checked_inventory(destination, fd, {}, expected)
+    published = found & expected.keys()
+    count = len(published)
+    if published != set(order[:count]) or (pending is not None and (
+            count == len(order) or pending.size > expected[order[count]][0])):
+        raise ConfigurationError("Invalid interrupted publication inventory")
+    return {
+        "destination_state": "index-present" if count == len(order) else "partial" if found else "empty",
+        "published_files": count, "expected_files": len(order),
+        "staging_bytes": pending.size if pending is not None else None,
+    }, pending
+
+
 def _install(target: Path, data: bytes, parent: os.stat_result, check_parent: Callable[[int], None] | None) -> None:
     with private_receipt_output(target, expected_parent=parent, check_parent=check_parent) as publish:
         publish(data)
 
 
-def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan_pin: str,
+def _rebuild(grant: Grant | None, output: Path, evidence: Path, destination: Path, plan_pin: str,
              records_pin: str | None, campaign_pin: str | None, destination_mount: Path | None,
              volume_pin: str | None, deadline: Deadline) -> dict:
     with ExitStack() as stack:
@@ -160,7 +186,8 @@ def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan
         if destination_mount is not None and volume_pin is None:
             _require_mount(target, destination_mount)
         check_volume()
-        _inventory(target[-1].fd, set())
+        if grant is not None:
+            _inventory(target[-1].fd, set())
         plan = checked_plan(_read(output / "plan.json", PLAN_LIMIT), plan_pin)
         shared = "groups" in plan
         metadata = _metadata(output, plan, shared)
@@ -185,7 +212,25 @@ def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan
                 or files != metadata.keys() | artifacts.keys()):
             raise ConfigurationError("Campaign differs from the retained digest")
         artifacts["campaign.json"] = (len(raw), digest)
-        original = _source_inventory(output, source[-1].fd, metadata, artifacts)
+        original = _checked_inventory(output, source[-1].fd, metadata, artifacts)
+        if grant is None:
+            expected = {name: (len(data), _digest(data)) for name, data in metadata.items()}
+            expected.update(artifacts)
+            snapshot, staged = _inspect_destination(destination, target[-1].fd, expected)
+            if _checked_inventory(output, source[-1].fd, metadata, artifacts) != original:
+                raise ConfigurationError("Source inventory changed during inspection")
+            if _inspect_destination(destination, target[-1].fd, expected) != (snapshot, staged):
+                raise ConfigurationError("Interrupted publication changed during inspection")
+            check_volume()
+            for chain in (source, bundles, target):
+                boot._check_chain(chain)
+            return {
+                "schema_version": 1, "ok": True, "execution_allowed": False, "campaign_verified": False,
+                "leases_acquired": True, "worker_exit_confirmed": None, "publication_confirmed": False,
+                "kind": "shared" if shared else "standalone", "plan_sha256": plan_pin,
+                "records_sha256": records, "expected_campaign_sha256": digest,
+                "destination_volume_sha256": volume_pin, **snapshot,
+            }
         for chain in (source, bundles, target):
             boot._check_chain(chain)
 
@@ -207,7 +252,7 @@ def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan
             if names != files or canonical_json(rebuilt) != raw:
                 raise ConfigurationError("Campaign changed during reconstruction")
             _inventory(target[-1].fd, files)
-        if _source_inventory(output, source[-1].fd, metadata, artifacts) != original:
+        if _checked_inventory(output, source[-1].fd, metadata, artifacts) != original:
             raise ConfigurationError("Source inventory changed during reconstruction")
         boot._check_chain(source)
         boot._check_chain(bundles)
@@ -230,9 +275,25 @@ def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha25
                      destination_mount: Path | None = None, destination_volume_sha256: str | None = None,
                      timeout: int = DEFAULT_TIMEOUT) -> dict:
     """Check independent pins before granting a bounded worker permission to publish."""
+    return _supervise(output, evidence, destination, plan_sha256, records_sha256, campaign_sha256,
+                      destination_mount, destination_volume_sha256, timeout, publish=True)
+
+
+def inspect_rebuild(output: Path, evidence: Path, destination: Path, plan_sha256: str, *,
+                    destination_mount: Path, destination_volume_sha256: str,
+                    records_sha256: str | None = None, campaign_sha256: str | None = None,
+                    timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Check the returned volume and surviving files under all three leases without writing."""
+    return _supervise(output, evidence, destination, plan_sha256, records_sha256, campaign_sha256,
+                      destination_mount, destination_volume_sha256, timeout, publish=False)
+
+
+def _supervise(output: Path, evidence: Path, destination: Path, plan_sha256: str,
+               records_sha256: str | None, campaign_sha256: str | None, destination_mount: Path | None,
+               destination_volume_sha256: str | None, timeout: int, *, publish: bool) -> dict:
     if sys.platform != "linux" or not os.geteuid():
         raise ConfigurationError("Campaign reconstruction requires an unprivileged Linux operator")
-    if destination_volume_sha256 is not None and (
+    if (not publish or destination_volume_sha256 is not None) and (
             destination_mount is None or type(destination_volume_sha256) is not str
             or not _DIGEST.fullmatch(destination_volume_sha256)):
         raise ConfigurationError("Supply the destination mount and a valid volume digest together")
@@ -250,7 +311,7 @@ def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha25
             writing = True
 
         try:
-            return _rebuild(authorize, private_path(output, "reports"), private_path(evidence, "evidence"),
+            return _rebuild(authorize if publish else None, private_path(output, "reports"), private_path(evidence, "evidence"),
                             private_path(destination, "destination"), plan_sha256, records_sha256, campaign_sha256,
                             destination_mount, destination_volume_sha256, deadline)
         except (*_ERRORS, AttributeError) as exc:
@@ -260,10 +321,14 @@ def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha25
                 raise
             if isinstance(exc, BlockingIOError):
                 raise ConfigurationError("Campaign directories are busy") from None
+            if not publish:
+                raise ConfigurationError("Cannot inspect rebuild. Check pins, evidence and retained files") from None
             raise ConfigurationError("Cannot rebuild campaign. Check pins, complete records and separate private directories") from None
 
     try:
         deadline = Deadline(timeout, timeout)
-        return deadline.report(deadline.run(worker, writable=True))
+        return deadline.report(deadline.run(worker, writable=publish))
     except OSError:
+        if not publish:
+            raise ConfigurationError("Rebuild inspection supervision failed") from None
         raise ConfigurationError("Campaign supervision failed. Check the destination before retrying") from None

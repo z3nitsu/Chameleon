@@ -556,6 +556,121 @@ class CampaignRebuildTests(unittest.TestCase):
         pending, = self.destination.glob(".receipt-*.pending")
         self.assertEqual(_files(self.destination), {pending.name: self.expected["plan.json"]})
         self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+        with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
+            result = self.inspect()
+        self.assertTrue(result["leases_acquired"])
+        self.assertIsNone(result["worker_exit_confirmed"])
+        self.assertEqual(result["staging_bytes"], len(self.expected["plan.json"]))
+        self.assertEqual(result["published_files"], 0)
+        self.assertEqual(_files(self.destination), {pending.name: self.expected["plan.json"]})
+
+    def inspect(self, **options):
+        return campaign_rebuild.inspect_rebuild(
+            self.output, self.evidence, self.destination, self.plan, destination_mount=self.root,
+            destination_volume_sha256="a" * 64, **(options or {"campaign_sha256": self.pin}),
+        )
+
+    def test_read_only_inspection_handles_empty_partial_and_index_present(self):
+        self.interrupt(shared_fixture)
+        pending = self.destination / (".receipt-" + "c" * 32 + ".pending")
+
+        def check(state, count, size=None, **options):
+            before = _snapshot(self.root)
+            with patch.object(campaign_rebuild, "_install", side_effect=AssertionError("unexpected publication")):
+                result = self.inspect(**options)
+            self.assertEqual(_snapshot(self.root), before)
+            self.assertTrue(result["ok"] and result["leases_acquired"])
+            self.assertIsNone(result["worker_exit_confirmed"])
+            for field in ("campaign_verified", "publication_confirmed", "execution_allowed"):
+                self.assertIs(result[field], False)
+            self.assertEqual(result["destination_state"], state)
+            self.assertEqual(result["published_files"], count)
+            self.assertEqual(result["staging_bytes"], size)
+            self.assertEqual(result["expected_files"], len(self.expected))
+            self.assertEqual(result["expected_campaign_sha256"], self.pin)
+            self.assertNotIn(str(self.root), json.dumps(result))
+            return result["records_sha256"]
+
+        with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
+            records = check("empty", 0)
+            pending.touch(mode=0o600)
+            check("partial", 0, 0)
+            pending.write_bytes(self.expected["plan.json"][:13])
+            check("partial", 0, 13, records_sha256=records)
+            pending.unlink()
+            self.rebuild()
+            check("index-present", len(self.expected))
+            (self.destination / "campaign.json").rename(pending)
+            check("partial", len(self.expected) - 1, len(self.expected["campaign.json"]))
+
+    def test_inspection_requires_all_leases_and_the_original_pins(self):
+        self.interrupt()
+        before = _snapshot(self.root)
+        with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
+            for root in (self.output, self.evidence, self.destination):
+                with self.subTest(root=root), ExitStack() as stack:
+                    lock_root(stack, root)
+                    with self.assertRaisesRegex(ConfigurationError, "busy"):
+                        self.inspect()
+            for pins in (dict(campaign_sha256="0" * 64), dict(records_sha256="0" * 64)):
+                with self.assertRaises(ConfigurationError):
+                    self.inspect(**pins)
+        for checks in (["b" * 64], ["a" * 64, "b" * 64]):
+            with patch.object(campaign_rebuild, "_volume", side_effect=checks):
+                with self.assertRaisesRegex(ConfigurationError, "volume differs"):
+                    self.inspect()
+        self.assertEqual(_snapshot(self.root), before)
+
+    def test_inspection_rejects_damage_invalid_order_and_unsafe_staging(self):
+        self.interrupt()
+        with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
+            for name, data in (("plan.json", b"damage"), ("campaign.json", self.expected["campaign.json"]),
+                               ("other", b"unexpected"), (".receipt-" + "a" * 32 + ".pending",
+                                                          b"x" * (len(self.expected["plan.json"]) + 1))):
+                with self.subTest(name=name):
+                    path = self.destination / name
+                    path.write_bytes(data)
+                    path.chmod(0o600)
+                    before = _snapshot(self.root)
+                    with self.assertRaises(ConfigurationError):
+                        self.inspect()
+                    self.assertEqual(_snapshot(self.root), before)
+                    path.unlink()
+            pending = self.destination / (".receipt-" + "a" * 32 + ".pending")
+            pending.symlink_to(self.output / "plan.json")
+            with self.assertRaises(ConfigurationError):
+                self.inspect()
+            self.assertTrue(pending.is_symlink())
+
+    def test_inspection_detects_same_size_staging_change_and_times_out_without_grant(self):
+        self.interrupt()
+        pending = self.destination / (".receipt-" + "a" * 32 + ".pending")
+        pending.touch(mode=0o600)
+        pending.write_bytes(b"old")
+        inventory = campaign_rebuild._inspect_destination
+
+        def change(*args):
+            snapshot = inventory(*args)
+            pending.write_bytes(b"new")
+            os.utime(pending, (1, 1))
+            return snapshot
+
+        with patch.object(campaign_rebuild, "_volume", return_value="a" * 64), \
+                patch.object(campaign_rebuild, "_inspect_destination", change):
+            with self.assertRaises(ConfigurationError):
+                self.inspect()
+        parent = os.getpid()
+
+        def blocked(*_):
+            self.assertNotEqual(os.getpid(), parent)
+            signal.pause()
+
+        with patch.object(campaign_rebuild, "_volume", blocked):
+            with self.assertRaises(RecoveryTimeout) as error:
+                self.inspect(campaign_sha256=self.pin, timeout=1)
+        self.assertNotIsInstance(error.exception, WriteTimeout)
+        self.wait_for_leases(error.exception)
+        self.assertEqual(_files(self.destination), {pending.name: b"new"})
 
     def test_late_identity_reply_cannot_install_a_file_while_supervisor_is_delayed(self):
         self.interrupt()

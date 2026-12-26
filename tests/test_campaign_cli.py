@@ -19,6 +19,10 @@ _SCHEDULE = {
     "--worlds": ",".join(_WORLDS), "--repeat": "3",
 }
 _ROOTS = {"--output": "private-report", "--evidence": "private-bundles"}
+_INSPECT = {
+    **_ROOTS, "--plan-sha256": _PLAN, "--destination": "private-returned",
+    "--destination-mount": "private-mount", "--destination-volume-sha256": _VOLUME,
+}
 _OPTIONS = {
     "plan": _SCHEDULE,
     "run": {**_SCHEDULE, **_ROOTS, "--plan-sha256": _PLAN, "--authorize-guests": None},
@@ -155,6 +159,53 @@ class CampaignCliTests(unittest.TestCase):
                     self.assertEqual((code, out), (1, ""))
                     self.assertEqual(json.loads(err), {"ok": False, "error": "Timeout", "timed_out": True,
                                                        "cleanup_pending": pending, "publication": publication})
+
+    def test_inspect_rebuild_dispatches_both_pin_types_without_publication_or_launch(self):
+        result = {"ok": True, "execution_allowed": False}
+        rebuild = self.enterContext(patch("chameleon.campaign_rebuild.rebuild_campaign"))
+        for option, records, campaign in (("--records-sha256", _CAMPAIGN, None), ("--campaign-sha256", None, _CAMPAIGN)):
+            with self.subTest(option=option), patch("chameleon.campaign_rebuild.inspect_rebuild") as inspect:
+                inspect.return_value = result
+                code, out, err = self.invoke("inspect-rebuild", *_args(_INSPECT), option, _CAMPAIGN, "--timeout", "12")
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(json.loads(out), result)
+                inspect.assert_called_once_with(
+                    Path("private-report"), Path("private-bundles"), Path("private-returned"), _PLAN,
+                    records_sha256=records, campaign_sha256=campaign,
+                    destination_mount=Path("private-mount"), destination_volume_sha256=_VOLUME, timeout=12,
+                )
+        rebuild.assert_not_called()
+        for backend in self.backends.values():
+            backend.assert_not_called()
+
+    def test_inspect_rebuild_requires_unique_pins_and_rejects_launch_options(self):
+        options = {**_INSPECT, "--campaign-sha256": _CAMPAIGN}
+        args = ["inspect-rebuild", *_args(options)]
+        with patch("chameleon.campaign_rebuild.inspect_rebuild") as inspect:
+            for option, value in options.items():
+                with self.subTest(option=option):
+                    remaining = options.copy()
+                    del remaining[option]
+                    self.assert_syntax_error("inspect-rebuild", *_args(remaining))
+                    self.assert_syntax_error(*args, option, value)
+            self.assert_syntax_error(*args, "--records-sha256", _CAMPAIGN)
+            self.assert_syntax_error(*args, "--authorize-guests")
+            self.assert_syntax_error(*args, "--timeout", "private-invalid")
+            self.assertEqual(self.invoke(*args, "--timeout", "1", "--timeout", "2")[0], 1)
+            inspect.assert_not_called()
+
+    def test_inspect_rebuild_errors_keep_pins_private_and_timeout_never_authorizes_writes(self):
+        args = ["inspect-rebuild", *_args(_INSPECT), "--campaign-sha256", _CAMPAIGN]
+        with patch("chameleon.campaign_rebuild.inspect_rebuild") as inspect:
+            inspect.side_effect = ConfigurationError("Volume identity unavailable")
+            code, out, err = self.invoke(*args)
+            self.assertEqual((code, out), (1, ""))
+            self.assertEqual(json.loads(err), {"ok": False, "error": "Volume identity unavailable"})
+            inspect.side_effect = RecoveryTimeout("Timeout", cleanup_pending=True)
+            code, out, err = self.invoke(*args)
+            self.assertEqual((code, out), (1, ""))
+            self.assertEqual(json.loads(err), {"ok": False, "error": "Timeout", "timed_out": True,
+                                               "cleanup_pending": True, "publication": "not_authorized"})
 
     def test_interruption_preserves_partial_result_and_returns_failure(self):
         self.check_result("run", {

@@ -65,18 +65,21 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
     identify = actions.add_parser("identify-volume", help="Read a replacement volume identity without writing",
                                   allow_abbrev=False)
     rebuild = actions.add_parser("rebuild", help="Reconstruct reports offline in a fresh directory", allow_abbrev=False)
-    for command in (identify, rebuild):
+    inspect = actions.add_parser("inspect-rebuild", help="Check leases and interrupted reports without writing",
+                                 allow_abbrev=False)
+    for command in (identify, rebuild, inspect):
         command.add_argument("--destination", type=Path, action=_Once, required=True,
                              help="Private report directory, empty for reconstruction")
-        command.add_argument("--destination-mount", type=Path, action=_Once, required=command is identify,
+        command.add_argument("--destination-mount", type=Path, action=_Once, required=command is not rebuild,
                              help="Require the destination to be on this exact non-root Linux mount")
         command.add_argument("--timeout", action="append", type=int, help="Overall deadline in seconds")
-    rebuild.add_argument("--destination-volume-sha256", action=_Once,
-                         help="Independently retained volume digest, requires --destination-mount")
-    rebuild.add_argument("--plan-sha256", action=_Once, required=True, help="Reviewed campaign plan digest")
-    pins = rebuild.add_mutually_exclusive_group(required=True)
-    pins.add_argument("--records-sha256", action=_Once, help="Independently saved digest of the complete exports")
-    pins.add_argument("--campaign-sha256", action=_Once, help="Independently saved original campaign digest")
+    for command in (rebuild, inspect):
+        command.add_argument("--destination-volume-sha256", action=_Once, required=command is inspect,
+                             help="Independently retained volume digest, requires --destination-mount")
+        command.add_argument("--plan-sha256", action=_Once, required=True, help="Reviewed campaign plan digest")
+        pins = command.add_mutually_exclusive_group(required=True)
+        pins.add_argument("--records-sha256", action=_Once, help="Independently saved digest of the complete exports")
+        pins.add_argument("--campaign-sha256", action=_Once, help="Independently saved original campaign digest")
     for command in (plan, run):
         command.add_argument("--profile", type=Path, action=_Once, required=True, help="Private guest profile")
         command.add_argument("--sha256", action=_Once, required=True, help="Approved application digest")
@@ -90,7 +93,7 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
         command.add_argument("--store", type=Path, action=_Once, required=True, help="Private application store")
         command.add_argument("--repeat", type=int, action=_Once, help="Runs per world or group (2 to 8)")
         command.add_argument("--schedule", type=Path, action=_Once, help="Private workspace schedule instead of explicit repetitions and policies")
-    for command in (run, verify, shared_run, shared_verify, diagnose, rebuild):
+    for command in (run, verify, shared_run, shared_verify, diagnose, rebuild, inspect):
         command.add_argument("--output", type=Path, action=_Once, required=True, help="Private campaign report directory")
         command.add_argument("--evidence", type=Path, action=_Once, required=True, help="Private campaign evidence directory")
     for command in (run, shared_run):

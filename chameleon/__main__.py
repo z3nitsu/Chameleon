@@ -65,14 +65,15 @@ def _campaign(args: argparse.Namespace) -> dict[str, object]:
         from .campaign_rebuild import identify_volume
 
         return identify_volume(args.destination, args.destination_mount, **_recovery_limits(timeout=args.timeout))
-    if args.action == "rebuild":
-        from .campaign_rebuild import rebuild_campaign
+    if args.action in ("rebuild", "inspect-rebuild"):
+        from .campaign_rebuild import inspect_rebuild, rebuild_campaign
 
-        return rebuild_campaign(args.output, args.evidence, args.destination, args.plan_sha256,
-                                records_sha256=args.records_sha256, campaign_sha256=args.campaign_sha256,
-                                destination_mount=args.destination_mount,
-                                destination_volume_sha256=args.destination_volume_sha256,
-                                **_recovery_limits(timeout=args.timeout))
+        operation = inspect_rebuild if args.action == "inspect-rebuild" else rebuild_campaign
+        return operation(args.output, args.evidence, args.destination, args.plan_sha256,
+                         records_sha256=args.records_sha256, campaign_sha256=args.campaign_sha256,
+                         destination_mount=args.destination_mount,
+                         destination_volume_sha256=args.destination_volume_sha256,
+                         **_recovery_limits(timeout=args.timeout))
     if args.action == "diagnose":
         from .campaign_diagnosis import diagnose_campaign
 
@@ -1029,7 +1030,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigurationError(str(exc)) from exc
     except ConfigurationError as exc:
         failure = {"ok": False, "error": str(exc)}
-        if args.command == "campaign" and args.action in ("rebuild", "identify-volume"):
+        if args.command == "campaign" and args.action in ("rebuild", "identify-volume", "inspect-rebuild"):
             from .application_deadline import RecoveryTimeout, WriteTimeout
 
             if isinstance(exc, RecoveryTimeout):
