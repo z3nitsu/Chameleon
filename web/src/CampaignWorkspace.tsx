@@ -14,6 +14,7 @@ type Props = {
   onEvidence: (selection: PinnedEvidenceSelection) => void;
 };
 type Pair = CampaignSummary['comparisons'][number];
+type Machine = CampaignSummary['groups'][number]['machines'][number];
 
 const phases = {
   partial: 'Partial records', attention: 'Needs attention', published: 'Published · unverified', verified: 'Verified snapshot',
@@ -25,6 +26,12 @@ function groupName(number: number) {
 
 function worldName(name: string) {
   return name.split('-').map(word => word[0].toUpperCase() + word.slice(1)).join(' ');
+}
+
+function policyDetails(m: Machine) {
+  if (m.delay_ms === undefined) return '';
+  return `${m.delay_ms} ms · ${m.loss_percent}% loss`
+    + (m.loss_percent ? ' · seed ' + m.seed : '') + (m.broken ? ' · NXDOMAIN / 503' : '');
 }
 
 function RecordedMember({ member }: { member: CampaignMember }) {
@@ -41,6 +48,24 @@ function RecordedMember({ member }: { member: CampaignMember }) {
     {member.packet_queue && <p>Packets · {member.packet_queue.sent} sent · {member.packet_queue.dropped} dropped
       {' · '}{member.packet_queue.queued} queued</p>}
     {member.manifest_sha256 && <p>Manifest SHA-256 <code>{member.manifest_sha256}</code></p>}
+  </details>;
+}
+
+function CheckpointDetails({ record }: { record: CampaignSummary }) {
+  const { sessions, groups, repeat } = record;
+  const next = groups[Math.floor(sessions.length / repeat)];
+  const unconfirmed = sessions.flatMap(s => s.members.filter(m => m.cleanup === 'unconfirmed')
+    .map(m => 'Session ' + s.number + ' · ' + m.machine));
+  return <details className="campaign-recovery">
+    <summary>Inspect an interrupted campaign</summary>
+    {next ? <p>First missing checkpoint · Session {sessions.length + 1} · {groupName(next.number)}</p>
+      : <p>All checkpoints are present. Evidence export or report publication may still be incomplete.</p>}
+    {unconfirmed.length > 0 && <p className="error">Cleanup unconfirmed · {unconfirmed.join(', ')}</p>}
+    <p>Confirm the controller has stopped. Preserve the output, evidence and run roots. On the Linux host, use
+      the original directories and the reviewed plan digest to check the records.</p>
+    <code>python -m chameleon campaign diagnose --output "$private/reports" --evidence "$private/evidence" --plan-sha256 "$PLAN"</code>
+    <p>To include active journals, supply <code>--journal MACHINE ROOT</code> once for each machine.
+      {record.kind === 'standalone' && ' Use application as the machine name.'} Diagnosis cannot confirm that a guest has exited.</p>
   </details>;
 }
 
@@ -64,9 +89,12 @@ function Progress({ record }: { record: CampaignSummary }) {
     <progress max={total} value={sessions.length} aria-label="Recorded sessions" />
     {phase === 'attention' && <p className="error">A guest or service record is incomplete. Check the controller and recovery records before continuing.</p>}
     {phase !== 'verified' && <p className="subtle">Checkpoints are provisional. They cannot establish that the controller is still running.</p>}
+    {(phase === 'partial' || phase === 'attention') && <CheckpointDetails record={record} />}
     <details className="campaign-pins">
       <summary>Reviewed digests</summary>
       <p>Plan SHA-256 <code>{record.plan_sha256}</code></p>
+      {record.kind === 'shared' && groups.map(g =>
+        <p key={g.number}>{groupName(g.number)} · Group {g.number} SHA-256 <code>{g.plan_sha256}</code></p>)}
       {record.campaign_sha256 && <p>Campaign SHA-256 <code>{record.campaign_sha256}</code></p>}
     </details>
     {groups.map(group => (
@@ -75,8 +103,7 @@ function Progress({ record }: { record: CampaignSummary }) {
           <h3>{groupName(group.number)}</h3>
           {group.machines.map(m => <div className="campaign-policy" key={m.machine}>
             <strong>{record.kind === 'shared' && m.machine + ' · '}{worldName(m.world)}</strong>
-            {m.delay_ms !== undefined && <p>{m.delay_ms} ms · {m.loss_percent}% loss
-              {!!m.loss_percent && ' · seed ' + m.seed}{m.broken && ' · NXDOMAIN / 503'}</p>}
+            {m.delay_ms !== undefined && <p>{policyDetails(m)}</p>}
           </div>)}
         </div>
         <div className="campaign-sessions">
@@ -85,7 +112,10 @@ function Progress({ record }: { record: CampaignSummary }) {
             const session = sessions[index];
             return <div className="campaign-session" key={i}>
               <div className="campaign-session-label">Session {index + 1}
-                {session?.session && <code title={session.session}>{session.session.slice(0, 8)}</code>}
+                {session?.session && <details>
+                  <summary><code>{session.session.slice(0, 8)}</code></summary>
+                  <code>{session.session}</code>
+                </details>}
               </div>
               {session ? session.members.map(m => <RecordedMember key={m.machine} member={m} />)
                 : <span className="subtle">No checkpoint</span>}
@@ -97,6 +127,45 @@ function Progress({ record }: { record: CampaignSummary }) {
   </section>;
 }
 
+function ComparisonPicker({ record, reset, inspect }: {
+  record: CampaignSummary;
+  reset: () => void;
+  inspect: (pair: Pair) => void;
+}) {
+  const roster = record.groups[0].machines;
+  const [machine, setMachine] = useState(roster[0].machine);
+  const [group, setGroup] = useState(2);
+  const index = roster.findIndex(m => m.machine === machine);
+  const selected = record.comparisons.find(p => p.machine === machine && p.candidate_group === group);
+  return <>
+    <p className="subtle">{record.comparisons.length} comparisons · Inspect a pair to recompute the report and check its digest.</p>
+    <div className="toolbar campaign-picker">
+      <label className="field">Machine
+        <select value={machine} onChange={e => { reset(); setMachine(e.target.value); }}>
+          {roster.map(m => <option key={m.machine} value={m.machine}>{m.machine}</option>)}
+        </select>
+      </label>
+      <label className="field">Candidate condition
+        <select value={group} onChange={e => { reset(); setGroup(Number(e.target.value)); }}>
+          {record.groups.slice(1).map(g => <option key={g.number} value={g.number}>
+            {groupName(g.number)} · {worldName(g.machines[index].world)}
+          </option>)}
+        </select>
+      </label>
+      <button type="button" className="button primary" disabled={!selected}
+        onClick={() => selected && inspect(selected)}>Inspect comparison</button>
+    </div>
+    <div className="campaign-selection" aria-live="polite">
+      <strong>{machine}</strong>
+      {[1, group].map(number => {
+        const m = record.groups[number - 1].machines[index];
+        return <p key={number}>{groupName(number)} · {worldName(m.world)}
+          {m.delay_ms !== undefined && ' · ' + policyDetails(m)}</p>;
+      })}
+    </div>
+  </>;
+}
+
 function Comparisons({ client, record, onEvidence }: Pick<Props, 'client' | 'onEvidence'> & { record: CampaignSummary }) {
   const [pair, setPair] = useState<Pair | null>(null);
   const [document, setDocument] = useState<ReportDocument<ComparisonReport>>();
@@ -104,13 +173,18 @@ function Comparisons({ client, record, onEvidence }: Pick<Props, 'client' | 'onE
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
 
-  async function inspect(selection: Pair) {
+  function reset() {
     request.current?.abort();
+    setDocument(undefined);
+    setPair(null);
+    setError('');
+  }
+
+  async function inspect(selection: Pair) {
+    reset();
     const controller = new AbortController();
     request.current = controller;
-    setDocument(undefined);
     setPair(selection);
-    setError('');
     const members = (group: number) => record.sessions.filter(s => s.group === group)
       .flatMap(s => s.members.filter(m => m.machine === selection.machine));
     const baseline = members(1);
@@ -134,13 +208,15 @@ function Comparisons({ client, record, onEvidence }: Pick<Props, 'client' | 'onE
   return <div className="compare-workspace">
     <section className="panel campaign-comparisons">
       <h2>Cross-world comparisons</h2>
-      <p className="subtle">Select a candidate to recompute its comparison against the baseline and check the report digest.</p>
-      <div className="toolbar">{record.comparisons.map(item =>
-        <button type="button" key={item.candidate_group + '/' + item.machine} className="button"
-          aria-pressed={item === pair} onClick={() => inspect(item)}>
-          {groupName(item.candidate_group)} · {record.kind === 'shared' ? item.machine
-            : worldName(record.groups[item.candidate_group - 1].machines[0].world)}
-        </button>)}</div>
+      {record.comparisons.length > 2 ? <ComparisonPicker record={record} reset={reset} inspect={inspect} /> : <>
+        <p className="subtle">Select a candidate to recompute its comparison against the baseline and check the report digest.</p>
+        <div className="toolbar">{record.comparisons.map(item =>
+          <button type="button" key={item.candidate_group + '/' + item.machine} className="button"
+            aria-pressed={item === pair} onClick={() => inspect(item)}>
+            {groupName(item.candidate_group)} · {record.kind === 'shared' ? item.machine
+              : worldName(record.groups[item.candidate_group - 1].machines[0].world)}
+          </button>)}</div>
+      </>}
       {error && <p role="alert" className="error">{error}</p>}
       {pair && !document && !error && <p role="status">Checking report and manifests…</p>}
       {document && <p>Verified report <code>{document.sha256}</code></p>}
@@ -238,8 +314,8 @@ function Monitor({ active, client, onEvidence, design }: Props & { design: () =>
             {verifying ? 'Verifying…' : 'Verify campaign'}</button>
           <p className="subtle">Use the digest you saved independently when the run finished. Verification checks every bundle and rebuilds the reports.</p>
         </form>}
-        <Progress record={status} />
         {status.phase === 'verified' && <Comparisons record={status} client={client} onEvidence={onEvidence} />}
+        <Progress record={status} />
       </>)}
   </div>;
 }

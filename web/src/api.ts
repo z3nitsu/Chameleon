@@ -1774,7 +1774,7 @@ export interface CampaignSummary {
   layer: 'response' | 'packet' | 'standalone';
   kind: 'shared' | 'standalone';
   repeat: number;
-  groups: { number: number; machines: ({ machine: string; world: string } & Partial<CampaignPolicy>)[] }[];
+  groups: { number: number; plan_sha256: string; machines: ({ machine: string; world: string } & Partial<CampaignPolicy>)[] }[];
   sessions: { number: number; group: number; session: string | null; members: CampaignMember[] }[];
   comparisons: { machine: string; baseline_group: number; candidate_group: number; report_sha256: string }[];
 }
@@ -1797,7 +1797,9 @@ function validCampaign(summary: CampaignSummary, digest?: string): boolean {
   const { phase, groups, sessions, comparisons, repeat } = summary;
   const roster = groups[0]?.machines;
   if (!Array.isArray(roster) || !roster.length || roster.length > 16
-    || !groups.every((g, i) => g?.number === i + 1 && Array.isArray(g.machines) && g.machines.length === roster.length
+    || new Set(roster.map(m => m?.machine)).size !== roster.length
+    || !groups.every((g, i) => g?.number === i + 1 && isDigest(g.plan_sha256)
+      && Array.isArray(g.machines) && g.machines.length === roster.length
       && g.machines.every((m, j) => isLogicalId(m?.machine) && m.machine === roster[j].machine && isLogicalId(m.world)))) return false;
   const seen = new Set<string>();
   if (sessions.length > groups.length * repeat || !sessions.every((s, i) =>
@@ -1813,6 +1815,7 @@ function validCampaign(summary: CampaignSummary, digest?: string): boolean {
   if (!digest) return ['partial', 'attention', 'published'].includes(phase) && comparisons.length === 0;
   return phase === 'verified' && summary.campaign_sha256 === digest && sessions.length === groups.length * repeat
     && comparisons.length === (groups.length - 1) * roster.length
+    && new Set(comparisons.map(p => p?.candidate_group + '/' + p?.machine)).size === comparisons.length
     && comparisons.every(pair => pair?.baseline_group === 1 && Number.isInteger(pair.candidate_group)
       && pair.candidate_group >= 2 && pair.candidate_group <= groups.length
       && roster.some(m => m.machine === pair.machine) && isDigest(pair.report_sha256));

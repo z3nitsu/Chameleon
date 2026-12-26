@@ -10,17 +10,56 @@ import { testCampaignEditor } from './campaign-editor.mjs';
 export async function checkCampaign(options) {
   await checkWorkspace(options, 'standalone');
   await checkWorkspace(options, 'shared');
+  await checkWorkspace(options, 'roster');
 }
 
-async function checkShared(page, button, text, output, pin) {
+async function checkPicker(page, button, comparisons) {
+  await page.setViewportSize({ width: 360, height: 850 });
+  const pane = page.locator('.campaign-comparisons');
+  const machine = pane.getByRole('combobox', { name: 'Machine', exact: true });
+  const condition = pane.getByRole('combobox', { name: 'Candidate condition', exact: true });
+  const inspect = button('Inspect comparison');
+  assert.equal(await pane.getByRole('button').count(), 1);
+  assert.equal(await machine.locator('option').count(), 4);
+  assert.equal(await condition.locator('option').count(), 2);
+  assert.equal(comparisons.length, 8);
+  for (const pair of comparisons) {
+    const group = String(pair.candidate_group);
+    if (await condition.inputValue() !== group) {
+      await condition.selectOption(group);
+      assert.equal(await pane.locator('code').count(), 0);
+      assert.equal(await button('Export report JSON').count(), 0);
+    }
+    await machine.selectOption(pair.machine);
+    assert.equal(await pane.locator('code').count(), 0);
+    assert.equal(await button('Export report JSON').count(), 0);
+    await inspect.click();
+    await pane.getByText(pair.report_sha256, { exact: true }).waitFor();
+    const network = page.getByRole('region', { name: 'Application network', exact: true });
+    await network.getByText(pair.machine, { exact: true }).waitFor();
+    assert.equal(await network.locator('tbody tr').count(), 4);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+}
+
+async function checkShared(page, button, text, output, pin, kind) {
   await text('Published · unverified').waitFor();
   assert.equal(await text('Requests 1 · TLS starts 1').count(), 0);
   await page.getByLabel('Campaign SHA-256', { exact: true }).fill(pin);
   await button('Verify campaign').click();
   await text('Verified snapshot').waitFor();
-  assert.equal(await page.locator('.campaign-member').count(), 8);
-  assert.equal(await text('Requests 1 · TLS starts 1').count(), 8);
-  const comparisons = JSON.parse(await readFile(join(output, 'campaign.json'), 'utf8')).comparisons;
+  const members = kind === 'roster' ? 24 : 8;
+  assert.equal(await page.locator('.campaign-member').count(), members);
+  assert.equal(await text('Requests 1 · TLS starts 1').count(), members);
+  const { comparisons, sessions } = JSON.parse(await readFile(join(output, 'campaign.json'), 'utf8'));
+  await text('Reviewed digests').click();
+  await text(sessions[0].plan_sha256).waitFor();
+  await text('Reviewed digests').click();
+  const first = page.locator('.campaign-session-label details').first();
+  await first.locator('summary').click();
+  await first.getByText(sessions[0].session, { exact: true }).waitFor();
+  await first.locator('summary').click();
+  if (kind === 'roster') return checkPicker(page, button, comparisons);
   assert.equal(comparisons.length, 2);
   for (const pair of comparisons) {
     await button('Candidate 1 · ' + pair.machine).click();
@@ -46,9 +85,10 @@ from pathlib import Path
 import sys
 sys.path.insert(0, 'tests')
 from test_campaign_research import standalone_fixture, shared_fixture
-build = shared_fixture if sys.argv[3] == 'shared' else standalone_fixture
-print(*build(Path(sys.argv[1]), Path(sys.argv[2])))
-`, evidence, kind === 'shared' ? output : pending, kind], { ...pythonOptions, encoding: 'utf8', timeout: 15000 });
+build = standalone_fixture if sys.argv[3] == 'standalone' else shared_fixture
+options = dict(machines=("alpha", "beta", "delta", "gamma"), group_count=3) if sys.argv[3] == 'roster' else {}
+print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
+`, evidence, kind === 'standalone' ? pending : output, kind], { ...pythonOptions, encoding: 'utf8', timeout: 15000 });
   assert.equal(fixture.status, 0, fixture.error?.message ?? fixture.stderr);
   const [plan, pin] = fixture.stdout.trim().split(' ');
   const promote = name => rename(join(pending, name), join(output, name));
@@ -76,8 +116,8 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2])))
     await page.getByLabel('Bearer token', { exact: true }).fill(session.bearer_token);
     await button('Connect').click();
     await button('Campaigns').click();
-    if (kind === 'shared') {
-      await checkShared(page, button, text, output, pin);
+    if (kind !== 'standalone') {
+      await checkShared(page, button, text, output, pin, kind);
       assert.deepEqual(errors, []);
       return;
     }
@@ -90,10 +130,14 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2])))
     await promote('plan.json');
     await promote('attempt-01.json');
     await text('1 of 4 sessions recorded').waitFor();
+    await text('Inspect an interrupted campaign').click();
+    await text('First missing checkpoint · Session 2 · Baseline').waitFor();
+    await page.locator('.campaign-recovery code').filter({ hasText: 'campaign diagnose' }).waitFor();
     assert.equal(await button('Verify campaign').count(), 0);
     for (const name of ['attempt-02.json', 'attempt-03.json', 'attempt-04.json', report,
       'comparison-broken-internet.html', 'campaign.json']) await promote(name);
     await text('Published · unverified').waitFor();
+    assert.equal(await text('Inspect an interrupted campaign').count(), 0);
     const digest = page.getByLabel('Campaign SHA-256', { exact: true });
     const verify = button('Verify campaign');
     await digest.fill(plan);

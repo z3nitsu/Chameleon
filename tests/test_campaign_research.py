@@ -61,22 +61,24 @@ def standalone_fixture(primary: Path, output: Path) -> tuple[str, str]:
     return pin, publish("campaign.json", canonical_json(index))
 
 
-def shared_fixture(primary: Path, output: Path) -> tuple[str, str]:
+def shared_fixture(primary: Path, output: Path, *, machines: tuple[str, ...] = ("alpha", "beta"),
+                   group_count: int = 2) -> tuple[str, str]:
     """Build independent, simultaneous synthetic HTTPS rosters for browser inspection."""
     scheduler = PacketScheduler(None)
     groups, sessions, comparisons, cohorts = [], [], [], []
     seen = set()
-    for number in (1, 2):
+    for number in range(1, group_count + 1):
         policies = [
-            ServicePolicy("team", "alpha", "a" * 64, 25 if number == 2 else 0, 0, 1, False),
-            ServicePolicy("team", "beta", "a" * 64, 0, 0, 1, number == 2),
+            ServicePolicy("team", name, "a" * 64, 0 if slot == 1 else 25 * (number - 1),
+                          0, 1, slot == 1 and number == 2)
+            for slot, name in enumerate(machines)
         ]
-        machines = {}
+        plans = {}
         for policy in policies:
             raw = journal(b"", run_id="a" * 32, **plan_settings(None, policy, scheduler))["plan.json"]
-            machines[policy.machine] = dict(plan=json.loads(raw), plan_sha256=_digest(raw))
+            plans[policy.machine] = dict(plan=json.loads(raw), plan_sha256=_digest(raw))
         group = dict(version=2, environment="team", enrollment_sha256=str(number) * 64,
-                     guest_memory_mib=2 * MEMORY_MIB, machines=machines)
+                     guest_memory_mib=len(machines) * MEMORY_MIB, machines=plans)
         groups.append(group)
         save(output / f"group-{number:02}.json", group_preview(group))
         pin = _digest(canonical_json(group))
@@ -96,14 +98,15 @@ def shared_fixture(primary: Path, output: Path) -> tuple[str, str]:
         cohorts.append(cohort)
     plan = canonical_json(campaign_plan(groups, 2))
     save(output / "plan.json", plan)
-    for name in cohorts[0]:
-        report = compare_bundles(cohorts[0][name], cohorts[1][name]).to_dict()
-        raw = canonical_json(report)
-        html = _render(report, _digest(raw))
-        save(output / f"comparison-02-{name}.json", raw)
-        save(output / f"comparison-02-{name}.html", html)
-        comparisons.append(dict(machine=name, baseline_group=1, candidate_group=2,
-                                report_sha256=_digest(raw), html_sha256=_digest(html)))
+    for number, cohort in enumerate(cohorts[1:], 2):
+        for name in sorted(machines):
+            report = compare_bundles(cohorts[0][name], cohort[name]).to_dict()
+            raw = canonical_json(report)
+            html = _render(report, _digest(raw))
+            save(output / f"comparison-{number:02}-{name}.json", raw)
+            save(output / f"comparison-{number:02}-{name}.html", html)
+            comparisons.append(dict(machine=name, baseline_group=1, candidate_group=number,
+                                    report_sha256=_digest(raw), html_sha256=_digest(html)))
     index = canonical_json(dict(schema_version=1, kind="shared", plan_sha256=_digest(plan),
                                 sessions=sessions, comparisons=comparisons))
     save(output / "campaign.json", index)

@@ -284,9 +284,11 @@ python -m chameleon research serve "$private/evidence" --workspace \
 
 Open **Campaigns → Monitor**. The monitor reads existing files without taking a controller lease. It polls about every four seconds while waiting for the plan or further checkpoints. A standalone checkpoint represents one guest. A shared checkpoint represents one session of the enrolled roster. Expand a machine to inspect its run ID and cleanup state. A missing checkpoint cannot distinguish a running guest from an interrupted campaign. Inspect the controller and journals before deciding how to recover.
 
+For a partial campaign, expand **Inspect an interrupted campaign** to locate the first missing checkpoint or see which guests have unconfirmed cleanup. For shared services, expand **Reviewed digests** for the ordered group pins and select the abbreviated session ID to see it in full. Once the controller has stopped, [inspect the original directories](APPLICATIONS.md#diagnose-an-interrupted-campaign) in the CLI. The browser has no access to active journal roots.
+
 Once the controller publishes the index, enter the **Campaign SHA-256** saved independently from the successful launch result. Verification rebuilds the campaign from the reviewed plan, sealed bundles and checkpoints, including the exact JSON and HTML reports. The browser receives a summary and digests. It never opens the saved HTML. Verification can take time for large campaigns and occupies the local service while it runs.
 
-Select a candidate and machine under **Cross-world comparisons**. The workspace recomputes that comparison and matches its digest and cohort manifest pins before showing findings, network observations and links to original evidence. A verified snapshot describes the collection at verification time. Use **Refresh records** to discard it and repeat verification after any change. Launch, cancellation and recovery stay in the CLI.
+Under **Cross-world comparisons**, select a pair. For more than two comparisons, choose **Machine** and **Candidate condition**, review both network policies and select **Inspect comparison**. Changing either selection clears the previous report. The workspace recomputes the selected comparison and checks its digest and cohort manifest pins before showing findings, network observations and links to original evidence. A verified snapshot describes the collection at verification time. Use **Refresh records** to discard it and repeat verification after any change. Launch, cancellation and recovery stay in the CLI.
 
 ### World study
 

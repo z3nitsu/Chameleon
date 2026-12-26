@@ -44,6 +44,11 @@
 .campaign-progress progress { accent-color: var(--positive); width: 100%; height: 12px; margin: -7px 0; }
 .campaign-progress summary { cursor: pointer; }
 .campaign-pins summary { color: var(--accent); width: fit-content; }
+.campaign-recovery { background: var(--surface); padding: 10px 12px; border-radius: 4px; }
+.campaign-recovery summary { color: var(--accent); font-weight: 600; }
+.campaign-recovery p, .campaign-recovery > code { margin-top: 8px; }
+.campaign-recovery > code { display: block; }
+.campaign-session-label details { max-width: 60%; min-width: 0; }
 .campaign-group {
   display: grid;
   grid-template-columns: minmax(145px, 23%) minmax(0, 1fr);
@@ -69,6 +74,17 @@
 .campaign-verify .field { min-width: 0; flex: 1 1 320px; }
 .campaign-verify input { width: 100%; font-family: var(--mono); }
 .campaign-verify p { width: 100%; }
+.campaign-picker .field { min-width: 0; flex: 1 1 220px; }
+.campaign-picker select { width: 100%; }
+.campaign-selection {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+.campaign-comparisons .button { min-width: 0; overflow-wrap: anywhere; }
 @media (max-width: 800px) {
   .campaign-group { grid-template-columns: minmax(0, 1fr); }
   .campaign-progress, .campaign-start { padding: 13px; }
