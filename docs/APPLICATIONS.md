@@ -554,6 +554,38 @@ To reproduce the version 1 digest, hash the [canonical JSON](../chameleon/eviden
 | `campaign_sha256` | The inspection result's `expected_campaign_sha256` |
 | `directory`, `entries` | The directory array and the mapping of names to arrays |
 
+#### Recover after controller power loss
+
+Keep the last successful inspection result outside the controller and the protected storage. Along with the volume and inventory digests, save `report_set_sha256`. This digest lets you compare a file-level restore even when the filesystem UUID, disk serial, inode numbers and timestamps have changed.
+
+After a power cut, establish that the old controller is off and no other writer can access its storage. Preserve an unmodified image before repair or journal replay. Check the recovered filesystem offline and present the retained files read-only. Locate volumes using independent records. A familiar device name or mount path can now refer to another disk.
+
+| Storage available | Checks to require with `campaign inspect-rebuild` |
+| --- | --- |
+| Original filesystem after a reboot | Use the current paths, original volume digest and `--inventory-sha256` from the previous inspection. If supplied, `--report-set-sha256` must also match. Investigate any mismatch. |
+| Files restored independently to new storage | Verify the backup first. Require the new volume's independently recorded identity and the **original** report set digest. Keep the old inventory digest with the original disk's records. |
+
+For a file-level restore, set `RESTORED` to the mount root and `RESTORED_VOLUME` to its [independently checked volume digest](#replace-an-unavailable-report-disk). Use the original source reports, evidence and pins.
+
+```sh
+python -m chameleon campaign inspect-rebuild --plan-sha256 "$PLAN" \
+  --records-sha256 "$RECORDS" --output "$private/shared-reports" \
+  --evidence "$private/shared-evidence" --destination "$RESTORED/rebuilt" \
+  --destination-mount "$RESTORED" --destination-volume-sha256 "$RESTORED_VOLUME" \
+  --report-set-sha256 "$REPORT_SET" --timeout 120
+```
+
+The inspector repeats every file, evidence, lease and identity check. It rejects a shorter valid set of installed reports, a missing staging file or a changed staging name or length. **Staged content remains unchecked.** Verify its bytes separately against a trusted backup. Save the new inventory digest for subsequent checks on this volume. For a partial tree, preserve it and [rebuild in a fresh directory](#rebuild-missing-campaign-reports). For a complete tree, verify the campaign with the original index digest.
+
+To reproduce `report_set_sha256`, hash the [canonical JSON](../chameleon/evidence_manifest.py) object described below with SHA-256. The version 1 encoding excludes storage metadata and uses the original publication order, independent of filesystem enumeration.
+
+| Field | Value |
+| --- | --- |
+| `schema_version`, `kind` | Integer `1` and string `campaign-rebuild-report-set` |
+| `plan_sha256`, `records_sha256`, `campaign_sha256` | The plan, computed export and expected index digests, even for an empty directory |
+| `reports` | Ordered array of `[filename, size_bytes, sha256]` for installed files. The order is plan, checkpoints, any group previews, comparison pairs (JSON then HTML), then index. |
+| `staging` | `null` when absent, otherwise `[filename, size_bytes]` including a possible zero size |
+
 ### Qualify interrupted reconstruction
 
 Use an isolated offline VM and a previously verified campaign with complete checkpoints, a known comparison set and independently retained digests. Keep the original evidence, surviving reports and export receipt on read-only devices. Attach a new, bounded, flush-enabled filesystem for each destination. Run the CLI as an unprivileged user. The VM needs no network adapters, guest runtime, signing keys or application binaries.
@@ -645,6 +677,14 @@ Extend the [storage return trial](#resume-storage-after-controller-failure) befo
 2. Confirm exit by signal through the observer's retained process handle. Reacquire all three leases together, reject a changed volume identity and restore the original view.
 3. During a new inspection, interrupt a lookup on the read-only source report filesystem independently of the destination. Exercise both a second inspection controller crash and a timeout. Require `publication: not_authorized` for the timeout. Repeat the worker and lease checks for this attempt.
 4. Compare every protected file with the pre-failure snapshot. Require rejection of a wrong inventory digest and repeat the full check with the original digest if one exists. Rebuild on a fresh pinned disk and verify the original files again.
+
+#### Change the disk order after a power cut
+
+Use three isolated controller boots with private, file-backed test volumes. Retain backup images, checksums and both inspection digests independently of the VM. Test an empty directory, zero-length and short staged files, interrupted comparison and index publication, and an installed index.
+
+1. Check the original inventory and report set. Start another inspection and [block the final device lookup](#bound-a-stalled-identity-lookup). Confirm the kernel wait and cut power to the whole disposable VM without a guest shutdown. Verify retirement externally and preserve the interrupted image.
+2. Replay the journal only on a separate copy. Boot a new controller with the recovered filesystem read-only, move it to a different device slot and mount path, and change the mount order. Place a different volume in the old location. Require its rejection and verify both original digests on the recovered filesystem.
+3. Detach the original and replayed images. Restore files from the pre-failure backup onto a new filesystem with different inode numbers. Reject the old volume and inventory pins. Verify the original report set using the new volume pin. Check that a damaged report or changed staging inventory fails and compare staged bytes independently. Rebuild on another empty volume, verify the campaign and compare all files with the reference.
 
 ### Qualify interrupted report publication
 
