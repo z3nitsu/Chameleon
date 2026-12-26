@@ -155,7 +155,9 @@ def _check_directory(info: os.stat_result, *, owner_uid: int, private: bool) -> 
             raise BootArtifactError("Boot artifact path has a writable or untrusted ancestor directory")
 
 
-def _directory_chain(directory: str, owner_uid: int, flags: int, stack: ExitStack) -> list[_Directory]:
+def _directory_chain(
+    directory: str, owner_uid: int, flags: int, stack: ExitStack, *, exact_private: bool = True,
+) -> list[_Directory]:
     names = PurePosixPath(directory).parts
     chain = []
     parent_fd = None
@@ -165,7 +167,8 @@ def _directory_chain(directory: str, owner_uid: int, flags: int, stack: ExitStac
         _check_directory(initial, owner_uid=owner_uid, private=private)
         fd = os.open(name, flags, dir_fd=parent_fd)
         stack.callback(os.close, fd)
-        if _state(os.fstat(fd), exact=private) != _state(initial, exact=private):
+        exact = private and exact_private
+        if _state(os.fstat(fd), exact=exact) != _state(initial, exact=exact):
             raise BootArtifactError("A boot artifact directory changed while opening")
         chain.append(_Directory(name, parent_fd, fd, initial, private))
         parent_fd = fd

@@ -19,6 +19,8 @@ from .application_guest import SERIAL_LIMIT, GuestImage, parse_console, prepare_
 from .application_integrity import JournalDamage, StorageQuarantined, checked, journal_digest, protected
 from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
 from .application_quarantine import guard_storage
+from .application_registry import _present
+from .application_witness import watch_root
 from .application_services import SHARED_COLLECTOR, ServicePolicy, tls_summary
 from .application_recovery import (
     ACTIVE as _ACTIVE, CHECKPOINTS, TLS_CHECKPOINTS, STAGES as _STAGES, _read, _validate_prefix, lock_root,
@@ -114,13 +116,14 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
     uid = os.geteuid()
     with ExitStack() as stack:
         try:
+            ticket = stack.enter_context(watch_root(root, "launch"))
             chain, dirs, flags = lock_root(stack, root)
             parent = chain[-1]
             if os.path.samestat(parent.initial, store.stat()):
                 raise ConfigurationError("Choose a separate private guest run directory")
-            with guard_storage(root, parent.fd, flags) as prior:
+            with guard_storage(root, parent.fd, flags, witness=ticket) as prior:
                 recovered = reconcile(chain, dirs, flags, _validate_receipt, prior)
-            guard = stack.enter_context(guard_storage(root, parent.fd, flags))
+            guard = stack.enter_context(guard_storage(root, parent.fd, flags, witness=ticket))
             # Only make a run active after its plan, initial identity and empty
             # locked console are durable. A staging directory can never launch.
             current = ".starting-" + run_id
@@ -208,6 +211,8 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             current = _ACTIVE
             os.fsync(parent.fd)
             recheck()
+            if ticket:
+                ticket.record_run(run_id)
             budget = Budget(run_id, monotonic() + 45, cancel)
             outcome = "completed"
             try:
@@ -260,6 +265,8 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                 if boot._identity(boot._entry_stat(run_id, parent.fd)) != boot._identity(identity):
                     raise JournalDamage("Published run identity changed")
                 check_installed(directory, flags, intended)
+                if ticket:
+                    ticket.finalized = True
             return {
                 **{k: v for k, v in receipt.items() if k != "console_lease"},
                 "recovered": recovered, "stages": list(stages), "receipt_sha256": sha256(data).hexdigest(),
@@ -269,15 +276,21 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             raise ConfigurationError("Could not finalize the run. Preserve the private run directory for recovery") from exc
 
 
-def recover_application(runs: Path) -> dict[str, object]:
+def recover_application(runs: Path, *, idle_incident: str | None = None) -> dict[str, object]:
     """Reconcile a run without access to the application, kernel or emulator."""
     if sys.platform != "linux":
         raise ConfigurationError("Guest recovery requires Linux")
     try:
         with ExitStack() as stack:
             root = private_path(runs, "application runs")
+            ticket = stack.enter_context(watch_root(root, "recover", idle_incident=idle_incident))
             chain, dirs, flags = lock_root(stack, root)
-            guard = stack.enter_context(guard_storage(root, chain[-1].fd, flags, verify=verify_quarantined))
+            guard = stack.enter_context(guard_storage(root, chain[-1].fd, flags, verify=verify_quarantined, witness=ticket))
+            if ticket and ticket.existing and not ticket.run_id and not _present(chain[-1].fd, _ACTIVE):
+                if idle_incident != ticket.pin:
+                    raise StorageQuarantined("Verify the idle incident independently or recover the pinned session")
+            elif idle_incident is not None:
+                raise StorageQuarantined("Idle confirmation requires an outstanding incident without an active run")
             return {"ok": True, "recovered": reconcile(chain, dirs, flags, _validate_receipt, guard)}
     except StorageQuarantined:
         raise

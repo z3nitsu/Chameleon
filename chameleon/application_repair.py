@@ -16,6 +16,7 @@ from .application_leases import operator_pool
 from .application_quarantine import JournalGuard, _fence_errors, guarded_registry
 from .application_recovery import lock_root, publish_record
 from .application_registry import Storage, _MARKER, _fallback, _present
+from .application_witness import Witness, match, watch_root
 from .config import ConfigurationError
 from .evidence_manifest import canonical_json
 from .linux_file_publication import rename_noreplace
@@ -23,18 +24,21 @@ from .operator_files import private_path
 
 
 @contextmanager
-def _locked(root: Path, *, create: bool = False) -> Iterator[Storage]:
+def _locked(root: Path, *, create: bool = False) -> Iterator[tuple[Storage, Witness | None]]:
     if sys.platform != "linux" or not os.geteuid():
         raise ConfigurationError("Require an unprivileged Linux storage operator")
     try:
         with ExitStack() as stack:
             root = private_path(root, "application runs")
+            ticket = None if create else stack.enter_context(watch_root(root, "inspect"))
             chain, _, flags = lock_root(stack, root)
             storage = guarded_registry(stack, root, chain[-1].fd, flags, create=create)
             if storage is None:
                 raise ConfigurationError("Enroll independent storage first")
+            if not create:
+                match(ticket, storage)
             with _fence_errors(root, storage.parent, storage.flags, JournalGuard(), {}, storage):
-                yield storage
+                yield storage, ticket
                 boot._check_chain(chain, exact_private=False)
     except ConfigurationError:
         raise
@@ -43,19 +47,22 @@ def _locked(root: Path, *, create: bool = False) -> Iterator[Storage]:
 
 
 def enroll_storage(root: Path) -> dict:
-    with _locked(root, create=True) as storage:
+    with _locked(root, create=True) as (storage, _):
         return {"ok": True, "enrollment_sha256": storage.enrollment}
 
 
 def storage_health(root: Path) -> dict:
-    with _locked(root) as storage, ExitStack() as stack:
+    with _locked(root) as (storage, ticket), ExitStack() as stack:
         storage.require_finished()
         root = root.absolute()
         storage.probe()
         _, pool = operator_pool(stack, create=False)
         fenced = (_present(storage.parent, _MARKER) or _present(storage.state, storage.fence)
                   or _present(storage.state, storage.ready) or pool is not None and _present(pool, _fallback(root)))
-        return {"ok": True, "quarantined": fenced, "enrollment_sha256": storage.enrollment}
+        result = {"ok": True, "quarantined": fenced, "enrollment_sha256": storage.enrollment}
+        if ticket and ticket.existing:
+            result.update(quarantined=True, incident_sha256=ticket.pin, witnessed_run=ticket.run_id)
+        return result
 
 
 def _active_inode(storage: Storage, stack: ExitStack) -> int | None:
@@ -85,7 +92,7 @@ def _active_inode(storage: Storage, stack: ExitStack) -> int | None:
 
 def begin_repair(root: Path) -> dict:
     """Record durable intent before the operator takes the volume offline."""
-    with _locked(root) as storage, ExitStack() as stack:
+    with _locked(root) as (storage, _), ExitStack() as stack:
         if _present(storage.state, storage.ready):
             raise StorageQuarantined("Explicit recovery is required after repair")
         inode = _active_inode(storage, stack)
@@ -102,7 +109,7 @@ def begin_repair(root: Path) -> dict:
 
 def finish_repair(root: Path, pin: str) -> dict:
     """Recheck storage after external repair. Only recovery can reopen admission."""
-    with _locked(root) as storage, ExitStack() as stack:
+    with _locked(root) as (storage, _), ExitStack() as stack:
         pending = _present(storage.state, storage.pending)
         if pending == _present(storage.state, storage.ready):
             raise ConfigurationError("Require exactly one pending or rechecked repair")

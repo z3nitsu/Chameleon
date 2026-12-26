@@ -19,6 +19,7 @@ from .evidence_manifest import canonical_json
 from .linux_file_publication import rename_noreplace
 
 _STATE = "CHAMELEON_STORAGE_STATE"
+_WITNESS = "CHAMELEON_STORAGE_WITNESS"
 _LOCAL = ".storage.json"
 _ENROLLING = ".storage-pending.json"
 _MARKER = ".quarantine.json"
@@ -87,6 +88,7 @@ class Storage:
     state: int
     flags: int
     enrollment: str
+    witness: int | None = None
 
     @property
     def fence(self) -> str:
@@ -106,6 +108,8 @@ class Storage:
 
     def probe(self) -> None:
         try:
+            if self.witness is not None:
+                _probe(self.witness, self.flags, self.enrollment)
             for directory in (self.state, self.parent):
                 _probe(directory, self.flags, self.enrollment)
         except (OSError, ValueError) as exc:
@@ -126,34 +130,53 @@ def _identity(fd: int, path: Path) -> dict:
     return {"path_sha256": _key(path), "inode": os.fstat(fd).st_ino, "filesystem": os.fstatvfs(fd).f_fsid}
 
 
+def _auxiliary(stack: ExitStack, setting: str, *separate: Path) -> int:
+    if not setting or not boot._canonical_path(setting):
+        raise StorageQuarantined("Require an absolute private storage directory")
+    path = Path(setting)
+    uid = os.geteuid()
+    if (not uid or path.is_relative_to(pool_path(uid))
+            or any(path.is_relative_to(p) or p.is_relative_to(path) for p in separate)):
+        raise ConfigurationError("Require separate private journal and state directories")
+    dirs, _ = boot._linux_flags()
+    # Other roots publish records concurrently. Pin this directory's identity
+    # and permissions while each binding and incident gets exact file checks.
+    chain = boot._directory_chain(setting, uid, dirs, stack, exact_private=False)
+    if stat.S_IMODE(chain[-1].initial.st_mode) != 0o700:
+        raise ConfigurationError("Require a private 0700 storage state directory")
+    stack.callback(boot._check_chain, chain, exact_private=False)
+    return chain[-1].fd
+
+
 def open_registry(
     stack: ExitStack, root: Path, parent: int, flags: int, *, create: bool = False,
 ) -> Storage | None:
     """Pin both sides of enrollment. Never obtain an operator path from a damaged journal."""
     setting = os.environ.get(_STATE)
+    third = os.environ.get(_WITNESS)
     local = _present(parent, _LOCAL)
     pending = _present(parent, _ENROLLING)
-    if setting is None and not local and not pending and not create:
+    if setting is None and third is None and not local and not pending and not create:
         return None
     if not setting or not boot._canonical_path(setting):
         raise StorageQuarantined("Set CHAMELEON_STORAGE_STATE to the original private state directory")
     path = Path(setting)
-    uid = os.geteuid()
-    if (not uid or path.is_relative_to(root) or root.is_relative_to(path)
-            or path.is_relative_to(pool_path(uid))):
-        raise ConfigurationError("Require separate private journal and state directories")
-    dirs, _ = boot._linux_flags()
-    chain = boot._directory_chain(setting, uid, dirs, stack)
-    state = chain[-1].fd
-    if stat.S_IMODE(chain[-1].initial.st_mode) != 0o700:
-        raise ConfigurationError("Require a private 0700 storage state directory")
+    state = _auxiliary(stack, setting, root)
     _check_devices(parent, state)
+    identity = {"version": 1, "uid": os.geteuid(), "root": _identity(parent, root), "state": _identity(state, path)}
+    peers = [state]
+    witness = None
+    if third is not None:
+        witness = _auxiliary(stack, third, root, path)
+        _check_devices(parent, witness)
+        _check_devices(state, witness)
+        identity.update(version=2, witness=_identity(witness, Path(third)))
+        peers.append(witness)
     peer = "binding-" + _key(root)
-    exists = _present(state, peer)
-    if (local and (pending or not exists) or exists and not (local or pending)
-            or not create and not (local and exists)):
+    existing = {fd for fd in peers if _present(fd, peer)}
+    if (local and (pending or len(existing) != len(peers)) or existing and not (local or pending)
+            or not create and not local):
         raise StorageQuarantined("Incomplete independent storage enrollment")
-    identity = {"version": 1, "uid": uid, "root": _identity(parent, root), "state": _identity(state, path)}
     if local or pending:
         raw = _read(parent, flags, _LOCAL if local else _ENROLLING)
         token = checked(raw, required=True).get("token")
@@ -163,16 +186,18 @@ def open_registry(
     else:
         raw = canonical_json(protected({**identity, "token": uuid4().hex}))
         publish_record(parent, flags, _ENROLLING, raw)
-    if not exists:
-        publish_record(state, flags, peer, raw)
-    if _read(state, flags, peer) != raw:
+    if any(_read(fd, flags, peer) != raw for fd in existing):
         raise StorageQuarantined("Storage enrollment records disagree")
     if create:
-        os.fsync(state)
+        for fd in peers:
+            if fd not in existing:
+                publish_record(fd, flags, peer, raw)
+            os.fsync(fd)
+            if _read(fd, flags, peer) != raw:
+                raise StorageQuarantined("Storage enrollment changed during publication")
         if not local:
             rename_noreplace(parent, _ENROLLING, _LOCAL)
         os.fsync(parent)
     if _read(parent, flags, _LOCAL) != raw:
         raise StorageQuarantined("Storage enrollment record changed")
-    stack.callback(boot._check_chain, chain, exact_private=False)
-    return Storage(parent, state, flags, sha256(raw).hexdigest())
+    return Storage(parent, state, flags, sha256(raw).hexdigest(), witness)

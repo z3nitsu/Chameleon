@@ -17,6 +17,7 @@ from .application_run import _validate_receipt, read_verified_run, verify_quaran
 from .application_services import SHARED_COLLECTOR, tls_summary
 from .application_storage import check_recovery_storage
 from .application_trace import _validate_plan
+from .application_witness import watch_root
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
 from .operator_files import private_path, read_operator_file
@@ -145,7 +146,10 @@ def verify_shared(plan_path: Path, pin: str, members: list[tuple[Path, str]]) ->
         raise ConfigurationError("Shared plan or guest journal is inconsistent") from exc
 
 
-def recover_shared(plan_path: Path, pin: str, session: str, members: list[tuple[Path, str]]) -> dict:
+def recover_shared(
+    plan_path: Path, pin: str, session: str, members: list[tuple[Path, str]], *,
+    enrollments: dict[Path, str] | None = None,
+) -> dict:
     """Reconcile one explicitly identified session, including interrupted retries."""
     if sys.platform != "linux" or not 1 <= len(members) <= MAX_GUESTS:
         raise ConfigurationError("Require Linux and one run root and ID per guest")
@@ -153,6 +157,9 @@ def recover_shared(plan_path: Path, pin: str, session: str, members: list[tuple[
         plan = _reviewed_plan(plan_path, pin)
         if len(members) != len(plan["machines"]) or not re.fullmatch("[a-f0-9]{32}", session):
             raise ConfigurationError("Require a complete roster and one shared session")
+        if enrollments is not None and (set(enrollments) != {root for root, _ in members}
+                                        or any(not re.fullmatch("[a-f0-9]{64}", p) for p in enrollments.values())):
+            raise ConfigurationError("Require one storage pin per root")
         binding = {"version": 1, "session": session, "group_sha256": pin}
         roots = []
         records = []
@@ -165,8 +172,11 @@ def recover_shared(plan_path: Path, pin: str, session: str, members: list[tuple[
                 ):
                     raise ConfigurationError("Require distinct run roots and exact run IDs")
                 roots.append(root)
+                expected = enrollments[root] if enrollments is not None else None
+                ticket = stack.enter_context(watch_root(root, "recover", expected=expected))
                 chain, dirs, flags = lock_root(stack, root)
-                guard = stack.enter_context(guard_storage(root, chain[-1].fd, flags, verify=verify_quarantined))
+                guard = stack.enter_context(guard_storage(root, chain[-1].fd, flags,
+                                                          verify=verify_quarantined, witness=ticket))
                 item = stack.enter_context(prepare_recovery(chain, dirs, flags, _validate_receipt, guard))
                 if item is None:
                     # A crash may have committed this member before returning its pin.

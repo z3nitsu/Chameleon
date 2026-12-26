@@ -14,6 +14,7 @@ from .application_integrity import JournalDamage, StorageQuarantined, checked, p
 from .application_leases import operator_pool
 from .application_recovery import _read, publish_record
 from .application_registry import Storage, _MARKER, _fallback, _present, open_registry
+from .application_witness import Witness, match, pending
 from .evidence_manifest import canonical_json
 
 _BLOCKED = "Guest storage is quarantined. Check storage and evidence, then run explicit recovery"
@@ -25,6 +26,8 @@ def require_healthy(root: Path, parent: int) -> None:
         storage = open_registry(stack, root, parent, flags)
         if storage:
             storage.require_finished()
+            if storage.witness is not None and pending(storage.witness, storage.enrollment):
+                raise StorageQuarantined(_BLOCKED)
             if _present(storage.state, storage.fence) or _present(storage.state, storage.ready):
                 raise StorageQuarantined(_BLOCKED)
         _, pool = operator_pool(stack, create=False)
@@ -133,12 +136,14 @@ def guarded_registry(
 @contextmanager
 def guard_storage(
     root: Path, parent: int, flags: int, *, verify: Callable[[Path, str | None], None] | None = None,
+    witness: Witness | None = None,
 ) -> Iterator[JournalGuard]:
     """Run under the root lease. Only explicit, successful reconciliation may clear a fence."""
     guard = JournalGuard()
     markers: dict[tuple[int, str], bytes] = {}
     with ExitStack() as stack:
         storage = guarded_registry(stack, root, parent, flags)
+        match(witness, storage)
         pool_handles = stack.enter_context(ExitStack())
         stack.enter_context(_fence_errors(root, parent, flags, guard, markers, storage))
         _, pool = operator_pool(pool_handles, create=False)
@@ -146,6 +151,12 @@ def guard_storage(
         if storage:
             storage.require_finished()
             locations.extend([(storage.state, storage.fence), (storage.state, storage.ready)])
+        if witness and witness.run_id:
+            guard.identify(witness.run_id)
+            if verify is None:
+                raise StorageQuarantined(_BLOCKED)
+            if not _present(parent, "active"):
+                verify(root / witness.run_id, None)
         for fd, name in locations:
             if fd is None or not _present(fd, name):
                 continue
@@ -181,7 +192,7 @@ def guard_storage(
         if storage:
             storage.probe()
         yield guard
-        if storage and markers:
+        if storage and (markers or witness and witness.existing):
             storage.probe()
         for (fd, name), raw in markers.items():
             if _read(fd, flags, name) != raw:

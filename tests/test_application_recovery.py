@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.application_quarantine import _MARKER
+from chameleon.application_repair import enroll_storage, storage_health
 from chameleon.application_run import _capture, recover_application, run_application, verify_run
 from chameleon.application_storage import journal_capacity
 from chameleon.config import ConfigurationError
@@ -72,6 +73,98 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(Crash):
             self.run_guest()
         return json.loads((self.active / "start.json").read_bytes())["run_id"]
+
+    def witnessed(self):
+        state, witness = self.runs.parent / "state", self.runs.parent / "witness"
+        for directory in (state, witness):
+            directory.mkdir(mode=0o700)
+        self.enterContext(patch("chameleon.application_registry._check_devices", return_value=None))
+        self.enterContext(patch.dict(os.environ, CHAMELEON_STORAGE_STATE=str(state),
+                                     CHAMELEON_STORAGE_WITNESS=str(witness)))
+        enroll_storage(self.runs)
+        return witness
+
+    def test_witness_rejects_missing_run_even_with_idle_confirmation(self):
+        witness = self.witnessed()
+        run_id = self.crash("start")
+        report = storage_health(self.runs)
+        self.assertEqual(report["witnessed_run"], run_id)
+        saved = self.active.rename(self.runs.parent / "offline")
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs, idle_incident=report["incident_sha256"])
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        with self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.launch.assert_called_once()
+        saved.rename(self.active)
+        self.assertEqual(recover_application(self.runs)["recovered"]["run_id"], run_id)
+        self.assertFalse(storage_health(self.runs)["quarantined"])
+        self.assertEqual(len(list(witness.iterdir())), 1)
+
+    def test_witness_clearance_failure_verifies_published_run_on_retry(self):
+        witness = self.witnessed()
+        run_id = self.crash("start")
+        running, = witness.glob("running-*")
+        sync = os.fsync
+        failed = False
+
+        def fail(fd):
+            nonlocal failed
+            if not failed and os.path.samestat(os.fstat(fd), witness.stat()) and not running.exists():
+                failed = True
+                raise OSError(errno.EIO, "witness sync")
+            sync(fd)
+
+        with patch("os.fsync", fail), self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        self.assertTrue(failed)
+        self.assertTrue(running.exists())
+        path = self.runs / run_id / "receipt.json"
+        original = path.read_bytes()
+        saved = path.rename(self.runs.parent / "missing")
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        saved.rename(path)
+        self.assertIsNone(recover_application(self.runs)["recovered"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(storage_health(self.runs)["quarantined"])
+
+    def test_witness_failure_prevents_guest_provisioning(self):
+        self.witnessed()
+        with patch("chameleon.application_witness.Witness.record_run", side_effect=OSError(errno.EIO, "write")):
+            with self.assertRaises(ConfigurationError):
+                self.run_guest()
+        self.launch.assert_not_called()
+        self.assertTrue(storage_health(self.runs)["quarantined"])
+        self.assertEqual(recover_application(self.runs)["recovered"]["cleanup"], "not-started")
+        self.assertFalse(storage_health(self.runs)["quarantined"])
+
+    def test_unconfirmed_cleanup_retains_witness_beyond_journal_loss(self):
+        self.witnessed()
+
+        def dispatch(image, serial, budget, record):
+            record("dispatch", stage_facts()["dispatch"])
+            raise OSError("cleanup unknown")
+
+        self.launch.side_effect = dispatch
+        result = self.run_guest()
+        self.assertEqual(result["cleanup"], "unconfirmed")
+        self.assertEqual(storage_health(self.runs)["witnessed_run"], result["run_id"])
+        self.active.rename(self.runs.parent / "offline")
+        with self.assertRaises(ConfigurationError):
+            journal_capacity([self.runs])
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        with self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.launch.assert_called_once()
+
+    def test_completed_launch_clears_witness(self):
+        self.witnessed()
+        self.launch.side_effect = completed
+        self.assertTrue(self.run_guest()["ok"])
+        self.assertFalse(storage_health(self.runs)["quarantined"])
 
     def check_corruption(self, path, changed, outcome="interrupted"):
         run = json.loads((self.active / "start.json").read_bytes())["run_id"]
