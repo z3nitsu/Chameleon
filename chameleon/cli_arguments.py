@@ -60,15 +60,16 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
     for command in (plan, run):
         command.add_argument("--profile", type=Path, action=_Once, required=True, help="Private guest profile")
         command.add_argument("--sha256", action=_Once, required=True, help="Approved application digest")
-        command.add_argument("--worlds", action=_Once, required=True,
+        command.add_argument("--worlds", action=_Once,
                              help="Comma-separated worlds with the baseline first. Choose from " + ", ".join(APPLICATION_WORLDS))
     for command in (shared_plan, shared_run):
         command.add_argument("--group", type=Path, action="append", required=True, metavar="FILE",
-                             help="Private enrollment file. Supply 2 to 8 groups, baseline first")
+                             help="Supply 2 to 8 groups, baseline first, or one template with --schedule")
     shared_run.add_argument("--private-key", type=Path, action=_Once, required=True, metavar="FILE")
     for command in (plan, run, shared_plan, shared_run):
         command.add_argument("--store", type=Path, action=_Once, required=True, help="Private application store")
-        command.add_argument("--repeat", type=int, action=_Once, required=True, help="Runs per world or group (2 to 8)")
+        command.add_argument("--repeat", type=int, action=_Once, help="Runs per world or group (2 to 8)")
+        command.add_argument("--schedule", type=Path, action=_Once, help="Private workspace schedule instead of explicit repetitions and policies")
     for command in (run, verify, shared_run, shared_verify):
         command.add_argument("--output", type=Path, action=_Once, required=True, help="Private campaign report directory")
         command.add_argument("--evidence", type=Path, action=_Once, required=True, help="Private campaign evidence directory")
@@ -905,6 +906,13 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     verify_replay.add_argument("--manifest-sha256", help="Previously recorded manifest SHA-256 of the replay")
 
     args = parser.parse_args(argv)
+    if args.command == "campaign" and hasattr(args, "schedule"):
+        shared = args.action.endswith("-shared")
+        if args.schedule is None:
+            if args.repeat is None or (not shared and args.worlds is None):
+                parser.error("Choose an explicit schedule or a schedule file")
+        elif args.repeat is not None or (len(args.group) != 1 if shared else args.worlds is not None):
+            parser.error("Use --schedule without explicit policies and with exactly one shared template")
     if args.command == "campaign" and args.action in ("run", "run-shared") and args.authorize_guests != 1:
         parser.error("Supply the campaign authorization once")
     if args.command == "paired" and args.action in ("render-baseline", "prepare-baseline"):

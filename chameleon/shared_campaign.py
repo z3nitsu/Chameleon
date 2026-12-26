@@ -10,12 +10,14 @@ from threading import Event
 
 from .application_campaign import _ERRORS, _check_roots, _destinations, _digest, _distinct, _read as read_record, _write
 from .application_group import _check_capacity, _check_storage, _dispatch, _prepare, _read
-from .application_guest import GuestImage
+from .application_guest import GuestImage, scheduler_from_plan, with_world
 from .application_leases import GuestReservations
 from .application_recovery import lock_root
 from .application_run import read_verified_run
+from .application_roster import validate_group_plan
 from .application_services import ServicePolicy, SharedInternet
 from .application_trace import _export_locked
+from .campaign_schedule import validate_schedule
 from .config import ConfigurationError, decode_json_object
 from .controller import RunCancelled
 from .evidence_manifest import canonical_json
@@ -26,13 +28,39 @@ from .shared_campaign_records import (
 )
 
 
-def _inputs(groups: tuple[Path, ...], store: Path, repeat: int) -> tuple[dict, dict[str, GuestImage], bytes]:
+def _variant(base: dict, group: dict) -> dict:
+    """Bind each policy to the original enrollment and immutable guest inputs."""
+    if {entry["id"] for entry in group["machines"]} != base["machines"].keys():
+        raise ConfigurationError("Scheduled machines must match the shared enrollment")
+    machines = {}
+    for entry in group["machines"]:
+        name = entry["id"]
+        template = base["machines"][name]["plan"]
+        policy = replace(ServicePolicy(**template["service"]), delay_ms=entry["delay_ms"],
+                         loss_percent=entry["loss_percent"], seed=entry["seed"], broken=entry["broken"])
+        plan = with_world(template, None, policy, scheduler_from_plan(template))
+        machines[name] = {"plan": plan, "plan_sha256": _digest(canonical_json(plan))}
+    return {**base, "machines": machines}
+
+
+def _inputs(groups: tuple[Path, ...], store: Path, repeat: int,
+            schedule: dict | None = None) -> tuple[dict, dict[str, GuestImage], bytes]:
     if type(groups) is not tuple:
         raise ConfigurationError("Expected ordered shared group enrollments")
-    check_counts(groups, repeat)
+    if schedule is None:
+        check_counts(groups, repeat)
+    else:
+        schedule = validate_schedule(schedule)["schedule"]
+        if (schedule["kind"] != "shared" or len(groups) != 1 or type(repeat) is not int
+                or repeat != schedule["repeat"]):
+            raise ConfigurationError("Provide one shared enrollment and the scheduled repeat count")
     reservations = GuestReservations()
     try:
         first, images, certificate = _prepare(groups[0], store, reservations, None)
+        if schedule is not None:
+            validate_group_plan(first)
+            plans = [_variant(first, group) for group in schedule["groups"]]
+            return campaign_plan(plans, repeat), images, certificate
         # Keep one image per machine. Policy variants must all reduce to the
         # same validated template, including the exact profile and initramfs.
         plans = [first]
@@ -45,8 +73,8 @@ def _inputs(groups: tuple[Path, ...], store: Path, repeat: int) -> tuple[dict, d
         raise ConfigurationError("Invalid shared campaign enrollment or unavailable host capacity") from exc
 
 
-def plan_shared_campaign(groups: tuple[Path, ...], store: Path, *, repeat: int) -> dict:
-    plan, _, _ = _inputs(groups, store, repeat)
+def plan_shared_campaign(groups: tuple[Path, ...], store: Path, *, repeat: int, schedule: dict | None = None) -> dict:
+    plan, _, _ = _inputs(groups, store, repeat, schedule)
     return {"ok": True, "execution_allowed": False, "plan": plan, "plan_sha256": _digest(canonical_json(plan))}
 
 
@@ -152,11 +180,11 @@ def _operator() -> None:
 
 
 def run_shared_campaign(groups: tuple[Path, ...], store: Path, *, repeat: int, key: Path, output: Path,
-                        evidence: Path, plan_sha256: str, authorized: bool) -> dict:
+                        evidence: Path, plan_sha256: str, authorized: bool, schedule: dict | None = None) -> dict:
     _operator()
     if authorized is not True or not isinstance(key, Path):
         raise ConfigurationError("Explicit shared campaign authorization and a private simulator key are required")
-    plan, images, certificate = _inputs(groups, store, repeat)
+    plan, images, certificate = _inputs(groups, store, repeat, schedule)
     if _digest(canonical_json(plan)) != plan_sha256:
         raise ConfigurationError("The reviewed shared campaign plan does not match")
     stopped = {"ok": False, "sessions": [], "recovered": [], "comparisons": [], "plan_sha256": plan_sha256}

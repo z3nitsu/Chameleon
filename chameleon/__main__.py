@@ -61,29 +61,36 @@ def _recovery_limits(**options: list[int] | None) -> dict[str, int]:
 
 
 def _campaign(args: argparse.Namespace) -> dict[str, object]:
+    schedule = None
+    if getattr(args, "schedule", None) is not None:
+        from .campaign_schedule import read_schedule
+
+        schedule = read_schedule(args.schedule, "shared" if args.action.endswith("-shared") else "standalone")
+    repeat = schedule["repeat"] if schedule else getattr(args, "repeat", None)
     if args.action.endswith("-shared"):
         from .shared_campaign import plan_shared_campaign, run_shared_campaign, verify_shared_campaign
 
         if args.action == "verify-shared":
             return verify_shared_campaign(args.output, args.evidence, args.campaign_sha256)
         groups = tuple(args.group)
+        overrides = {"schedule": schedule} if schedule else {}
         if args.action == "plan-shared":
-            return plan_shared_campaign(groups, args.store, repeat=args.repeat)
+            return plan_shared_campaign(groups, args.store, repeat=repeat, **overrides)
         return run_shared_campaign(
-            groups, args.store, repeat=args.repeat, key=args.private_key,
+            groups, args.store, repeat=repeat, key=args.private_key,
             plan_sha256=args.plan_sha256, authorized=args.authorize_guests == 1,
-            output=args.output, evidence=args.evidence,
+            output=args.output, evidence=args.evidence, **overrides,
         )
 
     from .application_campaign import plan_campaign, run_campaign, verify_campaign
 
     if args.action == "verify":
         return verify_campaign(args.output, args.evidence, args.campaign_sha256)
-    worlds = tuple(args.worlds.split(","))
+    worlds = tuple(schedule["worlds"] if schedule else args.worlds.split(","))
     if args.action == "plan":
-        return plan_campaign(args.profile, args.store, args.sha256, worlds=worlds, repeat=args.repeat)
+        return plan_campaign(args.profile, args.store, args.sha256, worlds=worlds, repeat=repeat)
     return run_campaign(
-        args.profile, args.store, args.sha256, worlds=worlds, repeat=args.repeat,
+        args.profile, args.store, args.sha256, worlds=worlds, repeat=repeat,
         plan_sha256=args.plan_sha256, authorized=args.authorize_guests == 1,
         output=args.output, evidence=args.evidence,
     )
