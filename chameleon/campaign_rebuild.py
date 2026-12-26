@@ -132,15 +132,21 @@ def _install(target: Path, data: bytes, parent: os.stat_result, check_parent: Ca
 
 def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan_pin: str,
              records_pin: str | None, campaign_pin: str | None, destination_mount: Path | None,
-             volume_pin: str | None) -> dict:
+             volume_pin: str | None, deadline: Deadline) -> dict:
     with ExitStack() as stack:
         source, bundles, target = [lock_root(stack, path)[0] for path in (output, evidence, destination)]
         _distinct([source, bundles, target])
 
         def check_volume() -> None:
             if volume_pin is not None:
+                if deadline.expired:
+                    raise TimeoutError
                 if destination_mount is None or _volume(target, destination_mount) != volume_pin:
                     raise VolumeIdentityError("The destination volume differs from the retained identity")
+                # The supervisor can be descheduled while the kernel blocks this
+                # lookup. A matching identity cannot extend the original grant.
+                if deadline.expired:
+                    raise TimeoutError
 
         def check_parent(fd: int) -> None:
             # Device and inode equality alone cannot distinguish a new bind mount.
@@ -246,7 +252,7 @@ def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha25
         try:
             return _rebuild(authorize, private_path(output, "reports"), private_path(evidence, "evidence"),
                             private_path(destination, "destination"), plan_sha256, records_sha256, campaign_sha256,
-                            destination_mount, destination_volume_sha256)
+                            destination_mount, destination_volume_sha256, deadline)
         except (*_ERRORS, AttributeError) as exc:
             if writing:
                 raise ConfigurationError("Publication unconfirmed. Preserve the destination and verify it before reuse") from None

@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -14,7 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from chameleon import campaign_rebuild
+from chameleon import application_deadline, campaign_rebuild
 from chameleon.application_campaign import verify_campaign
 from chameleon.application_deadline import RecoveryTimeout, WriteTimeout
 from chameleon.application_recovery import lock_root
@@ -405,6 +406,10 @@ class CampaignRebuildTests(unittest.TestCase):
             with self.assertRaisesRegex(WriteTimeout, "unconfirmed") as timeout:
                 self.rebuild(timeout=2)
             self.assertLess(time.monotonic() - start, 7)
+        self.wait_for_leases(timeout.exception)
+        self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+
+    def wait_for_leases(self, error):
         # A pending kill can outlive the supervisor's deadline. Only inspect
         # the files once the writer has released every directory lease.
         until = time.monotonic() + 3
@@ -415,10 +420,173 @@ class CampaignRebuildTests(unittest.TestCase):
                         lock_root(stack, root)
                 break
             except BlockingIOError:
-                self.assertTrue(timeout.exception.cleanup_pending)
+                self.assertTrue(error.cleanup_pending)
                 self.assertLess(time.monotonic(), until, "Timed-out worker still holds directory leases")
                 time.sleep(0.01)
+
+    def test_blocked_volume_check_before_grant_and_around_index_rename(self):
+        self.interrupt()
+        parent, sync = os.getpid(), os.fsync
+        before = _snapshot(self.output), _snapshot(self.evidence)
+
+        def track_sync(fd):
+            nonlocal state
+            sync(fd)
+            if os.path.samestat(os.fstat(fd), self.destination.stat()):
+                if (self.destination / "campaign.json").exists():
+                    state = "installed"
+                elif any(p.read_bytes() == self.expected["campaign.json"]
+                         for p in self.destination.glob(".receipt-*.pending")):
+                    state = "pending"
+
+        def identify(*_):
+            if state == stage:
+                self.assertNotEqual(os.getpid(), parent)
+                reached.touch()
+                signal.pause()
+            return "a" * 64
+
+        retained = {}
+        for stage, error, reason in (("opening", RecoveryTimeout, "before publication"),
+                                     ("pending", WriteTimeout, "unconfirmed"),
+                                     ("installed", WriteTimeout, "unconfirmed")):
+            with self.subTest(stage=stage):
+                state = "opening"
+                reached = self.root / f"{stage}.blocked"
+                self.destination = self.root / stage
+                self.destination.mkdir(mode=0o700)
+                with patch("os.fsync", track_sync), patch.object(campaign_rebuild, "_volume", identify):
+                    start = time.monotonic()
+                    with self.assertRaisesRegex(error, reason) as timeout:
+                        self.rebuild(timeout=2, destination_mount=self.root, destination_volume_sha256="a" * 64)
+                    self.assertLess(time.monotonic() - start, 7)
+                self.assertIs(type(timeout.exception), error)
+                self.wait_for_leases(timeout.exception)
+                self.assertTrue(reached.exists())
+                self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+                expected = {} if stage == "opening" else self.expected
+                if stage == "pending":
+                    pending, = self.destination.glob(".receipt-*.pending")
+                    expected = {**_files(self.output), pending.name: self.expected["campaign.json"]}
+                self.assertEqual(_files(self.destination), expected)
+                retained[self.destination] = _snapshot(self.destination)
+
+        self.destination = self.root / "fresh"
+        self.destination.mkdir(mode=0o700)
+        with patch.object(campaign_rebuild, "_volume", return_value="b" * 64):
+            self.check_rebuild(verify_campaign, destination_mount=self.root, destination_volume_sha256="b" * 64)
+        for directory, snapshot in retained.items():
+            self.assertEqual(_snapshot(directory), snapshot)
+
+    def test_controller_death_stops_worker_blocked_on_staged_volume_check(self):
+        import ctypes
+        import multiprocessing
+        import select
+
+        self.interrupt()
+        before = _snapshot(self.output), _snapshot(self.evidence)
+
+        def supervise():
+            def identify(*_):
+                pending = self.destination.glob(".receipt-*.pending")
+                if any(p.read_bytes() == self.expected["plan.json"] for p in pending):
+                    self.assertEqual(os.getppid(), owner)
+                    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                    signal.alarm(8)  # Bound cleanup even if the parent-death signal regresses.
+                    (self.root / f"blocked-{os.getpid()}").touch()
+                    signal.pause()
+                return "a" * 64
+
+            # Only this isolated supervisor adopts and reaps the orphaned worker.
+            self.assertEqual(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0), 0)  # PR_SET_CHILD_SUBREAPER
+            controller = os.fork()
+            if controller == 0:
+                try:
+                    owner = os.getpid()
+                    with patch.object(campaign_rebuild, "_volume", identify):
+                        self.rebuild(timeout=6, destination_mount=self.root, destination_volume_sha256="a" * 64)
+                finally:
+                    os._exit(1)
+
+            try:
+                with ExitStack() as stack:
+                    control = os.pidfd_open(controller)
+                    stack.callback(os.close, control)
+                    until = time.monotonic() + 3
+                    while not (markers := list(self.root.glob("blocked-*"))):
+                        self.assertLess(time.monotonic(), until, "Worker never reached the staged volume check")
+                        time.sleep(0.01)
+                    marker, = markers
+                    worker = int(marker.name.removeprefix("blocked-"))
+                    child = os.pidfd_open(worker)
+                    stack.callback(os.close, child)
+                    self.assertIn(f"PPid:\t{controller}", Path(f"/proc/{worker}/status").read_text().splitlines())
+                    self.assertFalse(select.select([control, child], [], [], 0)[0])
+                    partial = _snapshot(self.destination)
+                    signal.pidfd_send_signal(control, signal.SIGKILL)
+                    for fd, pid in ((control, controller), (child, worker)):
+                        self.assertTrue(select.select([fd], [], [], 2)[0], f"Process {pid} survived")
+                        observed, status = os.waitpid(pid, os.WNOHANG)
+                        self.assertEqual((observed, os.waitstatus_to_exitcode(status)), (pid, -signal.SIGKILL))
+                    self.assertEqual(_snapshot(self.destination), partial)
+            finally:
+                until = time.monotonic() + 10
+                while time.monotonic() < until:
+                    try:
+                        if not os.waitpid(-1, os.WNOHANG)[0]:
+                            time.sleep(0.01)
+                    except ChildProcessError:
+                        break
+                else:
+                    self.fail("Owned rebuild processes did not exit")
+
+        supervisor = multiprocessing.get_context("fork").Process(target=supervise)
+        supervisor.start()
+        try:
+            supervisor.join(20)
+            self.assertEqual(supervisor.exitcode, 0)
+        finally:
+            if supervisor.is_alive():
+                supervisor.kill()
+                supervisor.join(3)
+            supervisor.close()
+        with ExitStack() as stack:
+            for directory in (self.output, self.evidence, self.destination):
+                lock_root(stack, directory)
+        pending, = self.destination.glob(".receipt-*.pending")
+        self.assertEqual(_files(self.destination), {pending.name: self.expected["plan.json"]})
         self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+
+    def test_late_identity_reply_cannot_install_a_file_while_supervisor_is_delayed(self):
+        self.interrupt()
+        receive = application_deadline._receive
+        ready = False
+        reached = self.root / "identity-returned"
+
+        def delayed(channel, cutoff):
+            nonlocal ready
+            if ready:
+                # Leave the worker running beyond the deadline before processing its reply.
+                time.sleep(max(0, cutoff + 0.7 - time.monotonic()))
+            message = receive(channel, cutoff)
+            ready = message == b"ready"
+            return message
+
+        def identify(*_):
+            if not reached.exists() and any(p.stat().st_size for p in self.destination.glob(".receipt-*.pending")):
+                time.sleep(max(0, start + 1.15 - time.monotonic()))
+                reached.touch()
+            return "a" * 64
+
+        with patch.object(application_deadline, "_receive", delayed), patch.object(campaign_rebuild, "_volume", identify):
+            start = time.monotonic()
+            with self.assertRaises(WriteTimeout) as timeout:
+                self.rebuild(timeout=1, destination_mount=self.root, destination_volume_sha256="a" * 64)
+        self.wait_for_leases(timeout.exception)
+        self.assertTrue(reached.exists())
+        self.assertNotIn("plan.json", _files(self.destination))
+        pending, = self.destination.glob(".receipt-*.pending")
+        self.assertEqual(_files(self.destination), {pending.name: self.expected["plan.json"]})
 
     def test_timeout_during_staged_comparison_directory_sync(self):
         self.interrupt()
