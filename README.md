@@ -2,11 +2,11 @@
 
 **How does the same application behave when the network changes?** Chameleon compares repeated runs in isolated virtual environments. Follow a difference in process, file or network activity back to the bytes that support it.
 
-[Download v0.1.0](https://github.com/z3nitsu/Chameleon/releases/tag/v0.1.0) · [Offline demo](#start-without-a-vm) · [Live experiments](#live-experiments) · [Threat model](docs/THREAT_MODEL.md)
+[Download v0.2.0](https://github.com/z3nitsu/Chameleon/releases/tag/v0.2.0) · [Offline demo](#start-without-a-vm) · [Live experiments](#live-experiments) · [Threat model](docs/THREAT_MODEL.md)
 
 ![Synthetic Broken Internet run with a DNS error, HTTP 503 and a retry process in the evidence timeline](docs/media/runs.png)
 
-The timeline above uses synthetic evidence. Live v0.1.0 experiments run reviewed, harmless Linux fixtures on a separately qualified deployment.
+The timeline above uses synthetic evidence. Live v0.2.0 experiments run reviewed, harmless Linux fixtures on a separately qualified deployment.
 
 **[Why did HTTP succeed when DNS timed out?](docs/CASE_STUDY.md)** Follow a five-world KVM study from application receipts to packet records and server logs. Compare two sets of Slow Internet runs while keeping seven control runs fixed.
 
@@ -89,11 +89,11 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 ## Project status
 
-The [v0.2.0 release candidate](docs/RELEASE-0.2.md) is for evaluation on a dedicated, qualified Linux deployment. The stable release remains v0.1.0.
+[Chameleon v0.2.0](docs/RELEASE-0.2.md) adds disposable application guests, shared simulated services and recovery for interrupted runs.
 
 Run `python -m chameleon application check-host` as the intended Linux operator to [check application guest prerequisites](docs/APPLICATIONS.md#check-the-application-host). The diagnostic skips QEMU by default. It never starts a guest or authorizes a launch.
 
-The v0.2 development CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. Use [guest-only DNS and HTTP](docs/APPLICATIONS.md#isolated-application-worlds) to [compare behavior across Blackout, Ghost Internet and Broken Internet](docs/APPLICATIONS.md#compare-behavior-across-worlds). The next authorized launch [checks interrupted runs](docs/APPLICATIONS.md#recover-after-interruption) before provisioning. [Compare application traces](docs/APPLICATIONS.md#compare-application-traces) to review process exits, scratch file activity, CPU time and peak memory against the retained console.
+The v0.2 CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. Use [guest-only DNS and HTTP](docs/APPLICATIONS.md#isolated-application-worlds) to [compare behavior across Blackout, Ghost Internet and Broken Internet](docs/APPLICATIONS.md#compare-behavior-across-worlds). The next authorized launch [checks interrupted runs](docs/APPLICATIONS.md#recover-after-interruption) before provisioning. [Compare application traces](docs/APPLICATIONS.md#compare-application-traces) to review process exits, scratch file activity, CPU time and peak memory against the retained console.
 
 For concurrent experiments, [share a simulated origin across isolated guests](docs/APPLICATIONS.md#shared-services-for-isolated-guests). Each machine has a private channel and independent delay, loss and failure settings. Choose response shaping or [guest packet shaping](docs/APPLICATIONS.md#shape-packets-inside-each-guest). Compare DNS, HTTP and TLS 1.3 HTTPS observations with the application's file and exit behavior.
 

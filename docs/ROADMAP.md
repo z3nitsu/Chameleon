@@ -1,8 +1,8 @@
-# Roadmap and v0.1 acceptance
+# Roadmap and release qualification
 
 Use the [release gates](#release-gates) to qualify each deployment. The [five-world case study](CASE_STUDY.md) shows how to reproduce and interpret the measurements.
 
-## v0.2 development scope
+## v0.2 application workflow
 
 The [application runner](APPLICATIONS.md) extends controlled studies to reviewed static Linux applications in disposable diskless guests. Qualification should cover independent guest plans, interrupted and completed [shared sessions](APPLICATIONS.md#verify-an-entire-shared-session), and repeated [application comparisons](COMPARISON.md#application-network-measurements). Use a separate control for each shaping layer. Confirm that changed evidence, a missing member and receipts from different launches fail verification.
 

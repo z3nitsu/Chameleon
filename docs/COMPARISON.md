@@ -453,7 +453,7 @@ The workspace's **Open saved report** action performs the same verification with
 
 ## Export a verified HTML comparison
 
-The v0.2 development CLI can turn a saved strict comparison into one offline HTML file on Linux. After the [synthetic example](#try-a-comparison-without-a-vm), run the following command from the same private working directory.
+The v0.2 CLI can turn a saved strict comparison into one offline HTML file on Linux. After the [synthetic example](#try-a-comparison-without-a-vm), run the following command from the same private working directory.
 
 ```sh
 python -m chameleon export-html comparison-demo/comparison.json comparison-demo/evidence comparison-demo/report.html

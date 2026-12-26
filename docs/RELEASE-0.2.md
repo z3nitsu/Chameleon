@@ -1,10 +1,10 @@
-# Chameleon 0.2.0rc1
+# Chameleon 0.2.0
 
-This candidate adds a controlled application workflow for comparing reviewed static Linux programs across isolated environments. It is intended for evaluation with the supplied harmless fixtures. The public stable release remains v0.1.0.
+Chameleon 0.2.0 adds a controlled application workflow for comparing reviewed static Linux programs across isolated environments. Start with the supplied harmless fixtures on a dedicated Linux deployment.
 
-## Start with the candidate
+## Install the release
 
-Use Python 3.12 or later. Set `CHAMELEON_VERSION=0.2.0rc1` for the [source archive instructions](INSTALL.md#prepare-a-source-archive). The core and workspace wheels share a distribution name and filename. Keep them in separate directories and use the digest for the selected variant. The workspace includes the browser assets. Install one variant in a new environment with [pinned installation verification](INSTALL.md#install-and-verify).
+Use Python 3.12 or later. Set `CHAMELEON_VERSION=0.2.0` for the [source archive instructions](INSTALL.md#prepare-a-source-archive). On the [GitHub release page](https://github.com/z3nitsu/Chameleon/releases/tag/v0.2.0), download the workspace wheel directly or extract the core wheel from `chameleon-0.2.0-core.zip`. Check the downloaded files against `SHA256SUMS` and use the digest of the extracted wheel for the core installation. The core and workspace wheels share a distribution name and filename. Keep them in separate directories and use the digest for the selected variant. The workspace includes the browser assets. Install one variant in a new environment with [pinned installation verification](INSTALL.md#install-and-verify).
 
 Run `chameleon application check-host` as the intended operator. The [provider check](APPLICATIONS.md#check-the-application-host) additionally requires a trusted executable digest and the exact version. Run the [deployment checks](ROADMAP.md#qualify-an-application-deployment) before collecting research results. A successful diagnostic grants no permission to start a guest.
 

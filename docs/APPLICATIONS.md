@@ -1,6 +1,6 @@
 # Application intake and disposable guests
 
-The v0.2 development CLI identifies and retains an authorized, harmless Linux application as data. Inspection, import, verification and planning never invoke the program, its interpreter or a dependency resolver. A separate command runs an approved static executable only inside a fresh diskless guest. The existing fixture controllers and workspace have no application launch endpoint.
+The v0.2 CLI identifies and retains an authorized, harmless Linux application as data. Inspection, import, verification and planning never invoke the program, its interpreter or a dependency resolver. A separate command runs an approved static executable only inside a fresh diskless guest. The existing fixture controllers and workspace have no application launch endpoint.
 
 ## Inspect a file
 
