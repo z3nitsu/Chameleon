@@ -6,11 +6,12 @@ import errno
 from hashlib import sha256
 from io import StringIO
 import json
+import os
 import shutil
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, Mock, patch
 from uuid import uuid4
 
 from chameleon.__main__ import main
@@ -111,34 +112,49 @@ class SharedRecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.recover(self.members)["recovered"]), 2)
         self.assertEqual(self.recover(self.members)["recovered"], [])
 
-    def test_two_receipts_share_available_blocks_and_inodes(self):
-        def journals():
-            return {path: path.read_bytes() for root, _ in self.members for path in (root / "active").iterdir()}
+    def journals(self):
+        return {path: path.read_bytes() for root, _ in self.members for path in (root / "active").iterdir()}
 
-        original = journals()
+    def test_two_receipts_share_available_blocks_and_inodes(self):
+        original = self.journals()
         for blocks, inodes in ((0, 2), (2, 0), (1, 2), (2, 1)):
             with self.subTest(blocks=blocks, inodes=inodes), capacity(blocks, inodes):
                 self.refused(self.members)
-                self.assertEqual(journals(), original)
+                self.assertEqual(self.journals(), original)
         with capacity(2, 2):
             self.assertEqual(len(self.recover(self.members)["recovered"]), 2)
 
-    def test_second_receipt_enospc_after_preflight_preserves_first_commit(self):
-        with capacity(2, 2), patch("chameleon.application_recovery.write_private_file",
-                                   wraps=write_private_file) as write:
-            write.side_effect = [DEFAULT, OSError(errno.ENOSPC, "No space left on device")]
-            with self.assertRaises(ConfigurationError):
-                self.recover(self.members)
-        self.assertEqual(write.call_count, 2)
-        root, first = self.alpha
-        receipt = root / first / "receipt.json"
-        original = receipt.read_bytes()
-        root, second = self.beta
-        self.assertTrue((root / "active").is_dir())
-        self.assertFalse((root / "active" / "receipt.json").exists())
-        with capacity(1, 1):
-            self.assertEqual(self.recover(self.members)["recovered"], [second])
-        self.assertEqual(receipt.read_bytes(), original)
+    def test_second_receipt_creation_failure_discards_first_stage(self):
+        original = self.journals()
+        for code in (errno.ENOSPC, errno.EDQUOT):
+            with self.subTest(code=code), capacity(1024, 1024), patch(
+                "chameleon.application_recovery.write_private_file", wraps=write_private_file
+            ) as write:
+                write.side_effect = [DEFAULT, OSError(code, os.strerror(code))]
+                self.refused(self.members)
+                self.assertEqual(write.call_count, 2)
+                self.assertEqual(self.journals(), original)
+        self.assertCountEqual(self.recover(self.members)["recovered"], [run for _, run in self.members])
+
+    def test_second_receipt_fsync_failure_discards_both_stages(self):
+        original = self.journals()
+
+        def fail_second_sync(*args, **kwargs):
+            if write.call_count == 1:
+                return write_private_file(*args, **kwargs)
+            with patch("os.fsync", sync):
+                return write_private_file(*args, **kwargs)
+
+        for code in (errno.ENOSPC, errno.EDQUOT, errno.EIO):
+            with self.subTest(code=code), capacity(1024, 1024), patch(
+                "chameleon.application_recovery.write_private_file", side_effect=fail_second_sync
+            ) as write:
+                sync = Mock(side_effect=OSError(code, os.strerror(code)))
+                self.refused(self.members)
+                sync.assert_called_once()
+                self.assertEqual(write.call_count, 2)
+                self.assertEqual(self.journals(), original)
+        self.assertCountEqual(self.recover(self.members)["recovered"], [run for _, run in self.members])
 
     def test_cli_rejects_duplicate_session_and_returns_idempotent_report(self):
         args = ["application", "recover-shared", str(self.fixture.path), "--plan-sha256", self.fixture.pin,
@@ -176,7 +192,7 @@ class SharedRecoveryTests(unittest.TestCase):
             if source == "active":
                 attempts.append(destination)
                 if len(attempts) == 2:
-                    raise OSError("interrupted rename")
+                    raise OSError(errno.EROFS, "Read-only file system")
             rename_noreplace(fd, source, destination)
 
         with patch("chameleon.application_recovery.rename_noreplace", side_effect=fail_second):
@@ -185,11 +201,14 @@ class SharedRecoveryTests(unittest.TestCase):
         self.assertCountEqual(attempts, [run for _, run in self.members])
         roots = {run: root for root, run in self.members}
         first, second = attempts
-        self.assertTrue((roots[first] / first).is_dir())
+        finalized = roots[first] / first / "receipt.json"
+        original = finalized.read_bytes()
         receipt = (roots[second] / "active" / "receipt.json").read_bytes()
         with capacity(0, 0):
             report = self.recover(self.members)
         self.assertEqual(report["recovered"], [second])
         pins = {row["run_id"]: row["receipt_sha256"] for row in report["machines"].values()}
+        self.assertEqual(pins[first], sha256(original).hexdigest())
+        self.assertEqual(finalized.read_bytes(), original)
         self.assertEqual(pins[second], sha256(receipt).hexdigest())
         self.assertEqual((roots[second] / second / "receipt.json").read_bytes(), receipt)

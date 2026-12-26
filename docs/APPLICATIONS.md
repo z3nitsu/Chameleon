@@ -260,7 +260,7 @@ The command needs no application store, TLS key or live simulator. It locks all 
 
 Recovery checks available blocks and inodes on every pending member's filesystem. Each missing receipt needs one inode and enough allocation units for its encoded bytes, rounded up separately. Members on the same device share that budget. An already installed receipt needs no new file. The command reports the affected machine names for each shortage before publishing any member. Restore space on every affected device and retry the original roster. Other groups on healthy storage can proceed independently.
 
-These checks use operator-visible counters and do not reserve space. Quotas, directory growth, metadata updates or other writers can still cause a later operation to fail. A full filesystem can prevent the final rename even when the receipt already exists.
+These counters cannot reserve space or predict a user's quota. Under the same leases, recovery writes and synchronizes every missing receipt and its staging directory before installing the first new receipt or finalizing any member. If staging fails, no member advances. Recovery attempts to remove only the temporary files created by this attempt. Directory growth, metadata updates or other writers can still prevent a later rename or sync.
 
 Each member is finalized independently. A storage fault or another crash can leave a mix of active and finalized members. Preserve all directories and repeat the same command. The `recovered` list contains the IDs finalized by this invocation and is empty on an idle retry. Recovery reads back and checks each receipt, including members already finalized. Digests reconstructed from local files cannot authenticate the original bytes. Compare with previously retained pins when available, protect the returned pins separately and use [verify-shared](#verify-an-entire-shared-session) for independent verification.
 
@@ -365,6 +365,13 @@ If publishing a lifecycle or service record fails, teardown can still record ret
 
 Keep the run root on its original filesystem and stop new launches there. Check both available blocks and free inodes with `df -h "$private/runs"` and `df -i "$private/runs"`. Restore headroom outside the run journals. Do not delete lifecycle records, console files or leftover staging files to force a retry.
 
+| Failure | Recovery action |
+| --- | --- |
+| Storage full (`ENOSPC`) | Restore free blocks and inodes on each affected filesystem. |
+| Quota exhausted (`EDQUOT`) | Check the operator's block and inode limits even when the volume has free space. |
+| Read-only filesystem (`EROFS`) | Determine why the mount became read-only. Recovery requires writable roots, including on an idle retry. Use verification commands to inspect finalized evidence in place. |
+| I/O failure (`EIO`) | Preserve the surviving journals and independent pins. Check storage health and compare retained bytes before retrying. A later successful sync cannot prove earlier writes survived. |
+
 The publisher keeps the new staging inode open until installation. On a handled write or installation failure it removes only its own unpublished, single-link file if the directory entry still names that inode. A crash or a failed cleanup can leave a private `.writing-*` file. Recovery ignores those files as evidence and retains its bounded directory inventory. An excessive or unexpected inventory requires operator inspection.
 
 Retry `application recover` after storage is available. If a receipt was already installed, recovery checks its contents and synchronizes the directory before finalizing. If the guest retired before a receipt could be installed, recovery can report `cleanup: retired` with `outcome: interrupted`. Keep that distinction even if the console appears complete. When a final rename succeeded but synchronizing the run root failed, retrying synchronizes the root again. An idle result cannot reconstruct a lost receipt pin. Check retained run IDs against independent records before using their results.
@@ -401,7 +408,19 @@ Use the [isolated controller setup](#qualify-recovery-after-a-controller-vm-lose
 1. Interrupt HTTPS after the first TLS frame. Stop the controller VM after retirement and before receipt installation. Check the surviving bytes after restart.
 2. Exhaust available blocks on one member and inodes on another with bounded disposable padding outside the journals. Try the same group first, then repeat on fresh disks with one affected member per group. Confirm that independent groups with enough space can finish. Restart with the padding still present and check the refusals again.
 3. Restore one resource at a time. Verify the surviving TLS prefix and all receipt pins after recovery. Require idle retries and check each unmounted disk read-only.
-4. On fresh disks, also consume the second member's space after the first member commits. Verify an actual write failure, restart with the shortage present and retry after restoring space. The first receipt must keep its digest. Only the second member should appear in `recovered`.
+4. On fresh disks, consume the second member's space after the first receipt is staged. Require a real write failure and confirm neither member advanced. Separately interrupt the second final rename after the first member commits. On retry, the first receipt must keep its digest and only the second member should appear in `recovered`.
+
+### Qualify quota, remount and writeback faults
+
+Repeat the [persistent disk setup](#qualify-shared-recovery-on-persistent-disks) on fresh virtual disks for each fault. Keep all privileged storage operations in the disposable controller VM. Restrict the fault to the second member's dedicated volume. Keep the recovery process unprivileged. Use fixed device identities across boots and confirm the journal mounts are distinct from the controller root.
+
+| Fault | Required observation |
+| --- | --- |
+| ext4 user quotas | With positive free counters, cap the operator's hard inode limit at current usage. Then test the hard block limit independently. Require `EDQUOT` in each case. |
+| Read-only remount | After staging the first receipt, remount the second volume read-only before creating its receipt. Require `EROFS` and refusal on a fresh attempt while the mount stays read-only. |
+| Data writeback | Use ext4 with delayed allocation disabled on a guest-only device-mapper linear volume. Locate one allocated data block of the new temporary receipt before file sync. Temporarily map just that block to the error target without flushing it first. Require the actual file sync to return `EIO`. Abort if the extent is ambiguous or the sync succeeds. Restore the linear mapping. |
+
+Check that the affected group's original records still match the independently saved hashes, both journals remain active and no new receipt is installed. Verify the healthy group independently. Restore storage, interrupt the controller VM again and compare the surviving journals after reboot. Recover both affected members, verify their interrupted TLS observations and receipt pins, then require idle retries. Cleanly unmount and check each disk read-only. These trials exercise virtual storage and controlled kernel errors. Physical device faults and silent data corruption require separate qualification.
 
 ### Qualify recovery after a controller VM loses power
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -54,10 +55,47 @@ class PublicationFailureTests(unittest.TestCase):
         self.check_retry()
 
     def test_failed_receipt_creation_preserves_active_journal(self):
-        with patch.object(recovery, "write_private_file", side_effect=OSError(errno.ENOSPC, "no inodes")):
-            with self.assertRaises(ConfigurationError):
-                recover_application(self.runs)
+        for code, message in ((errno.ENOSPC, "storage is full"), (errno.EDQUOT, "quota exhausted")):
+            failure = OSError(code, "private diagnostic", str(self.active))
+            with patch.object(recovery, "write_private_file", side_effect=failure):
+                with self.assertRaisesRegex(ConfigurationError, message) as caught:
+                    recover_application(self.runs)
+            self.assertIs(caught.exception.__cause__, failure)
+            self.assertNotIn(str(self.active), str(caught.exception))
         self.check_retry()
+
+    def test_read_only_root_blocks_active_and_idle_recovery_but_allows_verification(self):
+        readonly = SimpleNamespace(f_flag=os.ST_RDONLY)
+        with patch("os.fstatvfs", return_value=readonly), self.assertRaisesRegex(ConfigurationError, "read-only"):
+            recover_application(self.runs)
+        self.assertEqual(self.original, {p.name: p.read_bytes() for p in self.active.iterdir()})
+        record = recover_application(self.runs)["recovered"]
+        with patch("os.fstatvfs", return_value=readonly):
+            with self.assertRaisesRegex(ConfigurationError, "read-only"):
+                recover_application(self.runs)
+            self.assertTrue(verify_run(self.runs / record["run_id"], record["receipt_sha256"])["ok"])
+        self.assertIsNone(recover_application(self.runs)["recovered"])
+
+    def test_writeback_failure_survives_read_only_cleanup_error(self):
+        sync = os.fsync
+        failure = OSError(errno.EIO, "writeback failed")
+
+        def fail_file(fd):
+            if any(os.path.samestat(p.stat(), os.fstat(fd)) for p in self.active.glob(".writing-*")):
+                self.assertGreater(os.fstat(fd).st_size, 0)
+                raise failure
+            sync(fd)
+
+        with patch("os.fsync", side_effect=fail_file), patch("os.unlink", side_effect=OSError(errno.EROFS, "ro")):
+            with self.assertRaisesRegex(ConfigurationError, "I/O failed") as caught:
+                recover_application(self.runs)
+        self.assertIs(caught.exception.__cause__, failure)
+        self.assertIn(f"errno {errno.EROFS}", failure.__notes__[0])
+        leftover, = self.active.glob(".writing-*")
+        saved = leftover.read_bytes()
+        self.assertFalse((self.active / "receipt.json").exists())
+        self.check_retry()
+        self.assertEqual(next(self.runs.glob("*/.writing-*")).read_bytes(), saved)
 
     def test_partial_write_failure_preserves_old_staging_and_reclaims_own(self):
         old = self.active / (".writing-" + "a" * 32)

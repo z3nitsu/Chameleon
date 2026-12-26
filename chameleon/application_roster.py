@@ -11,7 +11,7 @@ import sys
 from .application_capacity import MAX_GUESTS
 from .application_guest import MEMORY_MIB
 from .application_packets import PACKET_COLLECTOR
-from .application_recovery import STAGES, lock_root, prepare_recovery
+from .application_recovery import STAGES, lock_root, prepare_recovery, recovery_error
 from .application_run import _validate_receipt, read_verified_run
 from .application_services import SHARED_COLLECTOR, tls_summary
 from .application_storage import check_recovery_storage
@@ -193,12 +193,15 @@ def recover_shared(plan_path: Path, pin: str, session: str, members: list[tuple[
                 (decode_json_object(item.plan)["service"]["machine"], item.directory_fd, item.new_receipt_bytes)
                 for item in pending
             ])
-            for item in pending:
-                item.publish()
+            # Free counters cannot predict quota enforcement or writeback errors.
+            # Sync all new receipts before the first independent rename.
+            publications = [stack.enter_context(item.stage()) for item in pending]
+            for publish in publications:
+                publish()
             for root, (receipt, _, digest) in zip(roots, records, strict=True):
                 read_verified_run(root / receipt["run_id"], digest)
             return {**report, "recovered": [item.receipt["run_id"] for item in pending]}
     except ConfigurationError:
         raise
     except (KeyError, ValueError, TypeError, OSError, RecursionError, OverflowError) as exc:
-        raise ConfigurationError("Shared recovery blocked. Preserve every run root and retry the same roster") from exc
+        raise recovery_error(exc, "Shared recovery blocked. Preserve every run root and retry the same roster") from exc

@@ -2,8 +2,9 @@
 """Reconcile a diskless guest journal without interacting with a live process."""
 
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
+import errno
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -56,7 +57,22 @@ def partial_services(read: Callable[[str], bytes], run_id: str, count: int, tls_
     return partial
 
 
-def publish_record(directory: int, flags: int, name: str, raw: bytes) -> None:
+def recovery_error(exc: Exception, fallback: str) -> ConfigurationError:
+    """Explain actionable storage failures without exposing paths or raw OS errors."""
+    if isinstance(exc, OSError):
+        reason = {
+            errno.EIO: "Journal I/O failed. Check storage and verify retained evidence before retrying",
+            errno.EROFS: "Journal filesystem is read-only. Restore writable storage before retrying",
+            errno.ENOSPC: "Journal storage is full. Restore free blocks and inodes before retrying",
+            getattr(errno, "EDQUOT", -1): "Journal quota exhausted. Restore block and inode quota before retrying",
+        }.get(exc.errno)
+        if reason:
+            return ConfigurationError(f"{fallback}. {reason}")
+    return ConfigurationError(fallback)
+
+
+@contextmanager
+def _stage_record(directory: int, flags: int, name: str, raw: bytes) -> Iterator[Callable[[], None]]:
     # A killed publisher may leave an uncommitted private temporary file.
     pending = f".writing-{uuid4().hex}"
     with ExitStack() as handles:
@@ -70,23 +86,34 @@ def publish_record(directory: int, flags: int, name: str, raw: bytes) -> None:
         try:
             written = write_private_file(directory, flags, pending, raw, os.geteuid(), on_create=created)
             os.fsync(directory)
-            if boot._state(boot._entry_stat(pending, directory), exact=True) != boot._state(written, exact=True):
-                raise ConfigurationError("Staged guest journal changed")
-            rename_noreplace(directory, pending, name)
-        except (OSError, ValueError):
+
+            def install() -> None:
+                current = boot._entry_stat(pending, directory)
+                if boot._state(current, exact=True) != boot._state(written, exact=True):
+                    raise ConfigurationError("Staged guest journal changed")
+                rename_noreplace(directory, pending, name)
+                os.fsync(directory)
+
+            yield install
+        except (OSError, ValueError) as failure:
             # Keep the inode open through cleanup so a replacement cannot reuse
             # its number. Never sweep leftovers from a different publication.
             if pinned is not None:
                 try:
                     current = boot._entry_stat(pending, directory)
-                except FileNotFoundError:
-                    pass
-                else:
                     if current.st_nlink == 1 and os.path.samestat(current, os.fstat(pinned)):
                         os.unlink(pending, dir_fd=directory)
                         os.fsync(directory)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup:
+                    failure.add_note(f"Staged journal cleanup failed (errno {cleanup.errno})")
             raise
-        os.fsync(directory)
+
+
+def publish_record(directory: int, flags: int, name: str, raw: bytes) -> None:
+    with _stage_record(directory, flags, name, raw) as install:
+        install()
 
 
 def lock_root(stack: ExitStack, root: Path) -> tuple[list[boot._Directory], int, int]:
@@ -216,7 +243,7 @@ class PendingRecovery:
     digest: str
     directory_fd: int
     new_receipt_bytes: int
-    publish: Callable[[], None]
+    stage: Callable[[], AbstractContextManager[Callable[[], None]]]
 
 
 @contextmanager
@@ -227,6 +254,8 @@ def prepare_recovery(
     import fcntl
 
     parent = chain[-1].fd
+    if os.fstatvfs(parent).f_flag & os.ST_RDONLY:
+        raise OSError(errno.EROFS, "Read-only guest run root")
     try:
         initial = boot._entry_stat(ACTIVE, parent)
     except FileNotFoundError:
@@ -296,18 +325,28 @@ def prepare_recovery(
             if boot._identity(initial) != boot._identity(boot._entry_stat(ACTIVE, parent)):
                 raise ConfigurationError("Active run identity changed")
 
-        def publish() -> None:
+        @contextmanager
+        def stage() -> Iterator[Callable[[], None]]:
             check_active()
-            if "receipt.json" not in names:
-                publish_record(directory, flags, "receipt.json", data)
-                check_active()
-            rename_noreplace(parent, ACTIVE, run_id)
-            os.fsync(parent)
-            if not os.path.samestat(initial, boot._entry_stat(run_id, parent)):
-                raise ConfigurationError("Recovered run identity changed")
+            with ExitStack() as staged:
+                install = None
+                if "receipt.json" not in names:
+                    install = staged.enter_context(_stage_record(directory, flags, "receipt.json", data))
+
+                def publish() -> None:
+                    check_active()
+                    if install is not None:
+                        install()
+                        check_active()
+                    rename_noreplace(parent, ACTIVE, run_id)
+                    os.fsync(parent)
+                    if not os.path.samestat(initial, boot._entry_stat(run_id, parent)):
+                        raise ConfigurationError("Recovered run identity changed")
+
+                yield publish
 
         required = 0 if "receipt.json" in names else len(data)
-        yield PendingRecovery(manifest, receipt, sha256(data).hexdigest(), directory, required, publish)
+        yield PendingRecovery(manifest, receipt, sha256(data).hexdigest(), directory, required, stage)
 
 
 def reconcile(
@@ -317,7 +356,8 @@ def reconcile(
     with prepare_recovery(chain, dirs, flags, validate) as pending:
         if pending is None:
             return None
-        pending.publish()
+        with pending.stage() as publish:
+            publish()
         receipt = pending.receipt
         return {
             "run_id": receipt["run_id"], "outcome": receipt["outcome"], "cleanup": receipt["cleanup"],

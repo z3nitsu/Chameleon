@@ -20,7 +20,7 @@ from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
 from .application_services import SHARED_COLLECTOR, ServicePolicy, tls_summary
 from .application_recovery import (
     ACTIVE as _ACTIVE, CHECKPOINTS, TLS_CHECKPOINTS, STAGES as _STAGES, _read, _validate_prefix, lock_root,
-    checkpoint_records, journal_names, partial_services, publish_record, reconcile,
+    checkpoint_records, journal_names, partial_services, publish_record, reconcile, recovery_error,
 )
 from .application_vm import provision
 from .application_worlds import SERVICE_COLLECTOR
@@ -246,7 +246,7 @@ def recover_application(runs: Path) -> dict[str, object]:
             chain, dirs, flags = lock_root(stack, private_path(runs, "application runs"))
             return {"ok": True, "recovered": reconcile(chain, dirs, flags, _validate_receipt)}
     except (OSError, TypeError, KeyError, ValueError, RecursionError) as exc:
-        raise ConfigurationError("Guest recovery remains blocked. Preserve the private run directory") from exc
+        raise recovery_error(exc, "Guest recovery remains blocked. Preserve the private run directory") from exc
 
 
 def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) -> None:
