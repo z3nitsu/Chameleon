@@ -355,7 +355,9 @@ A capacity refusal happens before automatic recovery. The interrupted journals r
 
 ### Recover from storage exhaustion
 
-The runner syncs the empty console before making a run active. If publishing a lifecycle or service record fails, teardown can still record retirement. The runner then leaves the journal active for recovery. A failed directory sync can leave a record visible on disk even when the caller received an error. Recovery checks the surviving records before sealing any result.
+The runner syncs the empty console before making a run active. Once the guest writer exits, the runner syncs its final console bytes before publishing retirement. If that sync fails, teardown still attempts to record retirement and leaves the run active for recovery. A retirement record establishes cleanup only. Treat the surviving console as potentially incomplete after a storage error.
+
+If publishing a lifecycle or service record fails, teardown can still record retirement. The runner then leaves the journal active for recovery. A failed directory sync can leave a record visible on disk even when the caller received an error. Recovery checks the surviving records before sealing any result.
 
 Keep the run root on its original filesystem and stop new launches there. Check both available blocks and free inodes with `df -h "$private/runs"` and `df -i "$private/runs"`. Restore headroom outside the run journals. Do not delete lifecycle records, console files or leftover staging files to force a retry.
 

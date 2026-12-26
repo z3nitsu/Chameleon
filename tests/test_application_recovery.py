@@ -158,6 +158,46 @@ class RecoveryTests(unittest.TestCase):
                 self.assertIsNone(recover_application(self.runs)["recovered"])
         self.prove.assert_not_called()
 
+    def test_retirement_flushes_final_console_and_preserves_cleanup_on_sync_failure(self):
+        sync = os.fsync
+        console = self.active / "console.raw"
+        retired = self.active / "retired.json"
+
+        def provider(image, serial, budget, record):
+            for stage, facts in stage_facts().items():
+                if stage == "retired":
+                    os.write(serial, b"last guest output")
+                record(stage, facts)
+
+        self.launch.side_effect = provider
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                flushed = False
+
+                def observe(fd):
+                    nonlocal flushed
+                    if console.exists() and os.path.samestat(console.stat(), os.fstat(fd)) and not flushed:
+                        self.assertFalse(retired.exists())
+                        self.assertEqual(console.read_bytes(), b"last guest output")
+                        flushed = True
+                        if fail:
+                            raise OSError(errno.ENOSPC, "console writeback failed")
+                    sync(fd)
+
+                with patch("os.fsync", side_effect=observe):
+                    if fail:
+                        with self.assertRaises(ConfigurationError):
+                            self.run_guest()
+                    else:
+                        self.run_guest()
+                self.assertTrue(flushed)
+                if fail:
+                    self.assertTrue(retired.exists())
+                    self.assertFalse((self.active / "receipt.json").exists())
+                    result = recover_application(self.runs)["recovered"]
+                    self.assertEqual((result["outcome"], result["cleanup"]), ("interrupted", "retired"))
+                    self.assertFalse(result["run_ok"])
+
     def test_durable_receipt_wins_over_crash_during_final_publication(self):
         run = self.crash("start")
         with patch("chameleon.application_recovery.rename_noreplace", before_final_rename), self.assertRaises(Crash):

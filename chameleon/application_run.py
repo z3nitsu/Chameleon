@@ -153,6 +153,14 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             if stage in stages or (stage != "retired" and stage != _STAGES[len(stages)]):
                 raise ConfigurationError("Invalid guest lifecycle transition")
             event = {"run_id": run_id, "stage": stage, "time_ns": time_ns(), "facts": facts}
+            if stage == "retired":
+                # The writer has exited. Flush its final bytes before committing
+                # retirement, even if power fails before the receipt is built.
+                try:
+                    os.fsync(serial)
+                except OSError:
+                    # Preserve proof of retirement but never certify this run.
+                    journal_failed.set()
             save(stage + ".json", canonical_json(event))
             stages[stage] = event
 
