@@ -505,6 +505,32 @@ Using only `--destination-mount` checks the mount boundary on the opened directo
 
 Verify the rebuilt reports with `campaign verify` or `campaign verify-shared` and the original evidence. If the old disk returns later, inspect a separate copy before considering reuse.
 
+#### Inspect a rebuild after storage returns
+
+If the controller died while a worker was blocked, restore storage access under supervision. Keep all three original roots protected. Confirm the worker's exit using a process handle retained by a trusted observer, such as a Linux pidfd, or its wait status. A numeric PID can be reused. If you cannot establish termination, keep the old environment isolated and follow [replacement recovery](#replace-an-unavailable-report-disk).
+
+After confirming exit, use the original plan, export and volume digests to inspect the interrupted directory in place. Use the original reports and evidence as inputs. For an independently retained index digest, substitute `--campaign-sha256 "$CAMPAIGN"` for `--records-sha256 "$RECORDS"`.
+
+```sh
+python -m chameleon campaign inspect-rebuild --plan-sha256 "$PLAN" \
+  --records-sha256 "$RECORDS" --output "$private/shared-reports" \
+  --evidence "$private/shared-evidence" --destination "$REPLACEMENT/rebuilt" \
+  --destination-mount "$REPLACEMENT" --destination-volume-sha256 "$VOLUME" \
+  --timeout 120
+```
+
+The bounded, read-only worker acquires the report, evidence and destination leases together. It checks the disk identity and recomputes the expected reports. Installed files must match the expected bytes and publication order with no gaps. The command refuses busy directories, a changed disk, damaged reports and unexpected files. If the check times out, `publication: not_authorized` describes this inspection only. It says nothing about the interrupted writer.
+
+| `destination_state` | Meaning and next action |
+| --- | --- |
+| `empty` | No published or staged files were found. Keep the original inputs protected. |
+| `partial` | Preserve the whole directory. Rebuild into a fresh private directory using independently verified storage. |
+| `index-present` | Every expected file was present and matched. Run `campaign verify` or `campaign verify-shared` with the trusted index digest before using the result. |
+
+`published_files` excludes the staging file. `staging_bytes` is null when absent and zero for an empty staging file. Inspection checks the staging file's metadata and size against the next expected file. It never reads, promotes or removes staged content. To establish that staged bytes survived unchanged, compare independent before and after hashes of protected copies.
+
+A successful inspection reports `leases_acquired: true` for the duration of the check. It leaves `worker_exit_confirmed` null and both `publication_confirmed` and `campaign_verified` false. The leases are released on exit. A later reconstruction takes its own leases and still requires an empty destination.
+
 ### Qualify interrupted reconstruction
 
 Use an isolated offline VM and a previously verified campaign with complete checkpoints, a known comparison set and independently retained digests. Keep the original evidence, surviving reports and export receipt on read-only devices. Attach a new, bounded, flush-enabled filesystem for each destination. Run the CLI as an unprivileged user. The VM needs no network adapters, guest runtime, signing keys or application binaries.
@@ -578,6 +604,15 @@ Confirm the worker blocks inside the device lookup, with a kernel I/O wait and n
 | Supervisor resumes late | Pause the supervisor, keep the worker blocked past the deadline, then restore access to matching metadata. Confirm the worker exits without installing the staged file **before** the supervisor resumes. Require an unconfirmed timeout once it resumes. |
 
 For an indefinite stall, check that a controlled concurrent attempt cannot acquire the worker's leases. Keep the lookup blocked through retirement of the entire controller VM. Preserve the original disk unmodified and replay the journal only on a copy. Check the retained files against the expected publication boundary, including pending bytes. Recover on an independent controller and disk, reject the previous disk digest, and verify the replacement tree against the original campaign reference.
+
+#### Resume storage after controller failure
+
+Repeat the [blocked identity lookup](#bound-a-stalled-identity-lookup) with a trusted observer outside the controller process. Retain process handles and arrange to reap the orphaned worker. Record the destination inventory, file identities, timestamps and content hashes, including any pending file, before the stall. Exercise an empty directory, an empty staging file, a short write, a complete staged file and an installed index.
+
+1. Terminate the controller while the worker is blocked. Confirm the pending kill signal. Check each lease independently and require refusal of both inspection and a concurrent rebuild into a healthy destination.
+2. Restore I/O without restarting the VM. Confirm the original worker exits by the expected signal and reap it. Require all three leases to be available together and the destination snapshot to remain unchanged.
+3. Require [inspection](#inspect-a-rebuild-after-storage-returns) to reject a changed device identity. Restore the original view and check the reported state, file counts and staging size. Verify any surviving complete index independently.
+4. Rebuild into a new directory on a separately pinned disk. Verify the replacement against the original reference. Recheck the interrupted directory and the protected inputs after the retry. Repeat with the controller's deadline expiring in place of process termination.
 
 ### Qualify interrupted report publication
 
