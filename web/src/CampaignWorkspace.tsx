@@ -66,6 +66,14 @@ function CheckpointDetails({ record }: { record: CampaignSummary }) {
     <code>python -m chameleon campaign diagnose --output "$private/reports" --evidence "$private/evidence" --plan-sha256 "$PLAN"</code>
     <p>To include active journals, supply <code>--journal MACHINE ROOT</code> once for each machine.
       {record.kind === 'standalone' && ' Use application as the machine name.'} Diagnosis cannot confirm that a guest has exited.</p>
+    {!next && record.phase === 'partial' && <>
+      <h4>Missing reports</h4>
+      <p>If diagnosis confirms complete evidence, use a new empty directory and the export digest saved
+        at launch. The original campaign digest also works with <code>--campaign-sha256</code> in
+        place of <code>--records-sha256</code>.</p>
+      <code>python -m chameleon campaign rebuild --output "$private/reports" --evidence "$private/evidence" --destination "$private/rebuilt" --plan-sha256 "$PLAN" --records-sha256 "$RECORDS"</code>
+      <p>Verify the rebuilt directory with <code>campaign {record.kind === 'shared' ? 'verify-shared' : 'verify'}</code> and the returned campaign digest. Reconstruction never runs guests.</p>
+    </>}
   </details>;
 }
 

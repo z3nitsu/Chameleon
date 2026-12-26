@@ -134,9 +134,16 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     await text('First missing checkpoint · Session 2 · Baseline').waitFor();
     await page.locator('.campaign-recovery code').filter({ hasText: 'campaign diagnose' }).waitFor();
     assert.equal(await button('Verify campaign').count(), 0);
-    for (const name of ['attempt-02.json', 'attempt-03.json', 'attempt-04.json', report,
-      'comparison-broken-internet.html', 'campaign.json']) await promote(name);
+    const rebuild = page.locator('.campaign-recovery code').filter({ hasText: 'campaign rebuild' });
+    assert.equal(await rebuild.count(), 0);
+    for (const name of ['attempt-02.json', 'attempt-03.json', 'attempt-04.json']) await promote(name);
+    await text('4 of 4 sessions recorded').waitFor();
+    await rebuild.waitFor();
+    assert.match(await rebuild.innerText(), /--destination .*--plan-sha256 .*--records-sha256/);
+    assert.equal(await button('Verify campaign').count(), 0);
+    for (const name of [report, 'comparison-broken-internet.html', 'campaign.json']) await promote(name);
     await text('Published · unverified').waitFor();
+    assert.equal(await rebuild.count(), 0);
     assert.equal(await text('Inspect an interrupted campaign').count(), 0);
     const digest = page.getByLabel('Campaign SHA-256', { exact: true });
     const verify = button('Verify campaign');
