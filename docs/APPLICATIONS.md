@@ -247,7 +247,7 @@ Check both `ok` for journal integrity and `group_ok` for success across all memb
 
 ### Recover an admitted session
 
-Use one invocation per independent group. Supply the saved preview, independently retained group digest, session ID and one private run **root** and expected run ID per machine. The run ID is the directory name after finalization. If the controller crashed before returning, inspect each private `active/start.json` for `run_id`, `service_session.session` and `service_session.group_sha256`. Check these against the approved group and any independently recorded identities. Do not select runs by machine name or modification time.
+Use one invocation per independent group or [coordinate witnessed groups](#coordinate-recovery-across-groups). Supply the saved preview, independently retained group digest, session ID and one private run **root** and expected run ID per machine. The run ID is the directory name after finalization. If the controller crashed before returning, inspect each private `active/start.json` for `run_id`, `service_session.session` and `service_session.group_sha256`. Check these against the approved group and any independently recorded identities. Do not select runs by machine name or modification time.
 
 ```sh
 python -m chameleon application recover-shared "$private/reviewed-plan.json" \
@@ -387,6 +387,53 @@ Enrollment binds both directory identities and paths, the operator and a random 
 
 Enrolled launches and explicit recovery automatically test both filesystems under the run-root lease. Each probe creates a unique checksummed payload, syncs it, publishes it without replacement, reads back the installed bytes, removes the verified file and syncs its directory. Allow space for this operation on each volume. A failed probe blocks the operation. Capacity estimates remain read-only. The standalone `storage-health` command also writes probes. Its `ok` indicates successful checks and `quarantined` reports whether a separate restriction remains. A successful probe cannot clear a restriction or establish physical disk health.
 
+### Survive loss of both journal and quarantine storage
+
+For new roots, add a **third persistent filesystem** before enrollment. It holds a witness, a small record of outstanding work that remains available if both the journal and ordinary quarantine volume disappear. Use the same ownership, permissions and filesystem requirements as the [independent state directory](#enroll-independent-quarantine-storage). Keep all three failure domains separate.
+
+```sh
+export CHAMELEON_STORAGE_STATE=/mnt/recovery/chameleon
+export CHAMELEON_STORAGE_WITNESS=/mnt/witness/chameleon
+python -m chameleon application enroll-storage "$private/runs"
+python -m chameleon application storage-health "$private/runs"
+```
+
+Save the returned `enrollment_sha256` for each root. Keep both settings on every controller and recovery invocation. Version 2 enrollment writes matching records on all three volumes. A two-volume enrollment cannot be upgraded in place. Retain its original settings for recovery and provision new roots for witnessed runs. A surviving binding prevents enrolling empty replacement directories at the same paths.
+
+The controller locks the witness record for each root and syncs an incident **before** opening that root for launch, health checks, repair or recovery. It records the run ID before provisioning a guest. Other roots can use the same witness directory concurrently. Read-only capacity estimates and offline evidence verification do not create incidents.
+
+An interruption or failed operation can leave an incident, even before a launch. Admission stays blocked after power loss and after the failed volumes return. Restore the original storage identities, compare evidence with independently retained pins and inspect `storage-health`. A surviving incident adds `incident_sha256` and `witnessed_run` to the result. Use the original shared roster or individual recovery to reconcile the run. A witnessed run must be present and verifiable, even if already finalized. Do not remove the witness files.
+
+When `witnessed_run` is null and no active journal is available, the controller cannot determine whether evidence was lost. Use the pinned group if applicable. **Only after independently establishing that the root was idle**, confirm the exact incident reported by the health check.
+
+```sh
+python -m chameleon application recover "$private/runs" --idle-incident-sha256 "$incident_sha256"
+```
+
+This confirmation cannot waive a known run, active journal, pending repair or storage check. If the original state cannot be established, keep the root isolated. Recovery cannot reconstruct permanently lost data.
+
+### Coordinate recovery across groups
+
+Use `application recover-groups` to run one bounded recovery pass over independent admitted sessions with witnessed roots. Save the reviewed plan files and a private UTF-8 JSON inventory on available storage. The inventory must be a single-link file with mode 0600 in a private operator directory with mode 0700, at most 256 KiB. Retain the SHA-256 of its exact bytes independently. Each group needs all members from its [reviewed plan](#recover-an-admitted-session).
+
+| Field | Required value |
+| --- | --- |
+| `version`, `groups` | Integer 1 and a nonempty array of groups |
+| Group `plan`, `plan_sha256` | Absolute path to the saved preview and the digest of its canonical group plan |
+| Group `session`, `members` | Distinct session ID and a nonempty array of members |
+| Member `root`, `run_id` | Absolute run root and original run ID |
+| Member `enrollment_sha256` | Storage enrollment digest returned by `enroll-storage` for this root |
+
+Use exactly these fields. Session and run IDs are 32 lowercase hexadecimal characters. Digests are 64. Paths must be canonical. Run IDs must be unique across the inventory and roots must be distinct and nonoverlapping.
+
+```sh
+python -m chameleon application recover-groups "$private/recovery.json" --sha256 "$inventory_sha256"
+```
+
+The coordinator checks the inventory and digest before processing any group. It then verifies each plan, session, enrolled roots and journals separately in inventory order. An unavailable group returns `blocked` and other groups can proceed. A shared registry outage can block every group using it. A group that finalized members returns `recovered`. An already finalized group returns `verified`. Successful entries include the full group `report` with receipt digests and workload outcomes. Check `report.group_ok` separately. The command exits with status 1 if any group was blocked.
+
+After storage returns or the coordinator is interrupted, repeat the same pinned command. It verifies completed work and resumes outstanding groups without replaying a guest or network request. Each session commits independently. Preserve the returned pins and compare them across attempts.
+
 ### Resume an interrupted filesystem repair
 
 Before taking a journal volume offline, stop all users of that volume and preserve independent backups and pins. Run the following command for **each** affected root while its original mount and enrollment are still accessible.
@@ -485,6 +532,15 @@ Add a fifth preallocated disk to the [four-journal test](#qualify-shared-recover
 1. Remount one journal read-only before shared recovery. On fresh disks, repeat with a write error on one allocated data block of the health probe during file sync. Require an independent marker, no receipt changes and successful recovery of the unaffected group. Restart the controller with healthy media. Confirm admission still fails until explicit recovery.
 2. On new media, create two disposable files outside the journals. Pin a repair with `begin-repair`, power off the controller, confirm the image is detached and preserve the original hashes. Use an isolated test image with known link-count errors restricted to those two files. Interrupt the offline checker at its second correction. Confirm outstanding errors with a read-only check, complete the repair, verify both files and require a clean read-only check before reboot.
 3. Confirm the pending repair still blocks both individual and shared recovery. Reject a mismatched pin, repeat the correct finish and restart before explicit recovery. Repeat on fresh disks with a cut after the last journal rename but before clearing the rechecked marker. Verify all original journal hashes, the recovered receipt pins, idle retries and final admission.
+
+### Qualify simultaneous disk loss
+
+Add a sixth preallocated disk to the [independent quarantine setup](#qualify-independent-quarantine-and-repair) for witness records. Use a disposable controller with no network interfaces. Keep the recovery inventory and reviewed plans on an unaffected volume. Enroll an additional idle root on the journal volume selected for failure. Run two admitted groups and preserve one interrupted HTTPS exchange. Save independent hashes and cut power to the controller after guest retirement.
+
+1. Inside the disposable controller, replace the complete journal device mapping with an error target. Verify direct read failures at the beginning, middle and end of the virtual disk, then confirm a filesystem read fails. A health check on the idle root must leave a new incident. Require the affected group to block and the independent group to recover.
+2. On fresh disks, fail the complete journal and quarantine devices together. Repeat on another set by omitting both virtual disks at boot. Require both groups to block, the witness to persist and all original journal bytes to survive. Never apply test mappings to host disks.
+3. Restart with the original devices and fresh temporary storage. Verify continued refusal, check the idle root independently and confirm its incident. Recover the same pinned inventory twice. Repeat with a power cut between group completions. Require the completed group to verify, the second group to recover and the next pass to verify both.
+4. Compare the original cut-point hashes, final receipts and all three enrollment copies. Verify the interrupted TLS observation separately from the completed workload. Check each unmounted test image read-only.
 
 ### Qualify recovery after a controller VM loses power
 
