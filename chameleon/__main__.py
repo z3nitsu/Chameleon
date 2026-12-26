@@ -61,6 +61,11 @@ def _recovery_limits(**options: list[int] | None) -> dict[str, int]:
 
 
 def _campaign(args: argparse.Namespace) -> dict[str, object]:
+    if args.action == "diagnose":
+        from .campaign_diagnosis import diagnose_campaign
+
+        return diagnose_campaign(args.output, args.evidence, args.plan_sha256, journals=args.journal,
+                                 **_recovery_limits(timeout=args.timeout))
     schedule = None
     if getattr(args, "schedule", None) is not None:
         from .campaign_schedule import read_schedule

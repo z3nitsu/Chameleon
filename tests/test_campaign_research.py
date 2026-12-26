@@ -191,6 +191,23 @@ class CampaignResearchTests(unittest.TestCase):
         with self.assertRaises(ResearchAPIError):
             api.campaign_status()
 
+    def test_pending_plan_stays_provisional_during_first_publication(self):
+        api = self.api("a" * 64)
+        pending = self.output / (".receipt-" + "b" * 32 + ".pending")
+        save(pending, b"private unfinished bytes")
+        with patch("chameleon.campaign_research._read", side_effect=AssertionError):
+            self.assertEqual(api.campaign_status()["phase"], "waiting")
+        with self.assertRaises(ResearchAPIError):
+            api.verify_campaign("a" * 64)
+        other = self.output / (".receipt-" + "c" * 32 + ".pending")
+        save(other, b"private")
+        with self.assertRaises(ResearchAPIError):
+            api.campaign_status()
+        other.unlink()
+        pending.rename(self.output / "plan.json")
+        with self.assertRaises(ResearchAPIError):
+            api.campaign_status()
+
     def test_retry_only_provisional_reads_during_concurrent_publication(self):
         from chameleon.campaign_research import _read
 

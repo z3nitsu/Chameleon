@@ -133,6 +133,24 @@ def _attempt(receipt: dict, world: str, pin: str) -> dict:
     }
 
 
+def load_attempt(evidence: Path, guest: dict, raw: bytes, seen: set[str]) -> tuple[dict, EvidenceBundle]:
+    """Check one checkpoint against its own receipt and reviewed guest."""
+    world = guest["world"]
+    run_id = decode_json_object(raw)["run_id"]
+    if not re.fullmatch("[0-9a-f]{32}", run_id) or run_id in seen:
+        raise ConfigurationError("Each campaign attempt requires a distinct run")
+    seen.add(run_id)
+    bundle = EvidenceBundle.open(evidence, run_id)
+    artifacts = {a.artifact_id: a for a in bundle.manifest.artifacts}
+    receipt = _artifact_bytes(bundle, artifacts["application-receipt"])
+    expected = _attempt(decode_json_object(receipt), world, _digest(receipt))
+    if (canonical_json(expected) != raw or expected["cleanup"] != "retired"
+            or expected["plan_sha256"] != _digest(canonical_json(guest))
+            or artifacts["application-plan"].sha256 != expected["plan_sha256"]):
+        raise ConfigurationError("Campaign evidence differs from the planned guest or receipt")
+    return expected, bundle
+
+
 def _records(output: Path, evidence: Path, plan: dict) -> tuple[list[dict], dict[str, list[EvidenceBundle]]]:
     cohorts = {world: [] for world in plan["worlds"]}
     runs = []
@@ -141,18 +159,7 @@ def _records(output: Path, evidence: Path, plan: dict) -> tuple[list[dict], dict
         world = guest["world"]
         for _ in range(plan["repeat"]):
             raw = _read(output / f"attempt-{len(runs) + 1:02}.json")
-            run_id = decode_json_object(raw)["run_id"]
-            if not re.fullmatch("[0-9a-f]{32}", run_id) or run_id in seen:
-                raise ConfigurationError("Each campaign attempt requires a distinct run")
-            seen.add(run_id)
-            bundle = EvidenceBundle.open(evidence, run_id)
-            artifacts = {a.artifact_id: a for a in bundle.manifest.artifacts}
-            receipt = _artifact_bytes(bundle, artifacts["application-receipt"])
-            expected = _attempt(decode_json_object(receipt), world, _digest(receipt))
-            if (canonical_json(expected) != raw or expected["cleanup"] != "retired"
-                    or expected["plan_sha256"] != _digest(canonical_json(guest))
-                    or artifacts["application-plan"].sha256 != expected["plan_sha256"]):
-                raise ConfigurationError("Campaign evidence differs from the planned guest or receipt")
+            expected, bundle = load_attempt(evidence, guest, raw, seen)
             cohorts[world].append(bundle)
             runs.append({**expected, "manifest_sha256": bundle.manifest.sha256})
     return runs, cohorts

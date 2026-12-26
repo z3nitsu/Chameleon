@@ -374,7 +374,7 @@ Each candidate produces one JSON and one HTML report per machine. For example, `
 
 The controller writes `plan.json`, a reusable `group-NN.json` preview for each enrollment and a `session-NN.json` checkpoint after each dispatch. Only complete rosters with distinct runs, confirmed retirement and complete service collection can enter comparisons. Campaign success describes collection and verification. Inspect `group_ok`, `run_ok`, TLS starts, queue counters and response coverage for application outcomes. Each guest exit or signal remains visible even when the campaign succeeds.
 
-If a campaign stops, preserve stdout, the output and evidence directories and every machine's run root. A failed publication can leave a partial report or return receipt pins only on stdout. Use the matching `group-NN.json` and its independently reviewed group digest for [session verification](#verify-an-entire-shared-session) or [recovery](#recover-an-admitted-session). To recover the group digests from the approved preview, check the entire schedule against the original `PLAN` pin first.
+If a campaign stops, preserve stdout, the output and evidence directories and every machine's run root. A failed publication can leave a partial report or return receipt pins only on stdout. [Diagnose the campaign](#diagnose-an-interrupted-campaign) before selecting the matching `group-NN.json` and its independently reviewed group digest for [session verification](#verify-an-entire-shared-session) or [recovery](#recover-an-admitted-session). To recover the group digests from the approved preview, check the entire schedule against the original `PLAN` pin first.
 
 ```bash
 python -I - "$private/shared-preview.json" "$PLAN" <<'PY'
@@ -393,6 +393,31 @@ PY
 ```
 
 Recovery never launches the remaining sessions. Start any later campaign with fresh destinations.
+
+### Diagnose an interrupted campaign
+
+Confirm the controller has stopped. Keep all original directories private. As the unprivileged Linux operator, supply the reviewed campaign `plan_sha256` and the two directories used for launch. This works for standalone and shared campaigns once the controller has saved `plan.json`.
+
+```sh
+python -m chameleon campaign diagnose --plan-sha256 "$PLAN" \
+  --output "$private/shared-reports" --evidence "$private/shared-evidence" \
+  --journal alpha "$private/alpha" --journal beta "$private/beta" --timeout 120
+```
+
+Use the exact machine IDs and their run **roots**. For a standalone run use `--journal application "$private/runs"`. Omit all journal arguments to inspect only the campaign directories. The command takes nonblocking leases, checks the plan against the saved digest and refuses busy, overlapping or unsafe roots. The default deadline is 120 seconds. Use 1 to 3600 seconds on a Linux host with pidfd support.
+
+The JSON field `ok` describes the inspection itself. A successful inspection can report problems. Check `issues` and the individual records before acting. If the original launch stopped at a later admission check, its partial JSON can also include `admission_check` identifying the storage roots, guest capacity or journal capacity check that stopped dispatch.
+
+| Field | Interpretation |
+| --- | --- |
+| `first_unrecorded` | First scheduled session without a checkpoint. The guest might have started before the interruption. Never use this number to select a run for recovery. |
+| `groups` | Group digests derived from the pinned shared plan, with the status of each saved preview. Use only a matching preview. |
+| `sessions` | Recorded outcomes, service coverage, cleanup and evidence status. A complete set of bundles must match its checkpoint and guest plans to report `matched`. A missing or partial set identifies machines without bundle directories. An unreadable or inconsistent set is `unverifiable`. |
+| `journals` | `null` when omitted. Otherwise each machine reports whether an active directory was found. Active rows include the recorded stage and identities. A null `checkpoint` means no exact run match. Another invocation can use the same plan. |
+| `journal_capacity` | Current storage estimate for one roster on the supplied filesystems. Compare free and required bytes and inodes. This estimate excludes competing reservations and cannot establish historical capacity. A null `fits` means the check was unavailable. |
+| `index_present` | Whether the index file exists. Diagnosis always returns `campaign_verified: false` and `execution_allowed: false`. |
+
+Diagnosis does not read active console contents, prove process exit, change quarantine, publish receipts or start guests. Preserve unresolved records. Check the run and session identities against independent records before using [individual recovery](#recover-after-interruption) or [shared recovery](#recover-an-admitted-session). Verify completed campaigns with `campaign verify` or `campaign verify-shared` and the independently retained `campaign_sha256`. An interrupted schedule cannot be resumed from the diagnosis.
 
 ### Verify an entire shared session
 
