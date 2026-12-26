@@ -62,9 +62,8 @@ jobs:
           output=$(mktemp -d)
           mkdir "$output/core" "$output/workspace"
           core=$(python -B -m tools.build_package --wheel-dir "$output/core")
-          python -B -m tools.verify_package_install "$core"
+          python -B -m tools.verify_package_install "$core" --wheel-sha256 "$(sha256sum "$core" | cut -d ' ' -f 1)"
           workspace=$(python -B -m tools.build_package --wheel-dir "$output/workspace" --workspace)
-          python -B -m tools.verify_package_install "$workspace" --workspace
-          python -m venv "$output/venv"
-          "$output/venv/bin/python" -m pip install --no-index --no-deps "$workspace"
+          python -B -m tools.verify_package_install "$workspace" --workspace \
+            --wheel-sha256 "$(sha256sum "$workspace" | cut -d ' ' -f 1)" --install-venv "$output/venv"
           CHAMELEON_CLI="$output/venv/bin/chameleon" npm --prefix web run test:browser

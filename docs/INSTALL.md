@@ -6,15 +6,15 @@ Chameleon uses Python 3.12 or later with the standard-library `sqlite3` module. 
 
 A Git checkout already has the index used by the builder and installation verifier. For a Chameleon source tarball, start in the directory containing the archive. Obtain its SHA-256 independently and set `EXPECTED_SOURCE_SHA256` to the 64 lowercase hex digits. The adjacent checksum list helps detect copying errors but cannot establish provenance on its own.
 
-On Linux, verify the archive before extracting it into a fresh private directory. Create an index there for the package inputs only. No commit or remote is needed.
+On Linux, set `CHAMELEON_VERSION` to the exact distribution version in the archive name, without a leading `v`. Verify the archive before extracting it into a fresh private directory. Create an index there for the package inputs only. No commit or remote is needed.
 
 ```sh
 set -eu
-archive=chameleon-0.1.0.tar.gz
+archive="chameleon-${CHAMELEON_VERSION:?missing distribution version}.tar.gz"
 test "$(sha256sum "$archive" | cut -d ' ' -f 1)" = "${EXPECTED_SOURCE_SHA256:?missing trusted source digest}"
 source_dir=$(mktemp -d)
 tar -xzf "$archive" -C "$source_dir"
-cd "$source_dir/chameleon-0.1.0"
+cd "$source_dir/chameleon-$CHAMELEON_VERSION"
 git init --quiet
 git add --force -- pyproject.toml README.md LICENSE chameleon
 ```
@@ -53,7 +53,7 @@ python -B -m tools.verify_package_install "$wheel" --workspace --wheel-sha256 "$
 
 The receipt reports `wheel_sha256_pinned` as true when the independent digest was supplied and matched. A digest calculated only from a newly received file cannot establish its origin.
 
-The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata and licenses. It accepts a single [core metadata version](https://packaging.python.org/en/latest/specifications/core-metadata/) of 2.4, 2.5 or 2.6. It requires the GPL license expression and rejects a second license declaration in the legacy `License` field, runtime dependency declarations and optional extras. For a workspace wheel it matches the HTML, CSS and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh temporary virtual environment outside the checkout.
+The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata and licenses. It accepts a single [core metadata version](https://packaging.python.org/en/latest/specifications/core-metadata/) of 2.4, 2.5 or 2.6. It requires the GPL license expression and rejects a second license declaration in the legacy `License` field, runtime dependency declarations and optional extras. For a workspace wheel it matches the HTML, CSS and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh virtual environment outside the checkout. By default the environment is temporary.
 
 Before importing Chameleon, the verifier checks the installed package directories and each file against the reviewed inventory and digests. An isolated interpreter confirms the import location. For workspace builds it also loads all three browser routes and checks their bytes.
 
@@ -65,16 +65,24 @@ On Windows, use `TMPDIR` to select a short private temporary directory outside t
 
 If the verifier reports Windows Application Control error 4551, the host policy blocked the installed console launcher. Keep the policy in effect and record the launcher check as blocked. Running the installed Python module can check other package functions separately. Launcher qualification requires a successful run of the verifier on an approved system.
 
-Install the explicit wheel into a fresh virtual environment outside the source checkout. The example uses the absolute wheel and checkout paths saved above. [Offline wheel installation](https://pip.pypa.io/en/stable/topics/repeatable-installs/#using-a-wheelhouse-aka-installation-bundles)
+### Keep a verified installation
+
+Use `--install-venv` to retain the exact installation that passed the checks. This requires `--wheel-sha256`. For your own trusted local build, set `EXPECTED_WHEEL_SHA256` to the `wheel_sha256` in the initial verification receipt. For any supplied wheel use an independently trusted digest. The installer reads the original wheel once and installs from its verified private copy.
+
+Choose an unused path outside the checkout under an existing directory you own and control. On Linux the parent must deny group and other writes. Use a direct path without linked directories. The example assumes the absolute wheel and checkout paths saved above. Omit `--workspace` for the core wheel.
 
 ```sh
-install_dir=$(mktemp -d)
+set -eu
+install_dir=$(mktemp -d "$HOME/chameleon-install.XXXXXXXX")
+python -B -m tools.verify_package_install "$wheel" --workspace \
+  --wheel-sha256 "${EXPECTED_WHEEL_SHA256:?missing trusted wheel digest}" \
+  --install-venv "$install_dir/chameleon-venv"
 cd "$install_dir"
-python -m venv chameleon-venv
-chameleon-venv/bin/python -m pip install --no-index --no-deps "$wheel"
 chameleon-venv/bin/chameleon --help
 chameleon-venv/bin/chameleon world validate "$checkout/examples/blackout.v1.json"
 ```
+
+Use the environment only after the command exits successfully and reports `ok: true` and `venv_retained: true`. The installer never reuses an existing destination. A failed or interrupted installation can leave a partial directory. Leave it unused and retry with a fresh destination. Keep a successful environment at its original path because the console launcher embeds that path.
 
 On Windows use `chameleon-venv\Scripts\python.exe` and `chameleon-venv\Scripts\chameleon.exe`. World files and evidence roots are explicit inputs. Example configurations are available in the [source checkout](../examples/).
 

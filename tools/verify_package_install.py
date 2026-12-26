@@ -28,7 +28,8 @@ from zlib import error as ZlibError
 from chameleon.worlds import load_world
 
 from .build_package import (
-    PackageBuildError, _MODULE, _ROOT, _WORKSPACE, _file_identity, _file_snapshot, _read_input, _tracked_files, _unlinked,
+    PackageBuildError, _MODULE, _ROOT, _WORKSPACE, _file_identity, _file_snapshot, _output_identity, _read_input,
+    _tracked_files, _unlinked,
 )
 
 
@@ -181,7 +182,7 @@ def _run_step(argv: tuple[str, ...], directory: Path, environment: dict[str, str
         subprocess.run(argv, cwd=directory, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=90, check=True)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise PackageVerificationError(f"Could not {label} in the private temporary environment") from exc
+        raise PackageVerificationError(f"Could not {label} during offline verification") from exc
 
 
 def _run_installed_cli(
@@ -320,10 +321,26 @@ def _check_installed_import(
               directory, environment, label="verify the installed Python import and selected workspace routes")
 
 
+def _reserve_venv(destination: Path) -> tuple[int, int]:
+    """Reserve a new private directory. Virtual environments must be built at their final path."""
+    if destination.is_relative_to(_ROOT) or ".." in destination.parts or os.pathsep in str(destination):
+        raise PackageVerificationError("Choose a new virtual environment outside the checkout at its original path")
+    try:
+        parent = _output_identity(destination.parent)
+        destination.mkdir(mode=0o700)
+        if _output_identity(destination.parent) != parent:
+            raise PackageVerificationError("The virtual environment parent changed")
+        return _output_identity(destination)
+    except (OSError, PackageBuildError) as exc:
+        raise PackageVerificationError("Choose an unused virtual environment path under a protected, owned directory") from exc
+
+
 def verify_package_install(
-    wheel: Path, *, workspace: bool = False, wheel_sha256: str | None = None,
+    wheel: Path, *, workspace: bool = False, wheel_sha256: str | None = None, install_venv: Path | None = None,
 ) -> dict[str, object]:
-    """Verify bytes and install only a reviewed local wheel into a disposable environment."""
+    """Install one verified snapshot in a fresh environment, disposable by default."""
+    if install_venv is not None and wheel_sha256 is None:
+        raise PackageVerificationError("A retained installation requires --wheel-sha256")
     if wheel_sha256 is not None and (type(wheel_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", wheel_sha256)):
         raise PackageVerificationError("Supply the wheel SHA-256 as 64 lowercase hexadecimal characters")
     try:
@@ -349,16 +366,24 @@ def verify_package_install(
             selected, config = directory / name, directory / "blackout.json"
             selected.write_bytes(raw)
             config.write_bytes(world.canonical_json)
-            virtualenv = directory / "venv"
+            virtualenv = directory / "venv" if install_venv is None else install_venv.absolute()
+            identity = None if install_venv is None else _reserve_venv(virtualenv)
+
+            def check_destination() -> None:
+                if identity is not None and _output_identity(virtualenv) != identity:
+                    raise PackageVerificationError("The virtual environment directory changed during installation")
+
             environment = _subprocess_env(directory)
             _run_step((sys.executable, "-I", "-B", "-m", "venv", str(virtualenv)), directory, environment,
                       label="create a fresh Python venv with pip")
+            check_destination()
             scripts = virtualenv / ("Scripts" if os.name == "nt" else "bin")
             suffix = ".exe" if os.name == "nt" else ""
             python = scripts / f"python{suffix}"
             _run_step((str(python), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-cache-dir",
                        "install", "--no-index", "--no-deps", "--no-compile", str(selected)), directory, environment,
                       label="install the verified wheel offline")
+            check_destination()
             launcher = scripts / f"chameleon{suffix}"
             if not launcher.is_file():
                 raise PackageVerificationError("The installed wheel is missing the Chameleon console launcher")
@@ -373,6 +398,7 @@ def verify_package_install(
             if json.dumps(verified, sort_keys=True) != json.dumps(expected, sort_keys=True):
                 raise PackageVerificationError("Installed Chameleon returned a different Blackout configuration or digest")
             inspection = _check_application_inspection(launcher, directory, environment)
+            check_destination()
         report: dict[str, object] = {
             "ok": True, "scope": "verified-local-wheel-install", "variant": "workspace" if workspace else "core",
             "distribution": distribution, "version": version, "wheel_sha256": digest,
@@ -383,6 +409,8 @@ def verify_package_install(
         }
         if workspace_assets is not None:
             report["workspace_assets_sha256"] = {name: digest.hex() for name, digest in workspace_assets.items()}
+        if install_venv is not None:
+            report["venv_retained"] = True
         return report
     except PackageVerificationError:
         raise
@@ -391,13 +419,19 @@ def verify_package_install(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("wheel", type=Path, help="Operator-reviewed local wheel built with tools.build_package")
-    parser.add_argument("--wheel-sha256", help="Require the independently recorded SHA-256 of the complete wheel")
+    parser.add_argument("--wheel-sha256", action="append", help="Require the independently recorded SHA-256 of the complete wheel")
+    parser.add_argument("--install-venv", type=Path, action="append",
+                        help="Retain the verified installation at a new path outside the checkout (requires --wheel-sha256)")
     parser.add_argument("--workspace", action="store_true", help="Match the three built workspace assets in web/dist")
     args = parser.parse_args(argv)
     try:
-        result = verify_package_install(args.wheel, workspace=args.workspace, wheel_sha256=args.wheel_sha256)
+        if any(values and len(values) != 1 for values in (args.install_venv, args.wheel_sha256)):
+            raise PackageVerificationError("Supply the wheel digest and installation destination at most once")
+        result = verify_package_install(args.wheel, workspace=args.workspace,
+                                        wheel_sha256=args.wheel_sha256[0] if args.wheel_sha256 else None,
+                                        install_venv=args.install_venv[0] if args.install_venv else None)
     except PackageVerificationError as exc:
         print(str(exc), file=sys.stderr)
         return 1

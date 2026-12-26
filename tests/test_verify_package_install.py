@@ -290,6 +290,68 @@ class VerifyPackageInstallTests(unittest.TestCase):
             ), self.assertRaises(verify.PackageVerificationError):
                 verify._check_application_inspection(Path("chameleon"), Path(directory), {})
 
+    def test_retained_install_requires_one_matching_pin_and_one_new_destination(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        path, target = root / _WHEEL, root / "private-marker"
+        path.write_bytes(_wheel(_members()))
+        pin = sha256(path.read_bytes()).hexdigest()
+        option = ["--install-venv", str(target)]
+        digest = ["--wheel-sha256", pin]
+        with patch.object(verify, "_run_step") as run:
+            for options in (option, option + digest + option, option + digest + digest,
+                            option + ["--wheel-sha256", "0" * 64]):
+                with self.subTest(options=options), redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    self.assertEqual(verify.main([str(path), *options]), 1)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertNotIn("private-marker", err.getvalue())
+                    self.assertFalse(target.exists())
+            target.mkdir()
+            marker = target / "keep"
+            marker.write_bytes(b"untouched")
+            with patch.object(verify, "_checkout_modules", return_value=_MODULES):
+                for selected in (target, root / "missing" / "venv", verify._ROOT / "forbidden-venv"):
+                    with self.subTest(selected=selected), self.assertRaises(verify.PackageVerificationError):
+                        verify.verify_package_install(path, wheel_sha256=pin, install_venv=selected)
+            self.assertEqual(list(target.iterdir()), [marker])
+            self.assertEqual(marker.read_bytes(), b"untouched")
+            run.assert_not_called()
+
+    def test_retained_install_refuses_directory_substitution_before_pip(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        path, target = root / _WHEEL, root / "environment"
+        path.write_bytes(_wheel(_members()))
+
+        def replace(*args, **kwargs):
+            target.rename(root / "original")
+            target.mkdir()
+
+        with patch.object(verify, "_checkout_modules", return_value=_MODULES), \
+                patch.object(verify, "_run_step", side_effect=replace) as run, \
+                self.assertRaisesRegex(verify.PackageVerificationError, "directory changed"):
+            verify.verify_package_install(path, wheel_sha256=sha256(path.read_bytes()).hexdigest(), install_venv=target)
+        run.assert_called_once()
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_partial_retained_environment_has_no_success_receipt_and_cannot_be_reused(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        path, target = root / _WHEEL, root / "private-marker"
+        path.write_bytes(_wheel(_members()))
+        args = [str(path), "--install-venv", str(target), "--wheel-sha256", sha256(path.read_bytes()).hexdigest()]
+
+        def fail(*args, **kwargs):
+            (target / "unfinished").write_bytes(b"partial")
+            raise OSError("private-marker")
+
+        with patch.object(verify, "_checkout_modules", return_value=_MODULES), \
+                patch.object(verify, "_run_step", side_effect=fail) as run:
+            for _ in range(2):
+                with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    self.assertEqual(verify.main(args), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertNotIn("private-marker", err.getvalue())
+                self.assertEqual((target / "unfinished").read_bytes(), b"partial")
+            run.assert_called_once()
+
     def test_installs_only_verified_bytes_and_checks_the_isolated_installed_cli(self):
         original = _wheel(_members())
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -297,6 +359,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
         path.write_bytes(original)
         world = load_world(verify._ROOT / verify._WORLD_PATH)
         calls = []
+        retained = None
 
         def step(argv, directory, environment, *, label):
             calls.append(argv)
@@ -305,6 +368,12 @@ class VerifyPackageInstallTests(unittest.TestCase):
             self.assertEqual(environment["PIP_CONFIG_FILE"], os.devnull)
             for name in ("PYTHONPATH", "PYTHONHOME", "PIP_INDEX_URL", "VIRTUAL_ENV"):
                 self.assertNotIn(name, environment)
+            venv = retained or directory / "venv"
+            if "venv" in argv:
+                self.assertEqual(Path(argv[-1]), venv)
+                if retained is not None:
+                    self.assertTrue(venv.is_dir())
+                    path.write_bytes(b"replaced original wheel")
             if "install" in argv:
                 self.assertIn("--no-index", argv)
                 self.assertIn("--no-deps", argv)
@@ -312,15 +381,15 @@ class VerifyPackageInstallTests(unittest.TestCase):
                 scripts = Path(argv[0]).parent
                 scripts.mkdir(parents=True)
                 (scripts / ("chameleon.exe" if os.name == "nt" else "chameleon")).write_bytes(b"launcher")
-                self.installed_package(directory / "venv")
+                self.installed_package(venv)
             if "-c" in argv:
                 self.assertEqual(argv[1:5], ("-I", "-B", "-c", verify._IMPORT_PROBE))
-                self.assertEqual(Path(argv[5]), verify._package_root(directory / "venv"))
+                self.assertEqual(Path(argv[5]), verify._package_root(venv))
                 self.assertIsNone(json.loads(argv[6]))
 
         def validate(argv, *, cwd, env, stdin, stdout, stderr, timeout, check):
             scripts, name = ("Scripts", "chameleon.exe") if os.name == "nt" else ("bin", "chameleon")
-            launcher = cwd / "venv" / scripts / name
+            launcher = (retained or cwd / "venv") / scripts / name
             config = cwd / "blackout.json"
             self.assertTrue(launcher.is_file())
             self.assertEqual(config.read_bytes(), world.canonical_json)
@@ -358,14 +427,23 @@ class VerifyPackageInstallTests(unittest.TestCase):
             self.assertIs(report["application_inspection"]["execution_allowed"], False)
             self.assertEqual(report["application_inspection"]["application_sha256"], sha256(verify._STATIC_ELF).hexdigest())
             self.assertNotIn("chameleon-install-", json.dumps(report))
+            self.assertNotIn("venv_retained", report)
             launch.side_effect = OSError("The installed launcher exists but cannot execute")
             with self.assertRaisesRegex(verify.PackageVerificationError, "console launcher failed"):
                 verify.verify_package_install(path)
+            self.assertEqual(path.read_bytes(), original)
+            launch.side_effect = validate
+            retained = root / "private-marker"
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(verify.main([str(path), "--wheel-sha256", sha256(original).hexdigest(),
+                                              "--install-venv", str(retained)]), 0)
+            self.assertNotIn("private-marker", out.getvalue())
+            self.assertEqual(json.loads(out.getvalue()), {**report, "venv_retained": True})
+            self.assertTrue(verify._package_root(retained).is_dir())
+            self.assertEqual(path.read_bytes(), b"replaced original wheel")
         self.assertIn("venv", calls[0])
         self.assertEqual((report["scope"], report["variant"], report["wheel_sha256"], report["world_sha256"]),
                          ("verified-local-wheel-install", "core", sha256(original).hexdigest(), world.sha256))
-        self.assertEqual(path.read_bytes(), original)
-
         path.write_bytes(_wheel(_members() | {"unexpected": b"malformed"}))
         with patch.object(verify, "_run_step") as run, self.assertRaises(verify.PackageVerificationError):
             verify.verify_package_install(path)
