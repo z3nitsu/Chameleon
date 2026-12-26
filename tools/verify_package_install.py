@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from struct import pack
 import subprocess
 import sys
 import sysconfig
@@ -37,6 +38,11 @@ _MAX_MEMBER_BYTES = 4 * 1024 * 1024
 _MAX_MEMBERS = 512
 _MAX_CLI_BYTES = 8192
 _WORLD_PATH = "examples/blackout.v1.json"
+# Header and one PT_LOAD covering just the headers. No instructions or interpreter.
+_STATIC_ELF = (
+    pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 2, 62, 1, 0x400000, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    + pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0, 120, 120, 4096)
+)
 _REQUIRED_DIST_FILES = {"METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE", "RECORD"}
 _WINDOWS_DEVICE_NAMES = {"con", "prn", "aux", "nul"} | {f"{prefix}{n}" for prefix in ("com", "lpt") for n in range(10)}
 _MIT_NOTICE = (
@@ -178,23 +184,52 @@ def _run_step(argv: tuple[str, ...], directory: Path, environment: dict[str, str
         raise PackageVerificationError(f"Could not {label} in the private temporary environment") from exc
 
 
-def _run_installed_cli(launcher: Path, config: Path, directory: Path, environment: dict[str, str]) -> bytes:
+def _run_installed_cli(
+    launcher: Path, args: tuple[str, ...], directory: Path, environment: dict[str, str], *, refusal: bool = False,
+) -> bytes:
     try:
         completed = subprocess.run(
-            (str(launcher), "world", "validate", str(config)),
+            (str(launcher), *args),
             cwd=directory, env=environment, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=not refusal,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        message = "World validation through the installed Chameleon console launcher failed"
+        message = "The installed Chameleon console launcher failed"
         if isinstance(exc, OSError) and getattr(exc, "winerror", None) == 4551:
             message += ". Windows Application Control blocked the console launcher (WinError 4551)"
         elif os.name == "nt" and "#!" in str(launcher):
             message += ". Set TMPDIR to a private Windows temporary directory outside the checkout without '#!' in its path"
         raise PackageVerificationError(message) from exc
-    if len(completed.stdout) > _MAX_CLI_BYTES:
-        raise PackageVerificationError("Installed world validation returned an oversized receipt")
+    if len(completed.stdout) + len(completed.stderr) > _MAX_CLI_BYTES:
+        raise PackageVerificationError("Installed CLI returned an oversized receipt")
+    if refusal:
+        if completed.returncode != 1 or completed.stdout:
+            raise PackageVerificationError("Installed CLI did not refuse the invalid application cleanly")
+        return completed.stderr
+    if completed.stderr:
+        raise PackageVerificationError("Installed CLI returned unexpected diagnostics")
     return completed.stdout
+
+
+def _check_application_inspection(launcher: Path, directory: Path, environment: dict[str, str]) -> dict[str, object]:
+    expected = {
+        "ok": True, "schema_version": 1, "execution_allowed": False,
+        "application_sha256": sha256(_STATIC_ELF).hexdigest(), "size_bytes": len(_STATIC_ELF),
+        "architecture": "x86_64", "elf_type": "ET_EXEC", "has_interpreter": False,
+    }
+    rejected = {"ok": False, "error": "Expected a supported little-endian x86-64 ELF executable"}
+    for name, data, receipt, refusal in (
+        ("fixture.data", _STATIC_ELF, expected, False),
+        ("invalid.data", b"!" + _STATIC_ELF[1:], rejected, True),
+    ):
+        source = directory / name
+        with os.fdopen(os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as stream:
+            stream.write(data)
+        args = ("application", "inspect", str(source))
+        actual = json.loads(_run_installed_cli(launcher, args, directory, environment, refusal=refusal))
+        if json.dumps(actual, sort_keys=True) != json.dumps(receipt, sort_keys=True):
+            raise PackageVerificationError("Installed application inspection returned an unexpected receipt")
+    return expected
 
 
 def _record_digest(digest: bytes) -> str:
@@ -333,16 +368,18 @@ def verify_package_install(
             package = _package_root(virtualenv)
             _check_installed_files(package, modules, workspace_assets)
             _check_installed_import(python, package, workspace_assets, directory, environment)
-            verified = json.loads(_run_installed_cli(launcher, config, directory, environment))
-        expected = {"ok": True, "world_sha256": world.sha256, "world": world.settings()}
-        if json.dumps(verified, sort_keys=True) != json.dumps(expected, sort_keys=True):
-            raise PackageVerificationError("Installed Chameleon returned a different Blackout configuration or digest")
+            verified = json.loads(_run_installed_cli(launcher, ("world", "validate", str(config)), directory, environment))
+            expected = {"ok": True, "world_sha256": world.sha256, "world": world.settings()}
+            if json.dumps(verified, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                raise PackageVerificationError("Installed Chameleon returned a different Blackout configuration or digest")
+            inspection = _check_application_inspection(launcher, directory, environment)
         report: dict[str, object] = {
             "ok": True, "scope": "verified-local-wheel-install", "variant": "workspace" if workspace else "core",
             "distribution": distribution, "version": version, "wheel_sha256": digest,
             "wheel_sha256_pinned": wheel_sha256 is not None,
             "installed_module_count": len(modules),
             "world_sha256": world.sha256,
+            "application_inspection": inspection, "invalid_application_rejected": True,
         }
         if workspace_assets is not None:
             report["workspace_assets_sha256"] = {name: digest.hex() for name, digest in workspace_assets.items()}

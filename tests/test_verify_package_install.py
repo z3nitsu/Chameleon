@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
 
+from chameleon.__main__ import main as cli_main
 from chameleon.worlds import load_world
 from tools import verify_package_install as verify
 
@@ -261,11 +262,33 @@ class VerifyPackageInstallTests(unittest.TestCase):
         denied.winerror = 4551
         with patch.object(verify.subprocess, "run", side_effect=denied) as launch:
             with self.assertRaisesRegex(verify.PackageVerificationError, "Application Control.*4551") as refusal:
-                verify._run_installed_cli(directory / "chameleon.exe", directory / "blackout.json", directory, {})
+                verify._run_installed_cli(directory / "chameleon.exe", ("world", "validate", "blackout.json"), directory, {})
         launch.assert_called_once()
         self.assertIs(refusal.exception.__cause__, denied)
         self.assertNotIn("private-marker", str(refusal.exception))
         self.assertNotIn("TMPDIR", str(refusal.exception))
+
+    def test_application_check_refuses_wrong_identity_permission_or_error(self):
+        good = subprocess.CompletedProcess([], 0, stdout=json.dumps({
+            "schema_version": 1, "ok": True, "execution_allowed": False,
+            "application_sha256": sha256(verify._STATIC_ELF).hexdigest(), "size_bytes": 120,
+            "architecture": "x86_64", "elf_type": "ET_EXEC", "has_interpreter": False,
+        }).encode(), stderr=b"")
+        for change in ({"application_sha256": "0" * 64}, {"execution_allowed": True},
+                       {"execution_allowed": 0}, {"source": "private-marker"}):
+            altered = json.dumps(json.loads(good.stdout) | change).encode()
+            result = subprocess.CompletedProcess([], 0, stdout=altered, stderr=b"")
+            with self.subTest(change=change), TemporaryDirectory() as directory, patch.object(
+                verify.subprocess, "run", return_value=result,
+            ), self.assertRaises(verify.PackageVerificationError) as error:
+                verify._check_application_inspection(Path("chameleon"), Path(directory), {})
+            self.assertNotIn("private-marker", str(error.exception))
+        for code, stdout in ((0, b""), (1, b""), (1, good.stdout), (2, b"")):
+            refused = subprocess.CompletedProcess([], code, stdout=stdout, stderr=b'{"ok":false,"error":"wrong reason"}')
+            with self.subTest(code=code, stdout=stdout), TemporaryDirectory() as directory, patch.object(
+                verify.subprocess, "run", side_effect=[good, refused],
+            ), self.assertRaises(verify.PackageVerificationError):
+                verify._check_application_inspection(Path("chameleon"), Path(directory), {})
 
     def test_installs_only_verified_bytes_and_checks_the_isolated_installed_cli(self):
         original = _wheel(_members())
@@ -299,14 +322,26 @@ class VerifyPackageInstallTests(unittest.TestCase):
             scripts, name = ("Scripts", "chameleon.exe") if os.name == "nt" else ("bin", "chameleon")
             launcher = cwd / "venv" / scripts / name
             config = cwd / "blackout.json"
-            self.assertEqual(argv, (str(launcher), "world", "validate", str(config)))
             self.assertTrue(launcher.is_file())
             self.assertEqual(config.read_bytes(), world.canonical_json)
             self.assertEqual((env["PYTHONSAFEPATH"], env["PYTHONNOUSERSITE"]), ("1", "1"))
             self.assertNotIn("PYTHONPATH", env)
-            self.assertTrue(check)
-            expected = {"ok": True, "world_sha256": world.sha256, "world": world.settings()}
-            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(expected).encode())
+            self.assertEqual(argv[0], str(launcher))
+            if argv[1:3] == ("application", "inspect"):
+                source = Path(argv[3])
+                self.assertEqual(source.parent, cwd)
+                self.assertIn(source.name, ("fixture.data", "invalid.data"))
+                if os.name != "nt":
+                    self.assertEqual(source.stat().st_mode & 0o177, 0)
+                self.assertEqual(check, source.name == "fixture.data")
+            else:
+                self.assertEqual(argv[1:], ("world", "validate", str(config)))
+                self.assertTrue(check)
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                code = cli_main(list(argv[1:]))
+            if check and code:
+                raise subprocess.CalledProcessError(code, argv)
+            return subprocess.CompletedProcess(argv, code, stdout=out.getvalue().encode(), stderr=err.getvalue().encode())
 
         with (
             patch.dict(os.environ, {"PYTHONPATH": "foreign", "PYTHONHOME": "foreign", "PIP_INDEX_URL": "foreign", "VIRTUAL_ENV": "foreign"}),
@@ -318,7 +353,11 @@ class VerifyPackageInstallTests(unittest.TestCase):
             self.assertIs(report["wheel_sha256_pinned"], True)
             self.assertEqual(len(calls), 3)
             self.assertEqual(report["installed_module_count"], len(_MODULES))
-            launch.assert_called_once()
+            self.assertEqual(launch.call_count, 3)
+            self.assertIs(report["invalid_application_rejected"], True)
+            self.assertIs(report["application_inspection"]["execution_allowed"], False)
+            self.assertEqual(report["application_inspection"]["application_sha256"], sha256(verify._STATIC_ELF).hexdigest())
+            self.assertNotIn("chameleon-install-", json.dumps(report))
             launch.side_effect = OSError("The installed launcher exists but cannot execute")
             with self.assertRaisesRegex(verify.PackageVerificationError, "console launcher failed"):
                 verify.verify_package_install(path)
