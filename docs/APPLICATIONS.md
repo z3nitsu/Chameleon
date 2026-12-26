@@ -171,6 +171,26 @@ python -m chameleon application run --store "$private/objects" --sha256 "$PIN" \
 
 Each explicit world boots the same image with a loopback-only resolver file. Blackout leaves loopback down. The other worlds start a separate unprivileged service inside the guest. It has no upstream resolver, proxy or route to another machine. This provider supports plain single-question IPv4 A lookups without extensions and HTTP/1.0 or HTTP/1.1 GET with one Host header, no body, and a simple path. Hostnames use ASCII letters, digits, dots and hyphens up to 63 characters. Paths use letters, digits, dots, underscores, slashes and hyphens up to 64 characters. HTTP requests have a 2048-byte limit and a 250 ms header deadline. Responses have empty bodies. HTTPS, arbitrary IP interception, shaped worlds and shared services across guests are outside this provider.
 
+## Use a workspace schedule
+
+In **Campaigns → Design**, validate a schedule and download `campaign-schedule.json`. The file contains only the ordered conditions, repeat count and, for shared services, machine IDs and their network policies. It cannot select a program, resource root, provider, certificate, key or launch permission. Before previewing, copy the file into a private operator directory on the Linux host and compare its digest with the one shown in the editor.
+
+```sh
+install -m 600 campaign-schedule.json "$private/campaign-schedule.json"
+sha256sum "$private/campaign-schedule.json"
+```
+
+For a [standalone campaign](#run-a-comparison-campaign), replace both `--worlds` and `--repeat` with `--schedule "$private/campaign-schedule.json"` in the preview and launch commands. For a [shared campaign](#run-a-shared-service-campaign), use one private enrollment as the template and replace the Bash `schedule` array in that example with this one.
+
+```bash
+schedule=(--store "$private/objects" --group "$private/group.json"
+  --schedule "$private/campaign-schedule.json")
+```
+
+The template supplies the exact roster, applications, profiles, environment, certificate and shaping layer. Each scheduled group supplies all four policy fields for each machine, including the baseline. Machine order is normalized by ID. The controller rejects missing or extra machines, duplicate groups and mixed scheduling options. A changed enrollment or policy changes the plan digest.
+
+Review the complete preview and save its `plan_sha256` before launch. The exported schedule digest covers only the design. The plan digest binds that design to the private inputs. [Monitor the campaign](RESEARCH.md#campaigns) with the plan digest and use the returned `campaign_sha256` to verify the completed collection.
+
 ## Run a comparison campaign
 
 In the v0.3 development build, a standalone campaign compares the same application in two or three [standalone worlds](#isolated-application-worlds). The first world is the baseline. Choose 2 to 8 runs per world. The controller completes the baseline first, then each candidate in order. Each launch starts a fresh zero-NIC guest. The guest image stays fixed throughout. For HTTPS, configurable delay or packet loss, [run a shared service campaign](#run-a-shared-service-campaign).

@@ -119,6 +119,9 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | --- | --- |
 | `GET /api/v1/runs` | Optional `after_run_id`, `limit`, and `source` query values |
 | `GET /api/v1/controller/status` | Empty query and body. Returns `configured` and, when enabled, the pending journal observation. |
+| `POST /api/v1/campaign/validate` | A version 1 schedule object up to 64 KiB. Returns the normalized schedule, its SHA-256, session and guest counts, and `execution_allowed: false`. |
+| `GET /api/v1/campaign/status` | Empty query and body. Returns `configured` and the current provisional checkpoint summary when enrolled. |
+| `POST /api/v1/campaign/verify` | Only `{"campaign_sha256":"…"}` with the independently retained lowercase digest. Rebuilds the index, returning verified sessions, manifest pins and per-machine comparison digests. |
 | `GET /api/v1/runs/{run_id}/events` | Optional `event_type`, `collector_id`, `after`, `limit`, `source`, and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/event-window` | Required `anchor_event_id` and optional `limit`, `source`, and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/file-activity` | Required `manifest_sha256` and optional `source`, `after` and `limit`. Pages [file activity](#file-activity) with up to 64 operations per request. |
@@ -265,6 +268,25 @@ To exercise the browser workflow after building, run `npm --prefix web run test:
 - Set `CHAMELEON_INSTALLED_PYTHON` to the absolute Python executable of a virtual environment containing the wheel for a separate module check. The suite checks the import location and invokes `-I -B -m chameleon` for the service and CLI commands. This leaves launcher qualification open.
 
 The checkout supplies the test fixture generators in both modes. The test seals synthetic evidence and launches a temporary loopback service. It checks that a replaced managed isolation packet invalidates earlier inspection links. On Linux, the test also generates the fixed local broker isolation study through the selected CLI over private Unix sockets, verifies the exact bytes offline, and checks the same packet and original broker rows in the browser. Other platforms exercise local broker packet inspection with a synthetic fixture.
+
+### Campaigns
+
+In the v0.3 development workspace, choose **Campaigns → Design** to arrange standalone worlds or shared service groups. The first condition is the baseline. Choose 2 to 8 repetitions. For shared campaigns, keep the same machine IDs in each group. Adjust delay, seeded loss and broken service responses per machine. The enrollment determines whether shaping applies to service responses or guest packets.
+
+**Validate schedule** checks the design without reading guest files or starting any guests. **Download JSON** saves the canonical schedule. Changing a field clears the validation result. Follow [Use a workspace schedule](APPLICATIONS.md#use-a-workspace-schedule) to bind the design to private inputs and review the complete plan in the CLI. You can also monitor campaigns planned entirely in the CLI.
+
+To watch a campaign, first create the two dedicated directories required by the launch command. Start the service in another terminal, setting `PLAN` to the reviewed `plan_sha256`. Use the same directories for the campaign. On Linux both directories must belong to the operator and have mode 0700. Keep the terminal output, including the token, private.
+
+```sh
+python -m chameleon research serve "$private/evidence" --workspace \
+  --campaign-root "$private/reports" --campaign-plan-sha256 "$PLAN"
+```
+
+Open **Campaigns → Monitor**. The monitor reads existing files without taking a controller lease. It polls about every four seconds while waiting for the plan or further checkpoints. A standalone checkpoint represents one guest. A shared checkpoint represents one session of the enrolled roster. Expand a machine to inspect its run ID and cleanup state. A missing checkpoint cannot distinguish a running guest from an interrupted campaign. Inspect the controller and journals before deciding how to recover.
+
+Once the controller publishes the index, enter the **Campaign SHA-256** saved independently from the successful launch result. Verification rebuilds the campaign from the reviewed plan, sealed bundles and checkpoints, including the exact JSON and HTML reports. The browser receives a summary and digests. It never opens the saved HTML. Verification can take time for large campaigns and occupies the local service while it runs.
+
+Select a candidate and machine under **Cross-world comparisons**. The workspace recomputes that comparison and matches its digest and cohort manifest pins before showing findings, network observations and links to original evidence. A verified snapshot describes the collection at verification time. Use **Refresh records** to discard it and repeat verification after any change. Launch, cancellation and recovery stay in the CLI.
 
 ### World study
 
