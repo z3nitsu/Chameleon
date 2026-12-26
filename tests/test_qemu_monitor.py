@@ -15,6 +15,8 @@ from chameleon.qemu_monitor import QmpMonitorError, QmpStatus, open_qmp_monitor
 
 VERSION = (11, 0, 0)
 RECORD_LIMIT = 16 * 1024
+Q35_DEVICES = [{"slot": s, "function": f, "class_info": {"class": c}}
+               for s, f, c in ((0, 0, 0x600), (31, 0, 0x601), (31, 2, 0x106), (31, 3, 0xc05))]
 
 
 def wire(message):
@@ -102,12 +104,12 @@ class QmpMonitorTests(unittest.TestCase):
         return open_qmp_monitor(channel, expected_version=VERSION, budget=budget or self.budget(), operator_authorized=True)
 
     def test_diskless_admission_requires_prelaunch_no_blocks_and_exact_pci_inventory(self):
-        devices = [{"slot": s, "function": f, "class_info": {"class": c}}
-                   for s, f, c in ((0, 0, 0x600), (31, 0, 0x601), (31, 2, 0x106), (31, 3, 0xc05))]
+        devices = Q35_DEVICES
         nic = {"slot": 1, "function": 0, "class_info": {"class": 0x200}}
         for mode, inventory in (("ok", devices), ("paused", None), ("disk", None), ("nic", devices + [nic]),
                                 ("missing", devices[1:]), ("duplicate", devices + devices[:1]), ("bad", [None]),
-                                ("bridge", [dict(devices[0], pci_bridge={}), *devices[1:]])):
+                                ("bridge", [dict(devices[0], pci_bridge={}), *devices[1:]]),
+                                ("filter", devices), ("malformed", devices), ("transition", devices)):
             def scenario(peer):
                 peer.negotiate()
                 peer.status("paused" if mode == "paused" else "prelaunch")
@@ -115,6 +117,12 @@ class QmpMonitorTests(unittest.TestCase):
                     peer.reply(peer.command("query-block"), [{}] if mode == "disk" else [])
                 if inventory is not None:
                     peer.reply(peer.command("query-pci"), [{"bus": 0, "devices": inventory}])
+                if inventory is devices:
+                    filters = {"ok": [], "filter": [{"name": "net0"}], "malformed": {}, "transition": []}[mode]
+                    identifier = peer.command("query-rx-filter")
+                    if mode == "transition":
+                        peer.send(wire({"event": "STOP", "timestamp": {"seconds": 0, "microseconds": 1}}))
+                    peer.reply(identifier, filters)
                 peer.expect_closed()
 
             with self.subTest(mode=mode), self.script(scenario) as channel, self.monitor(channel) as monitor:
@@ -123,6 +131,35 @@ class QmpMonitorTests(unittest.TestCase):
                 else:
                     with self.assertRaises(QmpMonitorError):
                         monitor.require_diskless_q35(self.budget())
+
+    def test_diskless_start_refuses_state_drift_and_lifecycle_events(self):
+        for mode in ("prelaunch", "paused", "running", "STOP", "RESUME", "RESET", "SHUTDOWN"):
+            def scenario(peer):
+                peer.negotiate()
+                peer.status("prelaunch")
+                peer.reply(peer.command("query-block"), [])
+                peer.reply(peer.command("query-pci"), [{"bus": 0, "devices": Q35_DEVICES}])
+                peer.reply(peer.command("query-rx-filter"), [])
+                if mode.isupper():
+                    identifier = peer.command("query-status")
+                    peer.send(wire({"event": mode, "timestamp": {"seconds": 0, "microseconds": 1}}))
+                    peer.reply(identifier, {"status": "prelaunch", "running": False})
+                else:
+                    peer.status(mode, mode == "running")
+                if mode == "prelaunch":
+                    peer.reply(peer.command("cont"))
+                    peer.status("prelaunch")
+                peer.expect_closed()
+
+            with self.subTest(mode=mode), self.script(scenario) as channel, self.monitor(channel) as monitor:
+                monitor.require_diskless_q35(self.budget())
+                if mode == "prelaunch":
+                    monitor.resume_paused(self.budget())
+                released = Event()
+                with self.assertRaises(QmpMonitorError):
+                    monitor.resume_paused(self.budget(), before_continue=released.set)
+                self.assertFalse(released.is_set())
+                self.assertEqual(channel.fileno(), -1)
 
     def test_negotiates_without_oob_and_correlates_fragmented_status_resume_and_quit(self):
         for paused in ("prelaunch", "paused"):
@@ -153,6 +190,44 @@ class QmpMonitorTests(unittest.TestCase):
                         self.assertIsNone(monitor.request_quit(budget))
                         quit_returned.set()
                     self.assertEqual(channel.fileno(), -1)
+
+    def test_final_collector_refusal_prevents_continue(self):
+        def scenario(peer):
+            peer.negotiate()
+            peer.status("prelaunch")
+            peer.expect_closed()
+
+        def refuse():
+            raise RuntimeError("collector unavailable")
+
+        with self.script(scenario) as channel, self.monitor(channel) as monitor:
+            with self.assertRaisesRegex(RuntimeError, "collector unavailable"):
+                monitor.resume_paused(self.budget(), before_continue=refuse)
+            self.assertEqual(channel.fileno(), -1)
+
+    def test_diskless_refuses_an_event_queued_after_the_final_status_read(self):
+        status_read, queued = Event(), Event()
+
+        def scenario(peer):
+            peer.negotiate()
+            peer.status("prelaunch")
+            peer.reply(peer.command("query-block"), [])
+            peer.reply(peer.command("query-pci"), [{"bus": 0, "devices": Q35_DEVICES}])
+            peer.reply(peer.command("query-rx-filter"), [])
+            peer.status("prelaunch")
+            self.assertTrue(status_read.wait(2))
+            peer.send(wire({"event": "STOP", "timestamp": {"seconds": 0, "microseconds": 1}}))
+            queued.set()
+            peer.expect_closed()
+
+        def final_check():
+            status_read.set()
+            self.assertTrue(queued.wait(2))
+
+        with self.script(scenario) as channel, self.monitor(channel) as monitor:
+            monitor.require_diskless_q35(self.budget())
+            with self.assertRaises(QmpMonitorError):
+                monitor.resume_paused(self.budget(), before_continue=final_check)
 
     def test_unsafe_status_never_sends_cont_and_disables_the_adopted_monitor(self):
         for status, running in (("running", True), ("inmigrate", False), ("shutdown", False)):

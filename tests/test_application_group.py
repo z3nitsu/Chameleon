@@ -26,6 +26,7 @@ from chameleon.application_vm import _argv
 from chameleon.config import ConfigurationError
 from chameleon.controller import Budget, ContainmentRejected
 from chameleon.evidence_manifest import canonical_json
+from chameleon.virtualization import PreflightError
 from test_application_run import image, stage_facts
 from test_application_services import BASE, DNS
 
@@ -107,6 +108,7 @@ class SharedGuestTests(unittest.TestCase):
                 service.checkpoint = saved.append
                 peer = service.attach(stack)
                 service.start(Budget("test", monotonic() + 3))
+                service.release()
                 peer.sendall(raw)
                 peer.shutdown(socket.SHUT_WR)
                 if valid:
@@ -128,6 +130,45 @@ class SharedGuestTests(unittest.TestCase):
             peer.close()
             service.finish()
             self.assertFalse(service.admitted)
+
+    def test_worker_failure_breaks_the_pending_group_barrier(self):
+        barrier = Barrier(2)
+        service = channel(barrier)
+        service.stream = Mock()
+        with patch("chameleon.application_channel._input_pending", side_effect=OSError("closed")), \
+                self.assertRaises(BrokenBarrierError):
+            service.start(Budget("test", monotonic() + 3))
+        self.assertTrue(barrier.broken)
+        self.assertFalse(service.admitted)
+        self.assertFalse(service.finish()["complete"])
+        service.stream.close.assert_called_once_with()
+
+    def test_failed_collector_cannot_pass_a_released_barrier(self):
+        closed = Event()
+        service = channel(Barrier(1, action=lambda: self.assertTrue(closed.wait(2))))
+        service.stream = Mock()
+        service.stream.close.side_effect = closed.set
+        with patch("chameleon.application_channel._input_pending", return_value=True), \
+                self.assertRaises((BrokenBarrierError, PreflightError)):
+            service.start(Budget("test", monotonic() + 3))
+        self.assertFalse(service.admitted)
+        self.assertFalse(service.finish()["complete"])
+
+    @unittest.skipUnless(sys.platform == "linux", "anonymous AF_UNIX streams")
+    def test_input_or_disconnect_after_admission_blocks_first_start(self):
+        for frame in (b"", b"D", pack("!cH", b"D", len(DNS)) + DNS):
+            with self.subTest(size=len(frame)), ExitStack() as stack:
+                service = channel(Barrier(1))
+                peer = service.attach(stack)
+                service.start(Budget("test", monotonic() + 3))
+                if frame:
+                    peer.sendall(frame)
+                else:
+                    peer.close()
+                with self.assertRaises(PreflightError):
+                    service.release()
+                self.assertEqual(service.finish(), {"complete": False, "attempts": []})
+                self.assertTrue(service.admission.broken)
 
     def test_validate_drop_schedule_timing_and_completeness(self):
         policy = replace(BASE, delay_ms=5)

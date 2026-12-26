@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bounded QMP on one already verified and exclusively held connected stream."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -43,6 +43,7 @@ class _Command(StrEnum):
     QUERY_STATUS = "query-status"
     QUERY_PCI = "query-pci"
     QUERY_BLOCK = "query-block"
+    QUERY_RX_FILTER = "query-rx-filter"
     CONTINUE = "cont"
     QUIT = "quit"
 
@@ -122,6 +123,8 @@ class _QmpMonitor:
         self._lock = Lock()
         self._received = bytearray()
         self._request_id = 0
+        self._diskless = False
+        self._start_invalidated = False
 
     def _close(self) -> None:
         if self._open:
@@ -201,6 +204,16 @@ class _QmpMonitor:
             raise QmpMonitorError("QMP reply does not contain a valid success object")
         return result
 
+    def _require_quiet_prelaunch(self) -> None:
+        if self._start_invalidated or self._received:
+            raise QmpMonitorError("Unexpected event or partial reply before first guest start")
+        # The last read may have ended at an exact record boundary.
+        try:
+            self._channel.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return
+        raise QmpMonitorError("Pending QMP traffic or disconnect before first guest start")
+
     def _request(self, command: _Command, budget: Budget) -> object:
         if type(command) is not _Command or self._request_id == _MAX_INTEGER:
             raise QmpMonitorError("QMP command or request sequence is outside the reviewed profile")
@@ -211,6 +224,9 @@ class _QmpMonitor:
                 raise QmpMonitorError("QMP sent a response without an outstanding request")
             events = self._count_event(buffered, events)
 
+        if command is _Command.CONTINUE and self._diskless:
+            self._require_quiet_prelaunch()
+            self._start_invalidated = True
         self._request_id += 1
         request = {"execute": command.value, "id": self._request_id}
         self._write(json.dumps(request, separators=(",", ":")).encode("ascii") + b"\r\n", budget)
@@ -228,11 +244,12 @@ class _QmpMonitor:
             # Keep a fully parsed matching ACK even if cancellation arrives now.
             return reply["return"]
 
-    @staticmethod
-    def _count_event(message: dict[str, object], events: int) -> int:
+    def _count_event(self, message: dict[str, object], events: int) -> int:
         if events == _MAX_EVENTS_PER_COMMAND:
             raise QmpMonitorError("QMP command exceeds its asynchronous event limit")
         _check_event(message)
+        if message["event"] in ("RESUME", "STOP", "RESET", "SHUTDOWN", "SUSPEND", "WAKEUP"):
+            self._start_invalidated = True
         return events + 1
 
     def _expect_empty_ack(self, command: _Command, budget: Budget) -> None:
@@ -281,13 +298,23 @@ class _QmpMonitor:
                 remaining.remove(key)
             if remaining:
                 raise QmpMonitorError("Incomplete guest PCI inventory")
+            if self._request(_Command.QUERY_RX_FILTER, budget) != []:
+                raise QmpMonitorError("Unexpected guest receive filters")
+            self._require_quiet_prelaunch()
+            self._diskless = True
 
-    def resume_paused(self, budget: Budget) -> None:
-        """Require a fresh paused observation before sending one continue request."""
+    def resume_paused(self, budget: Budget, *, before_continue: Callable[[], None] | None = None) -> None:
+        """Require an admitted diskless guest to remain in prelaunch until first start."""
         with self._operation(budget):
             status = self._status(budget)
+            if self._diskless and status.status != "prelaunch":
+                raise QmpMonitorError("Diskless guest left prelaunch before first start")
             if status.running or status.status not in ("paused", "prelaunch"):
                 raise QmpMonitorError("QMP did not report a resumable paused state")
+            if before_continue is not None:
+                if self._diskless:
+                    self._require_quiet_prelaunch()
+                before_continue()
             self._expect_empty_ack(_Command.CONTINUE, budget)
 
     def request_quit(self, budget: Budget) -> None:

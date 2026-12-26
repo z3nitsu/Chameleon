@@ -209,9 +209,10 @@ def provision(
                                 **(channel.identity if channel else {})})
             if channel:
                 channel.start(budget)
-                check_paused()
+            # Admission journaling and service startup can both delay first start.
+            check_paused()
             budget.check()
-            qmp.resume_paused(budget)
+            qmp.resume_paused(budget, before_continue=channel.release if channel else None)
             record("resumed", {"acknowledged": True})
             _wait_child_clean_exit(child, pidfd, identity.pid, budget)
     if channel and not channel.complete:

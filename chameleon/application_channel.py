@@ -4,9 +4,10 @@
 from collections.abc import Callable
 from contextlib import ExitStack
 from hashlib import sha256
+import select
 import socket
 from struct import Struct
-from threading import Barrier, BrokenBarrierError, Thread
+from threading import Barrier, BrokenBarrierError, Event, Thread
 from time import monotonic, monotonic_ns
 
 from .application_services import LIMITS, MAX_EXCHANGES, ServicePort
@@ -14,6 +15,17 @@ from .controller import Budget
 from .virtualization import PreflightError
 
 _FRAME = Struct("!cH")
+
+
+def _input_pending(stream: socket.socket, timeout_ms: int) -> bool:
+    try:
+        if hasattr(select, "poll"):
+            poll = select.poll()
+            poll.register(stream, select.POLLIN)
+            return bool(poll.poll(timeout_ms))
+        return bool(select.select([stream], [], [], timeout_ms / 1000)[0])
+    except (ValueError, OSError) as exc:
+        raise PreflightError("Cannot check the private service channel") from exc
 
 
 def _read(stream: socket.socket, length: int, budget: Budget, *, allow_eof: bool = False) -> bytes:
@@ -40,6 +52,9 @@ class ServiceChannel:
         self.admission = admission
         self.identity = {"service_channels": 1, "session": session, "group_sha256": group_digest}
         self.worker: Thread | None = None
+        self._started = Event()
+        self._released = Event()
+        self._stopped = Event()
         self.complete = False
         self.admitted = False
         self.checkpoint: Callable[[dict], None] | None = None
@@ -57,16 +72,41 @@ class ServiceChannel:
         budget.check()
         self.worker = Thread(target=self._serve, args=(budget,))
         self.worker.start()
+        if not self._started.wait(timeout=min(15, budget.deadline - monotonic())):
+            self.admission.abort()
+            budget.check()
+            raise PreflightError("Shared service worker failed to start")
         try:
             self.admission.wait(timeout=min(15, budget.deadline - monotonic()))
         except BrokenBarrierError:
             budget.check()
             raise
-        self.admitted = True
         budget.check()
+        self._require_ready()
+        self.admitted = True
+
+    def _require_ready(self) -> None:
+        """Refuse first start if the shared collector stopped or a peer withdrew."""
+        if (self._stopped.is_set() or self.worker is None or not self.worker.is_alive()
+                or self.admission.broken or self._released.is_set() or _input_pending(self.stream, 0)
+                or self._stopped.is_set()):
+            self.admission.abort()
+            raise PreflightError("Shared service channel unavailable before first start")
+
+    def release(self) -> None:
+        if not self.admitted:
+            raise PreflightError("Service admission has not finished")
+        self._require_ready()
+        self._released.set()
 
     def _serve(self, budget: Budget) -> None:
         try:
+            self._started.set()
+            # Never consume a partial request while the guest should be stopped.
+            while not self._released.is_set():
+                budget.check()
+                if self._stopped.is_set() or (_input_pending(self.stream, 50) and not self._released.is_set()):
+                    raise PreflightError("Unexpected service channel activity before first start")
             while header := _read(self.stream, _FRAME.size, budget, allow_eof=True):
                 op, size = _FRAME.unpack(header)
                 if op not in LIMITS or size > LIMITS[op]:
@@ -108,9 +148,15 @@ class ServiceChannel:
         except (OSError, RuntimeError, ValueError):
             self.complete = False
         finally:
+            self._stopped.set()
             self.stream.close()
+            if not self._released.is_set():
+                self.complete = False
+                self.admission.abort()
 
     def finish(self) -> dict:
+        if not self._released.is_set():
+            self._stopped.set()
         if self.worker is not None and self.worker.ident is not None:
             self.worker.join(timeout=1)
             if self.worker.is_alive():

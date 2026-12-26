@@ -62,6 +62,7 @@ class TLSJournalTests(unittest.TestCase):
                 peer = service.attach(stack)
                 peer.settimeout(3)
                 service.start(Budget("tls", monotonic() + 4))
+                service.release()
                 peer.sendall(pack("!cH", b"T", 1) + b"\x16")
                 self.assertEqual(peer.recv(3), pack("!cH", b"T", 0))
                 self.assertEqual(len(saved), 1)
@@ -143,6 +144,7 @@ class TLSRecoveryTests(unittest.TestCase):
                 for name in ("dispatch", "owner", "admitted", "resumed"):
                     record(name, facts[name])
                 channel.start(budget)
+                channel.release()
                 peer.settimeout(3)
                 peer.sendall(pack("!cH", b"T", 1) + b"\x16")
                 self.assertEqual(peer.recv(3), b"")
