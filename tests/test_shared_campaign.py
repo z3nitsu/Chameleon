@@ -25,6 +25,7 @@ from chameleon.comparison_verification import verify_comparison_report
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
 from chameleon.html_report import _verified_html
+from chameleon.linux_file_publication import rename_noreplace
 from chameleon.shared_campaign import plan_shared_campaign, run_shared_campaign, verify_shared_campaign
 from test_application_group import observation
 from test_application_roster import save
@@ -283,18 +284,13 @@ class SharedCampaignTests(unittest.TestCase):
         self.assertTrue(verify_shared_campaign(dest, self.evidence, rebuilt["campaign_sha256"])["ok"])
         self.assertFalse((self.output / "campaign.json").exists())
 
-    def test_rebuild_from_separate_receipt_after_controller_exits_during_publication(self):
+    def crash_controller(self, target, hook):
         plan = self.preview()["plan_sha256"]
         receipt = self.output.parent / "receipts" / "records.json"
         receipt.parent.mkdir(mode=0o700)
 
         def controller():
-            def crash_after_install(*args, **kwargs):
-                self.assertTrue(receipt.is_file())
-                _comparison(*args, **kwargs)
-                os._exit(37)
-
-            with patch("chameleon.shared_campaign_records._comparison", crash_after_install):
+            with patch(target, lambda *args, **kwargs: hook(receipt, *args, **kwargs)):
                 self.start(plan_sha256=plan, records_receipt=receipt)
 
         # Inherit the scripted guest providers and keep the abrupt exit confined to this child.
@@ -308,10 +304,9 @@ class SharedCampaignTests(unittest.TestCase):
                 child.kill()
                 child.join(5)
             child.close()
+        return plan, receipt
 
-        self.assertFalse((self.output / "campaign.json").exists())
-        self.assertEqual({p.name for p in self.output.glob("comparison-*")},
-                         {"comparison-02-alpha.json", "comparison-02-alpha.html"})
+    def rebuild_from_receipt(self, plan, receipt):
         saved = json.loads(receipt.read_bytes())
         self.assertEqual(saved["plan_sha256"], plan)
 
@@ -330,6 +325,65 @@ class SharedCampaignTests(unittest.TestCase):
         sealed = {"schema_version": 1, "plan_sha256": plan, "sessions": verified["sessions"]}
         self.assertEqual(saved["records_sha256"], sha256(canonical_json(sealed)).hexdigest())
         self.assertEqual(originals(), before)
+        return dest, rebuilt["campaign_sha256"]
+
+    def interrupt_receipt(self, *, renamed):
+        def interrupt(receipt, directory_fd, source, destination):
+            publishing = destination == receipt.name and os.path.samestat(os.fstat(directory_fd), receipt.parent.stat())
+            if publishing and not renamed:
+                os._exit(37)
+            rename_noreplace(directory_fd, source, destination)
+            if publishing:
+                os._exit(37)
+
+        plan, receipt = self.crash_controller("chameleon.linux_file_publication.rename_noreplace", interrupt)
+        retained, = receipt.parent.iterdir()
+        self.assertEqual(json.loads(retained.read_bytes())["plan_sha256"], plan)
+        self.assertEqual(len(list(self.output.glob("session-*.json"))), 4)
+        self.assertEqual(len(list(self.evidence.glob("*/manifest.json"))), 8)
+        self.assertFalse(any(self.output.glob("comparison-*")))
+        self.assertFalse((self.output / "campaign.json").exists())
+
+        dest = self.output.parent / "rebuilt"
+        dest.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ConfigurationError, "exactly one export or campaign digest"):
+            rebuild_campaign(self.output, self.evidence, dest, plan)
+        self.assertFalse(any(dest.iterdir()))
+        return retained, receipt
+
+    def test_exit_before_export_receipt_rename_leaves_only_staging_file(self):
+        pending, receipt = self.interrupt_receipt(renamed=False)
+        self.assertFalse(receipt.exists())
+        self.assertRegex(pending.name, r"^\.receipt-[0-9a-f]{32}\.pending$")
+
+    def test_exit_after_receipt_rename_leaves_unconfirmed_name_before_directory_sync(self):
+        retained, receipt = self.interrupt_receipt(renamed=True)
+        self.assertEqual(retained, receipt)
+
+    def test_rebuild_from_separate_receipt_after_controller_exits_during_publication(self):
+        def after_comparison(receipt, *args, **kwargs):
+            self.assertTrue(receipt.is_file())
+            _comparison(*args, **kwargs)
+            os._exit(37)
+
+        plan, receipt = self.crash_controller("chameleon.shared_campaign_records._comparison", after_comparison)
+        self.assertFalse((self.output / "campaign.json").exists())
+        self.assertEqual({p.name for p in self.output.glob("comparison-*")},
+                         {"comparison-02-alpha.json", "comparison-02-alpha.html"})
+        self.rebuild_from_receipt(plan, receipt)
+
+    def test_rebuild_after_index_installation_without_acknowledgement(self):
+        def after_write(receipt, path, data):
+            _write(path, data)
+            if path == self.output / "campaign.json":
+                self.assertTrue(receipt.is_file())
+                os._exit(37)
+
+        plan, receipt = self.crash_controller("chameleon.shared_campaign._write", after_write)
+        installed = (self.output / "campaign.json").read_bytes()
+        dest, digest = self.rebuild_from_receipt(plan, receipt)
+        self.assertEqual(installed, (dest / "campaign.json").read_bytes())
+        self.assertTrue(verify_shared_campaign(self.output, self.evidence, digest)["ok"])
 
     def test_receipt_facts_are_checked_even_when_artifact_hash_matches(self):
         pin = self.start()["campaign_sha256"]

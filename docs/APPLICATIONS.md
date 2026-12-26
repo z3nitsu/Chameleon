@@ -469,6 +469,16 @@ The [shared campaign regression](../tests/test_shared_campaign.py) exercises abr
 5. Boot a clean offline reader with a new boot ID, no guest runtime, application inputs, TLS private keys or network adapters. Present the recovered copies read-only. Verify the saved identities and [diagnose](#diagnose-an-interrupted-campaign) the records. Require complete evidence and a missing index. A wrong export digest must leave a fresh destination empty.
 6. [Rebuild](#rebuild-missing-campaign-reports) using the trusted export digest. Verify every run ID, receipt and manifest, the ordered cohorts and the surviving report bytes. Repeat into another empty directory using the returned campaign digest. Require byte-identical trees, unchanged original inputs and clean offline filesystem checks on the recovered copies.
 
+For the following additional trials, use a fresh campaign each time. Instrument only the test controller and confirm it has emitted no success reply before interrupting it. Keep the same disk, retirement and offline checks.
+
+| Interruption point | Expected recovery |
+| --- | --- |
+| After syncing the staged export receipt and its directory, before rename | Preserve the private pending file. Expect complete checkpoints and evidence, no final receipt, no comparisons and no index. |
+| Immediately after receipt rename, before the next directory sync | The final name is visible to the running system. After power loss either name may survive. Neither filename establishes that publication was confirmed. |
+| After the index write, directory sync and readback, before the command replies | Use the independently retained export digest to rebuild in a new directory. Compare every file byte for byte, then verify the original campaign using the digest returned by the rebuild. |
+
+In the first two trials, withhold any independent export or campaign digest. Require diagnosis to report the missing index and refuse to treat the plan alone as proof of the exported runs. Confirm that reconstruction with a missing or incorrect digest leaves the destination empty. Never promote a pending file or derive a trusted digest from the output under review.
+
 Report an incomplete export or unconfirmed retirement separately. Reconstruction cannot repair missing evidence. Abrupt VM termination tests the configured virtual storage stack and cannot establish physical power-loss guarantees.
 
 ### Verify an entire shared session
