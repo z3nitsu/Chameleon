@@ -15,6 +15,7 @@ from unittest.mock import DEFAULT, Mock, patch
 from uuid import uuid4
 
 from chameleon.__main__ import main
+from chameleon.application_repair import enroll_storage, storage_health
 from chameleon.application_roster import recover_shared, verify_shared
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
@@ -81,6 +82,49 @@ class SharedRecoveryTests(unittest.TestCase):
         for row in report["machines"].values():
             self.assertEqual((row["outcome"], row["cleanup"]), ("interrupted", "retired"))
         self.assertEqual(self.recover(self.members[::-1]), dict(report, recovered=[]))
+
+    def test_pinned_inventory_retries_after_one_unavailable_group(self):
+        base = self.fixture.root
+        state, witness, inventory = base / "state", base / "witness", base / "groups.json"
+        for path in (state, witness):
+            path.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, CHAMELEON_STORAGE_STATE=str(state),
+                                     CHAMELEON_STORAGE_WITNESS=str(witness)))
+        self.enterContext(patch("chameleon.application_registry._check_devices", return_value=None))
+
+        def selection(session, members):
+            return dict(plan=str(self.fixture.path), plan_sha256=self.fixture.pin, session=session,
+                        members=[dict(root=str(root), run_id=run,
+                                      enrollment_sha256=enroll_storage(root)["enrollment_sha256"])
+                                 for root, run in members])
+
+        session = uuid4().hex
+        others = [pending(self.fixture.member("alpha", index=0, session=session)),
+                  pending(self.fixture.member(session=session))]
+        raw = canonical_json(dict(version=1, groups=[selection(SESSION, self.members), selection(session, others)]))
+        roster.save(inventory, raw)
+
+        def invoke(statuses):
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                result = main(["application", "recover-groups", str(inventory), "--sha256", sha256(raw).hexdigest()])
+            self.assertEqual(result, int("blocked" in statuses), err.getvalue())
+            self.assertNotIn(str(base), out.getvalue() + err.getvalue())
+            groups = json.loads(out.getvalue())["groups"]
+            self.assertEqual([g["status"] for g in groups], statuses)
+            for group in groups:
+                if group["status"] != "blocked":
+                    self.assertFalse(group["report"]["group_ok"])
+            return groups
+
+        root = self.alpha[0]
+        offline = root.rename(base / "offline")
+        first = invoke(["blocked", "recovered"])
+        offline.rename(root)
+        self.assertTrue(storage_health(root)["quarantined"])
+        second = invoke(["recovered", "verified"])
+        self.assertEqual(first[1]["report"]["machines"], second[1]["report"]["machines"])
+        self.assertFalse(storage_health(root)["quarantined"])
+        invoke(["verified", "verified"])
 
     def test_preflight_refuses_crossed_rosters_before_publication(self):
         self.refused([self.alpha])

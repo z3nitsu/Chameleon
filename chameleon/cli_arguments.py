@@ -96,6 +96,10 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     export.add_argument("evidence", type=Path, help="Separate private evidence root")
     recover = intake.add_parser("recover", help="Reconcile an interrupted run without starting a guest", allow_abbrev=False)
     recover.add_argument("runs", type=Path, help="Private run root from the guest profile")
+    recover.add_argument("--idle-incident-sha256", action="append", help="Confirm an independently verified idle incident")
+    groups = intake.add_parser("recover-groups", help="Reconcile independent witnessed sessions", allow_abbrev=False)
+    groups.add_argument("inventory", type=Path, help="Private recovery inventory")
+    groups.add_argument("--sha256", required=True, action="append", help="Reviewed digest of exact inventory bytes")
     for action, description in (
         ("enroll-storage", "Bind a run root to CHAMELEON_STORAGE_STATE on a separate volume"),
         ("storage-health", "Probe both enrolled filesystems without clearing quarantine"),

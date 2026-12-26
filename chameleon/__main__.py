@@ -125,10 +125,23 @@ def main(argv: list[str] | None = None) -> int:
                     operation = {"enroll-storage": enroll_storage, "storage-health": storage_health,
                                  "begin-repair": begin_repair}[args.action]
                     output = operation(args.runs)
+            elif args.action == "recover-groups":
+                from .application_coordinator import recover_groups
+
+                if len(args.sha256) != 1:
+                    raise ConfigurationError("Supply --sha256 exactly once")
+                output = recover_groups(args.inventory, args.sha256[0])
+                print(json.dumps(output, indent=2, sort_keys=True))
+                return 0 if output["ok"] else 1
             elif args.action == "recover":
                 from .application_run import recover_application
 
-                output = recover_application(args.runs)
+                if args.idle_incident_sha256:
+                    if len(args.idle_incident_sha256) != 1:
+                        raise ConfigurationError("Supply --idle-incident-sha256 at most once")
+                    output = recover_application(args.runs, idle_incident=args.idle_incident_sha256[0])
+                else:
+                    output = recover_application(args.runs)
             elif args.action in ("verify-run", "export-trace"):
                 if len(args.receipt_sha256) != 1:
                     raise ConfigurationError("Supply --receipt-sha256 exactly once")
