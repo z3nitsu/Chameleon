@@ -173,7 +173,7 @@ Each explicit world boots the same image with a loopback-only resolver file. Bla
 
 ## Run a comparison campaign
 
-In the v0.3 development build, a campaign compares the same application in two or three [standalone worlds](#isolated-application-worlds). The first world is the baseline. Choose 2 to 8 runs per world. The controller completes the baseline first, then each candidate in order. Each launch starts a fresh zero-NIC guest. The guest image stays fixed throughout. The shared provider's HTTPS, delay and packet shaping policies require a [separate enrollment](#shared-services-for-isolated-guests).
+In the v0.3 development build, a standalone campaign compares the same application in two or three [standalone worlds](#isolated-application-worlds). The first world is the baseline. Choose 2 to 8 runs per world. The controller completes the baseline first, then each candidate in order. Each launch starts a fresh zero-NIC guest. The guest image stays fixed throughout. For HTTPS, configurable delay or packet loss, [run a shared service campaign](#run-a-shared-service-campaign).
 
 Start with the imported world example and its matching [profile](#prepare-a-guest-profile). On the qualified Linux host, run the preview as the intended unprivileged operator.
 
@@ -241,7 +241,7 @@ Run each group with its own enrollment, test key, certificate and run roots. Use
 
 `application capacity` reports the number of slots already held as `reserved_guests`. Planning and capacity inspection never retain slots. A launch claims the whole group before preparing images, checks capacity again before dispatch and holds its slots until all its workers finish. Under a four-CPU limit, two groups of two can use the full CPU budget. Another pair must wait until at least two slots are available. A refused launch exits without queueing or retrying.
 
-Each controller charges every other reserved guest against its local estimate and every selected journal filesystem. This deliberately leaves extra headroom when groups use separate devices or cgroups, or when a running guest is already reflected in memory and task counters. Claims coordinate `run-shared` processes only. Use external resource limits for different accounts, separate temporary namespaces, standalone runs and other workloads.
+Each controller charges every other reserved guest against its local estimate and every selected journal filesystem. This deliberately leaves extra headroom when groups use separate devices or cgroups, or when a running guest is already reflected in memory and task counters. Shared group runs and both campaign runners use this reservation pool. Use external resource limits for different accounts, separate temporary namespaces, individual `application run` launches and other workloads.
 
 If a controller dies, Linux releases its locks. Empty directories can remain and carry no guest identity or run data. Released slots alone cannot prove that a guest has exited. [Recover interrupted journals](#recover-after-interruption) and check retirement before reusing the affected roots.
 
@@ -308,6 +308,71 @@ python -m chameleon application run-shared "$private/group.json" --store "$priva
 The runner checks [capacity](#estimate-shared-guest-capacity) before preparing images and again before launch. Each VM uses one vCPU. All members must pass paused admission before any can resume. Resume and retirement are independent, so a failed group may contain completed runs. Inspect each machine's `outcome`, `cleanup`, `service_complete` and `attempts` when present. Preserve the group result and individual receipt pins privately. Use [shared recovery](#recover-an-admitted-session) for a fully admitted group.
 
 The controller submits all guest workers before allowing any of them to open a run root. If a worker cannot be started during submission, the entire launch is refused. A later failure can leave individual journals. Cancellation releases workers waiting at paused admission and each owner still attempts retirement. Check cleanup before retrying.
+
+### Run a shared service campaign
+
+The v0.3 development build runs 2 to 8 ordered group enrollments with 2 to 8 sessions each. The first group is the baseline. Each session starts a fresh simulator and runs its enrolled guests concurrently. Sessions execute sequentially. The controller reserves one roster's capacity and checks host headroom and journal space before every session.
+
+Start with the [test origin](#prepare-a-test-origin), its imported HTTPS example and matching guest profiles. Make three private copies of `group.json` named as shown below. Set the four policy fields for each machine. Use a separate campaign for [packet shaping](#shape-packets-inside-each-guest) by configuring version 2 and the same reviewed scheduler in **all** copies.
+
+| Enrollment | Machine | `broken` | `delay_ms` | `loss_percent` | `seed` | Expected fixture result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `control.json` | both | false | 0 | 0 | 1 | HTTPS 200 and `secure.tmp` |
+| `delayed.json` | alpha | false | 3 | 0 | 1 | Slow Internet with HTTPS 200 |
+| `delayed.json` | beta | true | 2 | 0 | 1 | Custom with NXDOMAIN, HTTPS 503 and `unavailable.tmp` |
+| `loss.json` | alpha | false | 0 | 100 | 239 | DNS timeout and `dns-timeout.tmp` |
+| `loss.json` | beta | false | 4 | 0 | 1 | Slow Internet with HTTPS 200 |
+
+Keep the environment, certificate, shaping layer, machine IDs and each machine's profile and boot inputs fixed. Different machines may use different applications. A candidate must change at least one machine's policy. Use repeats for identical controls. The controller compares by machine ID, even if the enrollment lists the machines in a different order.
+
+In Bash, preview the schedule as the unprivileged operator on the qualified Linux host.
+
+```bash
+schedule=(--store "$private/objects" --repeat 2
+  --group "$private/control.json" --group "$private/delayed.json" --group "$private/loss.json")
+umask 077
+python -m chameleon campaign plan-shared "${schedule[@]}" > "$private/shared-preview.json"
+cat "$private/shared-preview.json"
+```
+
+Review the ordered enrollments, counts, policy of every guest and all boot pins. Keep the top-level `plan_sha256` as `PLAN` and the preview separately from both destination directories. The example schedules six sessions with two guests each. The private test key is needed only at launch. Use two new empty private directories outside the application store and every run root.
+
+```bash
+mkdir -m 700 "$private/shared-reports" "$private/shared-evidence"
+destinations=(--output "$private/shared-reports" --evidence "$private/shared-evidence")
+python -m chameleon campaign run-shared "${schedule[@]}" "${destinations[@]}" \
+  --private-key "$private/key.pem" --plan-sha256 "$PLAN" --authorize-guests
+```
+
+Save the result privately. Keep its `campaign_sha256` independently as `CAMPAIGN`. Verify both directories with the same software version on Linux. This check uses the sealed evidence and report files alone.
+
+```bash
+python -m chameleon campaign verify-shared "${destinations[@]}" --campaign-sha256 "$CAMPAIGN"
+```
+
+Each candidate produces one JSON and one HTML report per machine. For example, `comparison-02-beta.html` compares beta's first two control runs with its two delayed, unavailable runs. The candidate number distinguishes different Slow Internet policies. Check the `application_network` layer and measurements alongside `application_responses`. At full response loss the simulator receives the DNS request and drops its reply. At full packet loss the guest queue can drop the first request before it reaches the simulator. Missing HTTPS observations in either case cannot establish a changed HTTPS status.
+
+The controller writes `plan.json`, a reusable `group-NN.json` preview for each enrollment and a `session-NN.json` checkpoint after each dispatch. Only complete rosters with distinct runs, confirmed retirement and complete service collection can enter comparisons. Campaign success describes collection and verification. Inspect `group_ok`, `run_ok`, TLS starts, queue counters and response coverage for application outcomes. Each guest exit or signal remains visible even when the campaign succeeds.
+
+If a campaign stops, preserve stdout, the output and evidence directories and every machine's run root. A failed publication can leave a partial report or return receipt pins only on stdout. Use the matching `group-NN.json` and its independently reviewed group digest for [session verification](#verify-an-entire-shared-session) or [recovery](#recover-an-admitted-session). To recover the group digests from the approved preview, check the entire schedule against the original `PLAN` pin first.
+
+```bash
+python -I - "$private/shared-preview.json" "$PLAN" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+plan = json.loads(Path(sys.argv[1]).read_bytes())["plan"]
+if digest(plan) != sys.argv[2]:
+    raise SystemExit("Campaign plan digest mismatch")
+for number, group in enumerate(plan["groups"], 1):
+    print(f"group-{number:02}.json", digest(group))
+PY
+```
+
+Recovery never launches the remaining sessions. Start any later campaign with fresh destinations.
 
 ### Verify an entire shared session
 

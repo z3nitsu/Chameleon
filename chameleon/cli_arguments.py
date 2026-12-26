@@ -54,19 +54,29 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
     plan = actions.add_parser("plan", help="Preview ordered cohorts without launching guests", allow_abbrev=False)
     run = actions.add_parser("run", help="Run a reviewed schedule sequentially on Linux", allow_abbrev=False)
     verify = actions.add_parser("verify", help="Recompute comparisons from retained evidence", allow_abbrev=False)
+    shared_plan = actions.add_parser("plan-shared", help="Preview ordered shared service groups", allow_abbrev=False)
+    shared_run = actions.add_parser("run-shared", help="Run reviewed shared service groups on Linux", allow_abbrev=False)
+    shared_verify = actions.add_parser("verify-shared", help="Verify retained shared campaign evidence", allow_abbrev=False)
     for command in (plan, run):
         command.add_argument("--profile", type=Path, action=_Once, required=True, help="Private guest profile")
-        command.add_argument("--store", type=Path, action=_Once, required=True, help="Private application store")
         command.add_argument("--sha256", action=_Once, required=True, help="Approved application digest")
         command.add_argument("--worlds", action=_Once, required=True,
                              help="Comma-separated worlds with the baseline first. Choose from " + ", ".join(APPLICATION_WORLDS))
-        command.add_argument("--repeat", type=int, action=_Once, required=True, help="Runs per world (2 to 8)")
-    for command in (run, verify):
+    for command in (shared_plan, shared_run):
+        command.add_argument("--group", type=Path, action="append", required=True, metavar="FILE",
+                             help="Private enrollment file. Supply 2 to 8 groups, baseline first")
+    shared_run.add_argument("--private-key", type=Path, action=_Once, required=True, metavar="FILE")
+    for command in (plan, run, shared_plan, shared_run):
+        command.add_argument("--store", type=Path, action=_Once, required=True, help="Private application store")
+        command.add_argument("--repeat", type=int, action=_Once, required=True, help="Runs per world or group (2 to 8)")
+    for command in (run, verify, shared_run, shared_verify):
         command.add_argument("--output", type=Path, action=_Once, required=True, help="Private campaign report directory")
         command.add_argument("--evidence", type=Path, action=_Once, required=True, help="Private campaign evidence directory")
-    run.add_argument("--plan-sha256", action=_Once, required=True, help="Reviewed campaign plan digest")
-    run.add_argument("--authorize-guests", action="count", required=True, help="Authorize this complete guest schedule")
-    verify.add_argument("--campaign-sha256", action=_Once, required=True, help="Independently retained campaign digest")
+    for command in (run, shared_run):
+        command.add_argument("--plan-sha256", action=_Once, required=True, help="Reviewed campaign plan digest")
+        command.add_argument("--authorize-guests", action="count", required=True, help="Authorize this complete guest schedule")
+    for command in (verify, shared_verify):
+        command.add_argument("--campaign-sha256", action=_Once, required=True, help="Independently retained campaign digest")
 
 
 def parse_arguments(argv: list[str]) -> argparse.Namespace:
@@ -80,7 +90,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     parser_type = _PrivateArgumentParser if private else argparse.ArgumentParser
     parser = parser_type(prog="python -m chameleon")
     commands = parser.add_subparsers(dest="command", required=True)
-    _campaign_options(commands.add_parser("campaign", help="Compare repeated standalone application worlds", allow_abbrev=False))
+    _campaign_options(commands.add_parser("campaign", help="Compare standalone worlds or shared service groups", allow_abbrev=False))
 
     application = commands.add_parser("application", help="Inspect, retain and provision reviewed Linux applications")
     intake = application.add_subparsers(dest="action", required=True)
@@ -895,7 +905,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     verify_replay.add_argument("--manifest-sha256", help="Previously recorded manifest SHA-256 of the replay")
 
     args = parser.parse_args(argv)
-    if args.command == "campaign" and args.action == "run" and args.authorize_guests != 1:
+    if args.command == "campaign" and args.action in ("run", "run-shared") and args.authorize_guests != 1:
         parser.error("Supply the campaign authorization once")
     if args.command == "paired" and args.action in ("render-baseline", "prepare-baseline"):
         if (args.enrollment is None) != (args.role is None):

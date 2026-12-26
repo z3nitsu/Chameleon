@@ -1,0 +1,408 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Repeated shared sessions with scripted guests and real journals, rosters and reports."""
+
+from contextlib import ExitStack, nullcontext
+from dataclasses import replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+from chameleon.application_campaign import _comparison, _write
+from chameleon.application_group import _dispatch
+from chameleon.application_guest import plan_settings
+from chameleon.application_recovery import lock_root
+from chameleon.application_roster import verify_shared
+from chameleon.application_run import verify_run
+from chameleon.comparison_verification import verify_comparison_report
+from chameleon.config import ConfigurationError
+from chameleon.evidence_manifest import canonical_json
+from chameleon.html_report import _verified_html
+from chameleon.shared_campaign import plan_shared_campaign, run_shared_campaign, verify_shared_campaign
+from test_application_group import observation
+from test_application_roster import save
+from test_application_run import image, stage_facts
+from test_application_trace import journal
+from test_application_worlds import world_console
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid(), "Unprivileged Linux shared guest journals")
+class SharedCampaignTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.store, self.output, self.evidence = root / "store", root / "reports", root / "evidence"
+        self.runs = {name: root / name for name in ("alpha", "beta")}
+        for directory in (self.store, self.output, self.evidence, *self.runs.values()):
+            directory.mkdir(mode=0o700)
+        self.key = root / "key"
+        save(self.key, b"synthetic key")
+        save(root / "cert", b"synthetic certificate")
+        self.groups = root / "baseline", root / "candidate"
+        for path in self.groups:
+            machines = [
+                dict(id=name, profile=str(root / f"{name}.json"), application_sha256="1" * 64,
+                     broken=False, delay_ms=0, loss_percent=0, seed=1)
+                for name in self.runs
+            ]
+            if path == self.groups[1]:
+                machines[0]["delay_ms"] = 25
+                machines[1]["broken"] = True
+            save(path, canonical_json(dict(version=1, environment="team", certificate=str(root / "cert"),
+                                           certificate_sha256="a" * 64, machines=machines)))
+        self.changes = {}
+        self.enterContext(patch("chameleon.application_capacity.shared_capacity",
+                                return_value={"estimated_max_guests": 16}))
+        self.enterContext(patch("chameleon.application_group.prepare_guest", self.prepare))
+        self.enterContext(patch("chameleon.application_services.server_context"))
+        self.provider = self.enterContext(patch("chameleon.application_run.provision", side_effect=self.provision))
+        self.dispatch = self.enterContext(patch("chameleon.shared_campaign._dispatch", wraps=_dispatch))
+
+    def prepare(self, profile, store, pin, *, service, certificate, scheduler, module):
+        settings = plan_settings(None, service, scheduler)
+        settings["profile_sha256"] = sha256(profile.name.encode()).hexdigest()
+        if service.delay_ms:
+            settings.update(self.changes)
+        manifest = journal(b"", run_id="a" * 32, application_sha256=pin, **settings)["plan.json"]
+        return replace(image(self.runs[service.machine]), manifest=manifest, service=service, scheduler=scheduler)
+
+    def provision(self, guest, serial, budget, record, channel):
+        facts = stage_facts()
+        if guest.service.machine == "beta":
+            facts["owner"].update(pid=44, process_inode=92, pidfd_inode=201)
+        facts["admitted"].update(channel.identity)
+        for stage in ("dispatch", "owner", "admitted"):
+            record(stage, facts[stage])
+        channel.admission.wait(timeout=10)
+        channel.admitted = True
+        record("resumed", facts["resumed"])
+        start = dict(attempt=1, started_ns=75, frame_bytes=50, frame_sha256="c" * 64)
+        channel.tls_checkpoint(1, start)
+        channel.tls_starts.append(start)
+        item = observation(channel.port.policy, "https")
+        channel.checkpoint(item)
+        channel.port.attempts.append(item)
+        channel.complete = True
+        facts["retired"]["services"] = dict(complete=True, attempts=[item], tls_starts=[start])
+        raw = (world_console("blackout").replace(b"3 blackout", b"4 shared")
+               .replace(b"NETWORK disabled", b"NETWORK shared").replace(b"END 3", b"END 4"))
+        if guest.scheduler:
+            policy = guest.service
+            queue = f"CHAMELEON NETEM lo 1: 128 {policy.delay_ms} {policy.loss_percent} {policy.seed} 12 0 0\n"
+            raw = (raw.replace(b"4 shared", b"5 packets").replace(b"END 4", b"END 5")
+                   .replace(b"CHAMELEON EXIT", queue.encode() + b"CHAMELEON EXIT"))
+        os.write(serial, raw)
+        record("retired", facts["retired"])
+
+    def preview(self, groups=None, repeat=2):
+        return plan_shared_campaign(self.groups if groups is None else groups, self.store, repeat=repeat)
+
+    def start(self, groups=None, **changes):
+        options = dict(repeat=2, key=self.key, output=self.output, evidence=self.evidence, authorized=True)
+        if "plan_sha256" not in changes:
+            options["plan_sha256"] = self.preview()["plan_sha256"]
+        return run_shared_campaign(groups or self.groups, self.store, **(options | changes))
+
+    def test_review_binds_enrollments_order_repeat_and_guest_inputs(self):
+        review = self.preview()
+        self.assertTrue(review["ok"])
+        self.assertIs(review["execution_allowed"], False)
+        plan, pin = review["plan"], review["plan_sha256"]
+        self.assertEqual(plan["repeat"], 2)
+        self.assertEqual([g["enrollment_sha256"] for g in plan["groups"]],
+                         [sha256(path.read_bytes()).hexdigest() for path in self.groups])
+        self.assertEqual(pin, sha256(canonical_json(plan)).hexdigest())
+        for changes in ({"authorized": False}, {"authorized": 1}, {"plan_sha256": "0" * 64},
+                        {"groups": self.groups[::-1]}, {"repeat": 3}):
+            with self.subTest(changes=changes), self.assertRaises(ConfigurationError):
+                self.start(**({"plan_sha256": pin} | changes))
+        self.groups[1].write_bytes(self.groups[1].read_bytes() + b" ")
+        with self.assertRaises(ConfigurationError):
+            self.start(plan_sha256=pin)
+        self.dispatch.assert_not_called()
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_bounds_and_incompatible_plans(self):
+        for groups in ((), self.groups[:1], self.groups[:1] * 2, self.groups * 5):
+            with self.subTest(groups=groups), self.assertRaises(ConfigurationError):
+                self.preview(groups)
+        for repeat in (True, 1, 2.0, 9):
+            with self.subTest(repeat=repeat), self.assertRaises(ConfigurationError):
+                self.preview(repeat=repeat)
+        candidate = self.groups[1]
+        original = json.loads(candidate.read_bytes())
+        for change in (dict(environment="green"), dict(certificate_sha256="b" * 64),
+                       dict(machines=original["machines"][:1]),
+                       dict(version=2, netem=dict(module=None, module_sha256=None))):
+            save(candidate, canonical_json(original | change))
+            with self.subTest(change=change), self.assertRaises(ConfigurationError):
+                self.preview()
+        save(candidate, canonical_json(original))
+        for change in (dict(profile_sha256="a" * 64), dict(kernel_sha256="b" * 64),
+                       dict(schema_version=2, runtime=dict(loader_sha256="a" * 64, libc_sha256="b" * 64))):
+            self.changes = change
+            with self.subTest(change=change), self.assertRaises(ConfigurationError):
+                self.preview()
+        self.dispatch.assert_not_called()
+
+    def enable_packet_shaping(self):
+        for path in self.groups:
+            group = json.loads(path.read_bytes())
+            group.update(version=2, netem=dict(module=None, module_sha256=None))
+            save(path, canonical_json(group))
+
+    def test_packet_shaping_may_change_delay_with_the_same_scheduler(self):
+        self.enable_packet_shaping()
+        baseline, candidate = self.preview(repeat=8)["plan"]["groups"]
+        first, second = (group["machines"]["alpha"]["plan"] for group in (baseline, candidate))
+        self.assertEqual(first["scheduler"], second["scheduler"])
+        self.assertEqual((first["service"]["delay_ms"], second["service"]["delay_ms"]), (0, 25))
+        self.dispatch.assert_not_called()
+
+    def test_used_and_overlapping_destinations_never_dispatch(self):
+        for changes in (dict(output=self.evidence), dict(output=self.store), dict(evidence=self.runs["beta"])):
+            with self.subTest(changes=changes), self.assertRaises(ConfigurationError):
+                self.start(**changes)
+        for root in (self.output, self.evidence):
+            prior = root / "prior"
+            save(prior, b"retained")
+            with self.assertRaises(ConfigurationError):
+                self.start()
+            self.assertEqual(prior.read_bytes(), b"retained")
+            prior.unlink()
+        self.dispatch.assert_not_called()
+
+    def test_reports_bind_each_machine_to_its_own_repeated_sessions(self):
+        result = self.start()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(result["sessions"]), 4)
+        self.assertEqual(len(result["comparisons"]), 2)
+        self.assertEqual(self.provider.call_count, 8)
+        digests = [sha256(canonical_json(group)).hexdigest() for group in self.preview()["plan"]["groups"]]
+        order = [call.args[2] for call in self.dispatch.call_args_list]
+        self.assertEqual(order, [d for d in digests for _ in range(2)])
+        sessions = {}
+        for machine, root in self.runs.items():
+            for path in root.glob("*/receipt.json"):
+                receipt = json.loads(path.read_bytes())
+                binding = receipt["service_session"]
+                members = sessions.setdefault(binding["session"], {})
+                self.assertNotIn(machine, members)
+                members[machine] = binding["group_sha256"], receipt["run_id"]
+        self.assertEqual(len(sessions), 4)
+        for members in sessions.values():
+            self.assertEqual(members.keys(), self.runs.keys())
+            self.assertEqual(len({digest for digest, run in members.values()}), 1)
+        reports = list(self.output.glob("*.html"))
+        self.assertEqual(len(reports), 2)
+
+        def cohort(machine, digest):
+            return frozenset(s[machine][1] for s in sessions.values() if s[machine][0] == digest)
+
+        remaining = {cohort(machine, digests[0]): machine for machine in self.runs}
+        for html in reports:
+            path = html.with_suffix(".json")
+            report = verify_comparison_report(path, self.evidence)
+            baseline = frozenset(item.experiment_id for item in report.baseline)
+            candidate = {item.experiment_id for item in report.candidate}
+            machine = remaining.pop(baseline)
+            self.assertEqual(candidate, cohort(machine, digests[1]))
+            self.assertEqual((len(baseline), len(candidate)), (2, 2))
+            self.assertEqual(html.read_bytes(), _verified_html(path, self.evidence, None)[1])
+            row, = json.loads(path.read_bytes())["application_responses"]
+            self.assertIs(row["observed_codes_differ"], machine == "beta")
+        self.assertTrue(verify_shared_campaign(self.output, self.evidence, result["campaign_sha256"])["ok"])
+
+    def test_changed_index_reports_and_console_are_refused_offline(self):
+        self.enable_packet_shaping()
+        digest = self.start()["campaign_sha256"]
+        with self.assertRaises(ConfigurationError):
+            verify_shared_campaign(self.output, self.evidence, "0" * 64)
+        html = next(self.output.glob("*.html"))
+        console = next(self.evidence.glob("*/artifact-application-console.raw"))
+        for target in (self.output / "campaign.json", html, html.with_suffix(".json"), console):
+            data = target.read_bytes()
+            target.write_bytes(data + b" ")
+            with self.subTest(target=target), self.assertRaises(ConfigurationError):
+                verify_shared_campaign(self.output, self.evidence, digest)
+            target.write_bytes(data)
+        self.key.unlink()
+        self.assertTrue(verify_shared_campaign(self.output, self.evidence, digest)["ok"])
+        self.assertEqual(self.dispatch.call_count, 4)
+
+    def test_cancellation_after_retirement_prevents_the_next_session(self):
+        def cancel_after_dispatch(*args, cancel):
+            result = _dispatch(*args, cancel=cancel)
+            cancel.set()
+            return result
+
+        self.dispatch.side_effect = cancel_after_dispatch
+        result = self.start()
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.dispatch.call_count, 1)
+        self.assertEqual(len(result["sessions"]), 1)
+        self.assertFalse((self.output / "campaign.json").exists())
+        for root in self.runs.values():
+            receipt, = root.glob("*/receipt.json")
+            self.assertEqual(json.loads(receipt.read_bytes())["cleanup"], "retired")
+
+    def test_cancellation_during_report_publication_skips_remaining_comparisons(self):
+        cancel = Event()
+
+        def compare(*args, **kwargs):
+            result = _comparison(*args, **kwargs)
+            cancel.set()
+            return result
+
+        with patch("chameleon.shared_campaign.cancellation_signals", return_value=nullcontext(cancel)), \
+                patch("chameleon.shared_campaign_records._comparison", side_effect=compare) as comparisons:
+            result = self.start()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "cancelled")
+        self.assertEqual(comparisons.call_count, 1)
+        self.assertEqual(len(result["sessions"]), 4)
+        self.assertFalse((self.output / "campaign.json").exists())
+
+    def test_receipt_facts_are_checked_even_when_artifact_hash_matches(self):
+        pin = self.start()["campaign_sha256"]
+        path = next(self.evidence.glob("*/artifact-application-receipt.raw"))
+        receipt = json.loads(path.read_bytes())
+        receipt["stages"]["retired"]["facts"] = None
+        raw = canonical_json(receipt)
+        save(path, raw)
+        manifest_path = path.parent / "manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        artifact, = [a for a in manifest["artifacts"] if a["artifact_id"] == "application-receipt"]
+        artifact.update(sha256=sha256(raw).hexdigest(), size_bytes=len(raw))
+        save(manifest_path, canonical_json(manifest) + b"\n")
+        with self.assertRaises(ConfigurationError):
+            verify_shared_campaign(self.output, self.evidence, pin)
+
+    def test_failed_second_checkpoint_keeps_both_sessions_and_reusable_group_preview(self):
+        def fail(path, content):
+            if path.name == "session-02.json":
+                raise OSError("private error")
+            _write(path, content)
+
+        with patch("chameleon.shared_campaign._write", side_effect=fail):
+            result = self.start()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "checkpoint-failed")
+        self.assertNotIn("private error", json.dumps(result))
+        self.assertEqual(self.dispatch.call_count, 2)
+        self.assertEqual(len(result["sessions"]), 2)
+        for session in result["sessions"]:
+            members = [(self.runs[name] / item["run_id"], item["receipt_sha256"])
+                       for name, item in session["machines"].items()]
+            report = verify_shared(self.output / "group-01.json", session["plan_sha256"], members)
+            self.assertEqual(report["session"], session["session"])
+        self.assertFalse((self.output / "campaign.json").exists())
+
+    def test_destinations_stay_leased_and_lost_journal_headroom_prevents_next_dispatch(self):
+        def capacity(*_):
+            for root in (self.output, self.evidence):
+                with ExitStack() as stack, self.assertRaises(BlockingIOError):
+                    lock_root(stack, root)
+            if self.dispatch.called:
+                raise ConfigurationError("Insufficient journal space")
+
+        with patch("chameleon.shared_campaign._check_storage", side_effect=capacity):
+            result = self.start()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "admission-failed")
+        self.assertEqual(self.dispatch.call_count, 1)
+        self.assertEqual(len(list(self.evidence.iterdir())), 2)
+        self.assertFalse((self.output / "campaign.json").exists())
+
+    def test_multiple_slow_profiles_use_separate_reports_and_keep_the_same_control(self):
+        extra = self.groups[0].parent / "other"
+        group = json.loads(self.groups[1].read_bytes())
+        group["machines"][0].update(delay_ms=50)
+        group["machines"].reverse()
+        save(extra, canonical_json(group))
+        self.groups += (extra,)
+        result = self.start()
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["sessions"]), 6)
+        self.assertEqual(len(result["comparisons"]), 4)
+        first, second = [verify_comparison_report(self.output / f"comparison-{number:02}-alpha.json",
+                                                   self.evidence) for number in (2, 3)]
+        self.assertEqual(first.baseline, second.baseline)
+        self.assertTrue(set(first.candidate).isdisjoint(second.candidate))
+        self.assertTrue(verify_shared_campaign(self.output, self.evidence, result["campaign_sha256"])["ok"])
+
+    def test_mixed_sessions_stop_dispatch_and_retain_individual_journals(self):
+        prior = []
+
+        def mix(*args, **kwargs):
+            result = _dispatch(*args, **kwargs)
+            if prior:
+                result["machines"]["beta"] = prior[0]["machines"]["beta"]
+            prior.append(result)
+            return result
+
+        self.dispatch.side_effect = mix
+        result = self.start()
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.dispatch.call_count, 2)
+        self.assertFalse((self.output / "campaign.json").exists())
+        for root in self.runs.values():
+            receipts = list(root.glob("*/receipt.json"))
+            self.assertEqual(len(receipts), 2)
+            for path in receipts:
+                self.assertTrue(verify_run(path.parent, sha256(path.read_bytes()).hexdigest())["ok"])
+
+    def test_unconfirmed_member_blocks_the_whole_session_before_export(self):
+        def unresolved(*args, **kwargs):
+            result = _dispatch(*args, **kwargs)
+            result["machines"]["beta"] = {"ok": False, "outcome": "unresolved", "cleanup": "unconfirmed"}
+            return result
+
+        self.dispatch.side_effect = unresolved
+        result = self.start()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "incomplete-session")
+        self.assertEqual(self.dispatch.call_count, 1)
+        saved = json.loads((self.output / "session-01.json").read_bytes())
+        self.assertEqual(saved, result["sessions"][0])
+        self.assertIsNone(saved["machines"]["beta"]["receipt_sha256"])
+        self.assertEqual(saved["machines"]["beta"]["cleanup"], "unconfirmed")
+        self.assertEqual(len(saved["machines"]["alpha"]["receipt_sha256"]), 64)
+        self.assertEqual(list(self.evidence.iterdir()), [])
+        self.assertFalse((self.output / "campaign.json").exists())
+
+    def test_cross_session_and_unplanned_records_are_refused(self):
+        pin = self.start()["campaign_sha256"]
+        first = self.output / "session-01.json"
+        second = self.output / "session-02.json"
+        raw = second.read_bytes()
+        swapped = json.loads(raw)
+        swapped["machines"]["alpha"] = json.loads(first.read_bytes())["machines"]["alpha"]
+        for replacement in (canonical_json(swapped), first.read_bytes(), (self.output / "session-03.json").read_bytes()):
+            save(second, replacement)
+            with self.assertRaises(ConfigurationError):
+                verify_shared_campaign(self.output, self.evidence, pin)
+        save(second, raw)
+        for directory in (self.output, self.evidence):
+            extra = directory / "unknown"
+            extra.touch()
+            with self.assertRaises(ConfigurationError):
+                verify_shared_campaign(self.output, self.evidence, pin)
+            extra.unlink()
+        self.assertTrue(verify_shared_campaign(self.output, self.evidence, pin)["ok"])
+
+    def test_nonzero_application_exits_are_distinct_from_session_completeness(self):
+        raw = world_console("blackout").replace(b"RESULT exit 0", b"RESULT exit 7")
+        with patch("test_shared_campaign.world_console", return_value=raw):
+            result = self.start()
+        self.assertTrue(result["ok"])
+        for session in result["sessions"]:
+            self.assertFalse(session["group_ok"])
+            for member in session["machines"].values():
+                self.assertEqual(member["outcome"], "guest-nonzero")
+                self.assertTrue(member["service_complete"])
+        self.assertTrue(verify_shared_campaign(self.output, self.evidence, result["campaign_sha256"])["ok"])

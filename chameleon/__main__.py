@@ -60,6 +60,35 @@ def _recovery_limits(**options: list[int] | None) -> dict[str, int]:
     return limits
 
 
+def _campaign(args: argparse.Namespace) -> dict[str, object]:
+    if args.action.endswith("-shared"):
+        from .shared_campaign import plan_shared_campaign, run_shared_campaign, verify_shared_campaign
+
+        if args.action == "verify-shared":
+            return verify_shared_campaign(args.output, args.evidence, args.campaign_sha256)
+        groups = tuple(args.group)
+        if args.action == "plan-shared":
+            return plan_shared_campaign(groups, args.store, repeat=args.repeat)
+        return run_shared_campaign(
+            groups, args.store, repeat=args.repeat, key=args.private_key,
+            plan_sha256=args.plan_sha256, authorized=args.authorize_guests == 1,
+            output=args.output, evidence=args.evidence,
+        )
+
+    from .application_campaign import plan_campaign, run_campaign, verify_campaign
+
+    if args.action == "verify":
+        return verify_campaign(args.output, args.evidence, args.campaign_sha256)
+    worlds = tuple(args.worlds.split(","))
+    if args.action == "plan":
+        return plan_campaign(args.profile, args.store, args.sha256, worlds=worlds, repeat=args.repeat)
+    return run_campaign(
+        args.profile, args.store, args.sha256, worlds=worlds, repeat=args.repeat,
+        plan_sha256=args.plan_sha256, authorized=args.authorize_guests == 1,
+        output=args.output, evidence=args.evidence,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_arguments(sys.argv[1:] if argv is None else argv)
     try:
@@ -89,22 +118,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "blackout" and args.action == "measure-storage":
             output = _blackout_storage(args.lab)
         elif args.command == "campaign":
-            from .application_campaign import plan_campaign, run_campaign, verify_campaign
-
-            if args.action == "verify":
-                output = verify_campaign(args.output, args.evidence, args.campaign_sha256)
-            else:
-                worlds = tuple(args.worlds.split(","))
-                if args.action == "plan":
-                    output = plan_campaign(args.profile, args.store, args.sha256, worlds=worlds, repeat=args.repeat)
-                else:
-                    output = run_campaign(
-                        args.profile, args.store, args.sha256, worlds=worlds, repeat=args.repeat,
-                        plan_sha256=args.plan_sha256, authorized=args.authorize_guests == 1,
-                        output=args.output, evidence=args.evidence,
-                    )
-                    print(json.dumps(output, indent=2, sort_keys=True))
-                    return 0 if output["ok"] else 1
+            output = _campaign(args)
+            print(json.dumps(output, indent=2, sort_keys=True))
+            return 0 if output["ok"] else 1
         elif args.command == "application":
             from .applications import import_application, inspect_application, verify_application
 
