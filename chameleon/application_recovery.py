@@ -71,6 +71,20 @@ def recovery_error(exc: Exception, fallback: str) -> ConfigurationError:
     return ConfigurationError(fallback)
 
 
+def _discard_staging(directory: int, pending: str, fd: int, failure: Exception) -> None:
+    # Keep the inode open through cleanup so a replacement cannot reuse its
+    # number. Never sweep leftovers from a different publication.
+    try:
+        current = boot._entry_stat(pending, directory)
+        if current.st_nlink == 1 and os.path.samestat(current, os.fstat(fd)):
+            os.unlink(pending, dir_fd=directory)
+            os.fsync(directory)
+    except FileNotFoundError:
+        pass
+    except OSError as cleanup:
+        failure.add_note(f"Staged journal cleanup failed (errno {cleanup.errno})")
+
+
 @contextmanager
 def _stage_record(directory: int, flags: int, name: str, raw: bytes) -> Iterator[Callable[[], None]]:
     # A killed publisher may leave an uncommitted private temporary file.
@@ -80,7 +94,12 @@ def _stage_record(directory: int, flags: int, name: str, raw: bytes) -> Iterator
 
         def created(fd: int) -> None:
             nonlocal pinned
-            pinned = os.dup(fd)
+            try:
+                pinned = os.dup(fd)
+            except OSError as failure:
+                # Only the creator still holds the file if the descriptor limit was reached.
+                _discard_staging(directory, pending, fd, failure)
+                raise
             handles.callback(os.close, pinned)
 
         try:
@@ -88,26 +107,19 @@ def _stage_record(directory: int, flags: int, name: str, raw: bytes) -> Iterator
             os.fsync(directory)
 
             def install() -> None:
+                nonlocal pinned
                 current = boot._entry_stat(pending, directory)
                 if boot._state(current, exact=True) != boot._state(written, exact=True):
                     raise ConfigurationError("Staged guest journal changed")
                 rename_noreplace(directory, pending, name)
+                pinned = None
+                handles.close()
                 os.fsync(directory)
 
             yield install
         except (OSError, ValueError) as failure:
-            # Keep the inode open through cleanup so a replacement cannot reuse
-            # its number. Never sweep leftovers from a different publication.
             if pinned is not None:
-                try:
-                    current = boot._entry_stat(pending, directory)
-                    if current.st_nlink == 1 and os.path.samestat(current, os.fstat(pinned)):
-                        os.unlink(pending, dir_fd=directory)
-                        os.fsync(directory)
-                except FileNotFoundError:
-                    pass
-                except OSError as cleanup:
-                    failure.add_note(f"Staged journal cleanup failed (errno {cleanup.errno})")
+                _discard_staging(directory, pending, pinned, failure)
             raise
 
 
@@ -246,6 +258,11 @@ class PendingRecovery:
     stage: Callable[[], AbstractContextManager[Callable[[], None]]]
 
 
+def _require_writable(parent: int) -> None:
+    if os.fstatvfs(parent).f_flag & os.ST_RDONLY:
+        raise OSError(errno.EROFS, "Read-only guest run root")
+
+
 @contextmanager
 def prepare_recovery(
     chain: list[boot._Directory], dirs: int, flags: int, validate: Callable[[str, dict, Callable[[str], bytes]], None],
@@ -254,14 +271,14 @@ def prepare_recovery(
     import fcntl
 
     parent = chain[-1].fd
-    if os.fstatvfs(parent).f_flag & os.ST_RDONLY:
-        raise OSError(errno.EROFS, "Read-only guest run root")
+    _require_writable(parent)
     try:
         initial = boot._entry_stat(ACTIVE, parent)
     except FileNotFoundError:
         # A previous final rename may have succeeded before its parent sync failed.
         os.fsync(parent)
         yield None
+        _require_writable(parent)
         return
     with ExitStack() as stack:
         directory = os.open(ACTIVE, dirs, dir_fd=parent)
@@ -347,6 +364,9 @@ def prepare_recovery(
 
         required = 0 if "receipt.json" in names else len(data)
         yield PendingRecovery(manifest, receipt, sha256(data).hexdigest(), directory, required, stage)
+        # A filesystem may have switched to read-only during a sync or
+        # while a different member of this roster was being published.
+        _require_writable(parent)
 
 
 def reconcile(

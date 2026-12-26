@@ -64,6 +64,16 @@ class PublicationFailureTests(unittest.TestCase):
             self.assertNotIn(str(self.active), str(caught.exception))
         self.check_retry()
 
+    def test_descriptor_exhaustion_does_not_consume_journal_inventory(self):
+        with patch("os.dup", side_effect=OSError(errno.EMFILE, "no free descriptor")) as duplicate:
+            for _ in range(34):
+                with self.assertRaises(ConfigurationError) as caught:
+                    recover_application(self.runs)
+                self.assertEqual(caught.exception.__cause__.errno, errno.EMFILE)
+                self.assertEqual({p.name for p in self.active.iterdir()}, self.original.keys())
+            self.assertEqual(duplicate.call_count, 34)
+        self.check_retry()
+
     def test_read_only_root_blocks_active_and_idle_recovery_but_allows_verification(self):
         readonly = SimpleNamespace(f_flag=os.ST_RDONLY)
         with patch("os.fstatvfs", return_value=readonly), self.assertRaisesRegex(ConfigurationError, "read-only"):

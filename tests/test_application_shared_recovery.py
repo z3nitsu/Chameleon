@@ -185,6 +185,34 @@ class SharedRecoveryTests(unittest.TestCase):
                 roster.save(path, canonical_json(start))
                 self.refused(self.members)
 
+    def test_remount_of_finalized_member_blocks_success_and_preserves_pins(self):
+        first = self.alpha[0].stat()
+        second = self.beta[0].stat()
+        sync, capacity_of = os.fsync, os.fstatvfs
+        readonly = False
+
+        def remount_after_last_sync(fd):
+            nonlocal readonly
+            sync(fd)
+            if os.path.samestat(os.fstat(fd), second):
+                readonly = True
+
+        def flags(fd):
+            if readonly and os.path.samestat(os.fstat(fd), first):
+                return SimpleNamespace(f_flag=os.ST_RDONLY)
+            return capacity_of(fd)
+
+        with patch("os.fstatvfs", side_effect=flags), patch("os.fsync", side_effect=remount_after_last_sync):
+            with self.assertRaisesRegex(ConfigurationError, "read-only"):
+                self.recover(self.members)
+            pins = {run: sha256((root / run / "receipt.json").read_bytes()).hexdigest()
+                    for root, run in self.members}
+            with self.assertRaisesRegex(ConfigurationError, "read-only"):
+                self.recover(self.members[::-1])
+        report = self.recover(self.members)
+        self.assertEqual(report["recovered"], [])
+        self.assertEqual({row["run_id"]: row["receipt_sha256"] for row in report["machines"].values()}, pins)
+
     def test_retry_after_second_directory_rename_fails(self):
         attempts = []
 
