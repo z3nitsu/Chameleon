@@ -1022,7 +1022,14 @@ def main(argv: list[str] | None = None) -> int:
             except EvidenceError as exc:
                 raise ConfigurationError(str(exc)) from exc
     except ConfigurationError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        failure = {"ok": False, "error": str(exc)}
+        if args.command == "campaign" and args.action == "rebuild":
+            from .application_deadline import RecoveryTimeout, WriteTimeout
+
+            if isinstance(exc, RecoveryTimeout):
+                failure.update(timed_out=True, cleanup_pending=exc.cleanup_pending,
+                               publication="unconfirmed" if isinstance(exc, WriteTimeout) else "not_authorized")
+        print(json.dumps(failure), file=sys.stderr)
         return 1
     if args.command == "compare" or (
         args.command == "network" and args.action in ("demo-broker", "demo-broker-isolation", "demo-enterprise")

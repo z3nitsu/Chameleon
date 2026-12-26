@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.__main__ import main
+from chameleon.application_deadline import RecoveryTimeout, WriteTimeout
 from chameleon.config import ConfigurationError
 
 _APP, _PLAN, _CAMPAIGN = "a" * 64, "b" * 64, "c" * 64
@@ -92,6 +93,19 @@ class CampaignCliTests(unittest.TestCase):
             self.assertEqual(rebuild.call_count, 2)
         for backend in self.backends.values():
             backend.assert_not_called()
+
+    def test_rebuild_timeout_reports_publication_and_worker_exit_separately(self):
+        args = ["rebuild", *_args(_ROOTS), "--plan-sha256", _PLAN, "--destination", "private-new",
+                "--campaign-sha256", _CAMPAIGN]
+        for error, publication in ((RecoveryTimeout, "not_authorized"), (WriteTimeout, "unconfirmed")):
+            for pending in (False, True):
+                with self.subTest(publication=publication, pending=pending):
+                    with patch("chameleon.campaign_rebuild.rebuild_campaign",
+                               side_effect=error("Timeout", cleanup_pending=pending)):
+                        code, out, err = self.invoke(*args)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertEqual(json.loads(err), {"ok": False, "error": "Timeout", "timed_out": True,
+                                                       "cleanup_pending": pending, "publication": publication})
 
     def test_interruption_preserves_partial_result_and_returns_failure(self):
         self.check_result("run", {

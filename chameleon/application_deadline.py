@@ -22,11 +22,19 @@ Grant = Callable[[], None]
 Operation = Callable[[Grant], dict]
 
 
-class ReadTimeout(ConfigurationError):
+class RecoveryTimeout(ConfigurationError):
+    """The deadline expired. A worker may still hold storage leases."""
+
+    def __init__(self, message: str, *, cleanup_pending: bool = False):
+        super().__init__(message)
+        self.cleanup_pending = cleanup_pending
+
+
+class ReadTimeout(RecoveryTimeout):
     """The worker never received permission to write."""
 
 
-class WriteTimeout(ConfigurationError):
+class WriteTimeout(RecoveryTimeout):
     """A write was authorized and final publication is uncertain."""
 
 
@@ -152,7 +160,7 @@ class Deadline:
             raise ConfigurationError("Too many blocked recovery workers. Isolate and recover the affected storage")
         start = monotonic()
         if start >= self.end:
-            raise ConfigurationError("Recovery operation timed out")
+            raise RecoveryTimeout("Recovery operation timed out")
         cutoff = min(start + self.source_timeout, self.end)
         parent = os.getpid()
         channel, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -200,12 +208,18 @@ class Deadline:
                         raise ConfigurationError("Invalid recovery worker response")
                     return result
             except TimeoutError as exc:
+                if not finished:
+                    # Check for exit once without blocking on a stalled filesystem.
+                    finished = True
+                    _stop(pid, descriptor, self.end)
+                pending = pid in _PENDING
                 if granted:
-                    raise WriteTimeout("Recovery timed out after write authorization. Publication and cleanup "
-                                       "are unconfirmed. Inspect storage before retrying") from exc
+                    raise WriteTimeout("Recovery timed out after write authorization. Publication is unconfirmed. "
+                                       "Inspect storage before retrying", cleanup_pending=pending) from exc
                 if monotonic() >= self.end:
-                    raise ConfigurationError("Recovery operation timed out before publication") from exc
-                raise ReadTimeout("Recovery source timed out") from exc
+                    raise RecoveryTimeout("Recovery operation timed out before publication",
+                                          cleanup_pending=pending) from exc
+                raise ReadTimeout("Recovery source timed out", cleanup_pending=pending) from exc
             except (ConfigurationError, OSError) as exc:
                 if granted:
                     raise ConfigurationError("Recovery worker response lost after write authorization. "
