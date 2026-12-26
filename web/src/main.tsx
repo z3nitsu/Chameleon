@@ -6,6 +6,7 @@ import type { FormEvent } from 'react';
 import { ResearchClient, SYNTHETIC_COMPARISON_FIXTURE } from './api';
 import type { RecordedWorldSelection, RunPage, RunSummary } from './api';
 import { CompareWorkspace } from './CompareWorkspace';
+import { CampaignWorkspace } from './CampaignWorkspace';
 import { ControllerWorkspace } from './ControllerWorkspace';
 import { DnsStudyWorkspace } from './DnsStudyWorkspace';
 import { EnterpriseDemoWorkspace } from './EnterpriseDemoWorkspace';
@@ -17,11 +18,12 @@ import { WorldStudyWorkspace } from './WorldStudyWorkspace';
 import { WorldWorkspace } from './WorldWorkspace';
 import './styles.css';
 
-type Screen = 'evidence' | 'compare' | 'world-study' | 'udp-probes' | 'dns-studies' | 'isolation-studies' | 'enterprise-demo' | 'worlds' | 'topology' | 'controller';
+type Screen = 'evidence' | 'compare' | 'campaigns' | 'world-study' | 'udp-probes' | 'dns-studies' | 'isolation-studies' | 'enterprise-demo' | 'worlds' | 'topology' | 'controller';
 
 const screens: { id: Screen; label: string }[] = [
   { id: 'evidence', label: 'Evidence' },
   { id: 'compare', label: 'Compare' },
+  { id: 'campaigns', label: 'Campaigns' },
   { id: 'world-study', label: 'World study' },
   { id: 'udp-probes', label: 'UDP probes' },
   { id: 'dns-studies', label: 'DNS studies' },
@@ -232,6 +234,9 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
           </div>
           <div hidden={screen !== 'compare'}>
             <CompareWorkspace client={client} runs={runs} onEvidence={showEvidence} onOpenWorld={showRecordedWorld} />
+          </div>
+          <div hidden={screen !== 'campaigns'}>
+            <CampaignWorkspace client={client} active={screen === 'campaigns'} onEvidence={showEvidence} />
           </div>
           <div hidden={screen !== 'world-study'}>
             <WorldStudyWorkspace client={client} onEvidence={showEvidence} onOpenWorld={showRecordedWorld} />

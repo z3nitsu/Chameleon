@@ -1742,6 +1742,82 @@ function pinnedEvidenceQuery(runId: string, manifestSha256: string, source: Evid
   return query({ manifest_sha256: manifestSha256, source, record });
 }
 
+export interface CampaignPolicy {
+  id: string;
+  delay_ms: number;
+  loss_percent: number;
+  seed: number;
+  broken: boolean;
+}
+
+export type CampaignSchedule =
+  | { version: 1; kind: 'standalone'; repeat: number; worlds: string[] }
+  | { version: 1; kind: 'shared'; repeat: number; groups: { machines: CampaignPolicy[] }[] };
+
+export interface CampaignMember {
+  machine: string;
+  run_id: string | null;
+  outcome: string;
+  run_ok: boolean;
+  cleanup: string;
+  service_complete: boolean | null;
+  manifest_sha256?: string;
+  observations?: { requests: number; responses_written: number; responses_dropped: number; tls_starts?: number };
+  packet_queue?: { sent: number; dropped: number; queued: number };
+}
+
+export interface CampaignSummary {
+  configured: true;
+  plan_sha256: string;
+  campaign_sha256?: string;
+  phase: 'partial' | 'attention' | 'published' | 'verified';
+  layer: 'response' | 'packet' | 'standalone';
+  kind: 'shared' | 'standalone';
+  repeat: number;
+  groups: { number: number; machines: ({ machine: string; world: string } & Partial<CampaignPolicy>)[] }[];
+  sessions: { number: number; group: number; session: string | null; members: CampaignMember[] }[];
+  comparisons: { machine: string; baseline_group: number; candidate_group: number; report_sha256: string }[];
+}
+
+export type CampaignStatus = { configured: false } | { configured: true; phase: 'waiting'; plan_sha256: string } | CampaignSummary;
+
+export function scheduleJson(schedule: CampaignSchedule): string {
+  // Schedules use only ASCII fields and bounded integers.
+  return JSON.stringify(schedule, (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+      : value);
+}
+
+function validCampaign(summary: CampaignSummary, digest?: string): boolean {
+  if (!summary?.configured || !isDigest(summary.plan_sha256)
+    || !Number.isInteger(summary.repeat) || summary.repeat < 2 || summary.repeat > 8
+    || !Array.isArray(summary.groups) || summary.groups.length < 2 || summary.groups.length > 8
+    || !Array.isArray(summary.sessions) || !Array.isArray(summary.comparisons)) return false;
+  const { phase, groups, sessions, comparisons, repeat } = summary;
+  const roster = groups[0]?.machines;
+  if (!Array.isArray(roster) || !roster.length || roster.length > 16
+    || !groups.every((g, i) => g?.number === i + 1 && Array.isArray(g.machines) && g.machines.length === roster.length
+      && g.machines.every((m, j) => isLogicalId(m?.machine) && m.machine === roster[j].machine && isLogicalId(m.world)))) return false;
+  const seen = new Set<string>();
+  if (sessions.length > groups.length * repeat || !sessions.every((s, i) =>
+    s?.number === i + 1 && s.group === Math.floor(i / repeat) + 1
+    && Array.isArray(s.members) && s.members.length === roster.length && s.members.every((m, j) => {
+      if (m?.machine !== roster[j].machine || typeof m.outcome !== 'string' || typeof m.cleanup !== 'string'
+        || (digest && !isDigest(m.manifest_sha256))) return false;
+      if (m.run_id === null) return !digest;
+      if (!isRunId(m.run_id) || seen.has(m.run_id)) return false;
+      seen.add(m.run_id);
+      return true;
+    }))) return false;
+  if (!digest) return ['partial', 'attention', 'published'].includes(phase) && comparisons.length === 0;
+  return phase === 'verified' && summary.campaign_sha256 === digest && sessions.length === groups.length * repeat
+    && comparisons.length === (groups.length - 1) * roster.length
+    && comparisons.every(pair => pair?.baseline_group === 1 && Number.isInteger(pair.candidate_group)
+      && pair.candidate_group >= 2 && pair.candidate_group <= groups.length
+      && roster.some(m => m.machine === pair.machine) && isDigest(pair.report_sha256));
+}
+
 export class ResearchClient {
   constructor(private readonly token: string) {}
 
@@ -2099,6 +2175,37 @@ export class ResearchClient {
       throw new ResearchError('response', 'The network corroboration does not match the selected fixture evidence.');
     }
     return report;
+  }
+
+  async validateCampaign(schedule: CampaignSchedule, signal?: AbortSignal) {
+    const result = await this.request<{
+      schedule: CampaignSchedule; schedule_sha256: string; guest_count: number; session_count: number; execution_allowed: false;
+    }>('/campaign/validate', signal, JSON.stringify(schedule));
+    const normalized = schedule.kind === 'standalone' ? schedule : { ...schedule,
+      groups: schedule.groups.map(g => ({ machines: [...g.machines].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) })) };
+    const sessions = schedule.repeat * (schedule.kind === 'standalone' ? schedule.worlds.length : schedule.groups.length);
+    const json = scheduleJson(normalized);
+    if (result?.execution_allowed !== false || result.session_count !== sessions
+      || result.guest_count !== sessions * (schedule.kind === 'standalone' ? 1 : schedule.groups[0].machines.length)
+      || scheduleJson(result.schedule) !== json || result.schedule_sha256 !== await sha256Hex(
+        new TextEncoder().encode(json), 'This browser cannot hash the schedule.', signal)) {
+      throw new ResearchError('response', 'The validated schedule differs from the requested configuration.');
+    }
+    return result;
+  }
+
+  async campaignStatus(signal?: AbortSignal): Promise<CampaignStatus> {
+    const result = await this.boundedGet<CampaignStatus>('/campaign/status', 2 * 1024 * 1024, 'campaign status', signal);
+    if (result?.configured === false || (result?.configured === true && (result.phase === 'waiting'
+      ? isDigest(result.plan_sha256) : validCampaign(result)))) return result;
+    throw new ResearchError('response', 'Invalid campaign status.');
+  }
+
+  async verifyCampaign(pin: string, signal?: AbortSignal): Promise<CampaignSummary> {
+    if (!isDigest(pin)) throw new ResearchError('invalid_request', 'Use a lowercase campaign SHA-256.');
+    const result = await this.request<CampaignSummary>('/campaign/verify', signal, JSON.stringify({ campaign_sha256: pin }));
+    if (!validCampaign(result, pin)) throw new ResearchError('response', 'Invalid campaign verification response.');
+    return result;
   }
 
   async compare(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<ComparisonReport>> {

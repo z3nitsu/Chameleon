@@ -409,8 +409,8 @@ function ApplicationNetwork({ report }: { report: ComparisonReport }) {
   const network = report.application_network;
   if (!network) return null;
   const packet = network.layer === "packet";
-  return <section className="panel" aria-labelledby="application-network-title">
-    <div className="section-head"><h3 id="application-network-title">Application network</h3></div>
+  return <section className="panel" aria-label="Application network">
+    <div className="section-head"><h3>Application network</h3></div>
     <p className="subtle compare-section-note">
       {packet ? "Packet shaping" : "Response shaping"} · Environment <code>{network.environment}</code> · Machine <code>{network.machine}</code>
     </p>
@@ -526,7 +526,7 @@ function matchesStrictMetadata(report: ComparisonReport, selected: Record<Role, 
   });
 }
 
-function ComparisonResults({ client, report, candidateSource, onEvidence: openEvidence, onExport }: {
+export function ComparisonResults({ client, report, candidateSource, onEvidence: openEvidence, onExport }: {
   client: ResearchClient;
   report: ComparisonReport;
   candidateSource: EvidenceSource;

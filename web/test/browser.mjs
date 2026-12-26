@@ -15,6 +15,7 @@ import { checkOfflineReport } from './offline-report.mjs';
 import { checkProcessTree } from './process-tree.mjs';
 import { checkQuietCoverage } from './quiet-coverage.mjs';
 import { checkWorldStudy } from './world-study.mjs';
+import { checkCampaign } from './campaign.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const python = process.env.CHAMELEON_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
@@ -3158,6 +3159,9 @@ sys.stdout.buffer.write(canonical_json(result.to_dict()))
   await demoNotice.waitFor();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   assert.deepEqual(errors, []);
+  await nav.getByRole('button', { name: 'Campaigns', exact: true }).click();
+  await page.getByRole('heading', { name: 'Connect a campaign' }).waitFor();
+  await checkCampaign({ browser, temporary, python, pythonOptions, cliProgram, cliPrefix, serverOptions });
   const source = installedCli !== undefined ? 'installed console' : installedPython !== undefined ? 'installed module' : 'checkout';
   console.log(`Browser checks passed through the ${source} for synthetic comparison inspection, authentication, scoped evidence, process lineage and file activity, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, five-world studies, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
