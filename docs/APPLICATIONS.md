@@ -512,6 +512,24 @@ Use the same offline recovery checks with a dedicated device-mapper linear volum
 
 Verify the original inputs and all surviving published files against independent digests. Keep the pending file as evidence. Exclude it from the rebuilt tree even if it appears complete. Repeat the retry from the original records on healthy storage.
 
+#### Recover without the failed volume
+
+Exercise [replacement recovery](#replace-an-unavailable-report-disk) with the failed destination absent for the entire retry. Use copies of previously sealed campaign inputs on separate read-only devices. Keep the plan, export and reference index digests outside the affected VM.
+
+For block-level fault testing, place only the disposable output disk behind a test block device in the isolated controller. A Linux NBD device served through a private Unix socket pair can expose explicit cache flush requests without a network interface. Keep the fault controller and its diagnostics off the destination. First run a healthy control and verify successful device flushes, journal commits and report verification.
+
+Repeat each condition during staging of the plan, a comparison and the index, then during directory sync following index rename.
+
+| Fault | Required observation |
+| --- | --- |
+| ext4 journal commit | Identify the internal journal's physical extents on the fresh filesystem before mounting it. Reject only a write containing a JBD2 commit block within those extents. Reject an ambiguous mapping as an invalid trial. |
+| Device cache flush | Return an I/O error for the explicit flush request while servicing data reads and writes normally. Check the request type independently of the filesystem error. |
+| Indefinitely stalled device | Hold the selected flush without a release timer. Require a bounded timeout, a pending worker and refusal of a concurrent retry using the same leased inputs. Keep the request stalled through controller retirement. |
+
+For both error cases, require a failed sync and an unconfirmed publication result. Retain the fault type and command outcome independently. Stop the disposable controller, confirm its exit, and preserve the failed disk without mounting or repairing it.
+
+Start a clean offline controller with the original protected inputs and a new destination disk. Check the attached devices before resuming the VM. Confirm a different boot ID, the expected replacement volume and the absence of the old device. An exposed private directory at the old mountpoint must fail the mount check without receiving any files. Require refusal for an incorrect digest on the healthy volume. Rebuild separately with each trusted digest, verify both results and compare every published file against the reference. Confirm the source and failed disk hashes are unchanged and check the replacement filesystem after unmounting it.
+
 ### Qualify interrupted report publication
 
 The [shared campaign regression](../tests/test_shared_campaign.py) exercises abrupt controller exit with scripted guests and real file publication. For a live trial, use an authorized disposable [isolated controller VM](#qualify-recovery-after-a-controller-vm-loses-power) and harmless fixtures. Test process termination and controller VM power loss separately.
