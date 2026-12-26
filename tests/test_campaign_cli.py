@@ -82,11 +82,14 @@ class CampaignCliTests(unittest.TestCase):
         with patch("chameleon.campaign_rebuild.rebuild_campaign", return_value={"ok": True}) as rebuild:
             self.assertEqual(self.invoke(*args, "--records-sha256", _CAMPAIGN, "--timeout", "90")[0], 0)
             rebuild.assert_called_once_with(Path("private-report"), Path("private-bundles"), Path("private-new"), _PLAN,
-                                            records_sha256=_CAMPAIGN, campaign_sha256=None, timeout=90)
+                                            records_sha256=_CAMPAIGN, campaign_sha256=None, destination_mount=None,
+                                            timeout=90)
             pin = ["--campaign-sha256", _CAMPAIGN]
-            self.assertEqual(self.invoke(*args, *pin)[0], 0)
+            self.assertEqual(self.invoke(*args, *pin, "--destination-mount", "replacement")[0], 0)
+            self.assertEqual(rebuild.call_args.kwargs["destination_mount"], Path("replacement"))
             self.assertEqual(self.invoke(*args)[0], 2)
-            for flags in (pin, ["--records-sha256", _PLAN], ["--authorize-guests"], ["--private-key", "private-key"],
+            for flags in (pin, ["--destination-mount", "a", "--destination-mount", "b"],
+                          ["--records-sha256", _PLAN], ["--authorize-guests"], ["--private-key", "private-key"],
                           ["--journal", "alpha", "private-root"], ["--destination", "private-other"]):
                 self.assertEqual(self.invoke(*args, *pin, *flags)[0], 2)
             self.assertEqual(self.invoke(*args, *pin, "--timeout", "1", "--timeout", "1")[0], 1)

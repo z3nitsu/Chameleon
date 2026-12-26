@@ -64,6 +64,8 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
     diagnose.add_argument("--timeout", action="append", type=int, help="Overall diagnostic deadline in seconds")
     rebuild = actions.add_parser("rebuild", help="Reconstruct reports offline in a fresh directory", allow_abbrev=False)
     rebuild.add_argument("--destination", type=Path, action=_Once, required=True, help="Empty private report destination")
+    rebuild.add_argument("--destination-mount", type=Path, action=_Once,
+                         help="Require the destination to be on this exact non-root Linux mount")
     rebuild.add_argument("--plan-sha256", action=_Once, required=True, help="Reviewed campaign plan digest")
     rebuild.add_argument("--timeout", action="append", type=int, help="Overall reconstruction deadline in seconds")
     pins = rebuild.add_mutually_exclusive_group(required=True)

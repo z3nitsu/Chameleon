@@ -348,6 +348,40 @@ class CampaignRebuildTests(unittest.TestCase):
         self.assertTrue(verify_campaign(self.destination, self.evidence, self.pin)["ok"])
         self.retry_preserving_destination(verify_campaign)
 
+    def test_cli_retry_without_access_to_interrupted_destination(self):
+        self.interrupt()
+        self.exit_worker_after_install("comparison-broken-internet.json")
+        retained = self.destination.rename(self.root / "retained")
+        self.assertFalse((retained / "campaign.json").exists())
+        self.destination.write_bytes(b"unavailable")
+        before = _snapshot(self.root)
+        retry = Path(self.enterContext(TemporaryDirectory())).resolve()
+
+        def cli(output, evidence, pin):
+            return subprocess.run(
+                [sys.executable, "-B", "-m", "chameleon", "campaign", "rebuild",
+                 "--output", output, "--evidence", evidence, "--destination", retry,
+                 "--plan-sha256", self.plan, "--campaign-sha256", pin],
+                cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=30,
+            )
+
+        missing = self.root / "missing"
+        for args in ((missing, self.evidence, self.pin), (self.output, missing, self.pin),
+                     (self.output, self.evidence, "0" * 64)):
+            with self.subTest(args=args):
+                failed = cli(*args)
+                self.assertEqual(failed.returncode, 1, failed.stderr)
+                self.assertIn("error", json.loads(failed.stderr))
+                self.assertEqual(_files(retry), {})
+                self.assertEqual(_snapshot(self.root), before)
+
+        result = cli(self.output, self.evidence, self.pin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["campaign_sha256"], self.pin)
+        self.assertEqual(_files(retry), self.expected)
+        self.assertTrue(verify_campaign(retry, self.evidence, self.pin)["ok"])
+        self.assertEqual(_snapshot(self.root), before)
+
     def timeout_directory_sync(self, filename, *, installed):
         parent = os.getpid()
         install, sync = campaign_rebuild._install, os.fsync
@@ -472,6 +506,24 @@ class CampaignRebuildTests(unittest.TestCase):
             with self.subTest(directory=directory.name), ExitStack() as stack:
                 lock_root(stack, directory)
                 self.refused(campaign_sha256=self.pin)
+
+    def test_required_mount_rejects_uncovered_directory_before_writes(self):
+        self.interrupt()
+        for mount in (self.root, self.destination, self.output, Path("/"), self.destination / "missing"):
+            with self.subTest(mount=mount):
+                with self.assertRaisesRegex(ConfigurationError, "required mount"):
+                    self.rebuild(destination_mount=mount)
+                self.assertEqual(_files(self.destination), {})
+
+    def test_mount_check_uses_the_leased_directory_and_refuses_nested_mounts(self):
+        self.interrupt()
+        with patch.object(campaign_rebuild, "_mount_id", side_effect=OSError("unavailable")):
+            self.refused(campaign_sha256=self.pin, destination_mount=self.root)
+        with patch.object(campaign_rebuild, "_mount_id", side_effect=[4, 3, 5]):
+            self.refused(campaign_sha256=self.pin, destination_mount=self.root)
+        with patch.object(campaign_rebuild, "_mount_id", side_effect=[4, 3, 4]):
+            self.assertEqual(self.rebuild(destination_mount=self.root)["campaign_sha256"], self.pin)
+        self.assertEqual(_files(self.destination), self.expected)
 
     def test_overlapping_roots(self):
         self.interrupt()

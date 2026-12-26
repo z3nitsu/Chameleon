@@ -469,6 +469,25 @@ The deadline bounds the supervisor's wait. Linux can defer termination of a work
 
 If you retained the original campaign digest, use it to verify an installed index. If you retained only the separate export digest, rebuild from the original inputs into a fresh private directory. Use the campaign digest from that successful rebuild to verify the earlier destination. An incomplete destination must remain separate from the retry. Never infer success from the presence of `campaign.json` alone.
 
+#### Replace an unavailable report disk
+
+If the failed disk cannot be brought back online, retire the old controller or otherwise ensure it cannot resume writing. Preserve the failed disk separately. Start a clean controller with protected copies of the original campaign records, evidence and independent digests. A report rebuild does not require access to an earlier destination. Missing source checkpoints or evidence still prevent recovery.
+
+Verify the replacement volume's identity and health independently. Set `REPLACEMENT` to its exact Linux mountpoint. After checking that the volume is mounted, create a new private directory on it and require the mount during reconstruction.
+
+```sh
+mountpoint -q -- "$REPLACEMENT" &&
+mkdir -m 700 "$REPLACEMENT/rebuilt" &&
+python -m chameleon campaign rebuild --plan-sha256 "$PLAN" \
+  --records-sha256 "$RECORDS" --output "$private/shared-reports" \
+  --evidence "$private/shared-evidence" --destination "$REPLACEMENT/rebuilt" \
+  --destination-mount "$REPLACEMENT" --timeout 300
+```
+
+With `--destination-mount`, the worker checks the Linux mount IDs of the opened directories before authorizing writes. The named path must be a non-root mountpoint containing the destination on that same mount. The check rejects an ordinary directory exposed by a missing mount, a nested mount redirecting the destination, or unavailable mount information. It cannot identify a different disk mounted at the expected path. Keep the mount namespace stable during the command. Omitting the option retains the normal private-directory checks.
+
+Verify the rebuilt reports with `campaign verify` or `campaign verify-shared` and the original evidence. If the old disk returns later, inspect a separate copy before considering reuse.
+
 ### Qualify interrupted reconstruction
 
 Use an isolated offline VM and a previously verified campaign with complete checkpoints, a known comparison set and independently retained digests. Keep the original evidence, surviving reports and export receipt on read-only devices. Attach a new, bounded, flush-enabled filesystem for each destination. Run the CLI as an unprivileged user. The VM needs no network adapters, guest runtime, signing keys or application binaries.

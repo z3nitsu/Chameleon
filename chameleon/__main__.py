@@ -66,6 +66,7 @@ def _campaign(args: argparse.Namespace) -> dict[str, object]:
 
         return rebuild_campaign(args.output, args.evidence, args.destination, args.plan_sha256,
                                 records_sha256=args.records_sha256, campaign_sha256=args.campaign_sha256,
+                                destination_mount=args.destination_mount,
                                 **_recovery_limits(timeout=args.timeout))
     if args.action == "diagnose":
         from .campaign_diagnosis import diagnose_campaign

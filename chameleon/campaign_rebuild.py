@@ -22,6 +22,33 @@ from .operator_files import private_path
 from .shared_campaign_records import INDEX_LIMIT, PLAN_LIMIT, assemble_shared, group_preview
 
 
+class _DestinationMountError(ConfigurationError):
+    """The selected replacement mount is absent or does not contain the destination."""
+
+
+def _mount_id(fd: int) -> int:
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+            mount, = [line.split(":", 1)[1].strip() for line in info if line.startswith("mnt_id:")]
+        if mount.isdecimal():
+            return int(mount)
+    except (OSError, ValueError):
+        pass
+    raise _DestinationMountError("Cannot verify the required mount for the destination")
+
+
+def _require_mount(target: list[boot._Directory], mount: Path) -> None:
+    # Compare the opened chain, without a second lookup through a possibly
+    # uncovered mountpoint. A nested mount must not redirect the destination.
+    parts = mount.absolute().parts
+    depth = len(parts)
+    if depth > 1 and tuple(entry.name for entry in target[:depth]) == parts:
+        boundary = _mount_id(target[depth - 1].fd)
+        if boundary != _mount_id(target[depth - 2].fd) and boundary == _mount_id(target[-1].fd):
+            return
+    raise _DestinationMountError("Destination is not on the required mount. Check the replacement volume")
+
+
 def _metadata(root: Path, plan: dict, shared: bool) -> dict[str, bytes]:
     plans, repeat = plan["groups" if shared else "guests"], plan["repeat"]
     total = len(plans) * repeat
@@ -71,10 +98,12 @@ def _install(target: Path, data: bytes, parent: os.stat_result) -> None:
 
 
 def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan_pin: str,
-             records_pin: str | None, campaign_pin: str | None) -> dict:
+             records_pin: str | None, campaign_pin: str | None, destination_mount: Path | None) -> dict:
     with ExitStack() as stack:
         source, bundles, target = [lock_root(stack, path)[0] for path in (output, evidence, destination)]
         _distinct([source, bundles, target])
+        if destination_mount is not None:
+            _require_mount(target, destination_mount)
         _inventory(target[-1].fd, set())
         plan = checked_plan(_read(output / "plan.json", PLAN_LIMIT), plan_pin)
         shared = "groups" in plan
@@ -139,7 +168,7 @@ def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan
 
 def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha256: str, *,
                      records_sha256: str | None = None, campaign_sha256: str | None = None,
-                     timeout: int = DEFAULT_TIMEOUT) -> dict:
+                     destination_mount: Path | None = None, timeout: int = DEFAULT_TIMEOUT) -> dict:
     """Check independent pins before granting a bounded worker permission to publish."""
     if sys.platform != "linux" or not os.geteuid():
         raise ConfigurationError("Campaign reconstruction requires an unprivileged Linux operator")
@@ -158,7 +187,10 @@ def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha25
 
         try:
             return _rebuild(authorize, private_path(output, "reports"), private_path(evidence, "evidence"),
-                            private_path(destination, "destination"), plan_sha256, records_sha256, campaign_sha256)
+                            private_path(destination, "destination"), plan_sha256, records_sha256, campaign_sha256,
+                            destination_mount)
+        except _DestinationMountError:
+            raise
         except (*_ERRORS, AttributeError) as exc:
             if writing:
                 raise ConfigurationError("Publication unconfirmed. Preserve the destination and verify it before reuse") from None
