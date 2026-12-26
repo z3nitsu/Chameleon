@@ -8,6 +8,23 @@ The [application runner](APPLICATIONS.md) extends controlled studies to reviewed
 
 Check the target kernel, scheduler, virtualization backend and workload together. Increase group size only within measured host capacity. The application service channel supports fixed local endpoints and keeps guests isolated. General guest networking and arbitrary third-party services are outside its scope. The release gates below describe v0.1.
 
+### Qualify an application deployment
+
+Record the source revision, build tools, wheel digests, CPU vendor and exposed features, virtualization mode, visible resource limits, controller and guest kernels, QEMU pin, firmware and scheduler selection. Keep raw receipts and application output private. Use a fresh deployment for each configuration. Mark each row PASS, FAIL, BLOCKED or NOT EXERCISED and retain the command and evidence behind that decision.
+
+| Check | Evidence to require |
+| --- | --- |
+| Installation | [Build both wheels](INSTALL.md#build-a-local-wheel) twice with the same inputs. Match each variant to its own digest. [Verify each installation](INSTALL.md#install-and-verify) outside the checkout, including the valid and damaged ELF controls. Run the browser suite against the installed workspace. |
+| Host prerequisites | Run [check-host](APPLICATIONS.md#check-the-application-host) without and with the reviewed QEMU pins. Require a matching provider on the second run. A wrong digest must fail. Limit only the diagnostic process to one CPU and request two guests. Require a capacity failure with the provider check blocked. |
+| First start | Run the [reviewed example](APPLICATIONS.md#run-one-reviewed-application) through the installed package. Check a wrong plan pin prevents launch. Require a prelaunch admission, no NICs or disks, one resume and verified cleanup for the correct pin. Exercise monitor state changes and service withdrawals separately with the [monitor](../tests/test_qemu_monitor.py) and [channel](../tests/test_application_group.py) regressions. Record these as scripted tests. |
+| Independent guests | Keep the enrollment and host boot fixed. Export two Blackout baselines and one run each of Ghost Internet and Broken Internet. [Compare](APPLICATIONS.md#compare-application-traces) each candidate with both baselines and verify both reports. Require a changed console byte in a **copy** to invalidate verification under the original receipt pin. Verify the untouched original again. |
+| Shared HTTPS | Pair healthy and unavailable profiles. For each of response and packet shaping, run two zero-delay controls and a delayed pair with loss disabled. [Verify every roster](APPLICATIONS.md#verify-an-entire-shared-session), compare each machine against its own controls and verify the reports. Omit a member and mix valid receipts from the two control sessions. Both checks must fail. |
+| Interruption | [Interrupt a disposable controller](APPLICATIONS.md#qualify-recovery-after-a-shared-controller-crash) during TLS. Verify the interrupted roster, distinguish process absence from a recorded retirement, check unresolved TLS starts and repeat recovery. Require unchanged pins and no replay. |
+
+For a live service withdrawal test, use a separate disposable pair. In a test harness, hold both controller workers at entry to `ServiceChannel.start` after their paused admission records are durable. Shut down both directions of one controller-side service socket before letting that worker enter the group barrier. Leave the monitor, guard and guest code unchanged. Require a failed group, no resume acknowledgments, empty consoles, no service attempts and confirmed retirement for both guests. Verify both receipts as one roster and check that the capacity reservation was released. Record the injected socket failure separately from ordinary launches.
+
+Repeat the live checks on each supported deployment. A different kernel, a reduced CPU feature set or a nested guest exercises that configuration only. Record additional physical CPU families and providers separately. Keep an interrupted run distinguishable from a completed run even when recovery and verification both succeed.
+
 ## Development sequence
 
 | Milestone | Exit evidence |
