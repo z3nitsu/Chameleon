@@ -465,7 +465,7 @@ On a rebuild timeout the CLI exits with status 1 and writes JSON to standard err
 | `publication` | `not_authorized` means the worker received no write permission. `unconfirmed` means publication may have started or finished. |
 | `cleanup_pending` | `true` means the supervisor could not confirm worker exit before returning. `false` does not certify the destination or its contents. |
 
-The deadline bounds the supervisor's wait. Linux can defer termination of a worker blocked in storage I/O. Even a new destination may be refused while the old worker holds the input leases. If cleanup is pending, stop retries, restore storage access or isolate the affected controller, then confirm worker exit and lease release. Keep command output on healthy storage.
+The deadline bounds the supervisor's wait. It includes disk identity checks. Linux can defer termination of a worker blocked in storage I/O. Even a new destination may be refused while the old worker holds the input leases. If cleanup is pending, stop retries, restore storage access or isolate the affected controller, then confirm worker exit and lease release. Keep command output on healthy storage.
 
 If you retained the original campaign digest, use it to verify an installed index. If you retained only the separate export digest, rebuild from the original inputs into a fresh private directory. Use the campaign digest from that successful rebuild to verify the earlier destination. An incomplete destination must remain separate from the retry. Never infer success from the presence of `campaign.json` alone.
 
@@ -494,6 +494,8 @@ python -m chameleon campaign rebuild --plan-sha256 "$PLAN" \
 With a saved volume digest, the worker checks the identity at lease acquisition and before write authorization. For every plan, checkpoint, comparison and index file it checks the publication directory's mount against the lease and rechecks the identity before staging, before each write (including retries after short writes) and before the atomic rename. It checks the volume again after installing the index. A successful reply includes the digest. It stays out of the campaign files so identical evidence can be reproduced on another disk.
 
 An unavailable or mismatched identity before authorization stops the rebuild without writing. After authorization, a failed check stops further publication and reports the result as unconfirmed. Preserve the entire destination, including any `.pending` file. A complete index can survive this failure. Confirm worker retirement and isolate the affected disk. For a retry on another disk, use that disk's independently recorded identity, an empty private directory and the original trusted campaign inputs. Keep the interrupted disk detached during recovery.
+
+The worker checks the original monotonic deadline before and after each volume lookup. A delayed supervisor cannot extend the write grant. If a matching identity arrives after expiry, the worker stops before the next publication step. The CLI can report a timeout only while the supervisor can run. If the controller dies without a reply, assume publication is unconfirmed. Linux requests termination of the worker when its parent exits, but the worker can retain leases indefinitely while blocked in the kernel. If exit cannot be confirmed, retire the affected controller before using the protected inputs elsewhere.
 
 The digest covers the filesystem type, filesystem UUID, persistent device identifier and partition number (zero for a whole disk). It survives changes to Linux device names and mount IDs. Reformatting, changing devices or moving to a different partition requires a fresh inventory check. A legitimate replacement needs its own independently saved digest.
 
@@ -562,6 +564,20 @@ Use a disposable offline controller with the protected sources, a pinned destina
 | After syncing the renamed index | The full tree may verify independently, even though publication is unconfirmed. |
 
 Resume only the stopped worker. Hold the fault through the CLI response. Require an unconfirmed failure, no success output, and worker exit. Restore the original view before inspecting files. Check that the decoy is empty and that the original inputs are unchanged. Preserve both disks and boot a clean controller without them. Require rejection of the old volume digest on the new disk before rebuilding with the new digest. Verify the complete tree against the independent reference and compare all retained files, including any staged prefix, with the corresponding original bytes.
+
+#### Bound a stalled identity lookup
+
+Use a disposable controller with a separate test device for identity metadata. Keep the supervisor, clocks, console and watchdog independent of that device. In the controller's private mount namespace, present a read-only copy of the selected disk's sysfs attributes backed by a dedicated linear device-mapper target. Confirm that the identifiers match the original device. Evict the test metadata from cache and suspend only this target with no automatic resume. The campaign inputs and report disk must stay responsive.
+
+Confirm the worker blocks inside the device lookup, with a kernel I/O wait and no identity response. A cached lookup or a process merely stopped by a signal is an invalid trial. Check identification, the first rebuild lookup, the staged plan, a staged comparison, and both sides of the final index rename.
+
+| Condition | Required observation |
+| --- | --- |
+| Supervisor remains responsive | Measure the response against the supervisor's original deadline. Require a nonzero exit, no success output and `cleanup_pending` while the worker remains blocked. Identification and pre-grant timeouts report `not_authorized`. Post-grant timeouts report `unconfirmed`. |
+| Controller process exits after authorization | Terminate only the owned controller process using a verified process handle. Require no success reply and confirm that the worker remains blocked with a pending kill signal. |
+| Supervisor resumes late | Pause the supervisor, keep the worker blocked past the deadline, then restore access to matching metadata. Confirm the worker exits without installing the staged file **before** the supervisor resumes. Require an unconfirmed timeout once it resumes. |
+
+For an indefinite stall, check that a controlled concurrent attempt cannot acquire the worker's leases. Keep the lookup blocked through retirement of the entire controller VM. Preserve the original disk unmodified and replay the journal only on a copy. Check the retained files against the expected publication boundary, including pending bytes. Recover on an independent controller and disk, reject the previous disk digest, and verify the replacement tree against the original campaign reference.
 
 ### Qualify interrupted report publication
 
