@@ -410,7 +410,7 @@ When `witnessed_run` is null and no active journal is available, the controller 
 python -m chameleon application recover "$private/runs" --idle-incident-sha256 "$incident_sha256"
 ```
 
-This confirmation cannot waive a known run, active journal, pending repair or storage check. If the original state cannot be established, keep the root isolated. Recovery cannot reconstruct permanently lost data.
+This confirmation cannot waive a known run, active journal, pending repair or storage check. If the original state cannot be established, keep the root isolated. For permanent loss, [restore verified backups](#restore-after-permanent-storage-loss) to fresh storage.
 
 ### Coordinate recovery across groups
 
@@ -433,6 +433,50 @@ python -m chameleon application recover-groups "$private/recovery.json" --sha256
 The coordinator checks the inventory and digest before processing any group. It then verifies each plan, session, enrolled roots and journals separately in inventory order. An unavailable group returns `blocked` and other groups can proceed. A shared registry outage can block every group using it. A group that finalized members returns `recovered`. An already finalized group returns `verified`. Successful entries include the full group `report` with receipt digests and workload outcomes. Check `report.group_ok` separately. The command exits with status 1 if any group was blocked.
 
 After storage returns or the coordinator is interrupted, repeat the same pinned command. It verifies completed work and resumes outstanding groups without replaying a guest or network request. Each session commits independently. Preserve the returned pins and compare them across attempts.
+
+### Back up retired application runs
+
+Create a backup while all original storage is healthy. Use a fourth persistent filesystem independent of the journal, quarantine and witness volumes. Prepare a private directory owned by the unprivileged operator, mode 0700. Choose a new child directory for each backup. Keep both original storage settings in the environment.
+
+Supply the finalized run directory and independently retained receipt digest for each run. For shared sessions include every admitted member and the saved preview and group plan digest. Repeat `--plan` once per distinct plan. Omit it for individual runs.
+
+```sh
+python -m chameleon application backup-runs "$vault/snapshot" \
+  --run "$private/alpha/$alpha_run" "$alpha_receipt_sha256" \
+  --run "$private/beta/$beta_run" "$beta_receipt_sha256" \
+  --plan "$private/reviewed-plan.json" "$group_plan_sha256"
+```
+
+Save `backup_sha256` independently of the backup and all three live volumes. It identifies the exact canonical `manifest.json` bytes. The manifest binds source enrollment identities, run IDs, receipt pins, hashes of every journal file and the saved shared plans. Preserve the directory layout and private permissions. The backup includes raw application output, which can contain sensitive data.
+
+Only witnessed roots with no active run, outstanding incident, repair or quarantine qualify. The reader takes the witness and journal leases without reconciling the source. It requires checksummed version 2 records and a verified retirement digest. An interrupted application can qualify after retirement and receipt recovery. Its interrupted result and incomplete service history are preserved. An incomplete roster, unexpected file or staging remnant prevents publication. Each backup is limited to 256 runs, 32 MiB of journal and plan data combined and a 1 MiB manifest.
+
+```sh
+python -m chameleon application verify-backup "$vault/snapshot" --sha256 "$backup_sha256"
+```
+
+Verification checks every file, receipt, checkpoint and shared roster using the backup alone. It requires no original host, live registry, witness, application, TLS key or hypervisor. Keep at least one independent verified copy and its trusted pin available before retiring media.
+
+### Restore after permanent storage loss
+
+Stop launches and isolate the original controller and disks. Confirm independently that no guest or other writer can still use the failed storage. Choose the intended backup using trusted external records. Matching a digest cannot establish that a backup is the most recent one.
+
+Provision separate persistent filesystems for the replacement journals, quarantine state and witness. Keep the backup on its independent volume. Use private 0700 directories for the two auxiliary locations and for the parent of the new destination. The operator controls physical placement. Two logical filesystems on one drive can fail together.
+
+```sh
+export CHAMELEON_STORAGE_STATE=/mnt/new-state/chameleon
+export CHAMELEON_STORAGE_WITNESS=/mnt/new-witness/chameleon
+python -m chameleon application restore-backup "$vault/snapshot" \
+  "$replacement/recovered" --sha256 "$backup_sha256"
+```
+
+The command verifies the full backup before creating a destination. It copies the selected evidence into a private staging tree, checks the installed bytes and creates fresh storage bindings for the final paths. It publishes the complete set of roots in one directory rename. A successful response includes each original receipt digest and an `enrollments` map from original storage digests to new ones. Retain the new digests separately.
+
+Each replacement root is `$replacement/recovered/<original-enrollment-sha256>`. Its run directories retain the original run IDs. The restored `plan-<group-plan-sha256>.json` files are in the top-level destination. Use [individual verification](#verify-a-retained-run) or [session verification](#verify-an-entire-shared-session) with the original receipt pins. Run `application storage-health` on each new root. Update future guest profiles and review their plans before launching.
+
+After an interruption, repeat the same command with the same settings, destination and pin. A verified but unpublished tree named `.restoring-…` can resume enrollment. An earlier interruption during copying can leave an uncommitted `.restore-…` directory. Preserve it for inspection. A retry creates a new copy. An unchanged published destination is checked in place. If any file changed, a new run has since been added or an incident is outstanding, the retry refuses to overwrite the destination.
+
+Restore copies historical evidence only. Original console identities remain part of that evidence. The command never recreates an active journal, launches guests, replays requests, clears old quarantine or reconstructs work after the backup. The replacement roots share one destination filesystem per invocation. Use separate backups and destinations for independent journal failure domains, keeping each shared session together.
 
 ### Resume an interrupted filesystem repair
 
@@ -541,6 +585,15 @@ Add a sixth preallocated disk to the [independent quarantine setup](#qualify-ind
 2. On fresh disks, fail the complete journal and quarantine devices together. Repeat on another set by omitting both virtual disks at boot. Require both groups to block, the witness to persist and all original journal bytes to survive. Never apply test mappings to host disks.
 3. Restart with the original devices and fresh temporary storage. Verify continued refusal, check the idle root independently and confirm its incident. Recover the same pinned inventory twice. Repeat with a power cut between group completions. Require the completed group to verify, the second group to recover and the next pass to verify both.
 4. Compare the original cut-point hashes, final receipts and all three enrollment copies. Verify the interrupted TLS observation separately from the completed workload. Check each unmounted test image read-only.
+
+### Qualify replacement of failed storage
+
+Add a seventh private disk to the [simultaneous disk loss setup](#qualify-simultaneous-disk-loss). Use it exclusively for the backup and test checkpoints. Retain the checkpoint digests outside the controller. Finalize and back up two admitted sessions, including a retired run interrupted during HTTPS. Verify every receipt and save all original hashes.
+
+1. Fail a complete journal device inside the disposable controller. Repeat with all journal, quarantine and witness devices returning I/O errors together. Require direct device reads and filesystem reads to fail, admission to block and independent backup verification to succeed.
+2. Power off and detach the failed images permanently for the trial. Preserve their hashes. Attach fresh empty disks with distinct filesystem identities. For total loss, supply no original journal, saved plan, quarantine or witness media during restore.
+3. Reject an incorrect pin and an equal-length change to a copied TLS checkpoint before publishing any destination. Restore the intact backup. On a fresh trial interrupt power between the first registry and witness writes. Confirm the destination remains unpublished and a retry resumes the same enrollment.
+4. Verify the original receipt pins, exact journal bytes, TLS history, new enrollment identities and idle health checks. Retry the restore without changing evidence. Check every final unmounted filesystem read-only and confirm the detached source images remain unchanged.
 
 ### Qualify recovery after a controller VM loses power
 
