@@ -460,6 +460,20 @@ If a write fails, the deadline expires or the reply is lost, preserve the destin
 
 If you retained the original campaign digest, use it to verify an installed index. If you retained only the separate export digest, rebuild from the original inputs into a fresh private directory. Use the campaign digest from that successful rebuild to verify the earlier destination. An incomplete destination must remain separate from the retry. Never infer success from the presence of `campaign.json` alone.
 
+### Qualify interrupted reconstruction
+
+Use an isolated offline VM and a previously verified campaign with complete checkpoints, a known comparison set and independently retained digests. Keep the original evidence, surviving reports and export receipt on read-only devices. Attach a new, bounded, flush-enabled filesystem for each destination. Run the CLI as an unprivileged user. The VM needs no network adapters, guest runtime, signing keys or application binaries.
+
+1. Rebuild using the plan and export digests. Instrument only the test environment. Pause after installing the first comparison JSON, before its HTML companion. In a separate run, pause after installing and syncing the final index, before the worker replies. Confirm that the CLI has emitted no success response.
+2. At each boundary, separately terminate the writer, terminate its supervising CLI, and abruptly stop the disposable VM. Identify the owned processes by handle. When the CLI dies, check for worker exit and reacquire all directory leases. When the writer dies, require a nonzero CLI exit and an unconfirmed publication diagnostic. For a VM interruption, omit shutdown and any extra sync.
+3. In separate runs, fault the next write before the HTML file or final index. Exhaust available blocks or inodes **only on the dedicated destination volume**, placing filler files outside the output directory. Check which resource reached zero and require `ENOSPC`. Separately remount only that volume read-only, check its mount flags and require `EROFS`. Preserve partial files and require failure without a success reply.
+4. Preserve and hash the interrupted disk. Boot a clean reader with a new writable volume. Allow filesystem journal replay only on a copy of the interrupted disk and present the recovered tree read-only. Check that the source hashes are unchanged. Reject reuse of a nonempty destination and verify that a wrong digest leaves a fresh directory empty.
+5. Retry from the original inputs into a new private directory. Verify the result against the independent campaign digest and compare every surviving published file with the rebuild. If the earlier index survived, verify that entire tree as well. Check the recovered filesystems offline after unmounting them.
+
+An interrupted destination can serve as a second reconstruction source only when it passes the same inventory, checkpoint, evidence and digest checks as the original. In that case, rebuild from it into another empty directory and compare both results byte for byte.
+
+For an early interruption, stop the VM after the plan is installed or remount the destination read-only before the first checkpoint. Confirm that the plan survives, the incomplete tree is refused as a source before any write, and the original inputs still produce the expected campaign. A pending file cannot replace a missing checkpoint. The [reconstruction tests](../tests/test_campaign_rebuild.py) also inject failed directory syncs before the plan rename and after the index rename.
+
 ### Qualify interrupted report publication
 
 The [shared campaign regression](../tests/test_shared_campaign.py) exercises abrupt controller exit with scripted guests and real file publication. For a live trial, use an authorized disposable [isolated controller VM](#qualify-recovery-after-a-controller-vm-loses-power) and harmless fixtures. Test process termination and controller VM power loss separately.

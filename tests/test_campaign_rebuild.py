@@ -2,6 +2,7 @@
 """Rebuild interrupted report publication against an independently saved index digest."""
 
 from contextlib import ExitStack
+import errno
 from hashlib import sha256
 import json
 import os
@@ -234,6 +235,46 @@ class CampaignRebuildTests(unittest.TestCase):
                 self.rebuild()
         self.assertTrue(verify_campaign(self.destination, self.evidence, self.pin)["ok"])
 
+    def test_metadata_sync_failure_leaves_insufficient_records_for_reconstruction(self):
+        self.interrupt()
+        sync = os.fsync
+        target = self.destination.stat()
+
+        def fail_staging_sync(fd):
+            if os.path.samestat(os.fstat(fd), target) and not (self.destination / "plan.json").exists():
+                raise OSError(errno.EIO, "private storage failure")
+            sync(fd)
+
+        with patch("os.fsync", fail_staging_sync), self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+            self.rebuild()
+        pending, = self.destination.iterdir()
+        self.assertRegex(pending.name, r"^\.receipt-[0-9a-f]{32}\.pending$")
+        self.assertEqual(pending.read_bytes(), self.expected["plan.json"])
+        original, partial = self.output, self.destination
+        self.output = partial
+        self.destination = self.root / "retry"
+        self.destination.mkdir(mode=0o700)
+        self.refused(campaign_sha256=self.pin)
+        self.output = original
+        self.check_rebuild(verify_campaign)
+        self.assertEqual(_files(partial), {pending.name: self.expected["plan.json"]})
+
+    def test_index_directory_sync_failure_requires_independent_verification(self):
+        self.interrupt(shared_fixture)
+        sync = os.fsync
+        target = self.destination.stat()
+
+        def fail_index_sync(fd):
+            if os.path.samestat(os.fstat(fd), target) and (self.destination / "campaign.json").exists():
+                raise OSError(errno.EIO, "private storage failure")
+            sync(fd)
+
+        with patch("os.fsync", fail_index_sync), self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+            self.rebuild()
+        self.assertEqual(_files(self.destination), self.expected)
+        self.assertTrue(verify_shared_campaign(self.destination, self.evidence, self.pin)["ok"])
+        self.retry_preserving_destination(verify_shared_campaign)
+
     def exit_worker_after_install(self, filename):
         parent = os.getpid()
         install = campaign_rebuild._install
@@ -251,7 +292,7 @@ class CampaignRebuildTests(unittest.TestCase):
         self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
         self.assertEqual((self.destination / filename).read_bytes(), self.expected[filename])
 
-    def retry_after_worker_exit(self, verify):
+    def retry_preserving_destination(self, verify):
         retained = self.destination
         before = _snapshot(retained)
         self.refused(campaign_sha256=self.pin)
@@ -268,14 +309,14 @@ class CampaignRebuildTests(unittest.TestCase):
             name: raw for name, raw in self.expected.items()
             if name.startswith(("plan", "session-", "group-")) or name == first
         })
-        self.retry_after_worker_exit(verify_shared_campaign)
+        self.retry_preserving_destination(verify_shared_campaign)
 
     def test_worker_exits_after_installing_complete_index(self):
         self.interrupt()
         self.exit_worker_after_install("campaign.json")
         self.assertEqual(_files(self.destination), self.expected)
         self.assertTrue(verify_campaign(self.destination, self.evidence, self.pin)["ok"])
-        self.retry_after_worker_exit(verify_campaign)
+        self.retry_preserving_destination(verify_campaign)
 
     def test_deadline_distinguishes_stalled_reads_and_writes(self):
         self.interrupt()
