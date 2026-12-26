@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reconstruct a campaign in a new directory without opening any guest resources."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -124,8 +125,8 @@ def _source_inventory(root: Path, directory: int, required: dict[str, bytes],
     return found, pending
 
 
-def _install(target: Path, data: bytes, parent: os.stat_result) -> None:
-    with private_receipt_output(target, expected_parent=parent) as publish:
+def _install(target: Path, data: bytes, parent: os.stat_result, check_parent: Callable[[int], None] | None) -> None:
+    with private_receipt_output(target, expected_parent=parent, check_parent=check_parent) as publish:
         publish(data)
 
 
@@ -140,6 +141,15 @@ def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan
             if volume_pin is not None:
                 if destination_mount is None or _volume(target, destination_mount) != volume_pin:
                     raise VolumeIdentityError("The destination volume differs from the retained identity")
+
+        def check_parent(fd: int) -> None:
+            # Device and inode equality alone cannot distinguish a new bind mount.
+            if _mount_id(fd) != _mount_id(target[-1].fd):
+                raise _DestinationMountError("The publication mount differs from the leased mount")
+            check_volume()
+
+        def install(path: Path, content: bytes) -> None:
+            _install(path, content, target[-1].initial, check_parent if volume_pin is not None else None)
 
         if destination_mount is not None and volume_pin is None:
             _require_mount(target, destination_mount)
@@ -177,12 +187,12 @@ def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan
         grant()
         boot._check_chain(target)
         for name, content in metadata.items():
-            _install(destination / name, content, target[-1].initial)
+            install(destination / name, content)
 
         def write(path: Path, content: bytes) -> None:
             if artifacts[path.name] != (len(content), _digest(content)):
                 raise ConfigurationError("Report changed after validation")
-            _install(path, content, target[-1].initial)
+            install(path, content)
 
         # Reopen destination records and independently check the installed reports
         # against the bundles before committing the final index.
@@ -195,8 +205,7 @@ def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan
             raise ConfigurationError("Source inventory changed during reconstruction")
         boot._check_chain(source)
         boot._check_chain(bundles)
-        check_volume()
-        _install(destination / "campaign.json", raw, target[-1].initial)
+        install(destination / "campaign.json", raw)
         _inventory(target[-1].fd, files | {"campaign.json"})
         boot._check_chain(target, exact_private=False)
         check_volume()

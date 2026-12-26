@@ -491,7 +491,9 @@ python -m chameleon campaign rebuild --plan-sha256 "$PLAN" \
   --destination-mount "$REPLACEMENT" --destination-volume-sha256 "$VOLUME" --timeout 300
 ```
 
-The worker checks the volume when leasing the destination, before authorizing writes and on both sides of index publication. An unavailable or mismatched identity before authorization stops the rebuild without writing. A subsequent mismatch leaves publication unconfirmed. A successful reply includes the volume digest. It stays out of the campaign files so identical evidence can be reproduced on another disk.
+With a saved volume digest, the worker checks the identity at lease acquisition and before write authorization. For every plan, checkpoint, comparison and index file it checks the publication directory's mount against the lease and rechecks the identity before staging, before each write (including retries after short writes) and before the atomic rename. It checks the volume again after installing the index. A successful reply includes the digest. It stays out of the campaign files so identical evidence can be reproduced on another disk.
+
+An unavailable or mismatched identity before authorization stops the rebuild without writing. After authorization, a failed check stops further publication and reports the result as unconfirmed. Preserve the entire destination, including any `.pending` file. A complete index can survive this failure. Confirm worker retirement and isolate the affected disk. For a retry on another disk, use that disk's independently recorded identity, an empty private directory and the original trusted campaign inputs. Keep the interrupted disk detached during recovery.
 
 The digest covers the filesystem type, filesystem UUID, persistent device identifier and partition number (zero for a whole disk). It survives changes to Linux device names and mount IDs. Reformatting, changing devices or moving to a different partition requires a fresh inventory check. A legitimate replacement needs its own independently saved digest.
 
@@ -546,6 +548,20 @@ Start a clean offline controller with the original protected inputs and a new de
 To qualify cross-boot identity, record the replacement digest on a known good controller. Shut it down before making a byte-for-byte copy of the empty volume. On separate fresh boots present the copy with a different serial, a new filesystem with the original serial, an unrelated disk, and a device without a usable identity at the same mountpoint. Also try a bind mount of a subdirectory. Require a nonzero exit and an unchanged empty destination in each case. Finally move the original disk to another slot, retain its serial and use the original saved digest. Confirm successful verification, identical report bytes and unchanged source disks.
 
 For partitioned storage, repeat with a SCSI disk that exposes a world-wide identifier. On separate disposable copies change only the identifier, then only the partition number while preserving the filesystem's start and length. Both copies must be refused. Change only the SCSI target address of the original and require a successful rebuild. Check each unmounted filesystem in read-only mode.
+
+#### Interrupt a volume check during publication
+
+Use a disposable offline controller with the protected sources, a pinned destination and a separate empty decoy disk. Instrument only the test environment. Pause the authorized worker at each boundary below. In separate trials, cover the destination mount with the decoy, hide the sysfs block device lookup directory, or bind the decoy's serial attribute over the destination's serial attribute. The last two faults simulate a change in the metadata visible to the worker. They do not change hardware identifiers.
+
+| Pause point | Expected state after refusal |
+| --- | --- |
+| Immediately after the write grant | The destination is empty. |
+| After a short write of the plan | Only the written prefix remains in a private staging file. |
+| After syncing the staged HTML for the first comparison | The JSON is installed. Its HTML companion remains staged. |
+| After syncing the staged index | All reports are present. The index remains staged. |
+| After syncing the renamed index | The full tree may verify independently, even though publication is unconfirmed. |
+
+Resume only the stopped worker. Hold the fault through the CLI response. Require an unconfirmed failure, no success output, and worker exit. Restore the original view before inspecting files. Check that the decoy is empty and that the original inputs are unchanged. Preserve both disks and boot a clean controller without them. Require rejection of the old volume digest on the new disk before rebuilding with the new digest. Verify the complete tree against the independent reference and compare all retained files, including any staged prefix, with the corresponding original bytes.
 
 ### Qualify interrupted report publication
 

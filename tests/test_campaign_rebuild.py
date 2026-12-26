@@ -264,9 +264,9 @@ class CampaignRebuildTests(unittest.TestCase):
         self.interrupt(shared_fixture)
         install = campaign_rebuild._install
 
-        def publish(path, data, directory):
+        def publish(path, data, directory, check_parent):
             if path.name != "campaign.json":
-                return install(path, data, directory)
+                return install(path, data, directory, check_parent)
 
             def fail_file_sync(fd):
                 staged, = path.parent.glob(".receipt-*.pending")
@@ -274,7 +274,7 @@ class CampaignRebuildTests(unittest.TestCase):
                 raise OSError(errno.EIO, "private storage failure")
 
             with patch("os.fsync", fail_file_sync):
-                install(path, data, directory)
+                install(path, data, directory, check_parent)
 
         with patch.object(campaign_rebuild, "_install", publish):
             with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
@@ -322,13 +322,13 @@ class CampaignRebuildTests(unittest.TestCase):
         self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
         self.assertEqual((self.destination / filename).read_bytes(), self.expected[filename])
 
-    def retry_preserving_destination(self, verify):
+    def retry_preserving_destination(self, verify, **options):
         retained = self.destination
         before = _snapshot(retained)
         self.refused(campaign_sha256=self.pin)
         self.destination = self.root / "retry"
         self.destination.mkdir(mode=0o700)
-        self.check_rebuild(verify)
+        self.check_rebuild(verify, **options)
         self.assertEqual(_snapshot(retained), before)
 
     def test_worker_exits_after_first_comparison_json(self):
@@ -387,9 +387,9 @@ class CampaignRebuildTests(unittest.TestCase):
         install, sync = campaign_rebuild._install, os.fsync
         before = _snapshot(self.output), _snapshot(self.evidence)
 
-        def publish(path, data, directory):
+        def publish(path, data, directory, check_parent):
             if path.name != filename:
-                return install(path, data, directory)
+                return install(path, data, directory, check_parent)
             self.assertNotEqual(os.getpid(), parent)
 
             def stall(fd):
@@ -398,7 +398,7 @@ class CampaignRebuildTests(unittest.TestCase):
                 sync(fd)
 
             with patch("os.fsync", stall):
-                install(path, data, directory)
+                install(path, data, directory, check_parent)
 
         with patch.object(campaign_rebuild, "_install", publish):
             start = time.monotonic()
@@ -555,22 +555,91 @@ class CampaignRebuildTests(unittest.TestCase):
                     self.rebuild(destination_mount=self.root, destination_volume_sha256=pin)
                 self.assertEqual(_snapshot(self.root), before)
 
-    def test_changed_volume_before_or_after_index_install_is_unconfirmed(self):
-        self.interrupt()
-        pin, other = "a" * 64, "b" * 64
+    def unconfirmed_volume(self, identify):
         before = _snapshot(self.output), _snapshot(self.evidence)
-        for installed, checks in ((False, [pin, pin, other]), (True, [pin, pin, pin, other])):
-            with self.subTest(installed=installed), patch.object(campaign_rebuild, "_volume", side_effect=checks):
-                if installed:
-                    self.destination = self.root / "second"
-                    self.destination.mkdir(mode=0o700)
-                with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
-                    self.rebuild(destination_mount=self.root, destination_volume_sha256=pin)
-                expected = self.expected.copy()
-                if not installed:
-                    del expected["campaign.json"]
+        with patch.object(campaign_rebuild, "_volume", identify):
+            with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+                self.rebuild(destination_mount=self.root, destination_volume_sha256="a" * 64)
+        self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+
+    def test_changed_volume_immediately_after_grant_prevents_staging(self):
+        self.interrupt()
+        rebuild = campaign_rebuild._rebuild
+        volume = "a" * 64
+
+        def change_after_grant(grant, *args):
+            def authorize():
+                nonlocal volume
+                grant()
+                volume = "b" * 64
+
+            return rebuild(authorize, *args)
+
+        with patch.object(campaign_rebuild, "_rebuild", change_after_grant):
+            self.unconfirmed_volume(lambda *_: volume)
+        self.assertEqual(_files(self.destination), {})
+
+    def test_reopened_parent_on_another_mount_cannot_use_the_lease(self):
+        self.interrupt()
+        leased_fd = None
+
+        def identify(target, mount):
+            nonlocal leased_fd
+            leased_fd = target[-1].fd
+            return "a" * 64
+
+        def mount_id(fd):
+            self.assertTrue(os.path.samestat(os.fstat(fd), self.destination.stat()))
+            return 1 if fd == leased_fd else 2
+
+        with patch.object(campaign_rebuild, "_mount_id", mount_id):
+            self.unconfirmed_volume(identify)
+        self.assertEqual(_files(self.destination), {})
+
+    def test_volume_loss_after_stage_sync_preserves_pending_file(self):
+        self.interrupt()
+        comparison = "comparison-broken-internet.json"
+        metadata = {name: raw for name, raw in self.expected.items() if name.startswith(("plan", "attempt-"))}
+        sync = os.fsync
+
+        def sync_then_change(fd):
+            nonlocal changed
+            sync(fd)
+            if os.path.samestat(os.fstat(fd), self.destination.stat()):
+                staged = self.destination.glob(".receipt-*.pending")
+                changed |= any(path.read_bytes() == self.expected[filename] for path in staged)
+
+        def identify(*_):
+            if changed and filename == comparison:
+                raise campaign_rebuild.VolumeIdentityError("unreadable")
+            return ("b" if changed else "a") * 64
+
+        for filename, installed in (("plan.json", {}), (comparison, metadata), ("campaign.json", _files(self.output))):
+            with self.subTest(filename=filename), patch("os.fsync", sync_then_change):
+                self.destination = self.root / filename
+                self.destination.mkdir(mode=0o700)
+                changed = False
+                self.unconfirmed_volume(identify)
+                pending, = self.destination.glob(".receipt-*.pending")
+                self.assertEqual(_files(self.destination), {**installed, pending.name: self.expected[filename]})
+
+        with patch.object(campaign_rebuild, "_volume", return_value="b" * 64):
+            self.retry_preserving_destination(verify_campaign, destination_mount=self.root,
+                                              destination_volume_sha256="b" * 64)
+
+    def test_changed_volume_after_metadata_reports_or_index_is_unconfirmed(self):
+        self.interrupt()
+        metadata = {name: raw for name, raw in self.expected.items() if name.startswith(("plan", "attempt-"))}
+        for stage, expected in (("metadata", metadata), ("reports", _files(self.output)), ("index", self.expected)):
+            with self.subTest(stage=stage):
+                self.destination = self.root / stage
+                self.destination.mkdir(mode=0o700)
+
+                def identify(*_):
+                    return ("b" if all((self.destination / name).exists() for name in expected) else "a") * 64
+
+                self.unconfirmed_volume(identify)
                 self.assertEqual(_files(self.destination), expected)
-                self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
 
     def test_identify_volume_timeout_never_authorizes_writes(self):
         parent = os.getpid()
