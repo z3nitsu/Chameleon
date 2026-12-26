@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bind repeated shared sessions to their group plans and per-machine comparisons."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 import re
 from threading import Event
 
-from .application_campaign import _comparison, _digest, _inventory, _read
+from .application_campaign import ReportSink, _comparison, _digest, _inventory, _publish_report, _read, _verify_report
 from .application_roster import _report, validate_group_plan
 from .application_trace import _artifact_bytes, shared_template
 from .comparison import MAX_RUNS_PER_COHORT
@@ -115,8 +115,9 @@ def _load_session(group: dict, raw: bytes, evidence: Path, runs: set[str]) -> tu
     return report, bundles
 
 
-def campaign_index(output: Path, evidence: Path, reports_fd: int | Path, evidence_fd: int | Path, plan: dict,
-                   *, published: list[dict] | None = None, cancel: Event | None = None) -> dict:
+def assemble_shared(output: Path, evidence: Path, evidence_fd: int | Path, plan: dict, emit: ReportSink,
+                    *, published: list[dict] | None = None, cancel: Event | None = None,
+                    read_checkpoint: Callable[[Path], bytes] = _read) -> tuple[dict, set[str]]:
     """Reconstruct ordered rosters before comparing each machine across independent sessions."""
     raw = canonical_json(plan)
     if _read(output / "plan.json", PLAN_LIMIT) != raw:
@@ -135,7 +136,7 @@ def campaign_index(output: Path, evidence: Path, reports_fd: int | Path, evidenc
                 raise RunCancelled("Shared campaign verification cancelled")
             path = f"session-{len(sessions) + 1:02}.json"
             files.add(path)
-            report, bundles = _load_session(group, _read(output / path), evidence, runs)
+            report, bundles = _load_session(group, read_checkpoint(output / path), evidence, runs)
             if report["session"] in seen:
                 raise ConfigurationError("Repeated shared service session identity")
             seen.add(report["session"])
@@ -154,11 +155,18 @@ def campaign_index(output: Path, evidence: Path, reports_fd: int | Path, evidenc
                 raise RunCancelled("Shared campaign comparison cancelled")
             # A machine can have several Slow Internet variants in one campaign.
             stem = f"comparison-{number:02}-{name}"
-            pins = _comparison(output / stem, baseline[name], cohort[name], publish=published is not None)
+            pins = _comparison(output / stem, baseline[name], cohort[name], emit=emit)
             files.update((stem + ".json", stem + ".html"))
             comparisons.append({"machine": name, "baseline_group": 1, "candidate_group": number, **pins})
+    return {"schema_version": 1, "kind": "shared", "plan_sha256": _digest(raw),
+            "sessions": sessions, "comparisons": comparisons}, files
+
+
+def campaign_index(output: Path, evidence: Path, reports_fd: int | Path, evidence_fd: int | Path, plan: dict,
+                   *, published: list[dict] | None = None, cancel: Event | None = None) -> dict:
+    emit = _verify_report if published is None else _publish_report
+    index, files = assemble_shared(output, evidence, evidence_fd, plan, emit, published=published, cancel=cancel)
     if published is None:
         files.add("campaign.json")
     _inventory(reports_fd, files)
-    return {"schema_version": 1, "kind": "shared", "plan_sha256": _digest(raw),
-            "sessions": sessions, "comparisons": comparisons}
+    return index

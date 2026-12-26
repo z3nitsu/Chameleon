@@ -61,6 +61,12 @@ def _recovery_limits(**options: list[int] | None) -> dict[str, int]:
 
 
 def _campaign(args: argparse.Namespace) -> dict[str, object]:
+    if args.action == "rebuild":
+        from .campaign_rebuild import rebuild_campaign
+
+        return rebuild_campaign(args.output, args.evidence, args.destination, args.plan_sha256,
+                                records_sha256=args.records_sha256, campaign_sha256=args.campaign_sha256,
+                                **_recovery_limits(timeout=args.timeout))
     if args.action == "diagnose":
         from .campaign_diagnosis import diagnose_campaign
 

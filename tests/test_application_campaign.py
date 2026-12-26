@@ -16,6 +16,7 @@ from chameleon.application_campaign import _write, plan_campaign, run_campaign, 
 from chameleon.application_guest import plan_settings
 from chameleon.application_recovery import lock_root
 from chameleon.application_run import verify_run
+from chameleon.campaign_rebuild import rebuild_campaign
 from chameleon.comparison import MAX_RUNS_PER_COHORT
 from chameleon.comparison_verification import verify_comparison_report
 from chameleon.config import ConfigurationError
@@ -177,6 +178,11 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_bytes()), {
             "schema_version": 1, "kind": "standalone", "plan_sha256": result["plan_sha256"], "records_sha256": digest,
         })
+        dest = self.root / "rebuilt"
+        dest.mkdir(mode=0o700)
+        rebuilt = rebuild_campaign(self.output, self.evidence, dest, result["plan_sha256"], records_sha256=digest)
+        self.assertTrue(verify_campaign(dest, self.evidence, rebuilt["campaign_sha256"])["ok"])
+        self.assertFalse((self.output / "campaign.json").exists())
 
     def test_receipt_conflicts_refuse_before_dispatch(self):
         receipts = self.root / "receipts"

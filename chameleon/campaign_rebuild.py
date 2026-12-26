@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Reconstruct a campaign in a new directory without opening any guest resources."""
+
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+from . import boot_artifacts as boot
+from .application_campaign import (
+    _ERRORS, _digest, _distinct, _inventory, _read, _verify_report, assemble_standalone, records_digest,
+)
+from .application_deadline import DEFAULT_TIMEOUT, Deadline, Grant
+from .application_recovery import lock_root
+from .campaign_progress import _DIGEST, checked_plan, needs_attention, read_checkpoints, sessions_for_plan
+from .config import MAX_CONFIG_BYTES, ConfigurationError
+from .evidence_manifest import canonical_json
+from .linux_file_publication import private_receipt_output
+from .operator_files import private_path
+from .shared_campaign_records import INDEX_LIMIT, PLAN_LIMIT, assemble_shared, group_preview
+
+
+def _metadata(root: Path, plan: dict, shared: bool) -> dict[str, bytes]:
+    plans, repeat = plan["groups" if shared else "guests"], plan["repeat"]
+    total = len(plans) * repeat
+    checkpoints = read_checkpoints(root, shared, total)
+    rows = sessions_for_plan(plans, repeat, shared, checkpoints)
+    if len(rows) != total or any(needs_attention(row, shared) for row in rows):
+        raise ConfigurationError("Require complete checkpoints and confirmed retirement")
+    prefix = "session" if shared else "attempt"
+    files = {"plan.json": canonical_json(plan)}
+    files.update({f"{prefix}-{i:02}.json": raw for i, raw in enumerate(checkpoints, 1)})
+    if shared:
+        files.update({f"group-{i:02}.json": group_preview(group) for i, group in enumerate(plans, 1)})
+    return files
+
+
+def _source_inventory(root: Path, directory: int, required: dict[str, bytes],
+                      optional: dict[str, tuple[int, str]]) -> tuple[set[str], tuple | None]:
+    """Check every surviving published byte. A private staging file is never opened or copied."""
+    found = set()
+    pending = None
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            name = entry.name
+            if name in required:
+                _verify_report(root / name, required[name])
+            elif name in optional:
+                limit, pin = optional[name]
+                if _digest(_read(root / name, limit)) != pin:
+                    raise ConfigurationError("Surviving campaign output differs from verified evidence")
+            elif pending is None and re.fullmatch(r"\.receipt-[0-9a-f]{32}\.pending", name):
+                info = entry.stat(follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > max(size for size, _ in optional.values())):
+                    raise ConfigurationError("Unexpected staged file")
+                pending = boot._state(info, exact=True)
+            else:
+                raise ConfigurationError("Unexpected campaign output")
+            found.add(name)
+    if not required.keys() <= found:
+        raise ConfigurationError("Missing required campaign record")
+    return found, pending
+
+
+def _install(target: Path, data: bytes, parent: os.stat_result) -> None:
+    with private_receipt_output(target, expected_parent=parent) as publish:
+        publish(data)
+
+
+def _rebuild(grant: Grant, output: Path, evidence: Path, destination: Path, plan_pin: str,
+             records_pin: str | None, campaign_pin: str | None) -> dict:
+    with ExitStack() as stack:
+        source, bundles, target = [lock_root(stack, path)[0] for path in (output, evidence, destination)]
+        _distinct([source, bundles, target])
+        _inventory(target[-1].fd, set())
+        plan = checked_plan(_read(output / "plan.json", PLAN_LIMIT), plan_pin)
+        shared = "groups" in plan
+        metadata = _metadata(output, plan, shared)
+        assemble = assemble_shared if shared else assemble_standalone
+        # Stream comparisons one pair at a time even for a large roster.
+        artifacts = {}
+
+        def remember(path: Path, raw: bytes) -> None:
+            artifacts[path.name] = (len(raw), _digest(raw))
+
+        # Verify precisely the bytes that will be copied, even if a writer
+        # temporarily substitutes another valid checkpoint under the same name.
+        index, files = assemble(output, evidence, bundles[-1].fd, plan, remember,
+                                read_checkpoint=lambda path: metadata[path.name])
+        rows = index["sessions" if shared else "runs"]
+        records = records_digest(plan_pin, rows, shared=shared)
+        raw = canonical_json(index)
+        digest = _digest(raw)
+        if (len(raw) > (INDEX_LIMIT if shared else MAX_CONFIG_BYTES)
+                or (records_pin is not None and records != records_pin)
+                or (campaign_pin is not None and digest != campaign_pin)
+                or files != metadata.keys() | artifacts.keys()):
+            raise ConfigurationError("Campaign differs from the retained digest")
+        artifacts["campaign.json"] = (len(raw), digest)
+        original = _source_inventory(output, source[-1].fd, metadata, artifacts)
+        for chain in (source, bundles, target):
+            boot._check_chain(chain)
+
+        grant()
+        boot._check_chain(target)
+        for name, content in metadata.items():
+            _install(destination / name, content, target[-1].initial)
+
+        def write(path: Path, content: bytes) -> None:
+            if artifacts[path.name] != (len(content), _digest(content)):
+                raise ConfigurationError("Report changed after validation")
+            _install(path, content, target[-1].initial)
+
+        # Reopen destination records and independently check the installed reports
+        # against the bundles before committing the final index.
+        for emit in (write, _verify_report):
+            rebuilt, names = assemble(destination, evidence, bundles[-1].fd, plan, emit)
+            if names != files or canonical_json(rebuilt) != raw:
+                raise ConfigurationError("Campaign changed during reconstruction")
+            _inventory(target[-1].fd, files)
+        if _source_inventory(output, source[-1].fd, metadata, artifacts) != original:
+            raise ConfigurationError("Source inventory changed during reconstruction")
+        boot._check_chain(source)
+        boot._check_chain(bundles)
+        _install(destination / "campaign.json", raw, target[-1].initial)
+        _inventory(target[-1].fd, files | {"campaign.json"})
+        boot._check_chain(target, exact_private=False)
+        return {
+            "schema_version": 1, "ok": True, "execution_allowed": False,
+            "kind": "shared" if shared else "standalone", "plan_sha256": plan_pin,
+            "campaign_sha256": digest, "records_sha256": records,
+            "comparison_count": len(index["comparisons"]), "session_count": len(rows),
+            "source_staging_file": original[1] is not None,
+        }
+
+
+def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha256: str, *,
+                     records_sha256: str | None = None, campaign_sha256: str | None = None,
+                     timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Check independent pins before granting a bounded worker permission to publish."""
+    if sys.platform != "linux" or not os.geteuid():
+        raise ConfigurationError("Campaign reconstruction requires an unprivileged Linux operator")
+    if ((records_sha256 is None) == (campaign_sha256 is None)
+            or any(type(pin) is not str or not _DIGEST.fullmatch(pin)
+                   for pin in (plan_sha256, records_sha256 if records_sha256 is not None else campaign_sha256))):
+        raise ConfigurationError("Supply the plan digest and exactly one export or campaign digest")
+
+    def worker(grant: Grant) -> dict:
+        writing = False
+
+        def authorize() -> None:
+            nonlocal writing
+            grant()
+            writing = True
+
+        try:
+            return _rebuild(authorize, private_path(output, "reports"), private_path(evidence, "evidence"),
+                            private_path(destination, "destination"), plan_sha256, records_sha256, campaign_sha256)
+        except (*_ERRORS, AttributeError) as exc:
+            if writing:
+                raise ConfigurationError("Publication unconfirmed. Preserve the destination and verify it before reuse") from None
+            if isinstance(exc, BlockingIOError):
+                raise ConfigurationError("Campaign directories are busy") from None
+            raise ConfigurationError("Cannot rebuild campaign. Check pins, complete records and separate private directories") from None
+
+    try:
+        deadline = Deadline(timeout, timeout)
+        return deadline.report(deadline.run(worker, writable=True))
+    except OSError:
+        raise ConfigurationError("Campaign supervision failed. Check the destination before retrying") from None

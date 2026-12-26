@@ -19,6 +19,7 @@ from chameleon.application_guest import plan_settings
 from chameleon.application_recovery import lock_root
 from chameleon.application_roster import verify_shared
 from chameleon.application_run import verify_run
+from chameleon.campaign_rebuild import rebuild_campaign
 from chameleon.comparison_verification import verify_comparison_report
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
@@ -274,6 +275,11 @@ class SharedCampaignTests(unittest.TestCase):
             "schema_version": 1, "kind": "shared", "plan_sha256": result["plan_sha256"],
             "records_sha256": result["records_sha256"],
         })
+        dest = self.output.parent / "rebuilt"
+        dest.mkdir(mode=0o700)
+        rebuilt = rebuild_campaign(self.output, self.evidence, dest, result["plan_sha256"],
+                                   records_sha256=result["records_sha256"])
+        self.assertTrue(verify_shared_campaign(dest, self.evidence, rebuilt["campaign_sha256"])["ok"])
         self.assertFalse((self.output / "campaign.json").exists())
 
     def test_receipt_facts_are_checked_even_when_artifact_hash_matches(self):

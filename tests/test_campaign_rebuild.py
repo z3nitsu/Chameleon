@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Rebuild interrupted report publication against an independently saved index digest."""
+
+from contextlib import ExitStack
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+
+from chameleon import campaign_rebuild
+from chameleon.application_campaign import verify_campaign
+from chameleon.application_deadline import WriteTimeout
+from chameleon.application_recovery import lock_root
+from chameleon.campaign_rebuild import rebuild_campaign
+from chameleon.config import ConfigurationError
+from chameleon.evidence_manifest import canonical_json
+from chameleon.shared_campaign import verify_shared_campaign
+from test_campaign_research import _snapshot, shared_fixture, standalone_fixture
+
+
+def _files(directory):
+    return {entry.name: entry.read_bytes() for entry in directory.iterdir()}
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid(), "Unprivileged Linux campaign publication")
+class CampaignRebuildTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.output = self.root / "output"
+        self.evidence = self.root / "evidence"
+        self.destination = self.root / "rebuilt"
+        for directory in (self.output, self.evidence, self.destination):
+            directory.mkdir(mode=0o700)
+
+    def interrupt(self, fixture=standalone_fixture):
+        self.plan, self.pin = fixture(self.evidence, self.output)
+        self.expected = _files(self.output)
+        (self.output / "campaign.json").unlink()
+
+    def check_rebuild(self, verify):
+        before = _snapshot(self.output), _snapshot(self.evidence)
+        result = rebuild_campaign(self.output, self.evidence, self.destination, self.plan, campaign_sha256=self.pin)
+        self.assertIs(result["ok"], True)
+        self.assertIs(result["execution_allowed"], False)
+        self.assertEqual(result["campaign_sha256"], self.pin)
+        self.assertEqual(_files(self.destination), self.expected)
+        self.assertTrue(verify(self.destination, self.evidence, self.pin)["ok"])
+        self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+
+    def refused(self, *, destination=None, **pins):
+        before = _snapshot(self.output), _snapshot(self.evidence), _snapshot(self.destination)
+        with self.assertRaises(ConfigurationError):
+            rebuild_campaign(self.output, self.evidence, destination or self.destination, self.plan, **pins)
+        self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence), _snapshot(self.destination)))
+
+    def test_standalone_without_reports(self):
+        self.interrupt()
+        for report in self.output.glob("comparison-*"):
+            report.unlink()
+        self.check_rebuild(verify_campaign)
+
+    def test_shared_with_partial_reports(self):
+        self.interrupt(shared_fixture)
+        (self.output / "comparison-02-alpha.html").unlink()
+        (self.output / "comparison-02-beta.json").unlink()
+        self.check_rebuild(verify_shared_campaign)
+
+    def test_requires_one_matching_pin(self):
+        self.interrupt()
+        self.refused()
+        self.refused(campaign_sha256="0" * 64)
+        self.refused(campaign_sha256=self.pin, records_sha256="1" * 64)
+        self.refused(records_sha256="b" * 64)
+        self.refused(records_sha256=True)
+        self.plan = "0" * 64
+        self.refused(campaign_sha256=self.pin)
+
+    def test_complete_index_must_also_match_when_using_records_digest(self):
+        self.interrupt()
+        data = json.loads(self.expected["campaign.json"])
+        del data["comparisons"]
+        pin = sha256(canonical_json(data)).hexdigest()
+        index = self.output / "campaign.json"
+        index.write_bytes(b"{}")
+        index.chmod(0o600)
+        self.refused(records_sha256=pin)
+        index.write_bytes(self.expected["campaign.json"])
+        result = rebuild_campaign(self.output, self.evidence, self.destination, self.plan, records_sha256=pin)
+        self.assertEqual(result["campaign_sha256"], self.pin)
+        self.assertFalse(result["source_staging_file"])
+
+    def test_one_private_staging_file_is_preserved_and_excluded(self):
+        self.interrupt(shared_fixture)
+        staging = self.output / (".receipt-" + "a" * 32 + ".pending")
+        staging.write_bytes(b"incomplete")
+        staging.chmod(0o644)
+        self.refused(campaign_sha256=self.pin)
+        staging.chmod(0o600)
+        extra = self.output / (".receipt-" + "b" * 32 + ".pending")
+        extra.hardlink_to(staging)
+        self.refused(campaign_sha256=self.pin)
+        extra.unlink()
+        extra.write_bytes(b"incomplete")
+        extra.chmod(0o600)
+        self.refused(campaign_sha256=self.pin)
+        extra.unlink()
+        self.check_rebuild(verify_shared_campaign)
+
+    def test_temporary_checkpoint_substitution_cannot_authorize_a_write(self):
+        self.interrupt()
+        path = self.output / "attempt-01.json"
+        original = path.read_bytes()
+        changed = canonical_json(dict(json.loads(original), receipt_sha256="0" * 64))
+        path.write_bytes(changed)
+        assemble = campaign_rebuild.assemble_standalone
+
+        def substitute(*args, **kwargs):
+            path.write_bytes(original)
+            try:
+                return assemble(*args, **kwargs)
+            finally:
+                path.write_bytes(changed)
+
+        with patch.object(campaign_rebuild, "assemble_standalone", side_effect=substitute):
+            with self.assertRaisesRegex(ConfigurationError, "Cannot rebuild"):
+                self.rebuild()
+        self.assertEqual(path.read_bytes(), changed)
+        self.assertFalse(list(self.destination.iterdir()))
+
+    def rebuild(self, **kwargs):
+        return rebuild_campaign(self.output, self.evidence, self.destination, self.plan, campaign_sha256=self.pin, **kwargs)
+
+    def test_directory_swapped_before_first_write_is_never_used(self):
+        self.interrupt()
+        install = campaign_rebuild._install
+        old = self.root / "old"
+
+        def swap(*args):
+            self.destination.rename(old)
+            self.destination.mkdir(mode=0o700)
+            install(*args)
+
+        with patch.object(campaign_rebuild, "_install", side_effect=swap):
+            with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+                self.rebuild()
+        self.assertFalse(list(self.destination.iterdir()))
+        self.assertFalse(list(old.iterdir()))
+
+    def test_interruption_during_reports_preserves_partial_files_and_requires_fresh_destination(self):
+        self.interrupt()
+        install = campaign_rebuild._install
+
+        def fail_html(path, *args):
+            if path.suffix == ".html":
+                raise OSError("private details")
+            install(path, *args)
+
+        with patch.object(campaign_rebuild, "_install", side_effect=fail_html):
+            with self.assertRaisesRegex(ConfigurationError, "unconfirmed") as caught:
+                self.rebuild()
+        self.assertNotIn("private details", str(caught.exception))
+        self.assertTrue(list(self.destination.glob("comparison-*.json")))
+        self.assertFalse((self.destination / "campaign.json").exists())
+        self.refused(campaign_sha256=self.pin)
+        self.destination = self.root / "retry"
+        self.destination.mkdir(mode=0o700)
+        self.check_rebuild(verify_campaign)
+
+    def test_earlier_report_corruption_blocks_the_index(self):
+        self.interrupt()
+        install = campaign_rebuild._install
+
+        def change(path, *args):
+            install(path, *args)
+            if path.suffix == ".html":
+                path.with_suffix(".json").write_bytes(b"changed")
+
+        with patch.object(campaign_rebuild, "_install", side_effect=change):
+            with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+                self.rebuild()
+        self.assertFalse((self.destination / "campaign.json").exists())
+
+    def test_bounded_file_size_failure_preserves_a_rebuildable_checkpoint_set(self):
+        import resource
+
+        self.interrupt()
+        limit = max(map(len, self.expected.values())) - 1
+        self.assertGreater(limit, max(len(raw) for name, raw in self.expected.items()
+                                      if name == "plan.json" or name.startswith("attempt-")))
+        # Constrain only the disposable CLI process and its publication worker.
+        script = (
+            "import resource,sys\n"
+            "limit=int(sys.argv[1])\n"
+            "resource.setrlimit(resource.RLIMIT_FSIZE,(limit,limit))\n"
+            "from chameleon.__main__ import main\n"
+            "sys.exit(main(sys.argv[2:]))"
+        )
+        before = resource.getrlimit(resource.RLIMIT_FSIZE)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script, str(limit), "campaign", "rebuild", "--output", self.output,
+             "--evidence", self.evidence, "--destination", self.destination,
+             "--plan-sha256", self.plan, "--campaign-sha256", self.pin],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=30,
+        )
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_FSIZE), before)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("unconfirmed", json.loads(proc.stderr)["error"])
+        self.assertFalse((self.destination / "campaign.json").exists())
+        pending, = self.destination.glob(".receipt-*.pending")
+        self.assertEqual(pending.stat().st_size, limit)
+        self.output = self.destination
+        self.destination = self.root / "retry"
+        self.destination.mkdir(mode=0o700)
+        self.check_rebuild(verify_campaign)
+
+    def test_lost_acknowledgement_after_index_install_is_uncertain(self):
+        self.interrupt()
+        install = campaign_rebuild._install
+
+        def lost_ack(path, *args):
+            install(path, *args)
+            if path.name == "campaign.json":
+                raise OSError("private")
+
+        with patch.object(campaign_rebuild, "_install", side_effect=lost_ack):
+            with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+                self.rebuild()
+        self.assertTrue(verify_campaign(self.destination, self.evidence, self.pin)["ok"])
+
+    def test_deadline_distinguishes_stalled_reads_and_writes(self):
+        self.interrupt()
+        for function, error, reason in (("lock_root", ConfigurationError, "before publication"),
+                                        ("_install", WriteTimeout, "unconfirmed")):
+            with self.subTest(function=function), patch.object(campaign_rebuild, function, side_effect=lambda *_: time.sleep(30)):
+                start = time.monotonic()
+                with self.assertRaisesRegex(error, reason):
+                    self.rebuild(timeout=1)
+                self.assertLess(time.monotonic() - start, 6)
+        self.assertFalse(list(self.destination.iterdir()))
+
+    def test_missing_checkpoint(self):
+        self.interrupt(shared_fixture)
+        (self.output / "session-04.json").unlink()
+        self.refused(campaign_sha256=self.pin)
+
+    def test_modified_surviving_report(self):
+        self.interrupt()
+        for report in self.output.glob("comparison-*"):
+            with self.subTest(report=report.name):
+                report.write_bytes(self.expected[report.name] + b" ")
+                self.refused(campaign_sha256=self.pin)
+                report.write_bytes(self.expected[report.name])
+
+    def test_unexpected_entries(self):
+        self.interrupt()
+        for directory in (self.output, self.evidence, self.destination):
+            with self.subTest(directory=directory.name):
+                extra = directory / "unexpected"
+                extra.write_bytes(b"preserve")
+                self.refused(campaign_sha256=self.pin)
+                extra.unlink()
+
+    def test_corrupt_bundle(self):
+        self.interrupt()
+        next(self.evidence.glob("*/artifact-application-console.raw")).write_bytes(b"damaged")
+        self.refused(campaign_sha256=self.pin)
+
+    def test_busy_roots(self):
+        self.interrupt()
+        for directory in (self.output, self.evidence, self.destination):
+            with self.subTest(directory=directory.name), ExitStack() as stack:
+                lock_root(stack, directory)
+                self.refused(campaign_sha256=self.pin)
+
+    def test_overlapping_roots(self):
+        self.interrupt()
+        for directory in (self.output, self.evidence):
+            with self.subTest(directory=directory.name):
+                self.refused(destination=directory, campaign_sha256=self.pin)
+                nested = directory / "nested"
+                nested.mkdir(mode=0o700)
+                self.refused(destination=nested, campaign_sha256=self.pin)
+                nested.rmdir()

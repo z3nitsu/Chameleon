@@ -232,7 +232,7 @@ For either `campaign run` or `campaign run-shared`, optionally add `--records-re
 
 After the final export, the controller saves a private receipt before writing the comparisons. Its `records_sha256` binds the reviewed plan to the ordered runs or sessions, including receipt and manifest digests. The same value appears in the launch result after this point, even if report publication fails. Protect the receipt independently. A digest computed later from the damaged storage cannot establish which exports were originally collected.
 
-The receipt records exports only. Keep the separate `campaign_sha256` for verification of the complete published index and reports.
+The receipt records exports only. Keep the separate `campaign_sha256` for verification of the complete published index and reports. Either independently saved digest can be used to [rebuild missing reports](#rebuild-missing-campaign-reports).
 
 ## Shared services for isolated guests
 
@@ -426,6 +426,35 @@ The JSON field `ok` describes the inspection itself. A successful inspection can
 | `index_present` | Whether the index file exists. Diagnosis always returns `campaign_verified: false` and `execution_allowed: false`. |
 
 Diagnosis does not read active console contents, prove process exit, change quarantine, publish receipts or start guests. Preserve unresolved records. Check the run and session identities against independent records before using [individual recovery](#recover-after-interruption) or [shared recovery](#recover-an-admitted-session). Verify completed campaigns with `campaign verify` or `campaign verify-shared` and the independently retained `campaign_sha256`. An interrupted schedule cannot be resumed from the diagnosis.
+
+### Rebuild missing campaign reports
+
+Use `campaign rebuild` when all guest runs or shared sessions completed and the controller stopped during report publication. This command also works on a protected copy of a completed campaign with missing reports. It never launches guests or recovers journals. Keep the original directories intact.
+
+1. Confirm the controller has stopped and [diagnose the campaign](#diagnose-an-interrupted-campaign). Check that every scheduled checkpoint is present, each session has matching evidence, and cleanup and service collection are complete. Preserve the reviewed plan and all shared group previews.
+2. Retrieve the original plan digest and **one independent digest**. Use `records_sha256` from the [separate export receipt](#keep-a-separate-export-receipt) or the retained launch result. If you saved the original final index digest instead, replace `--records-sha256 "$RECORDS"` below with `--campaign-sha256 "$CAMPAIGN"`. Without either digest the command refuses reconstruction.
+3. Use the same Chameleon version on Linux as an unprivileged operator with pidfd support. Create a fresh, empty, private destination outside both input trees. The default deadline is 120 seconds, configurable from 1 to 3600 seconds.
+
+```sh
+mkdir -m 700 "$private/rebuilt"
+python -m chameleon campaign rebuild --plan-sha256 "$PLAN" \
+  --records-sha256 "$RECORDS" --output "$private/shared-reports" \
+  --evidence "$private/shared-evidence" --destination "$private/rebuilt" \
+  --timeout 300
+```
+
+The command holds nonblocking directory leases, verifies the schedule, receipts and bundles, and recomputes the comparisons. Any surviving report or index must match exactly. One private staging file from an interrupted write may remain in the source. Its contents are never used and `source_staging_file` reports its presence. Any missing checkpoint, damaged bundle or unexplained entry blocks publication.
+
+The destination receives a fresh report tree and uses the original evidence directory. The command checks the new reports before publishing `campaign.json` last. Save the returned `campaign_sha256` independently as `CAMPAIGN` and verify the new tree.
+
+```sh
+python -m chameleon campaign verify-shared --output "$private/rebuilt" \
+  --evidence "$private/shared-evidence" --campaign-sha256 "$CAMPAIGN"
+```
+
+For standalone campaigns use the original standalone directories and `campaign verify`. To inspect either result in the workspace, enroll the rebuilt directory with the original evidence root and plan digest.
+
+If a write fails, the deadline expires or the reply is lost, preserve the destination. An index may have been installed even when publication was unconfirmed. Verify it against the original trusted campaign digest when available. For another attempt use a new empty destination and the original inputs.
 
 ### Verify an entire shared session
 

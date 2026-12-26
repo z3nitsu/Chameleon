@@ -76,6 +76,23 @@ class CampaignCliTests(unittest.TestCase):
         self.assertEqual(self.invoke(*args, "--records-receipt", "other")[0], 2)
         self.assertEqual(self.backends["run"].call_count, 1)
 
+    def test_rebuild_requires_exactly_one_independent_pin_and_no_launch_options(self):
+        args = ["rebuild", *_args(_ROOTS), "--plan-sha256", _PLAN, "--destination", "private-new"]
+        with patch("chameleon.campaign_rebuild.rebuild_campaign", return_value={"ok": True}) as rebuild:
+            self.assertEqual(self.invoke(*args, "--records-sha256", _CAMPAIGN, "--timeout", "90")[0], 0)
+            rebuild.assert_called_once_with(Path("private-report"), Path("private-bundles"), Path("private-new"), _PLAN,
+                                            records_sha256=_CAMPAIGN, campaign_sha256=None, timeout=90)
+            pin = ["--campaign-sha256", _CAMPAIGN]
+            self.assertEqual(self.invoke(*args, *pin)[0], 0)
+            self.assertEqual(self.invoke(*args)[0], 2)
+            for flags in (pin, ["--records-sha256", _PLAN], ["--authorize-guests"], ["--private-key", "private-key"],
+                          ["--journal", "alpha", "private-root"], ["--destination", "private-other"]):
+                self.assertEqual(self.invoke(*args, *pin, *flags)[0], 2)
+            self.assertEqual(self.invoke(*args, *pin, "--timeout", "1", "--timeout", "1")[0], 1)
+            self.assertEqual(rebuild.call_count, 2)
+        for backend in self.backends.values():
+            backend.assert_not_called()
+
     def test_interruption_preserves_partial_result_and_returns_failure(self):
         self.check_result("run", {
             "ok": False, "reason": "cancelled", "runs": [{"run_id": "f" * 32}], "recovered": [], "comparisons": [],

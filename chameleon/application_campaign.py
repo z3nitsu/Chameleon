@@ -182,60 +182,78 @@ def load_attempt(evidence: Path, guest: dict, raw: bytes, seen: set[str]) -> tup
     return expected, bundle
 
 
-def _records(output: Path, evidence: Path, plan: dict) -> tuple[list[dict], dict[str, list[EvidenceBundle]]]:
+def _records(output: Path, evidence: Path, plan: dict,
+             checkpoint: Callable[[Path], bytes]) -> tuple[list[dict], dict[str, list[EvidenceBundle]]]:
     cohorts = {world: [] for world in plan["worlds"]}
     runs = []
     seen = set()
     for guest in plan["guests"]:
         world = guest["world"]
         for _ in range(plan["repeat"]):
-            raw = _read(output / f"attempt-{len(runs) + 1:02}.json")
+            raw = checkpoint(output / f"attempt-{len(runs) + 1:02}.json")
             expected, bundle = load_attempt(evidence, guest, raw, seen)
             cohorts[world].append(bundle)
             runs.append({**expected, "manifest_sha256": bundle.manifest.sha256})
     return runs, cohorts
 
 
-def _comparison(path: Path, baseline: list[EvidenceBundle], candidate: list[EvidenceBundle], *, publish: bool) -> dict:
+ReportSink = Callable[[Path, bytes], None]
+
+
+def _verify_report(path: Path, content: bytes) -> None:
+    if _read(path, len(content)) != content:
+        raise ConfigurationError("Campaign report differs from the retained evidence")
+
+
+def _publish_report(path: Path, content: bytes) -> None:
+    _write(path, content)
+    _verify_report(path, content)
+
+
+def _comparison(path: Path, baseline: list[EvidenceBundle], candidate: list[EvidenceBundle], *, emit: ReportSink) -> dict:
     """Strict comparison replays the application trace verifier for every bundle."""
     report = compare_bundles(baseline, candidate).to_dict()
     data = canonical_json(report)
     digest = _digest(data)
     html = _render(report, digest)
-    for suffix, content in ((".json", data), (".html", html)):
-        target = path.with_suffix(suffix)
-        if publish:
-            _write(target, content)
-        if _read(target, len(content)) != content:
-            raise ConfigurationError("Campaign report differs from the retained evidence")
+    emit(path.with_suffix(".json"), data)
+    emit(path.with_suffix(".html"), html)
     return {"report_sha256": digest, "html_sha256": _digest(html)}
 
 
-def _reports(output: Path, cohorts: dict[str, list[EvidenceBundle]], *, publish: bool) -> list[dict]:
+def _reports(output: Path, cohorts: dict[str, list[EvidenceBundle]], emit: ReportSink) -> list[dict]:
     baseline, *candidates = cohorts
     comparisons = []
     for world in candidates:
-        pins = _comparison(output / f"comparison-{world}", cohorts[baseline], cohorts[world], publish=publish)
+        pins = _comparison(output / f"comparison-{world}", cohorts[baseline], cohorts[world], emit=emit)
         comparisons.append({"baseline": baseline, "candidate": world, **pins})
     return comparisons
 
 
-def _index(output: Path, evidence: Path, reports: int | Path, bundles: int | Path, plan: dict,
-           *, published_runs: list | None) -> dict:
+def assemble_standalone(output: Path, evidence: Path, bundles: int | Path, plan: dict, emit: ReportSink,
+                        *, published_runs: list | None = None,
+                        read_checkpoint: Callable[[Path], bytes] = _read) -> tuple[dict, set[str]]:
     plan_raw = canonical_json(plan)
     if _read(output / "plan.json") != plan_raw:
         raise ConfigurationError("Campaign plan changed")
-    runs, cohorts = _records(output, evidence, plan)
+    runs, cohorts = _records(output, evidence, plan, read_checkpoint)
     if published_runs is not None and canonical_json(runs) != canonical_json(published_runs):
         raise ConfigurationError("Evidence changed after campaign export")
     _inventory(bundles, {run["run_id"] for run in runs})
-    comparisons = _reports(output, cohorts, publish=published_runs is not None)
+    comparisons = _reports(output, cohorts, emit)
     files = {"plan.json", *(f"attempt-{i + 1:02}.json" for i in range(len(runs)))}
     files.update(f"comparison-{pair['candidate']}.{suffix}" for pair in comparisons for suffix in ("json", "html"))
+    return {"schema_version": 1, "plan_sha256": _digest(plan_raw), "runs": runs, "comparisons": comparisons}, files
+
+
+def _index(output: Path, evidence: Path, reports: int | Path, bundles: int | Path, plan: dict,
+           *, published_runs: list | None) -> dict:
+    emit = _verify_report if published_runs is None else _publish_report
+    index, files = assemble_standalone(output, evidence, bundles, plan, emit, published_runs=published_runs)
     if published_runs is None:
         files.add("campaign.json")
     _inventory(reports, files)
-    return {"schema_version": 1, "plan_sha256": _digest(plan_raw), "runs": runs, "comparisons": comparisons}
+    return index
 
 
 def _execute(image: GuestImage, plan: dict, store: Path, output: Path, evidence: Path, stopped: dict,
