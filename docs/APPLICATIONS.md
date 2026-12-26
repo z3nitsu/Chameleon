@@ -258,6 +258,10 @@ python -m chameleon application recover-shared "$private/reviewed-plan.json" \
 
 The command needs no application store, TLS key or live simulator. It locks all selected roots, holds active console leases and checks membership, admissions, host identities and retirement evidence before publishing any receipt. Missing admissions, a different active run, a busy lease or an unproven owner block the operation. After a reboot, an active guest with a recorded owner and no trusted retirement record stays quarantined. For a group interrupted before admission, use [individual recovery](#recover-after-interruption) on each affected root.
 
+Recovery checks available blocks and inodes on every pending member's filesystem. Each missing receipt needs one inode and enough allocation units for its encoded bytes, rounded up separately. Members on the same device share that budget. An already installed receipt needs no new file. The command reports the affected machine names for each shortage before publishing any member. Restore space on every affected device and retry the original roster. Other groups on healthy storage can proceed independently.
+
+These checks use operator-visible counters and do not reserve space. Quotas, directory growth, metadata updates or other writers can still cause a later operation to fail. A full filesystem can prevent the final rename even when the receipt already exists.
+
 Each member is finalized independently. A storage fault or another crash can leave a mix of active and finalized members. Preserve all directories and repeat the same command. The `recovered` list contains the IDs finalized by this invocation and is empty on an idle retry. Recovery reads back and checks each receipt, including members already finalized. Digests reconstructed from local files cannot authenticate the original bytes. Compare with previously retained pins when available, protect the returned pins separately and use [verify-shared](#verify-an-entire-shared-session) for independent verification.
 
 An exit status of zero means recovery and verification succeeded. Inspect `group_ok` and each machine's `run_ok`, `cleanup`, `service_complete` and `observations`. An interrupted HTTPS exchange can retain a TLS start and earlier requests without establishing whether a response reached the guest. Recovery never replays a request.
@@ -351,7 +355,7 @@ python -m chameleon application recover "$private/runs"
 
 Recovery checks the journal, console inode and inherited lock. When a recorded owner lacks a retirement acknowledgement, recovery requires proof that its PID is absent in the original boot and namespace context. It never signals a process. A valid pending receipt keeps its result. Otherwise a recoverable attempt receives an `interrupted` receipt with its original console bytes and no inferred application result. Repeating recovery returns `recovered: null` when idle.
 
-A capacity refusal happens before automatic recovery. The interrupted journals remain in their original run roots. Use `application recover` on each root to reconcile them without needing enough headroom to boot another group. Keep the returned receipt pins together with the interrupted plan. Verify that session separately from any subsequent launch.
+A launch capacity refusal happens before automatic recovery. The interrupted journals remain in their original run roots. Use [shared recovery](#recover-an-admitted-session) for a fully admitted session or `application recover` for an individual root. Neither requires enough headroom to boot another group. Keep the returned receipt pins together with the interrupted plan. Verify that session separately from any subsequent launch.
 
 ### Recover from storage exhaustion
 

@@ -24,6 +24,45 @@ def _leaf(device, inode, mode=0o700):
     return SimpleNamespace(fd=inode, initial=SimpleNamespace(st_dev=device, st_ino=inode, st_mode=mode))
 
 
+class RecoveryStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.os = self.enterContext(patch.object(storage, "os"))
+        self.os.ST_RDONLY = 1
+        self.os.fstat.side_effect = lambda fd: SimpleNamespace(st_dev=fd // 10)
+
+    def test_simultaneous_shortages_do_not_cancel_out_across_devices(self):
+        samples = {10: _sample(0, 100), 20: _sample(100, 0), 30: _sample()}
+        self.os.fstatvfs.side_effect = samples.__getitem__
+        members = [("alpha", 10, 500), ("beta", 20, 500), ("gamma", 30, 500)]
+        for order in (members, members[::-1]):
+            with self.assertRaisesRegex(ConfigurationError, "free blocks for alpha and free inodes for beta"):
+                storage.check_recovery_storage(order)
+        samples[10] = _sample()
+        with self.assertRaisesRegex(ConfigurationError, "free inodes for beta"):
+            storage.check_recovery_storage(members)
+        samples[20] = _sample()
+        storage.check_recovery_storage(members)
+
+    def test_round_per_receipt_and_use_smallest_sample_on_a_shared_device(self):
+        small = _sample()
+        small.f_bavail = 2
+        self.os.fstatvfs.side_effect = [_sample(), small]
+        members = [("alpha", 10, 4097), ("beta", 11, 1)]
+        with self.assertRaisesRegex(ConfigurationError, "free blocks for alpha, beta"):
+            storage.check_recovery_storage(members)
+        small.f_bavail = 3
+        self.os.fstatvfs.side_effect = [small, _sample()]
+        storage.check_recovery_storage(members)
+
+    def test_existing_receipt_needs_writable_mount_but_no_new_inode(self):
+        empty = _sample(0, 0)
+        self.os.fstatvfs.return_value = empty
+        storage.check_recovery_storage([("alpha", 10, 0)])
+        empty.f_flag = 1
+        with self.assertRaises(ConfigurationError):
+            storage.check_recovery_storage([("alpha", 10, 0)])
+
+
 class JournalCapacityTests(unittest.TestCase):
     def setUp(self):
         self.roots = [Path("/one"), Path("/two"), Path("/three")]

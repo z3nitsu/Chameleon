@@ -14,6 +14,7 @@ from .application_packets import PACKET_COLLECTOR
 from .application_recovery import STAGES, lock_root, prepare_recovery
 from .application_run import _validate_receipt, read_verified_run
 from .application_services import SHARED_COLLECTOR, tls_summary
+from .application_storage import check_recovery_storage
 from .application_trace import _validate_plan
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
@@ -188,6 +189,10 @@ def recover_shared(plan_path: Path, pin: str, session: str, members: list[tuple[
             # Check the full barrier and all identities before publishing any
             # member. Each rename is durable independently across filesystems.
             report = _report(plan, pin, records)
+            check_recovery_storage([
+                (decode_json_object(item.plan)["service"]["machine"], item.directory_fd, item.new_receipt_bytes)
+                for item in pending
+            ])
             for item in pending:
                 item.publish()
             for root, (receipt, _, digest) in zip(roots, records, strict=True):

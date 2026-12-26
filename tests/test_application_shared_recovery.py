@@ -2,23 +2,32 @@
 """Shared recovery with private journals and real Linux file leases."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 from hashlib import sha256
 from io import StringIO
 import json
 import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 from uuid import uuid4
 
 from chameleon.__main__ import main
 from chameleon.application_roster import recover_shared, verify_shared
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
-from chameleon.linux_file_publication import rename_noreplace
+from chameleon.linux_file_publication import rename_noreplace, write_private_file
 import test_application_roster as roster
 
 
 SESSION = "b" * 32
+
+
+def capacity(blocks, inodes):
+    # Both receipts together fit in 64 KiB, but each file needs its own block.
+    sample = SimpleNamespace(f_flag=0, f_frsize=65536, f_bavail=blocks, f_blocks=1024,
+                             f_favail=inodes, f_files=1024)
+    return patch("os.fstatvfs", return_value=sample)
 
 
 def pending(pair):
@@ -98,6 +107,35 @@ class SharedRecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.recover(self.members)["recovered"]), 2)
         self.assertEqual(self.recover(self.members)["recovered"], [])
 
+    def test_two_receipts_share_available_blocks_and_inodes(self):
+        def journals():
+            return {path: path.read_bytes() for root, _ in self.members for path in (root / "active").iterdir()}
+
+        original = journals()
+        for blocks, inodes in ((0, 2), (2, 0), (1, 2), (2, 1)):
+            with self.subTest(blocks=blocks, inodes=inodes), capacity(blocks, inodes):
+                self.refused(self.members)
+                self.assertEqual(journals(), original)
+        with capacity(2, 2):
+            self.assertEqual(len(self.recover(self.members)["recovered"]), 2)
+
+    def test_second_receipt_enospc_after_preflight_preserves_first_commit(self):
+        with capacity(2, 2), patch("chameleon.application_recovery.write_private_file",
+                                   wraps=write_private_file) as write:
+            write.side_effect = [DEFAULT, OSError(errno.ENOSPC, "No space left on device")]
+            with self.assertRaises(ConfigurationError):
+                self.recover(self.members)
+        self.assertEqual(write.call_count, 2)
+        root, first = self.alpha
+        receipt = root / first / "receipt.json"
+        original = receipt.read_bytes()
+        root, second = self.beta
+        self.assertTrue((root / "active").is_dir())
+        self.assertFalse((root / "active" / "receipt.json").exists())
+        with capacity(1, 1):
+            self.assertEqual(self.recover(self.members)["recovered"], [second])
+        self.assertEqual(receipt.read_bytes(), original)
+
     def test_cli_rejects_duplicate_session_and_returns_idempotent_report(self):
         args = ["application", "recover-shared", str(self.fixture.path), "--plan-sha256", self.fixture.pin,
                 "--session", SESSION]
@@ -145,5 +183,9 @@ class SharedRecoveryTests(unittest.TestCase):
         first, second = attempts
         self.assertTrue((roots[first] / first).is_dir())
         receipt = (roots[second] / "active" / "receipt.json").read_bytes()
-        self.assertEqual(self.recover(self.members)["recovered"], [second])
+        with capacity(0, 0):
+            report = self.recover(self.members)
+        self.assertEqual(report["recovered"], [second])
+        pins = {row["run_id"]: row["receipt_sha256"] for row in report["machines"].values()}
+        self.assertEqual(pins[second], sha256(receipt).hexdigest())
         self.assertEqual((roots[second] / second / "receipt.json").read_bytes(), receipt)

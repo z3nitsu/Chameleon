@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read-only admission estimates for shared application journals."""
+"""Read-only admission and recovery estimates for shared application journals."""
 
 from contextlib import ExitStack
 import os
@@ -17,14 +17,36 @@ _MARGIN_BYTES = 8 * 1024**2
 _MARGIN_INODES = 128
 
 
-def _available(fd: int) -> tuple[int, int]:
+def _available(fd: int) -> tuple[int, int, int]:
     info = os.fstatvfs(fd)
     counters = (info.f_flag, info.f_frsize, info.f_bavail, info.f_blocks, info.f_favail, info.f_files)
     if (any(type(value) is not int or not 0 <= value < 2**64 - 1 for value in counters)
             or info.f_flag & os.ST_RDONLY or not info.f_frsize
             or info.f_bavail > info.f_blocks or info.f_favail > info.f_files):
         raise ConfigurationError("Journal filesystem is read-only or has invalid capacity counters")
-    return info.f_bavail * info.f_frsize, info.f_favail
+    return info.f_bavail * info.f_frsize, info.f_favail, info.f_frsize
+
+
+def check_recovery_storage(receipts: list[tuple[str, int, int]]) -> None:
+    """Check each pinned filesystem for the exact set of missing receipts."""
+    devices: dict[int, list[tuple[str, int, int, int]]] = {}
+    for machine, fd, size in receipts:
+        free, inodes, unit = _available(fd)
+        if size:
+            # Each receipt occupies a separate inode and allocation units.
+            required = ((size + unit - 1) // unit) * unit
+            devices.setdefault(os.fstat(fd).st_dev, []).append((machine, required, free, inodes))
+
+    shortages = []
+    for entries in devices.values():
+        names, sizes, available, remaining = zip(*entries, strict=True)
+        machines = ", ".join(sorted(names))
+        if sum(sizes) > min(available):
+            shortages.append(f"free blocks for {machines}")
+        if len(entries) > min(remaining):
+            shortages.append(f"free inodes for {machines}")
+    if shortages:
+        raise ConfigurationError("Shared recovery needs " + " and ".join(sorted(shortages)))
 
 
 def journal_capacity(roots: list[Path], reserved: int = 0) -> dict:
@@ -55,7 +77,7 @@ def journal_capacity(roots: list[Path], reserved: int = 0) -> dict:
                 if stat.S_IMODE(info.st_mode) != 0o700 or key in identities:
                     raise ConfigurationError("Each guest requires a distinct private 0700 run root")
                 identities.add(key)
-                space, inodes = _available(leaf.fd)
+                space, inodes, _ = _available(leaf.fd)
                 device = devices.setdefault(info.st_dev, {
                     "guests": 0, "reserved_guests": reserved, "free_bytes": space, "free_inodes": inodes,
                 })

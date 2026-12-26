@@ -214,6 +214,8 @@ class PendingRecovery:
     plan: bytes
     receipt: dict
     digest: str
+    directory_fd: int
+    new_receipt_bytes: int
     publish: Callable[[], None]
 
 
@@ -304,7 +306,8 @@ def prepare_recovery(
             if not os.path.samestat(initial, boot._entry_stat(run_id, parent)):
                 raise ConfigurationError("Recovered run identity changed")
 
-        yield PendingRecovery(manifest, receipt, sha256(data).hexdigest(), publish)
+        required = 0 if "receipt.json" in names else len(data)
+        yield PendingRecovery(manifest, receipt, sha256(data).hexdigest(), directory, required, publish)
 
 
 def reconcile(
