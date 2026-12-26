@@ -130,15 +130,19 @@ def main(argv: list[str] | None = None) -> int:
 
                 output = backup_runs(args.backup, [(Path(p), pin) for p, pin in args.run],
                                      [(Path(p), pin) for p, pin in args.plan or []])
-            elif args.action in ("verify-backup", "restore-backup"):
-                from .application_backup import restore_backup, verify_backup
+            elif args.action in ("verify-backup", "replicate-backup", "restore-backup"):
+                from .application_backup import replicate_backup, restore_backup, verify_backup
 
                 if len(args.sha256) != 1:
                     raise ConfigurationError("Supply --sha256 exactly once")
-                if args.action == "restore-backup":
-                    output = restore_backup(args.backup, args.destination, args.sha256[0])
+                if args.action == "replicate-backup":
+                    output = replicate_backup(args.backup, args.destination, args.sha256[0])
+                elif args.action == "restore-backup":
+                    output = restore_backup(args.backup, args.destination, args.sha256[0], replicas=args.replica)
                 else:
-                    output = verify_backup(args.backup, args.sha256[0])
+                    output = verify_backup(args.backup, args.sha256[0], replicas=args.replica)
+                    print(json.dumps(output, indent=2, sort_keys=True))
+                    return 0 if output["ok"] else 1
             elif args.action == "recover-groups":
                 from .application_coordinator import recover_groups
 

@@ -105,11 +105,17 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     archive.add_argument("--run", required=True, action="append", nargs=2, metavar=("DIRECTORY", "RECEIPT_SHA256"))
     archive.add_argument("--plan", action="append", nargs=2, metavar=("PREVIEW", "PLAN_SHA256"))
     for action, help_text in (("verify-backup", "Check all backup evidence and group memberships"),
+                              ("replicate-backup", "Copy a verified backup to independent storage"),
                               ("restore-backup", "Restore verified journals to fresh witnessed storage")):
         operation = intake.add_parser(action, help=help_text, allow_abbrev=False)
         operation.add_argument("backup", type=Path, help="Private backup directory")
         if action == "restore-backup":
             operation.add_argument("destination", type=Path, help="New replacement tree or matching interrupted restore")
+        if action == "replicate-backup":
+            operation.add_argument("destination", type=Path, help="New replica or matching verified copy")
+        else:
+            operation.add_argument("--replica", type=Path, action="append",
+                                   help="Additional backup to audit or try in order (repeat up to 15 times)")
         operation.add_argument("--sha256", required=True, action="append", help="Previously retained backup digest")
     for action, description in (
         ("enroll-storage", "Bind a run root to CHAMELEON_STORAGE_STATE on a separate volume"),

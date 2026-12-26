@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+import errno
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -32,6 +33,7 @@ _RESTORE = "restoration.json"
 _MANIFEST_LIMIT = 1024 * 1024
 _MAX_BYTES = 32 * 1024 * 1024
 _MAX_RUNS = 256
+_MAX_COPIES = 16
 
 
 def _require(ok: object) -> None:
@@ -283,23 +285,122 @@ def backup_runs(backup: Path, runs: list[tuple[Path, str]], plans: list[tuple[Pa
         return _report(verified, _digest(raw))
 
 
-def verify_backup(backup: Path, pin: str) -> dict:
-    with _operation():
-        snapshot, _, _ = _load(private_path(backup, "backup"), pin)
-        return _report(snapshot, pin)
+def _locations(backup: Path, replicas: list[Path] | None, pin: str, *reserved: Path) -> list[Path]:
+    _require(_hex(pin) and len(replicas or []) < _MAX_COPIES)
+    paths = []
+    for item in [backup, *(replicas or [])]:
+        path = private_path(item, "backup")
+        for other in (*reserved, *paths):
+            _require(not path.is_relative_to(other) and not other.is_relative_to(path))
+        paths.append(path)
+    return paths
 
 
-def restore_backup(backup: Path, destination: Path, pin: str) -> dict:
+def _source(stack: ExitStack, path: Path, pin: str) -> tuple[int, _Snapshot, bytes]:
+    # Release every descriptor of a rejected candidate before considering the next.
+    with _operation(), ExitStack() as handles:
+        vault = _open(handles, path)
+        snapshot, raw, _ = _load(path, pin)
+        _require(os.path.samestat(os.fstat(vault), path.stat(follow_symlinks=False)))
+        stack.enter_context(handles.pop_all())
+        return vault, snapshot, raw
+
+
+def _separate(left: int, right: int) -> None:
+    # The second argument also undergoes the persistent-filesystem check.
+    registry._check_devices(left, right)
+    registry._check_devices(right, left)
+
+
+def replicate_backup(backup: Path, destination: Path, pin: str) -> dict:
+    """Copy one verified snapshot to independent storage without replacing any existing entry."""
+    with _operation(), ExitStack() as stack:
+        target = private_path(destination, "replica")
+        path, = _locations(backup, None, pin, target)
+        vault, snapshot, raw = _source(stack, path, pin)
+        parent = registry._auxiliary(stack, str(target.parent))
+        _separate(vault, parent)
+        created = not registry._present(parent, target.name)
+        if created:
+            _install(parent, target, snapshot, raw)
+        else:
+            os.fsync(parent)
+        _open(stack, target, os.fstat(parent).st_dev)
+        verified, _, _ = _load(target, pin)
+        return {**_report(verified, pin), "created": created}
+
+
+def verify_backup(backup: Path, pin: str, *, replicas: list[Path] | None = None) -> dict:
+    """Audit all requested copies. A usable copy alone does not establish redundancy."""
+    with _operation(), ExitStack() as stack:
+        paths = _locations(backup, replicas, pin)
+        if not replicas:
+            snapshot, _, _ = _load(paths[0], pin)
+            return _report(snapshot, pin)
+        copies = []
+        devices = []
+        independent = True
+        for path in paths:
+            try:
+                vault, _, _ = _source(stack, path, pin)
+            except ConfigurationError:
+                copies.append(False)
+                continue
+            copies.append(True)
+            try:
+                with _operation():
+                    for previous in devices:
+                        _separate(previous, vault)
+            except ConfigurationError:
+                independent = False
+            devices.append(vault)
+        return {"ok": all(copies) and independent, "backup_sha256": pin, "verified_copies": copies,
+                "independent": independent and len(devices) >= 2}
+
+
+def _select(stack: ExitStack, paths: list[Path], pin: str) -> tuple[int, int, _Snapshot, bytes]:
+    for index, path in enumerate(paths):
+        try:
+            return index, *_source(stack, path, pin)
+        except ConfigurationError:
+            if len(paths) == 1:
+                raise
+    raise ConfigurationError("No complete backup matches the retained digest")
+
+
+def _check_restore_devices(
+    stack: ExitStack, paths: list[Path], index: int, vault: int, target: Path, parent: int,
+) -> None:
+    """Keep accessible copies, including damaged evidence, off all writable storage."""
+    _, peers = registry._domains(stack, target, parent)
+    _require(len(peers) == 2)
+    for position, path in enumerate(paths):
+        if position == index:
+            copy = vault
+        else:
+            try:
+                copy = _open(stack, path)
+            except OSError as exc:
+                # Skip offline media only. Permission and resource failures must
+                # never silently disable the separation check.
+                if exc.errno in (errno.ENOENT, errno.EIO, errno.ENODEV, errno.ENXIO, errno.ESTALE, errno.ETIMEDOUT):
+                    continue
+                raise
+        for directory in (parent, *peers):
+            registry._check_devices(copy, directory)
+
+
+def restore_backup(backup: Path, destination: Path, pin: str, *, replicas: list[Path] | None = None) -> dict:
     """Install exact evidence first. Only fresh, verified replacement roots can be enrolled."""
     with _operation(), ExitStack() as stack:
-        path = private_path(backup, "backup")
         target = private_path(destination, "replacement")
-        vault = _open(stack, path)
-        snapshot, raw, _ = _load(path, pin)
-        _require(not path.is_relative_to(target) and not target.is_relative_to(path))
-        parent = registry._auxiliary(stack, str(target.parent))
-        registry._check_devices(vault, parent)
         ready = ".restoring-" + registry._key(target)
+        peers = [Path(os.environ[key]) for key in (registry._STATE, registry._WITNESS) if key in os.environ]
+        paths = _locations(backup, replicas, pin, target, target.parent / ready, *peers)
+        # No failure after selection may initiate another installation.
+        index, vault, snapshot, raw = _select(stack, paths, pin)
+        parent = registry._auxiliary(stack, str(target.parent))
+        _check_restore_devices(stack, paths, index, vault, target, parent)
         published = registry._present(parent, target.name)
         if published:
             _require(not registry._present(parent, ready))
@@ -335,4 +436,7 @@ def restore_backup(backup: Path, destination: Path, pin: str) -> dict:
         _require(os.path.samestat(os.fstat(tree), boot._entry_stat(target.name, parent)))
         verified, _, current = _load(target, pin, replacement=True)
         _require(current == bindings)
-        return {**_report(verified, pin), "enrollments": bindings}
+        result = {**_report(verified, pin), "enrollments": bindings}
+        if replicas:
+            result["source_index"] = index
+        return result
