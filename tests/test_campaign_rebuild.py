@@ -234,6 +234,49 @@ class CampaignRebuildTests(unittest.TestCase):
                 self.rebuild()
         self.assertTrue(verify_campaign(self.destination, self.evidence, self.pin)["ok"])
 
+    def exit_worker_after_install(self, filename):
+        parent = os.getpid()
+        install = campaign_rebuild._install
+        before = _snapshot(self.output), _snapshot(self.evidence)
+
+        def stop(path, *args):
+            install(path, *args)
+            if path.name == filename:
+                self.assertNotEqual(os.getpid(), parent)
+                os._exit(37)
+
+        with patch.object(campaign_rebuild, "_install", stop):
+            with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+                self.rebuild(timeout=30)
+        self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+        self.assertEqual((self.destination / filename).read_bytes(), self.expected[filename])
+
+    def retry_after_worker_exit(self, verify):
+        retained = self.destination
+        before = _snapshot(retained)
+        self.refused(campaign_sha256=self.pin)
+        self.destination = self.root / "retry"
+        self.destination.mkdir(mode=0o700)
+        self.check_rebuild(verify)
+        self.assertEqual(_snapshot(retained), before)
+
+    def test_worker_exits_after_first_comparison_json(self):
+        self.interrupt(shared_fixture)
+        first = "comparison-02-alpha.json"
+        self.exit_worker_after_install(first)
+        self.assertEqual(_files(self.destination), {
+            name: raw for name, raw in self.expected.items()
+            if name.startswith(("plan", "session-", "group-")) or name == first
+        })
+        self.retry_after_worker_exit(verify_shared_campaign)
+
+    def test_worker_exits_after_installing_complete_index(self):
+        self.interrupt()
+        self.exit_worker_after_install("campaign.json")
+        self.assertEqual(_files(self.destination), self.expected)
+        self.assertTrue(verify_campaign(self.destination, self.evidence, self.pin)["ok"])
+        self.retry_after_worker_exit(verify_campaign)
+
     def test_deadline_distinguishes_stalled_reads_and_writes(self):
         self.interrupt()
         for function, error, reason in (("lock_root", ConfigurationError, "before publication"),

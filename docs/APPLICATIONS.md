@@ -456,7 +456,9 @@ python -m chameleon campaign verify-shared --output "$private/rebuilt" \
 
 For standalone campaigns use the original standalone directories and `campaign verify`. To inspect either result in the workspace, enroll the rebuilt directory with the original evidence root and plan digest.
 
-If a write fails, the deadline expires or the reply is lost, preserve the destination. An index may have been installed even when publication was unconfirmed. Verify it against the original trusted campaign digest when available. For another attempt use a new empty destination and the original inputs.
+If a write fails, the deadline expires or the reply is lost, preserve the destination. Once the supervisor grants permission to write, loss of the worker or its reply leaves publication unconfirmed. A failed command can leave a complete index on disk. Wait for the writer to stop and the directory leases to be released before inspecting the files.
+
+If you retained the original campaign digest, use it to verify an installed index. If you retained only the separate export digest, rebuild from the original inputs into a fresh private directory. Use the campaign digest from that successful rebuild to verify the earlier destination. An incomplete destination must remain separate from the retry. Never infer success from the presence of `campaign.json` alone.
 
 ### Qualify interrupted report publication
 

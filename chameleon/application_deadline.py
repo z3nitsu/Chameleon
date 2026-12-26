@@ -189,11 +189,16 @@ class Deadline:
                 _remaining(cutoff)
                 if reply == b"interrupt":
                     raise KeyboardInterrupt
-                if reply.startswith(b"-"):
-                    raise ConfigurationError(reply[1:].decode(errors="replace"))
-                if not reply.startswith(b"+") or len(reply) > _MAX_MESSAGE:
+                if not reply.startswith((b"+", b"-")) or len(reply) > _MAX_MESSAGE:
                     raise ConfigurationError("Invalid recovery worker response")
-                return json.loads(reply[1:])
+                if reply.startswith(b"+"):
+                    try:
+                        result = json.loads(reply[1:])
+                    except (ValueError, RecursionError):
+                        raise ConfigurationError("Invalid recovery worker response") from None
+                    if not isinstance(result, dict):
+                        raise ConfigurationError("Invalid recovery worker response")
+                    return result
             except TimeoutError as exc:
                 if granted:
                     raise WriteTimeout("Recovery timed out after write authorization. Publication and cleanup "
@@ -201,6 +206,15 @@ class Deadline:
                 if monotonic() >= self.end:
                     raise ConfigurationError("Recovery operation timed out before publication") from exc
                 raise ReadTimeout("Recovery source timed out") from exc
+            except (ConfigurationError, OSError) as exc:
+                if granted:
+                    raise ConfigurationError("Recovery worker response lost after write authorization. "
+                                             "Publication is unconfirmed. Preserve the destination and "
+                                             "verify storage before retrying") from exc
+                raise
+            else:
+                # A complete error from a cleanly exited worker retains its operation-specific guidance.
+                raise ConfigurationError(reply[1:].decode(errors="replace"))
             finally:
                 try:
                     if not finished:

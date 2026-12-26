@@ -121,6 +121,36 @@ class DeadlineTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             budget.run(lambda grant: {"overflow": "b" * (512 * 1024)})
 
+    def test_supervision_distinguishes_lost_and_reported_failures(self):
+        def fail(grant):
+            grant()
+            raise ConfigurationError("Destination already exists")
+
+        budget = Deadline(5, 2)
+        with self.assertRaisesRegex(ConfigurationError, "Incomplete recovery worker response") as early:
+            budget.run(lambda grant: os._exit(1), writable=True)
+        self.assertNotIn("unconfirmed", str(early.exception))
+        with self.assertRaisesRegex(ConfigurationError, "^Destination already exists$"):
+            budget.run(fail, writable=True)
+
+    def test_invalid_or_unacknowledged_write_result_is_uncertain(self):
+        def invalid(grant):
+            grant()
+            return []
+
+        def exit_after_reply(channel, parent, action):
+            channel.sendall(b"ready")
+            if channel.recv(16) == b"write":
+                channel.sendall(b'+{"ok":true}')
+            os._exit(1)
+
+        budget = Deadline(5, 2)
+        with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+            budget.run(invalid, writable=True)
+        with patch("chameleon.application_deadline._child", exit_after_reply):
+            with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+                budget.run(lambda grant: {}, writable=True)
+
     def test_duplicate_cli_limits_refused(self):
         for flag in ("--timeout", "--source-timeout"):
             with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
