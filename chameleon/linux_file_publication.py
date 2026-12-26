@@ -68,7 +68,7 @@ def write_private_file(
 
 @contextmanager
 def private_receipt_output(
-    path: Path, *, excluded_directory: str | None = None,
+    path: Path, *, excluded_directory: str | None = None, expected_parent: os.stat_result | None = None,
 ) -> Iterator[Callable[[bytes], None]]:
     """Publish a single private receipt under a new name in an operator-owned Linux directory.
 
@@ -87,6 +87,8 @@ def private_receipt_output(
             uid = os.geteuid()
             chain = boot._directory_chain(str(path.parent), uid, directory_flags, stack)
             parent = chain[-1]
+            if expected_parent is not None and not os.path.samestat(parent.initial, expected_parent):
+                raise EvidenceError("Receipt directory differs from the leased directory")
             if stat.S_IMODE(parent.initial.st_mode) != 0o700:
                 raise EvidenceError("The receipt directory requires mode 0700")
             if excluded_directory is not None:

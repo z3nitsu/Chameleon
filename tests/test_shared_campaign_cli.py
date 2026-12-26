@@ -66,6 +66,13 @@ class SharedCampaignCliTests(unittest.TestCase):
             plan_sha256=_PLAN, authorized=True, output=Path("sensitive-report"), evidence=Path("sensitive-bundles"),
         )
 
+    def test_receipt_option_is_scoped_to_launch(self):
+        self.backends["run-shared"].return_value = {"ok": True}
+        for command, expected in (("run-shared", 0), ("plan-shared", 2), ("verify-shared", 2)):
+            args = _args(command, _OPTIONS[command])
+            self.assertEqual(self.invoke(*args, "--records-receipt", "sensitive-receipt")[0], expected)
+        self.assertEqual(self.backends["run-shared"].call_args.kwargs["records_receipt"], Path("sensitive-receipt"))
+
     def test_interrupted_run_preserves_partial_json(self):
         self.check_result("run-shared", {"ok": False, "reason": "cancelled", "sessions": [{"session": "f" * 32}]}, 1)
 

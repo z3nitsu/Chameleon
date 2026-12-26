@@ -68,6 +68,14 @@ class CampaignCliTests(unittest.TestCase):
             plan_sha256=_PLAN, authorized=True, output=Path("private-report"), evidence=Path("private-bundles"),
         )
 
+    def test_optional_records_receipt_is_only_forwarded_once(self):
+        self.backends["run"].return_value = {"ok": True}
+        args = ["run", *_args(_OPTIONS["run"]), "--records-receipt", "private-receipt"]
+        self.assertEqual(self.invoke(*args)[0], 0)
+        self.assertEqual(self.backends["run"].call_args.kwargs["records_receipt"], Path("private-receipt"))
+        self.assertEqual(self.invoke(*args, "--records-receipt", "other")[0], 2)
+        self.assertEqual(self.backends["run"].call_count, 1)
+
     def test_interruption_preserves_partial_result_and_returns_failure(self):
         self.check_result("run", {
             "ok": False, "reason": "cancelled", "runs": [{"run_id": "f" * 32}], "recovered": [], "comparisons": [],

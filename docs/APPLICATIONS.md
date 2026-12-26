@@ -226,6 +226,14 @@ Verification reconstructs the schedule, binds every numbered attempt to its rece
 
 Campaign `ok` indicates completed collection and comparison. Inspect each `run_ok`, outcome and coverage separately. A nonzero application exit or signal can be a valid observation. An invalid console, timeout, interrupted launch, unconfirmed cleanup or export failure stops later guests. Retain stdout, receipt pins and all three directories. The report directory contains the reviewed `plan.json` and an `attempt-NN.json` checkpoint for each recorded attempt. Only a successfully verified final `campaign.json` with a trusted pin establishes a completed campaign. Use [run recovery](#recover-after-interruption) for an interrupted journal. A new campaign needs fresh output and evidence directories. No command automatically resumes or repeats an interrupted schedule.
 
+### Keep a separate export receipt
+
+For either `campaign run` or `campaign run-shared`, optionally add `--records-receipt "$private/pins/exports.json"`. First create a mode 0700 directory such as `mkdir -m 700 "$private/pins"`. Use a fresh filename per launch. This directory must be separate from the store, run roots, reports and evidence. A conflicting destination blocks launch.
+
+After the final export, the controller saves a private receipt before writing the comparisons. Its `records_sha256` binds the reviewed plan to the ordered runs or sessions, including receipt and manifest digests. The same value appears in the launch result after this point, even if report publication fails. Protect the receipt independently. A digest computed later from the damaged storage cannot establish which exports were originally collected.
+
+The receipt records exports only. Keep the separate `campaign_sha256` for verification of the complete published index and reports.
+
 ## Shared services for isolated guests
 
 Use `application plan-shared` to review a group of independently enrolled guests. Each guest gets its own run directory, volatile memory, service channel and shaping policy. A single controller supplies DNS, HTTP and HTTPS. Guests cannot address one another. Run separate groups with distinct run directories and test credentials for independent environments. Each invocation creates a fresh service instance.
@@ -364,7 +372,7 @@ python -m chameleon campaign run-shared "${schedule[@]}" "${destinations[@]}" \
   --private-key "$private/key.pem" --plan-sha256 "$PLAN" --authorize-guests
 ```
 
-Save the result privately. Keep its `campaign_sha256` independently as `CAMPAIGN`. Verify both directories with the same software version on Linux. This check uses the sealed evidence and report files alone.
+For protection against interrupted report publication, add a [separate export receipt](#keep-a-separate-export-receipt) to the launch command. Save the result privately. Keep its `campaign_sha256` independently as `CAMPAIGN`. Verify both directories with the same software version on Linux. This check uses the sealed evidence and report files alone.
 
 ```bash
 python -m chameleon campaign verify-shared "${destinations[@]}" --campaign-sha256 "$CAMPAIGN"

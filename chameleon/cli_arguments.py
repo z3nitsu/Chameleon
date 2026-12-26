@@ -79,6 +79,8 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
         command.add_argument("--output", type=Path, action=_Once, required=True, help="Private campaign report directory")
         command.add_argument("--evidence", type=Path, action=_Once, required=True, help="Private campaign evidence directory")
     for command in (run, shared_run):
+        command.add_argument("--records-receipt", type=Path, action=_Once, metavar="FILE",
+                             help="Save the export digest in a separate private directory before writing reports")
         command.add_argument("--plan-sha256", action=_Once, required=True, help="Reviewed campaign plan digest")
         command.add_argument("--authorize-guests", action="count", required=True, help="Authorize this complete guest schedule")
     for command in (verify, shared_verify):

@@ -252,6 +252,9 @@ class SharedCampaignTests(unittest.TestCase):
 
     def test_cancellation_during_report_publication_skips_remaining_comparisons(self):
         cancel = Event()
+        receipts = self.output.parent / "receipts"
+        receipts.mkdir(mode=0o700)
+        pin = receipts / "records.json"
 
         def compare(*args, **kwargs):
             result = _comparison(*args, **kwargs)
@@ -260,11 +263,17 @@ class SharedCampaignTests(unittest.TestCase):
 
         with patch("chameleon.shared_campaign.cancellation_signals", return_value=nullcontext(cancel)), \
                 patch("chameleon.shared_campaign_records._comparison", side_effect=compare) as comparisons:
-            result = self.start()
+            result = self.start(records_receipt=pin)
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "cancelled")
         self.assertEqual(comparisons.call_count, 1)
         self.assertEqual(len(result["sessions"]), 4)
+        sealed = {"schema_version": 1, "plan_sha256": result["plan_sha256"], "sessions": result["sessions"]}
+        self.assertEqual(result["records_sha256"], sha256(canonical_json(sealed)).hexdigest())
+        self.assertEqual(json.loads(pin.read_bytes()), {
+            "schema_version": 1, "kind": "shared", "plan_sha256": result["plan_sha256"],
+            "records_sha256": result["records_sha256"],
+        })
         self.assertFalse((self.output / "campaign.json").exists())
 
     def test_receipt_facts_are_checked_even_when_artifact_hash_matches(self):

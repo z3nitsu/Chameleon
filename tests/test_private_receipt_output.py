@@ -26,6 +26,15 @@ class PrivateReceiptOutputTests(unittest.TestCase):
         self.private.mkdir(mode=0o700)
         self.target = self.private / "observation.json"
 
+    def test_refuses_directory_substitution_before_publication(self):
+        leased = self.private.stat()
+        self.private.rename(self.root / "original")
+        self.private.mkdir(mode=0o700)
+        with self.assertRaises(EvidenceError):
+            with publication.private_receipt_output(self.target, expected_parent=leased) as publish:
+                publish(_RAW)
+        self.assertEqual(list(self.private.iterdir()), [])
+
     def test_publishes_original_bytes_once_with_private_permissions(self):
         with publication.private_receipt_output(self.target) as publish:
             self.assertFalse(self.target.exists())

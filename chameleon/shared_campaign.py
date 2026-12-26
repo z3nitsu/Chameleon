@@ -8,7 +8,10 @@ from pathlib import Path
 import sys
 from threading import Event
 
-from .application_campaign import _ERRORS, _check_roots, _destinations, _digest, _distinct, _read as read_record, _write
+from .application_campaign import (
+    _ERRORS, _check_roots, _destinations, _digest, _distinct, _prepare_receipt, _read as read_record,
+    _seal_exports, _write,
+)
 from .application_group import _check_capacity, _check_storage, _dispatch, _prepare, _read
 from .application_guest import GuestImage, scheduler_from_plan, with_world
 from .application_leases import GuestReservations
@@ -106,12 +109,13 @@ def _export_session(group: dict, guests: dict[str, GuestImage], attempt: dict, e
 
 
 def _execute(plan: dict, images: dict[str, GuestImage], certificate: bytes, key: Path, store: Path,
-             output: Path, evidence: Path, stopped: dict, cancel: Event) -> dict:
+             output: Path, evidence: Path, stopped: dict, cancel: Event, records_receipt: Path | None) -> dict:
     sessions = stopped["sessions"]
     seen, runs = set(), set()
     with ExitStack() as stack:
         roots = [image.runs for image in images.values()]
         chains = _destinations(stack, output, evidence, store, *roots)
+        publish = _prepare_receipt(stack, chains, records_receipt)
         reservations = GuestReservations()
         reservations.claim(stack, len(images))
         secret = _read(key, 16384, "private simulator key")
@@ -165,6 +169,7 @@ def _execute(plan: dict, images: dict[str, GuestImage], certificate: bytes, key:
 
         stopped["reason"] = "publication-failed"
         _check_roots(chains)
+        _seal_exports(stopped, publish)
         index = campaign_index(output, evidence, chains[0][-1].fd, chains[1][-1].fd, plan,
                                published=sessions, cancel=cancel)
         raw = canonical_json(index)
@@ -175,7 +180,8 @@ def _execute(plan: dict, images: dict[str, GuestImage], certificate: bytes, key:
             return {**stopped, "reason": "cancelled"}
         _write(output / "campaign.json", raw)
         _check_roots(chains)
-        return {"ok": True, **index, "campaign_sha256": _digest(raw), "recovered": stopped["recovered"]}
+        return {"ok": True, **index, "campaign_sha256": _digest(raw), "records_sha256": stopped["records_sha256"],
+                "recovered": stopped["recovered"]}
 
 
 def _operator() -> None:
@@ -184,7 +190,8 @@ def _operator() -> None:
 
 
 def run_shared_campaign(groups: tuple[Path, ...], store: Path, *, repeat: int, key: Path, output: Path,
-                        evidence: Path, plan_sha256: str, authorized: bool, schedule: dict | None = None) -> dict:
+                        evidence: Path, plan_sha256: str, authorized: bool, schedule: dict | None = None,
+                        records_receipt: Path | None = None) -> dict:
     _operator()
     if authorized is not True or not isinstance(key, Path):
         raise ConfigurationError("Explicit shared campaign authorization and a private simulator key are required")
@@ -195,7 +202,7 @@ def run_shared_campaign(groups: tuple[Path, ...], store: Path, *, repeat: int, k
     try:
         with cancellation_signals() as cancel:
             return _execute(plan, images, certificate, key, private_path(store, "store"), private_path(output, "reports"),
-                            private_path(evidence, "evidence"), stopped, cancel)
+                            private_path(evidence, "evidence"), stopped, cancel, records_receipt)
     except RunCancelled:
         return {**stopped, "reason": "cancelled"}
     except _ERRORS as exc:

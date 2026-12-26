@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Review and execute sequential cohorts using one immutable application image."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
@@ -126,6 +127,36 @@ def _check_roots(chains: list[list[boot._Directory]]) -> None:
         boot._check_chain(chain, exact_private=False)
 
 
+def _prepare_receipt(stack: ExitStack, chains: list[list[boot._Directory]],
+                     target: Path | None) -> Callable[[bytes], None] | None:
+    """Reserve a separate private location before any guest is admitted."""
+    if target is None:
+        return None
+    path = private_path(target, "campaign receipt")
+    parent, _, _ = lock_root(stack, path.parent)
+    _distinct([*chains, parent])
+    return stack.enter_context(private_receipt_output(path, expected_parent=parent[-1].initial))
+
+
+def records_digest(plan_sha256: str, rows: list[dict], *, shared: bool) -> str:
+    """Bind the ordered verified exports without depending on report publication."""
+    return _digest(canonical_json({
+        "schema_version": 1, "plan_sha256": plan_sha256, "sessions" if shared else "runs": rows,
+    }))
+
+
+def _seal_exports(stopped: dict, publish: Callable[[bytes], None] | None) -> None:
+    shared = "sessions" in stopped
+    pin = stopped["plan_sha256"]
+    digest = records_digest(pin, stopped["sessions" if shared else "runs"], shared=shared)
+    stopped["records_sha256"] = digest
+    if publish is not None:
+        publish(canonical_json({
+            "schema_version": 1, "kind": "shared" if shared else "standalone",
+            "plan_sha256": pin, "records_sha256": digest,
+        }))
+
+
 def _attempt(receipt: dict, world: str, pin: str) -> dict:
     return {
         **{k: receipt[k] for k in _ATTEMPT_FIELDS}, "world": world,
@@ -207,10 +238,12 @@ def _index(output: Path, evidence: Path, reports: int | Path, bundles: int | Pat
     return {"schema_version": 1, "plan_sha256": _digest(plan_raw), "runs": runs, "comparisons": comparisons}
 
 
-def _execute(image: GuestImage, plan: dict, store: Path, output: Path, evidence: Path, stopped: dict) -> dict:
+def _execute(image: GuestImage, plan: dict, store: Path, output: Path, evidence: Path, stopped: dict,
+             records_receipt: Path | None) -> dict:
     runs, recovered = stopped["runs"], stopped["recovered"]
     with cancellation_signals() as cancel, ExitStack() as stack:
         chains = _destinations(stack, output, evidence, image.runs, store)
+        publish = _prepare_receipt(stack, chains, records_receipt)
         reservations = GuestReservations()
         reservations.claim(stack, 1)
         _write(output / "plan.json", canonical_json(plan))
@@ -245,6 +278,7 @@ def _execute(image: GuestImage, plan: dict, store: Path, output: Path, evidence:
                     return {**stopped, "reason": "cancelled"}
 
         _check_roots(chains)
+        _seal_exports(stopped, publish)
         index = _index(output, evidence, chains[0][-1].fd, chains[1][-1].fd, plan, published_runs=runs)
         raw = canonical_json(index)
         _check_roots(chains)
@@ -252,11 +286,12 @@ def _execute(image: GuestImage, plan: dict, store: Path, output: Path, evidence:
             return {**stopped, "reason": "cancelled"}
         _write(output / "campaign.json", raw)
         _check_roots(chains)
-        return {"ok": True, **index, "campaign_sha256": _digest(raw), "recovered": recovered}
+        return {"ok": True, **index, "campaign_sha256": _digest(raw), "records_sha256": stopped["records_sha256"],
+                "recovered": recovered}
 
 
 def run_campaign(profile: Path, store: Path, pin: str, *, worlds: tuple[str, ...], repeat: int, output: Path,
-                 evidence: Path, plan_sha256: str, authorized: bool) -> dict:
+                 evidence: Path, plan_sha256: str, authorized: bool, records_receipt: Path | None = None) -> dict:
     if authorized is not True or sys.platform != "linux" or not os.geteuid():
         raise ConfigurationError("Explicit authorization and an unprivileged Linux operator are required")
     image, plan = _prepare(profile, store, pin, worlds, repeat)
@@ -265,7 +300,7 @@ def run_campaign(profile: Path, store: Path, pin: str, *, worlds: tuple[str, ...
     stopped = {"ok": False, "runs": [], "recovered": [], "comparisons": [], "plan_sha256": plan_sha256}
     try:
         return _execute(image, plan, private_path(store, "store"), private_path(output, "reports"),
-                        private_path(evidence, "evidence"), stopped)
+                        private_path(evidence, "evidence"), stopped, records_receipt)
     except _ERRORS as exc:
         if stopped["runs"]:
             return {**stopped, "reason": "campaign-error"}

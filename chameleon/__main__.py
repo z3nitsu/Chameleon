@@ -66,6 +66,8 @@ def _campaign(args: argparse.Namespace) -> dict[str, object]:
 
         return diagnose_campaign(args.output, args.evidence, args.plan_sha256, journals=args.journal,
                                  **_recovery_limits(timeout=args.timeout))
+    receipt = getattr(args, "records_receipt", None)
+    publication = {"records_receipt": receipt} if receipt is not None else {}
     schedule = None
     if getattr(args, "schedule", None) is not None:
         from .campaign_schedule import read_schedule
@@ -84,7 +86,7 @@ def _campaign(args: argparse.Namespace) -> dict[str, object]:
         return run_shared_campaign(
             groups, args.store, repeat=repeat, key=args.private_key,
             plan_sha256=args.plan_sha256, authorized=args.authorize_guests == 1,
-            output=args.output, evidence=args.evidence, **overrides,
+            output=args.output, evidence=args.evidence, **overrides, **publication,
         )
 
     from .application_campaign import plan_campaign, run_campaign, verify_campaign
@@ -97,7 +99,7 @@ def _campaign(args: argparse.Namespace) -> dict[str, object]:
     return run_campaign(
         args.profile, args.store, args.sha256, worlds=worlds, repeat=repeat,
         plan_sha256=args.plan_sha256, authorized=args.authorize_guests == 1,
-        output=args.output, evidence=args.evidence,
+        output=args.output, evidence=args.evidence, **publication,
     )
 
 

@@ -155,6 +155,40 @@ class CampaignTests(unittest.TestCase):
         self.provider.side_effect = contested
         self.assertTrue(self.start()["ok"])
 
+    def test_records_receipt_precedes_report_publication(self):
+        receipts = self.root / "receipts"
+        receipts.mkdir(mode=0o700)
+        path = receipts / "export.json"
+
+        def stop(target, data):
+            if target.suffix == ".html":
+                self.assertTrue(path.is_file())
+                raise OSError("storage full")
+            _write(target, data)
+
+        with patch("chameleon.application_campaign._write", side_effect=stop):
+            result = self.start(records_receipt=path)
+        self.assertFalse(result["ok"])
+        self.assertFalse((self.output / "campaign.json").exists())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        sealed = {"schema_version": 1, "plan_sha256": result["plan_sha256"], "runs": result["runs"]}
+        digest = sha256(canonical_json(sealed)).hexdigest()
+        self.assertEqual(result["records_sha256"], digest)
+        self.assertEqual(json.loads(path.read_bytes()), {
+            "schema_version": 1, "kind": "standalone", "plan_sha256": result["plan_sha256"], "records_sha256": digest,
+        })
+
+    def test_receipt_conflicts_refuse_before_dispatch(self):
+        receipts = self.root / "receipts"
+        receipts.mkdir(mode=0o700)
+        saved = receipts / "saved"
+        saved.write_bytes(b"preserve")
+        for path in (self.output / "receipt", self.runs / "receipt", self.root / "receipt", saved):
+            with self.subTest(path=path), self.assertRaises(ConfigurationError):
+                self.start(records_receipt=path)
+        self.provider.assert_not_called()
+        self.assertEqual(saved.read_bytes(), b"preserve")
+
     def test_failed_attempt_publication_returns_receipt_and_stops(self):
         def full(path, data):
             if path.name == "attempt-02.json":
@@ -178,6 +212,7 @@ class CampaignTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(len(self.started), 1)
         self.assertNotIn("manifest_sha256", result["runs"][0])
+        self.assertNotIn("records_sha256", result)
         self.assertNotIn("admission_check", result)
         self.assertFalse((self.output / "campaign.json").exists())
         self.output = self.root / "retry"
