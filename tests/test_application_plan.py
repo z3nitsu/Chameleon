@@ -9,9 +9,12 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from chameleon.application_guest import prepare_guest
+from chameleon.application_trace import _validate_plan
 from chameleon.applications import import_application
 from chameleon.config import ConfigurationError
+from chameleon.evidence_manifest import canonical_json
 from chameleon.qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
+from test_application_runtime import runtime_images
 from test_blackout_probe_build import synthetic_elf
 
 
@@ -50,6 +53,56 @@ class ApplicationPlanTests(unittest.TestCase):
         self.assertEqual((plan["nics"], plan["disks"], plan["world"]), (0, 0, "blackout"))
         self.assertNotEqual(self.prepare(qemu_sha256="1" * 64).digest, image.digest)
         self.assertNotEqual(self.prepare(runs="/different").digest, image.digest)
+
+    def dynamic_profile(self):
+        application, loader, libc = runtime_images()
+        source = self.profile.parent / "pie"
+        source.write_bytes(application)
+        self.pin = self.cfg["application_sha256"] = sha256(application).hexdigest()
+        import_application(source, self.store, self.pin)
+        runtime = {}
+        for name, data in (("loader", loader), ("libc", libc)):
+            path = self.profile.parent / name
+            path.write_bytes(data)
+            runtime[name] = str(path)
+            runtime[name + "_sha256"] = sha256(data).hexdigest()
+        self.cfg.update(schema_version=2, runtime=runtime)
+        return runtime
+
+    def test_dynamic_profile_pins_both_runtime_files_and_rejects_cross_schema_evidence(self):
+        runtime = self.dynamic_profile()
+        image = self.prepare()
+        plan = _validate_plan(image.manifest)
+        self.assertEqual(plan["schema_version"], 2)
+        self.assertEqual(plan["runtime"], {k: v for k, v in runtime.items() if k.endswith("_sha256")})
+        self.assertNotIn(bytes(self.store.parent), image.manifest)
+        for change in ({"schema_version": 1}, {"runtime": runtime}, {"runtime": {}},
+                       {"runtime": plan["runtime"] | {"loader_sha256": "garbage"}}):
+            with self.assertRaises(ValueError):
+                _validate_plan(canonical_json(plan | change))
+        path = Path(runtime["libc"])
+        path.write_bytes(path.read_bytes() + b"x")
+        with self.assertRaises(ConfigurationError):
+            self.prepare()
+        runtime["libc_sha256"] = sha256(path.read_bytes()).hexdigest()
+        changed = self.prepare()
+        self.assertNotEqual(image.digest, changed.digest)
+        self.assertNotEqual(image.initramfs, changed.initramfs)
+
+    def test_runtime_cannot_supply_extra_files_paths_or_linked_content(self):
+        runtime = self.dynamic_profile()
+        for changes in ({"schema_version": 1}, {"schema_version": 3}, {"runtime": None},
+                        {"runtime": runtime | {"other": "/tmp/extra"}}, {"runtime": runtime | {"libc": "../libc"}},
+                        {"runtime": runtime | {"loader_sha256": "b" * 64}}, {"runtime": {"loader": 3}}):
+            with self.subTest(keys=changes.keys()), self.assertRaises(ConfigurationError):
+                self.prepare(**changes)
+        link = self.profile.parent / "link"
+        link.symlink_to(runtime["loader"])
+        with self.assertRaises(ConfigurationError):
+            self.prepare(runtime=runtime | {"loader": str(link)})
+        self.cfg.pop("runtime")
+        with self.assertRaises(ConfigurationError):
+            self.prepare()
 
     def test_explicit_world_plans_share_one_image_and_require_distinct_approvals(self):
         legacy = self.prepare()

@@ -10,6 +10,7 @@ import sys
 
 from .application_console import SERIAL_LIMIT, parse_console as parse_console
 from .application_packets import PACKET_COLLECTOR, PacketScheduler, port_policy
+from .application_runtime import validate_runtime
 from .application_services import SHARED_COLLECTOR, ServicePolicy, check_certificate
 from .application_worlds import SERVICE_COLLECTOR, application_world
 from .applications import _HEADER, _PROGRAM, _identify, _read_application
@@ -25,6 +26,8 @@ BOOT_ARGS = "console=ttyS0 quiet loglevel=0 rdinit=/init panic=-1"
 _PIN = re.compile("[0-9a-f]{64}")
 _FIELDS = {"schema_version", "application_sha256", "kernel", "kernel_sha256", "init", "init_sha256",
            "qemu_sha256", "qemu_version", "firmware", "runs"}
+_RUNTIME_LIMITS = {"loader": 2 * 1024 * 1024, "libc": 8 * 1024 * 1024}
+RUNTIME_PINS = {f"{name}_sha256" for name in _RUNTIME_LIMITS}
 PLAN_SETTINGS = {
     "schema_version": 1, "world": "blackout", "vcpus": 1, "memory_mib": MEMORY_MIB,
     "nics": 0, "disks": 0, "kernel_arguments": BOOT_ARGS,
@@ -66,21 +69,53 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
     }
 
 
+def with_world(plan: dict, world: str | None, service: ServicePolicy | None = None,
+               scheduler: PacketScheduler | None = None) -> dict:
+    """Change the policy of a validated world-aware plan, keeping the same guest inputs."""
+    return {**plan, **plan_settings(world, service, scheduler), "schema_version": plan["schema_version"]}
+
+
 def scheduler_from_plan(plan: dict) -> PacketScheduler | None:
     if plan.get("collector") != PACKET_COLLECTOR:
         return None
     scheduler = PacketScheduler(plan["scheduler"]["module_sha256"])
     settings = plan_settings(None, ServicePolicy(**plan["service"]), scheduler)
+    if "runtime" in plan:
+        settings["schema_version"] = 2
     if canonical_json({k: plan[k] for k in settings}) != canonical_json(settings):
         raise ConfigurationError("Packet scheduler enrollment disagrees with guest boot settings")
     return scheduler
 
 
+def _read_runtime(spec: dict) -> tuple[bytes, bytes]:
+    if type(spec) is not dict or spec.keys() != _RUNTIME_LIMITS.keys() | RUNTIME_PINS:
+        raise ConfigurationError("Expected a pinned guest loader and libc")
+    parts = {}
+    for name, limit in _RUNTIME_LIMITS.items():
+        path, pin = spec[name], spec[name + "_sha256"]
+        if type(path) is not str or not path.startswith("/") or type(pin) is not str or not _PIN.fullmatch(pin):
+            raise ConfigurationError("Invalid guest runtime path or digest")
+        parts[name] = read_operator_file(Path(path), limit=limit, label="guest runtime")
+        if sha256(parts[name]).hexdigest() != pin:
+            raise ConfigurationError("Guest runtime digest mismatch")
+    return parts["loader"], parts["libc"]
+
+
 def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, certificate: bytes = b"",
-                    module: bytes = b"") -> bytes:
+                    module: bytes = b"", runtime: tuple[bytes, bytes] | None = None) -> bytes:
     """Create a deterministic newc image. No archive names come from input files."""
     _static_executable(init)
-    _static_executable(application)
+    runtime_files = ()
+    if runtime is None:
+        _static_executable(application)
+    else:
+        loader, libc = runtime
+        validate_runtime(application, loader, libc)
+        runtime_files = (
+            *((name, stat.S_IFDIR | 0o755, b"", 0, 0) for name in ("lib64", "lib", "lib/x86_64-linux-gnu")),
+            ("lib64/ld-linux-x86-64.so.2", stat.S_IFREG | 0o555, loader, 0, 0),
+            ("lib/x86_64-linux-gnu/libc.so.6", stat.S_IFREG | 0o444, libc, 0, 0),
+        )
     image = bytearray()
     resolver_files = (
         ("etc", stat.S_IFDIR | 0o755, b"", 0, 0),
@@ -95,6 +130,7 @@ def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, 
         ("dev/console", stat.S_IFCHR | 0o600, b"", 5, 1),
         ("dev/null", stat.S_IFCHR | 0o666, b"", 1, 3),
         *resolver_files,
+        *runtime_files,
         *shared_files,
         *([("sch_netem.ko", stat.S_IFREG | 0o400, module, 0, 0)] if module else []),
         ("init", stat.S_IFREG | 0o700, init, 0, 0),
@@ -151,8 +187,10 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
     raw = read_operator_file(profile, limit=MAX_CONFIG_BYTES, label="guest profile", private=True)
     try:
         cfg = decode_json_object(raw)
+        schema = cfg.get("schema_version")
         if (
-            cfg.keys() != _FIELDS or type(cfg["schema_version"]) is not int or cfg["schema_version"] != 1
+            type(schema) is not int or schema not in (1, 2)
+            or cfg.keys() != (_FIELDS | {"runtime"} if schema == 2 else _FIELDS)
             or any(type(cfg[k]) is not str or not _PIN.fullmatch(cfg[k]) for k in _FIELDS if k.endswith("_sha256"))
             or cfg["application_sha256"] != pin or type(cfg["qemu_version"]) is not list
             or cfg["application_sha256"] == cfg["init_sha256"]
@@ -170,8 +208,12 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
     kernel = read_operator_file(Path(cfg["kernel"]), limit=64 * 1024 * 1024, label="guest kernel")
     if sha256(init).hexdigest() != cfg["init_sha256"] or sha256(kernel).hexdigest() != cfg["kernel_sha256"]:
         raise ConfigurationError("Guest boot input digest mismatch")
+    runtime = None
+    if schema == 2:
+        runtime = _read_runtime(cfg["runtime"])
+        settings.update(schema_version=2, runtime={key: cfg["runtime"][key] for key in RUNTIME_PINS})
     image = build_initramfs(init, application, resolver=world is not None or service is not None,
-                            certificate=certificate, module=module)
+                            certificate=certificate, module=module, runtime=runtime)
     manifest = canonical_json({
         **settings, "profile_sha256": sha256(raw).hexdigest(),
         "application_sha256": pin, "init_sha256": cfg["init_sha256"], "kernel_sha256": cfg["kernel_sha256"],

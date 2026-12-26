@@ -1,6 +1,6 @@
 # Application intake and disposable guests
 
-The v0.2 CLI identifies and retains an authorized, harmless Linux application as data. Inspection, import, verification and planning never invoke the program, its interpreter or a dependency resolver. A separate command runs an approved static executable only inside a fresh diskless guest. The existing fixture controllers and workspace have no application launch endpoint.
+The CLI identifies and retains an authorized, harmless Linux application as data. Inspection, import, verification and planning never invoke the program, its interpreter or a dependency resolver. A separate command runs an approved executable only inside a fresh diskless guest. The existing fixture controllers and workspace have no application launch endpoint.
 
 ## Inspect a file
 
@@ -76,7 +76,7 @@ chmod 600 "$private/init" "$private/example"
 sha256sum "$private/init" "$private/example"
 ```
 
-Review the supervisor and application separately. Both must be static x86-64 `ET_EXEC` inputs without interpreter or dynamic segments. The supervisor limit is 4 MiB. The application limit is 16 MiB and the kernel limit is 64 MiB. The supervisor runs as guest PID 1 and must be trusted. Do not substitute the program being studied for the supervisor.
+Review the supervisor and application separately. The version 1 profile requires static x86-64 `ET_EXEC` inputs without interpreter or dynamic segments. The supervisor limit is 4 MiB. The application limit is 16 MiB and the kernel limit is 64 MiB. The supervisor runs as guest PID 1 and must be trusted. Do not substitute the program being studied for the supervisor.
 
 Create `$private/guest.json` with mode 0600. Replace the placeholders with absolute protected paths, lowercase digests, the exact QEMU version and the numeric firmware owner UID. The profile and run directory must be owned by the operator. Keep the run directory separate from the store and leave its contents under exclusive control.
 
@@ -102,6 +102,31 @@ Create `$private/guest.json` with mode 0600. Replace the placeholders with absol
   }
 }
 ```
+
+### Pinned glibc runtime
+
+The v0.3 development build also accepts a dynamically linked x86-64 PIE or `ET_EXEC` program with a single dependency on `libc.so.6`. Keep the same static supervisor. For a harmless example build the [world fixture](../fixtures/application_world_example.c) with the following command.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie -o "$private/example-pie" fixtures/application_world_example.c
+```
+
+Obtain a matched loader and libc from a trusted, reviewed Debian or Ubuntu x86-64 runtime. Make protected regular copies in the private directory. Record the source package, version, license and independently verified hashes. Use a fresh profile with the application digest of the PIE, set `schema_version` to `2` and add this field alongside the existing provider settings.
+
+```json
+{
+  "runtime": {
+    "loader": "/path/to/private/ld-linux-x86-64.so.2",
+    "loader_sha256": "<loader digest>",
+    "libc": "/path/to/private/libc.so.6",
+    "libc_sha256": "<libc digest>"
+  }
+}
+```
+
+Import `example-pie` in place of `example` below. Check both runtime digests in the plan. The image installs the loader (up to 2 MiB) at `/lib64/ld-linux-x86-64.so.2` and libc (up to 8 MiB) at `/lib/x86_64-linux-gnu/libc.so.6`. Both are root-owned and read-only to the application. The loader must search this multiarch directory by default. No library cache, search path or additional libraries are supplied. Alternate interpreters, search path tags, audit objects and extra declared dependencies fail planning. Never run `ldd` on an input.
+
+This checks declarations only. Symbol versions, runtime loading and ABI compatibility still require guest testing. A loader failure can appear as a nonzero guest exit. Inspect the retained output and confirm expected activity before interpreting a difference. The release contains no third-party runtime binaries.
 
 ## Run one reviewed application
 

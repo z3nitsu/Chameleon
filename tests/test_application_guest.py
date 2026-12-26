@@ -5,6 +5,7 @@ import unittest
 
 from chameleon.application_guest import build_initramfs, parse_console
 from chameleon.config import ConfigurationError
+from test_application_runtime import runtime_images
 from test_blackout_probe_build import archive_entries, synthetic_elf
 
 
@@ -33,7 +34,28 @@ class ApplicationGuestTests(unittest.TestCase):
             self.assertEqual(data, b"")
         self.assertEqual(stat.S_IMODE(entries["dev/console"][0][1]), 0o600)
 
-    def test_both_programs_must_be_static_executables(self):
+    def test_dynamic_application_uses_only_fixed_guest_paths_with_a_static_supervisor(self):
+        application, loader, libc = runtime_images()
+        runtime = (loader, libc)
+        init = synthetic_elf()
+        image = build_initramfs(init, application, runtime=runtime)
+        entries = archive_entries(image)
+        self.assertEqual(image, build_initramfs(init, application, runtime=runtime))
+        self.assertEqual(set(entries) - set(archive_entries(build_initramfs(init, init))), {
+            "lib64", "lib", "lib/x86_64-linux-gnu", "lib64/ld-linux-x86-64.so.2", "lib/x86_64-linux-gnu/libc.so.6",
+        })
+        for name, mode, raw in (("lib64/ld-linux-x86-64.so.2", 0o555, loader),
+                                ("lib/x86_64-linux-gnu/libc.so.6", 0o444, libc)):
+            fields, content = entries[name]
+            self.assertEqual((fields[1:4], content), ((stat.S_IFREG | mode, 0, 0), raw))
+        with self.assertRaises(ConfigurationError):
+            build_initramfs(application, application, runtime=runtime)
+        with self.assertRaises(ConfigurationError):
+            build_initramfs(init, application)
+        with self.assertRaises(ConfigurationError):
+            build_initramfs(init, init, runtime=runtime)
+
+    def test_both_programs_must_be_static_executables_without_runtime(self):
         valid = synthetic_elf()
         for invalid in (b"", synthetic_elf(file_type=3), synthetic_elf(interp=True), synthetic_elf(dynamic_tag=0)):
             for pair in ((invalid, valid), (valid, invalid)):

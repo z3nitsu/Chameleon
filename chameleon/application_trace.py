@@ -13,7 +13,7 @@ from .application_console import (
     ApplicationTrace, SERIAL_LIMIT, parse_packet_trace, parse_shared_trace, parse_trace, parse_world_trace,
 )
 from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS, PacketScheduler
-from .application_guest import _PIN, plan_settings, scheduler_from_plan
+from .application_guest import RUNTIME_PINS, _PIN, plan_settings, scheduler_from_plan, with_world
 from .application_recovery import STAGES, lock_root
 from .application_run import _validate_receipt, read_verified_run
 from .application_services import ServicePolicy
@@ -47,6 +47,12 @@ def _validate_plan(raw: bytes) -> dict:
         settings = plan_settings(None, ServicePolicy(**plan["service"]), scheduler)
     else:
         settings = plan_settings(plan["world"] if plan["collector"] == SERVICE_COLLECTOR else None)
+    if "runtime" in plan:
+        runtime = plan["runtime"]
+        if (type(runtime) is not dict or runtime.keys() != RUNTIME_PINS
+                or any(type(pin) is not str or not _PIN.fullmatch(pin) for pin in runtime.values())):
+            raise ValueError
+        settings.update(schema_version=2, runtime=runtime)
     if (
         plan.keys() != settings.keys() | _DIGESTS | {"machine", "qemu_version", "firmware_sha256"}
         or canonical_json(plan) != raw
@@ -215,12 +221,12 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     # comparison identity from exactly the same validated, non-world inputs.
     template = receipt["plan_sha256"]
     if explicit:
-        template = sha256(canonical_json({**plan, **plan_settings("blackout")})).hexdigest()
+        template = sha256(canonical_json(with_world(plan, "blackout"))).hexdigest()
     attempts = []
     if service:
         baseline = ServicePolicy(service.environment, service.machine, service.certificate_sha256, 0, 0, 1, False)
         scheduler = PacketScheduler(plan["scheduler"]["module_sha256"]) if packets else None
-        template = sha256(canonical_json({**plan, **plan_settings(None, baseline, scheduler)})).hexdigest()
+        template = sha256(canonical_json(with_world(plan, None, baseline, scheduler))).hexdigest()
         attempts = stages["retired"]["facts"]["services"]["attempts"]
     binding = sha256(canonical_json({
         "plan_sha256": template, "boot_id": stages["owner"]["facts"]["boot_id"],
