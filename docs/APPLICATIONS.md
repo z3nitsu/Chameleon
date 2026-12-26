@@ -531,6 +531,29 @@ The bounded, read-only worker acquires the report, evidence and destination leas
 
 A successful inspection reports `leases_acquired: true` for the duration of the check. It leaves `worker_exit_confirmed` null and both `publication_confirmed` and `campaign_verified` false. The leases are released on exit. A later reconstruction takes its own leases and still requires an empty destination.
 
+#### Retry an interrupted inspection
+
+If storage stalls again or the inspection controller dies, keep the original reports, evidence and destination protected. Treat any incomplete reply as inconclusive. A timed-out inspector can still hold leases while the kernel waits for I/O. Restore access under supervision and confirm **each** worker's termination independently, including the inspector. If any worker is unaccounted for, isolate the environment and use [replacement recovery](#replace-an-unavailable-report-disk).
+
+Each successful inspection returns `inventory_sha256`. Keep that digest on independent storage alongside the original pins. To require the same destination inventory on a retry, repeat the [inspection command](#inspect-a-rebuild-after-storage-returns) with `--inventory-sha256 "$INVENTORY"`. The command acquires all three leases again and repeats the full inspection. A timeout or a lost reply supplies no new trusted digest.
+
+The digest binds the volume, plan, records and expected campaign to the destination directory and its entries. It includes names, inode numbers, ownership, modes, link counts, sizes and modification and change times. It excludes access times and transient Linux device numbers. Replacing a directory or losing a staged file can change the digest even when the remaining reports are valid. On mismatch, keep the original digest, preserve the directory and investigate on a protected copy.
+
+If the first inspection never completed, run the original command without an inventory digest. This establishes a first observation. It cannot show what changed during the outage. The digest covers only metadata for staged files. Keep independent content hashes to check their bytes.
+
+To reproduce the version 1 digest, hash the [canonical JSON](../chameleon/evidence_manifest.py) object below with SHA-256. Use the original directory metadata from the protected filesystem. The `entries` object maps each filename to its metadata array, including any pending filename. Both directory and file arrays use integer values in this order.
+
+```text
+[inode, uid, gid, mode_including_file_type, link_count, size_bytes, mtime_ns, ctime_ns]
+```
+
+| Field | Value |
+| --- | --- |
+| `schema_version`, `kind` | Integer `1` and string `campaign-rebuild-inventory` |
+| `plan_sha256`, `records_sha256`, `destination_volume_sha256` | The three corresponding inspection result fields |
+| `campaign_sha256` | The inspection result's `expected_campaign_sha256` |
+| `directory`, `entries` | The directory array and the mapping of names to arrays |
+
 ### Qualify interrupted reconstruction
 
 Use an isolated offline VM and a previously verified campaign with complete checkpoints, a known comparison set and independently retained digests. Keep the original evidence, surviving reports and export receipt on read-only devices. Attach a new, bounded, flush-enabled filesystem for each destination. Run the CLI as an unprivileged user. The VM needs no network adapters, guest runtime, signing keys or application binaries.
@@ -613,6 +636,15 @@ Repeat the [blocked identity lookup](#bound-a-stalled-identity-lookup) with a tr
 2. Restore I/O without restarting the VM. Confirm the original worker exits by the expected signal and reap it. Require all three leases to be available together and the destination snapshot to remain unchanged.
 3. Require [inspection](#inspect-a-rebuild-after-storage-returns) to reject a changed device identity. Restore the original view and check the reported state, file counts and staging size. Verify any surviving complete index independently.
 4. Rebuild into a new directory on a separately pinned disk. Verify the replacement against the original reference. Recheck the interrupted directory and the protected inputs after the retry. Repeat with the controller's deadline expiring in place of process termination.
+
+#### Interrupt the recovery inspection
+
+Extend the [storage return trial](#resume-storage-after-controller-failure) before rebuilding on the replacement disk. Exercise both a saved inspection digest and an interrupted first inspection. Keep the same protected inputs and original partial directory across all interruptions.
+
+1. Stall the inspecting worker at its first disk identity lookup or at the final lookup after both file scans. Terminate its controller. Require no success reply and check the pending kill and all three leases before restoring I/O.
+2. Confirm exit by signal through the observer's retained process handle. Reacquire all three leases together, reject a changed volume identity and restore the original view.
+3. During a new inspection, interrupt a lookup on the read-only source report filesystem independently of the destination. Exercise both a second inspection controller crash and a timeout. Require `publication: not_authorized` for the timeout. Repeat the worker and lease checks for this attempt.
+4. Compare every protected file with the pre-failure snapshot. Require rejection of a wrong inventory digest and repeat the full check with the original digest if one exists. Rebuild on a fresh pinned disk and verify the original files again.
 
 ### Qualify interrupted report publication
 
