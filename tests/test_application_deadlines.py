@@ -130,6 +130,29 @@ class DeadlineTests(unittest.TestCase):
             self.assertIn("at most once", err.getvalue())
             self.assertFalse(self.target.exists())
 
+    def test_single_and_shared_recovery_bound_writes_without_retry(self):
+        def stall(*args, **kwargs):
+            with self.attempts.open("a") as stream:
+                print("authorized", file=stream)
+            time.sleep(30)
+
+        calls = [
+            ("chameleon.application_run.recover_application", ["recover", str(self.target)]),
+            ("chameleon.application_roster.recover_shared", [
+                "recover-shared", str(self.primary), "--plan-sha256", self.pin, "--session", "1" * 32,
+                "--member", str(self.target), "2" * 32,
+            ]),
+        ]
+        for path, args in calls:
+            with self.subTest(path=path), patch(path, stall):
+                for limits, error in ((["1", "2"], "at most once"), (["1"], "after write authorization")):
+                    options = [item for value in limits for item in ("--timeout", value)]
+                    with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+                        code = main(["application", *args, *options])
+                    self.assertEqual(code, 1)
+                    self.assertIn(error, err.getvalue())
+        self.assertEqual(self.attempts.read_text().splitlines(), ["authorized", "authorized"])
+
     def test_total_deadline_caps_longer_source_timeout(self):
         start = time.monotonic()
         with self.stall_reads(self.primary, self.replica), self.assertRaises(ConfigurationError):

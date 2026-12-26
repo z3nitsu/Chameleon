@@ -50,6 +50,16 @@ def _reviewed_provider(values: list[list[str]] | None) -> tuple[int, int, str, s
     return int(pid), int(ticks), executable, argv
 
 
+def _recovery_limits(**options: list[int] | None) -> dict[str, int]:
+    limits = {}
+    for key, values in options.items():
+        if values is not None:
+            if len(values) != 1:
+                raise ConfigurationError("Supply each recovery timeout at most once")
+            limits[key] = values[0]
+    return limits
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_arguments(sys.argv[1:] if argv is None else argv)
     try:
@@ -96,9 +106,12 @@ def main(argv: list[str] | None = None) -> int:
                     raise ConfigurationError("Supply --plan-sha256 exactly once")
                 members = [(Path(path), value) for path, value in args.member]
                 if args.action == "recover-shared":
+                    from .application_deadline import recover_one
+
                     if len(args.session) != 1:
                         raise ConfigurationError("Supply --session exactly once")
-                    output = recover_shared(args.plan, args.plan_sha256[0], args.session[0], members)
+                    output = recover_one(lambda: recover_shared(args.plan, args.plan_sha256[0], args.session[0], members),
+                                         **_recovery_limits(timeout=args.timeout))
                 else:
                     output = verify_shared(args.plan, args.plan_sha256[0], members)
             elif args.action in ("plan-shared", "run-shared"):
@@ -133,21 +146,16 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action in ("verify-backup", "replicate-backup", "restore-backup", "recover-groups"):
                 if len(args.sha256) != 1:
                     raise ConfigurationError("Supply --sha256 exactly once")
-                limits = {}
-                for key in ("group_timeout" if args.action == "recover-groups" else "source_timeout", "timeout"):
-                    values = getattr(args, key)
-                    if values is not None:
-                        if len(values) != 1:
-                            raise ConfigurationError("Supply each recovery timeout at most once")
-                        limits[key] = values[0]
                 if args.action == "recover-groups":
                     from .application_coordinator import recover_groups
 
+                    limits = _recovery_limits(timeout=args.timeout, group_timeout=args.group_timeout)
                     output = recover_groups(args.inventory, args.sha256[0], **limits)
                     print(json.dumps(output, indent=2, sort_keys=True))
                     return 0 if output["ok"] else 1
                 from .application_backup import replicate_backup, restore_backup, verify_backup
 
+                limits = _recovery_limits(timeout=args.timeout, source_timeout=args.source_timeout)
                 if args.action == "replicate-backup":
                     output = replicate_backup(args.backup, args.destination, args.sha256[0], **limits)
                 elif args.action == "restore-backup":
@@ -157,14 +165,14 @@ def main(argv: list[str] | None = None) -> int:
                     print(json.dumps(output, indent=2, sort_keys=True))
                     return 0 if output["ok"] else 1
             elif args.action == "recover":
+                from .application_deadline import recover_one
                 from .application_run import recover_application
 
-                if args.idle_incident_sha256:
-                    if len(args.idle_incident_sha256) != 1:
-                        raise ConfigurationError("Supply --idle-incident-sha256 at most once")
-                    output = recover_application(args.runs, idle_incident=args.idle_incident_sha256[0])
-                else:
-                    output = recover_application(args.runs)
+                if args.idle_incident_sha256 and len(args.idle_incident_sha256) != 1:
+                    raise ConfigurationError("Supply --idle-incident-sha256 at most once")
+                incident = args.idle_incident_sha256[0] if args.idle_incident_sha256 else None
+                output = recover_one(lambda: recover_application(args.runs, idle_incident=incident),
+                                     **_recovery_limits(timeout=args.timeout))
             elif args.action in ("verify-run", "export-trace"):
                 if len(args.receipt_sha256) != 1:
                     raise ConfigurationError("Supply --receipt-sha256 exactly once")

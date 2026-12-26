@@ -8,6 +8,7 @@ import os
 import select
 import signal
 import socket
+import sys
 from time import monotonic
 
 from .config import ConfigurationError
@@ -127,7 +128,7 @@ class Deadline:
         self.end = monotonic() + timeout
         self.source_timeout = source_timeout
         self.timed_out: list[int] = []
-        if (not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal")
+        if (sys.platform != "linux" or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal")
                 or len(os.listdir("/proc/self/task")) != 1 or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL):
             raise ConfigurationError("Use a single-threaded Linux recovery command with pidfd support")
 
@@ -207,3 +208,16 @@ class Deadline:
                 finally:
                     if descriptor >= 0:
                         os.close(descriptor)
+
+
+def recover_one(operation: Callable[[], dict], *, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Supervise a single journal or shared session, including its first storage lookup."""
+    def reconcile(grant: Grant) -> dict:
+        grant()
+        return operation()
+
+    try:
+        budget = Deadline(timeout, timeout)
+        return budget.report(budget.run(reconcile, writable=True))
+    except OSError as exc:
+        raise ConfigurationError("Recovery supervision failed. Verify storage before retrying") from exc

@@ -102,8 +102,9 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     groups.add_argument("--sha256", required=True, action="append", help="Reviewed digest of exact inventory bytes")
     groups.add_argument("--group-timeout", type=int, action="append", metavar="SECONDS",
                         help="Limit each inventory read or session (default 30 seconds)")
-    groups.add_argument("--timeout", type=int, action="append", metavar="SECONDS",
-                        help="Total recovery deadline (default 120 seconds)")
+    for operation in (recover, recovery, groups):
+        operation.add_argument("--timeout", type=int, action="append", metavar="SECONDS",
+                               help="Total recovery deadline (default 120 seconds)")
     archive = intake.add_parser("backup-runs", help="Archive pinned, retired guest journals", allow_abbrev=False)
     archive.add_argument("backup", type=Path, help="New directory on independent backup storage")
     archive.add_argument("--run", required=True, action="append", nargs=2, metavar=("DIRECTORY", "RECEIPT_SHA256"))
