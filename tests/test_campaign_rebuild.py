@@ -12,6 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -29,6 +30,29 @@ from test_campaign_research import _snapshot, shared_fixture, standalone_fixture
 
 def _files(directory):
     return {entry.name: entry.read_bytes() for entry in directory.iterdir()}
+
+
+class InspectionInventoryTests(unittest.TestCase):
+    def test_inventory_encoding_survives_device_renumbering(self):
+        pins = dict(plan="a" * 64, records="b" * 64, campaign="c" * 64, volume="d" * 64)
+        pending = ".receipt-" + "0" * 32 + ".pending"
+        expected = sha256(canonical_json({
+            "schema_version": 1, "kind": "campaign-rebuild-inventory",
+            "plan_sha256": pins["plan"], "records_sha256": pins["records"],
+            "campaign_sha256": pins["campaign"], "destination_volume_sha256": pins["volume"],
+            "directory": [20, 101, 102, 0o40700, 2, 4096, 73, 74],
+            "entries": {pending: [21, 101, 102, 0o100600, 1, 13, 75, 76]},
+        })).hexdigest()
+        for device in (7, 19):
+            root = SimpleNamespace(st_dev=device, st_ino=20, st_uid=101, st_gid=102, st_mode=0o40700,
+                                   st_nlink=2, st_size=4096, st_mtime_ns=73, st_ctime_ns=74)
+            staged = SimpleNamespace(st_dev=device, st_ino=21, st_uid=101, st_gid=102, st_mode=0o100600,
+                                     st_nlink=1, st_size=13, st_mtime_ns=75, st_ctime_ns=76)
+            state = campaign_rebuild.boot._state(staged, exact=True)
+            inventory = campaign_rebuild._Inventory({pending: state}, 13)
+            self.assertEqual(inventory.digest(root, **pins), expected)
+            for key in pins:
+                self.assertNotEqual(inventory.digest(root, **{**pins, key: "e" * 64}), expected)
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid(), "Unprivileged Linux campaign publication")
