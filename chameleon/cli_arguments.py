@@ -876,6 +876,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     serve.add_argument("root", type=Path, help="Private evidence root directory")
     serve.add_argument("--candidate-root", type=Path, help="Optional second private evidence root for fixture profiles")
     serve.add_argument("--controller-state", type=Path, help="Optional existing private controller state directory")
+    serve.add_argument("--campaign-root", type=Path, action=_Once, help="Private campaign output directory for the primary evidence root")
+    serve.add_argument("--campaign-plan-sha256", action=_Once, help="Reviewed plan digest for --campaign-root")
     serve.add_argument("--udp-packet-root", type=Path, help="Optional existing private root for completed UDP probe packets")
     serve.add_argument("--dns-study-root", type=Path, help="Optional existing private root for completed shared DNS studies")
     serve.add_argument("--isolation-study-root", type=Path, help="Optional existing private root for completed managed UDP isolation studies")

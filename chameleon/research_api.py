@@ -421,6 +421,7 @@ class ResearchAPI:
     def __init__(
         self, root: Path, *, candidate_root: Path | None = None, controller_state: Path | None = None,
         udp_packet_root: Path | None = None, dns_study_root: Path | None = None, isolation_study_root: Path | None = None,
+        campaign_root: Path | None = None, campaign_plan_sha256: str | None = None,
     ) -> None:
         self._primary = _EvidenceRoot(root)
         self._candidate = self._primary if candidate_root is None else _EvidenceRoot(candidate_root)
@@ -435,6 +436,24 @@ class ResearchAPI:
             for other in (self._primary, self._candidate, self._udp_packets, self._dns_studies)
         ):
             raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Isolation study packets require a separate evidence root.")
+        self._campaign = None
+        if campaign_root is not None or campaign_plan_sha256 is not None:
+            from .campaign_research import CampaignReader
+
+            self._campaign = CampaignReader(
+                campaign_root, campaign_plan_sha256, self._primary, self._candidate, self._controller_state,
+                self._udp_packets, self._dns_studies, self._isolation_studies,
+            )
+
+    def campaign_status(self) -> dict:
+        """Return provisional progress without acquiring the controller's publication leases."""
+        return {"configured": False} if self._campaign is None else self._campaign.read()
+
+    def verify_campaign(self, campaign_sha256: str) -> dict:
+        """Recompute one reviewed campaign from local evidence for each request."""
+        if self._campaign is None or campaign_sha256 is None:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "A campaign and its digest are required.")
+        return self._campaign.read(campaign_sha256)
 
     def controller_status(self) -> dict[str, object]:
         """Read only the current status of the operator-enrolled controller."""

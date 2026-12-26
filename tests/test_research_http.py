@@ -31,6 +31,7 @@ from chameleon.events import RawReference
 from chameleon.research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, MAX_NETWORK_FLOW_REQUEST_BYTES, create_research_server
 from chameleon.worlds import load_world
+from test_campaign_research import standalone_fixture
 from test_research_dns_studies import DNS_INSTANCE, DNS_MACHINE, DNS_RUN, DNS_WINDOW_START, make_dns_study_packet
 
 FIRST = evidence_fixture.RUN_ID
@@ -43,6 +44,9 @@ COMPARE = "/api/v1/compare"
 REPLAY = "/api/v1/replay/prepare"
 VERIFY_REPLAY = "/api/v1/replay/verify"
 CONTROLLER_STATUS = "/api/v1/controller/status"
+CAMPAIGN_STATUS = "/api/v1/campaign/status"
+CAMPAIGN_VALIDATE = "/api/v1/campaign/validate"
+CAMPAIGN_VERIFY = "/api/v1/campaign/verify"
 NETWORK_VALIDATE = "/api/v1/network/validate"
 NETWORK_INSPECT_FLOW = "/api/v1/network/inspect-flow"
 BROKER_ISOLATION_VERIFY = "/api/v1/network/broker-isolation/verify"
@@ -171,6 +175,63 @@ class ResearchHTTPTests(unittest.TestCase):
         )
         return control, backend, publisher
 
+    def test_campaign_routes_require_authentication_and_never_launch(self) -> None:
+        request = {"campaign_sha256": "a" * 64}
+        for method, route, body in (("GET", CAMPAIGN_STATUS, None), ("POST", CAMPAIGN_VALIDATE, {}),
+                                    ("POST", CAMPAIGN_VERIFY, request)):
+            with self.subTest(route=route):
+                self.assert_error(self.exchange(method, route, body=body, authorize=False), 401, "unauthorized")
+                self.assert_error(self.exchange(method, route + "?root=other", body=body), 400, "invalid_request")
+                wrong = self.exchange("POST", route, body={}) if method == "GET" else self.exchange("GET", route)
+                self.assert_error(wrong, 405, "method_not_allowed")
+        self.assertEqual(self.exchange("GET", CAMPAIGN_STATUS)[::2], (200, {"configured": False}))
+        self.assert_error(self.exchange("GET", CAMPAIGN_STATUS, body=request), 400, "invalid_request")
+        self.assert_error(self.exchange("POST", CAMPAIGN_VERIFY, body=request), 400, "invalid_request")
+        with patch("chameleon.application_run.provision") as provision:
+            for action in ("launch", "run", "run-shared", "resume"):
+                route = f"/api/v1/campaign/{action}"
+                self.assert_error(self.exchange("POST", route, body={"authorized": True}), 404, "not_found")
+            provision.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_campaign_validation_accepts_only_schedule_choices(self) -> None:
+        schedule = dict(version=1, kind="standalone", worlds=["ghost-internet", "blackout"], repeat=2)
+        status, _, preview = self.exchange("POST", CAMPAIGN_VALIDATE, body=schedule)
+        self.assertEqual(status, 200)
+        self.assertEqual(preview, dict(schedule=schedule, schedule_sha256=sha256(canonical_json(schedule)).hexdigest(),
+                                      guest_count=4, session_count=4, execution_allowed=False))
+        oversized = self.headers("POST", CAMPAIGN_VALIDATE) + (
+            f"Content-Length: {MAX_CONFIG_BYTES + 1}\r\nContent-Type: application/json\r\n\r\n"
+        ).encode("ascii")
+        self.assert_error(self.raw(oversized), 413, "limit_exceeded")
+        for bad in ([schedule], {"schedule": schedule}, dict(schedule, repeat=True), dict(schedule, authorized=True),
+                    dict(schedule, profile="private-path"), dict(schedule, worlds=["blackout", "blackout"])):
+            with self.subTest(body=bad):
+                self.assert_error(self.exchange("POST", CAMPAIGN_VALIDATE, body=bad), 400, "invalid_request")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_campaign_verification_requires_a_pin_and_operator_enrolled_roots(self) -> None:
+        primary, output = self.root.resolve() / "evidence", self.root.resolve() / "reports"
+        for directory in (primary, output):
+            directory.mkdir(mode=0o700)
+        plan, digest = standalone_fixture(primary, output)
+        self.server._api = ResearchAPI(primary, campaign_root=output, campaign_plan_sha256=plan)
+        status, _, published = self.exchange("GET", CAMPAIGN_STATUS)
+        self.assertEqual(status, 200)
+        self.assertEqual((published["phase"], published["plan_sha256"]), ("published", plan))
+        request = {"campaign_sha256": digest}
+        for bad in ({}, [request], {"campaign_sha256": "../campaign.json"}, dict(request, root=str(output)),
+                    dict(request, plan_sha256=plan), dict(request, key="private-key")):
+            with self.subTest(body=bad):
+                self.assert_error(self.exchange("POST", CAMPAIGN_VERIFY, body=bad), 400, "invalid_request")
+        status, _, verified = self.exchange("POST", CAMPAIGN_VERIFY, body=request)
+        self.assertEqual(status, 200)
+        self.assertEqual(verified["phase"], "verified")
+        self.assertEqual(len(verified["comparisons"]), 1)
+        self.assertNotIn(self.root.name, json.dumps([published, verified]))
+        (output / "comparison-broken-internet.html").write_bytes(b"changed")
+        self.assert_error(self.exchange("POST", CAMPAIGN_VERIFY, body=request), 503, "unavailable")
+
     def test_controller_status_is_opt_in_and_refuses_request_selectors(self) -> None:
         with patch("chameleon.research_api.inspect_controller_status") as inspect:
             status, _, body = self.exchange("GET", CONTROLLER_STATUS)
@@ -254,13 +315,15 @@ class ResearchHTTPTests(unittest.TestCase):
 
     def test_research_cli_passes_independent_optional_packet_roots_to_api(self) -> None:
         packets, dns, isolation = (self.root / name for name in ("packets", "dns", "isolation"))
-        for options, expected_udp, expected_dns, expected_isolation in (
-            ((), None, None, None),
-            (("--udp-packet-root", str(packets)), packets, None, None),
-            (("--dns-study-root", str(dns)), None, dns, None),
-            (("--isolation-study-root", str(isolation)), None, None, isolation),
+        reports, pin = self.root / "reports", "a" * 64
+        for options, expected_udp, expected_dns, expected_isolation, expected_campaign in (
+            ((), None, None, None, None),
+            (("--udp-packet-root", str(packets)), packets, None, None, None),
+            (("--dns-study-root", str(dns)), None, dns, None, None),
+            (("--isolation-study-root", str(isolation)), None, None, isolation, None),
+            (("--campaign-root", str(reports), "--campaign-plan-sha256", pin), None, None, None, reports),
             (("--udp-packet-root", str(packets), "--dns-study-root", str(dns),
-              "--isolation-study-root", str(isolation)), packets, dns, isolation),
+              "--isolation-study-root", str(isolation)), packets, dns, isolation, None),
         ):
             with (
                 self.subTest(options=options), patch("chameleon.research_api.ResearchAPI") as api,
@@ -273,6 +336,7 @@ class ResearchHTTPTests(unittest.TestCase):
                 api.assert_called_once_with(
                     self.root, candidate_root=None, controller_state=None, udp_packet_root=expected_udp,
                     dns_study_root=expected_dns, isolation_study_root=expected_isolation,
+                    campaign_root=expected_campaign, campaign_plan_sha256=pin if expected_campaign else None,
                 )
                 factory.assert_called_once_with(api.return_value, port=0, workspace=False)
 

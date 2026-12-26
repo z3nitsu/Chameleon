@@ -7,6 +7,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 from . import boot_artifacts as boot
@@ -20,7 +21,7 @@ from .application_trace import _artifact_bytes, _export_locked, _validate_plan
 from .application_worlds import APPLICATION_WORLDS, SERVICE_COLLECTOR
 from .comparison import MAX_RUNS_PER_COHORT, compare_bundles
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
-from .evidence import EvidenceBundle
+from .evidence import EvidenceBundle, _read_regular
 from .evidence_manifest import canonical_json
 from .html_report import _render
 from .linux_file_publication import private_receipt_output
@@ -70,6 +71,21 @@ def _write(path: Path, data: bytes) -> None:
 
 
 def _read(path: Path, limit: int = MAX_CONFIG_BYTES) -> bytes:
+    # The read-only research workspace can inspect protected copies on other
+    # systems. Publication and controller operations still require Linux.
+    if sys.platform != "linux":
+        before = path.lstat()
+        if getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ConfigurationError("Campaign records cannot be reparse points")
+        with _read_regular(path, limit) as stream:
+            opened = os.fstat(stream.fileno())
+            raw = stream.read(limit + 1)
+            if (not raw or len(raw) != before.st_size or len(raw) > limit
+                    or not os.path.samestat(opened, before)
+                    or boot._state(opened, exact=True) != boot._state(os.fstat(stream.fileno()), exact=True)
+                    or boot._state(before, exact=True) != boot._state(path.lstat(), exact=True)):
+                raise ConfigurationError("Campaign record changed during verification")
+            return raw
     return read_operator_file(path, limit=limit, label="campaign record", private=True)
 
 
@@ -81,7 +97,7 @@ def _distinct(chains: list[list[boot._Directory]]) -> None:
         raise ConfigurationError("Campaign storage roots must be separate and cannot overlap")
 
 
-def _inventory(fd: int, expected: set[str]) -> None:
+def _inventory(fd: int | Path, expected: set[str]) -> None:
     remaining = expected.copy()
     with os.scandir(fd) as entries:
         for item in entries:
@@ -166,7 +182,8 @@ def _reports(output: Path, cohorts: dict[str, list[EvidenceBundle]], *, publish:
     return comparisons
 
 
-def _index(output: Path, evidence: Path, reports: int, bundles: int, plan: dict, *, published_runs: list | None) -> dict:
+def _index(output: Path, evidence: Path, reports: int | Path, bundles: int | Path, plan: dict,
+           *, published_runs: list | None) -> dict:
     plan_raw = canonical_json(plan)
     if _read(output / "plan.json") != plan_raw:
         raise ConfigurationError("Campaign plan changed")
@@ -246,6 +263,14 @@ def run_campaign(profile: Path, store: Path, pin: str, *, worlds: tuple[str, ...
         raise ConfigurationError("Campaign stopped. Preserve the run, evidence and report directories") from exc
 
 
+def reviewed_plan(saved: dict) -> dict:
+    """Recompute the full standalone schedule from one validated boot plan."""
+    worlds, repeat = tuple(saved["worlds"]), saved["repeat"]
+    _schedule(worlds, repeat)
+    first = _validate_plan(canonical_json(saved["guests"][0]))
+    return _plan(first, worlds, repeat)
+
+
 def verify_campaign(output: Path, evidence: Path, campaign_sha256: str) -> dict:
     """Rebuild the index from the schedule, attempt pins and independently verified bundles."""
     if sys.platform != "linux" or not os.geteuid():
@@ -260,10 +285,7 @@ def verify_campaign(output: Path, evidence: Path, campaign_sha256: str) -> dict:
             if _digest(raw) != campaign_sha256:
                 raise ConfigurationError("Campaign digest mismatch")
             saved = decode_json_object(_read(output / "plan.json"))
-            worlds, repeat = tuple(saved["worlds"]), saved["repeat"]
-            _schedule(worlds, repeat)
-            first = _validate_plan(canonical_json(saved["guests"][0]))
-            plan = _plan(first, worlds, repeat)
+            plan = reviewed_plan(saved)
             index = _index(output, evidence, reports[-1].fd, bundles[-1].fd, plan, published_runs=None)
             _check_roots([reports, bundles])
             if canonical_json(index) != raw:

@@ -408,6 +408,18 @@ class _ResearchHandler(BaseRequestHandler):
                 require_resource_intervals=intervals == "true",
             )
 
+        if path == b"/api/v1/campaign/validate":
+            from .campaign_schedule import validate_schedule
+
+            _method(method, b"POST")
+            _query(query)
+            length = self._body_length(headers, maximum=MAX_CONFIG_BYTES)
+            body = self._json_body(headers, prefix, length, deadline)
+            try:
+                return validate_schedule(body)
+            except ConfigurationError as exc:
+                raise _invalid(str(exc)) from None
+
         if path == _NETWORK_VALIDATE:
             _method(method, b"POST")
             _query(query)
@@ -438,6 +450,22 @@ class _ResearchHandler(BaseRequestHandler):
                 raise _invalid(str(exc)) from None
 
         length = self._body_length(headers)
+
+        if path == b"/api/v1/campaign/status":
+            _method(method, b"GET")
+            _query(query)
+            if length or prefix:
+                raise _invalid("GET requests do not carry a body.")
+            return api.campaign_status()
+
+        if path == b"/api/v1/campaign/verify":
+            _method(method, b"POST")
+            _query(query)
+            body = self._json_body(headers, prefix, length, deadline)
+            pin = body.get("campaign_sha256")
+            if body.keys() != {"campaign_sha256"} or type(pin) is not str or not _LOWERCASE_SHA256.fullmatch(pin):
+                raise _invalid("A lowercase campaign SHA-256 is required.")
+            return api.verify_campaign(pin)
 
         if path == _REPLAY_VERIFY:
             _method(method, b"POST")

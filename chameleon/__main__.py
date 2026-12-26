@@ -104,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.root, args.port, workspace=args.workspace, candidate_root=args.candidate_root,
                 controller_state=args.controller_state, udp_packet_root=args.udp_packet_root, dns_study_root=args.dns_study_root,
                 isolation_study_root=args.isolation_study_root,
+                campaign_root=args.campaign_root, campaign_plan_sha256=args.campaign_plan_sha256,
             )
         if (args.command == "blackout" and args.action in ("run", "recover")) or (
             args.command == "replay" and args.action == "execute"
@@ -1023,6 +1024,7 @@ def _serve_research(
     root: Path, port: int, *, workspace: bool, candidate_root: Path | None = None, controller_state: Path | None = None,
     udp_packet_root: Path | None = None, dns_study_root: Path | None = None,
     isolation_study_root: Path | None = None,
+    campaign_root: Path | None = None, campaign_plan_sha256: str | None = None,
 ) -> int:
     from .research_api import ResearchAPI, ResearchAPIError
     from .research_http import create_research_server
@@ -1034,6 +1036,7 @@ def _serve_research(
             root, candidate_root=candidate_root, controller_state=controller_state,
             udp_packet_root=udp_packet_root, dns_study_root=dns_study_root,
             isolation_study_root=isolation_study_root,
+            campaign_root=campaign_root, campaign_plan_sha256=campaign_plan_sha256,
         )
         server = create_research_server(api, port=port, workspace=workspace)
     except ResearchAPIError as exc:

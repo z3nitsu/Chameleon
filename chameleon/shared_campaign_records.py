@@ -115,7 +115,7 @@ def _load_session(group: dict, raw: bytes, evidence: Path, runs: set[str]) -> tu
     return report, bundles
 
 
-def campaign_index(output: Path, evidence: Path, reports_fd: int, evidence_fd: int, plan: dict,
+def campaign_index(output: Path, evidence: Path, reports_fd: int | Path, evidence_fd: int | Path, plan: dict,
                    *, published: list[dict] | None = None, cancel: Event | None = None) -> dict:
     """Reconstruct ordered rosters before comparing each machine across independent sessions."""
     raw = canonical_json(plan)
