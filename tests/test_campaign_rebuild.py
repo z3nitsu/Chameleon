@@ -478,7 +478,7 @@ class CampaignRebuildTests(unittest.TestCase):
         for directory, snapshot in retained.items():
             self.assertEqual(_snapshot(directory), snapshot)
 
-    def test_controller_death_stops_worker_blocked_on_staged_volume_check(self):
+    def test_controller_death_during_rebuild_then_inspection_releases_leases(self):
         import ctypes
         import multiprocessing
         import select
@@ -486,14 +486,23 @@ class CampaignRebuildTests(unittest.TestCase):
         self.interrupt()
         before = _snapshot(self.output), _snapshot(self.evidence)
 
-        def supervise():
+        roots = (self.output, self.evidence, self.destination)
+
+        def supervise(operation):
+            prefix = f"blocked-{operation}-"
+
             def identify(*_):
-                pending = self.destination.glob(".receipt-*.pending")
-                if any(p.read_bytes() == self.expected["plan.json"] for p in pending):
+                if operation == "inspect":
+                    # The final identity check follows both destination inventories.
+                    blocked = inventory.call_count == 2
+                else:
+                    pending = self.destination.glob(".receipt-*.pending")
+                    blocked = any(p.read_bytes() == self.expected["plan.json"] for p in pending)
+                if blocked:
                     self.assertEqual(os.getppid(), owner)
                     signal.signal(signal.SIGALRM, signal.SIG_DFL)
                     signal.alarm(8)  # Bound cleanup even if the parent-death signal regresses.
-                    (self.root / f"blocked-{os.getpid()}").touch()
+                    (self.root / f"{prefix}{os.getpid()}").touch()
                     signal.pause()
                 return "a" * 64
 
@@ -504,7 +513,12 @@ class CampaignRebuildTests(unittest.TestCase):
                 try:
                     owner = os.getpid()
                     with patch.object(campaign_rebuild, "_volume", identify):
-                        self.rebuild(timeout=6, destination_mount=self.root, destination_volume_sha256="a" * 64)
+                        if operation == "inspect":
+                            with patch.object(campaign_rebuild, "_inspect_destination",
+                                              wraps=campaign_rebuild._inspect_destination) as inventory:
+                                self.inspect(timeout=6, campaign_sha256=self.pin)
+                        else:
+                            self.rebuild(timeout=6, destination_mount=self.root, destination_volume_sha256="a" * 64)
                 finally:
                     os._exit(1)
 
@@ -513,15 +527,18 @@ class CampaignRebuildTests(unittest.TestCase):
                     control = os.pidfd_open(controller)
                     stack.callback(os.close, control)
                     until = time.monotonic() + 3
-                    while not (markers := list(self.root.glob("blocked-*"))):
-                        self.assertLess(time.monotonic(), until, "Worker never reached the staged volume check")
+                    while not (markers := list(self.root.glob(prefix + "*"))):
+                        self.assertLess(time.monotonic(), until, f"{operation} never reached the volume check")
                         time.sleep(0.01)
                     marker, = markers
-                    worker = int(marker.name.removeprefix("blocked-"))
+                    worker = int(marker.name.removeprefix(prefix))
                     child = os.pidfd_open(worker)
                     stack.callback(os.close, child)
                     self.assertIn(f"PPid:\t{controller}", Path(f"/proc/{worker}/status").read_text().splitlines())
                     self.assertFalse(select.select([control, child], [], [], 0)[0])
+                    for directory in roots:
+                        with ExitStack() as probe, self.assertRaises(BlockingIOError):
+                            lock_root(probe, directory)
                     partial = _snapshot(self.destination)
                     signal.pidfd_send_signal(control, signal.SIGKILL)
                     for fd, pid in ((control, controller), (child, worker)):
@@ -538,31 +555,45 @@ class CampaignRebuildTests(unittest.TestCase):
                     except ChildProcessError:
                         break
                 else:
-                    self.fail("Owned rebuild processes did not exit")
+                    self.fail(f"Owned {operation} processes did not exit")
 
-        supervisor = multiprocessing.get_context("fork").Process(target=supervise)
-        supervisor.start()
-        try:
-            supervisor.join(20)
-            self.assertEqual(supervisor.exitcode, 0)
-        finally:
-            if supervisor.is_alive():
-                supervisor.kill()
-                supervisor.join(3)
-            supervisor.close()
-        with ExitStack() as stack:
-            for directory in (self.output, self.evidence, self.destination):
-                lock_root(stack, directory)
+        def lose_controller(operation):
+            supervisor = multiprocessing.get_context("fork").Process(target=supervise, args=(operation,))
+            supervisor.start()
+            try:
+                supervisor.join(20)
+                self.assertEqual(supervisor.exitcode, 0)
+            finally:
+                if supervisor.is_alive():
+                    supervisor.kill()
+                    supervisor.join(3)
+                supervisor.close()
+            with ExitStack() as stack:
+                for directory in roots:
+                    lock_root(stack, directory)
+            self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+
+        lose_controller("rebuild")
         pending, = self.destination.glob(".receipt-*.pending")
         self.assertEqual(_files(self.destination), {pending.name: self.expected["plan.json"]})
-        self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+
+        def staged_snapshot():
+            info = pending.stat()
+            return _snapshot(self.destination), info.st_dev, info.st_ino, info.st_ctime_ns
+
+        retained = staged_snapshot()
+        lose_controller("inspect")
+        self.assertEqual(staged_snapshot(), retained)
         with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
             result = self.inspect()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["destination_state"], "partial")
         self.assertTrue(result["leases_acquired"])
         self.assertIsNone(result["worker_exit_confirmed"])
         self.assertEqual(result["staging_bytes"], len(self.expected["plan.json"]))
         self.assertEqual(result["published_files"], 0)
-        self.assertEqual(_files(self.destination), {pending.name: self.expected["plan.json"]})
+        self.assertEqual(staged_snapshot(), retained)
+        self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
 
     def inspect(self, **options):
         return campaign_rebuild.inspect_rebuild(
@@ -641,6 +672,34 @@ class CampaignRebuildTests(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 self.inspect()
             self.assertTrue(pending.is_symlink())
+
+    def test_final_identity_lookup_cannot_hide_an_in_place_change(self):
+        self.interrupt()
+        plan = self.destination / "plan.json"
+        plan.touch(mode=0o600)
+        plan.write_bytes(self.expected["plan.json"])
+        pending = self.destination / (".receipt-" + "a" * 32 + ".pending")
+        pending.touch(mode=0o600)
+        pending.write_bytes(b"old")
+        for path in (pending, plan, self.output / "plan.json"):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                calls = 0
+
+                def change(*_):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        path.write_bytes(b"x" * len(original))
+                        os.utime(path, (1, 1))
+                    return "a" * 64
+
+                with patch.object(campaign_rebuild, "_volume", change), self.assertRaises(ConfigurationError):
+                    self.inspect()
+                self.assertEqual(path.read_bytes(), b"x" * len(original))
+                path.write_bytes(original)
+                with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
+                    self.assertTrue(self.inspect()["ok"])
 
     def test_inspection_detects_same_size_staging_change_and_times_out_without_grant(self):
         self.interrupt()

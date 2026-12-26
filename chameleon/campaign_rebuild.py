@@ -99,20 +99,27 @@ def _metadata(root: Path, plan: dict, shared: bool) -> dict[str, bytes]:
 
 
 @dataclass(frozen=True)
-class _StagedFile:
-    name: str
-    size: int
-    state: tuple[int, ...]
+class _Inventory:
+    entries: dict[str, tuple[int, ...]]
+    staging_bytes: int | None
+
+    def recheck(self, directory: int) -> None:
+        # A directory's timestamps do not reflect in-place changes to its files.
+        for name, state in self.entries.items():
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if boot._state(info, exact=True) != state:
+                raise ConfigurationError("Campaign file changed during inspection")
 
 
 def _checked_inventory(root: Path, directory: int, required: dict[str, bytes],
-                       optional: dict[str, tuple[int, str]]) -> tuple[set[str], _StagedFile | None]:
+                       optional: dict[str, tuple[int, str]]) -> _Inventory:
     """Check every surviving published byte. A private staging file is never opened or copied."""
-    found = set()
+    found = {}
     pending = None
     with os.scandir(directory) as entries:
         for entry in entries:
             name = entry.name
+            info = entry.stat(follow_symlinks=False)
             if name in required:
                 _verify_report(root / name, required[name])
             elif name in optional:
@@ -120,35 +127,35 @@ def _checked_inventory(root: Path, directory: int, required: dict[str, bytes],
                 if _digest(_read(root / name, limit)) != pin:
                     raise ConfigurationError("Surviving campaign output differs from verified evidence")
             elif pending is None and re.fullmatch(r"\.receipt-[0-9a-f]{32}\.pending", name):
-                info = entry.stat(follow_symlinks=False)
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
                         or info.st_dev != os.fstat(directory).st_dev
                         or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > max(size for size, _ in optional.values())):
                     raise ConfigurationError("Unexpected staged file")
-                pending = _StagedFile(name, info.st_size, boot._state(info, exact=True))
+                pending = info.st_size
             else:
                 raise ConfigurationError("Unexpected campaign output")
-            found.add(name)
-    if not required.keys() <= found:
+            found[name] = boot._state(info, exact=True)
+    if not required.keys() <= found.keys():
         raise ConfigurationError("Missing required campaign record")
-    return found, pending
+    return _Inventory(found, pending)
 
 
-def _inspect_destination(destination: Path, fd: int, expected: dict[str, tuple[int, str]]) -> tuple[dict, _StagedFile | None]:
+def _inspect_destination(destination: Path, fd: int, expected: dict[str, tuple[int, str]]) -> tuple[dict, _Inventory]:
     # The producer installs metadata first, then emits each comparison pair in
     # assembly order, and publishes the index last. An interruption leaves a prefix.
     order = list(expected)
-    found, pending = _checked_inventory(destination, fd, {}, expected)
-    published = found & expected.keys()
+    inventory = _checked_inventory(destination, fd, {}, expected)
+    pending = inventory.staging_bytes
+    published = inventory.entries.keys() & expected.keys()
     count = len(published)
     if published != set(order[:count]) or (pending is not None and (
-            count == len(order) or pending.size > expected[order[count]][0])):
+            count == len(order) or pending > expected[order[count]][0])):
         raise ConfigurationError("Invalid interrupted publication inventory")
     return {
-        "destination_state": "index-present" if count == len(order) else "partial" if found else "empty",
+        "destination_state": "index-present" if count == len(order) else "partial" if inventory.entries else "empty",
         "published_files": count, "expected_files": len(order),
-        "staging_bytes": pending.size if pending is not None else None,
-    }, pending
+        "staging_bytes": pending,
+    }, inventory
 
 
 def _install(target: Path, data: bytes, parent: os.stat_result, check_parent: Callable[[int], None] | None) -> None:
@@ -216,12 +223,15 @@ def _rebuild(grant: Grant | None, output: Path, evidence: Path, destination: Pat
         if grant is None:
             expected = {name: (len(data), _digest(data)) for name, data in metadata.items()}
             expected.update(artifacts)
-            snapshot, staged = _inspect_destination(destination, target[-1].fd, expected)
+            snapshot, retained = _inspect_destination(destination, target[-1].fd, expected)
             if _checked_inventory(output, source[-1].fd, metadata, artifacts) != original:
                 raise ConfigurationError("Source inventory changed during inspection")
-            if _inspect_destination(destination, target[-1].fd, expected) != (snapshot, staged):
+            if _inspect_destination(destination, target[-1].fd, expected) != (snapshot, retained):
                 raise ConfigurationError("Interrupted publication changed during inspection")
             check_volume()
+            # The final device lookup can block after both content passes have finished.
+            original.recheck(source[-1].fd)
+            retained.recheck(target[-1].fd)
             for chain in (source, bundles, target):
                 boot._check_chain(chain)
             return {
@@ -265,7 +275,7 @@ def _rebuild(grant: Grant | None, output: Path, evidence: Path, destination: Pat
             "kind": "shared" if shared else "standalone", "plan_sha256": plan_pin,
             "campaign_sha256": digest, "records_sha256": records,
             "comparison_count": len(index["comparisons"]), "session_count": len(rows),
-            "source_staging_file": original[1] is not None,
+            "source_staging_file": original.staging_bytes is not None,
             **({"destination_volume_sha256": volume_pin} if volume_pin is not None else {}),
         }
 
