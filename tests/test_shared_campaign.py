@@ -314,6 +314,7 @@ class SharedCampaignTests(unittest.TestCase):
             result = self.start()
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "admission-failed")
+        self.assertEqual(result["admission_check"], "journal-capacity")
         self.assertEqual(self.dispatch.call_count, 1)
         self.assertEqual(len(list(self.evidence.iterdir())), 2)
         self.assertFalse((self.output / "campaign.json").exists())

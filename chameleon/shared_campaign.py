@@ -122,10 +122,14 @@ def _execute(plan: dict, images: dict[str, GuestImage], certificate: bytes, key:
                 if cancel.is_set():
                     return {**stopped, "reason": "cancelled"}
                 stopped["reason"] = "admission-failed"
+                stopped["admission_check"] = "storage-roots"
                 _check_roots(chains)
+                stopped["admission_check"] = "guest-capacity"
                 reserved = reservations.other_guests()
                 _check_capacity(len(images) + reserved)
+                stopped["admission_check"] = "journal-capacity"
                 _check_storage(guests, reserved)
+                del stopped["admission_check"]
                 service = SharedInternet(tuple(image.port for image in guests.values()), certificate, secret)
                 if not sessions:
                     _write(output / "plan.json", canonical_json(plan))

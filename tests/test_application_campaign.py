@@ -178,12 +178,14 @@ class CampaignTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(len(self.started), 1)
         self.assertNotIn("manifest_sha256", result["runs"][0])
+        self.assertNotIn("admission_check", result)
         self.assertFalse((self.output / "campaign.json").exists())
         self.output = self.root / "retry"
         self.output.mkdir(mode=0o700)
         with patch("chameleon.application_campaign.journal_capacity", side_effect=[{"fits": True}, {"fits": False}]):
             result = self.start()
         self.assertFalse(result["ok"])
+        self.assertEqual(result["admission_check"], "journal-capacity")
         self.assertEqual(len(self.started), 2)
         self.assertIn("manifest_sha256", result["runs"][0])
         self.assertFalse((self.output / "campaign.json").exists())

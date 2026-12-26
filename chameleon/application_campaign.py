@@ -210,11 +210,15 @@ def _execute(image: GuestImage, plan: dict, store: Path, output: Path, evidence:
         for guest in plan["guests"]:
             current = replace(image, world=guest["world"], manifest=canonical_json(guest))
             for _ in range(plan["repeat"]):
+                stopped["admission_check"] = "storage-roots"
                 _check_roots(chains)
+                stopped["admission_check"] = "guest-capacity"
                 reserved = reservations.other_guests()
                 check_capacity(1 + reserved)
+                stopped["admission_check"] = "journal-capacity"
                 if not journal_capacity([image.runs], reserved)["fits"]:
                     raise ConfigurationError("Insufficient campaign journal space or inodes")
+                del stopped["admission_check"]
                 if cancel.is_set():
                     return {**stopped, "reason": "cancelled"}
                 result = _run_prepared(current, store, cancel)
