@@ -86,13 +86,13 @@ def match(witness: Witness | None, storage: Storage | None) -> None:
 
 @contextmanager
 def watch_root(
-    root: Path, action: Literal["launch", "inspect", "recover"], *, expected: str | None = None,
+    root: Path, action: Literal["launch", "inspect", "recover", "backup"], *, expected: str | None = None,
     idle_incident: str | None = None,
 ) -> Iterator[Witness | None]:
     """Hold a per-binding lease across root lookup, journal recovery and final checks."""
     setting = os.environ.get(_WITNESS)
     if setting is None:
-        if expected is not None or idle_incident is not None:
+        if expected is not None or idle_incident is not None or action == "backup":
             raise StorageQuarantined("Recovery selection requires a storage witness")
         yield None
         return
@@ -124,6 +124,14 @@ def watch_root(
                 raise JournalDamage("Storage witness binding changed")
 
         recheck()
+        if action == "backup":
+            # Serialize with launch before taking the journal lease. A read-only
+            # snapshot must never create or clear an incident.
+            if pending(fd, enrollment):
+                raise StorageQuarantined("Outstanding storage incident prevents backup")
+            yield None
+            recheck()
+            return
         name = "incident-" + enrollment
         run = "running-" + enrollment
         existing = _present(fd, name)

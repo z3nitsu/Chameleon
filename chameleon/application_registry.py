@@ -22,6 +22,7 @@ _STATE = "CHAMELEON_STORAGE_STATE"
 _WITNESS = "CHAMELEON_STORAGE_WITNESS"
 _LOCAL = ".storage.json"
 _ENROLLING = ".storage-pending.json"
+_ARCHIVE = ".backup.json"
 _MARKER = ".quarantine.json"
 _PENDING = "Storage repair is pending. Finish the pinned repair before recovery"
 
@@ -148,16 +149,9 @@ def _auxiliary(stack: ExitStack, setting: str, *separate: Path) -> int:
     return chain[-1].fd
 
 
-def open_registry(
-    stack: ExitStack, root: Path, parent: int, flags: int, *, create: bool = False,
-) -> Storage | None:
-    """Pin both sides of enrollment. Never obtain an operator path from a damaged journal."""
+def _domains(stack: ExitStack, root: Path, parent: int) -> tuple[dict, list[int]]:
     setting = os.environ.get(_STATE)
     third = os.environ.get(_WITNESS)
-    local = _present(parent, _LOCAL)
-    pending = _present(parent, _ENROLLING)
-    if setting is None and third is None and not local and not pending and not create:
-        return None
     if not setting or not boot._canonical_path(setting):
         raise StorageQuarantined("Set CHAMELEON_STORAGE_STATE to the original private state directory")
     path = Path(setting)
@@ -165,13 +159,44 @@ def open_registry(
     _check_devices(parent, state)
     identity = {"version": 1, "uid": os.geteuid(), "root": _identity(parent, root), "state": _identity(state, path)}
     peers = [state]
-    witness = None
     if third is not None:
         witness = _auxiliary(stack, third, root, path)
         _check_devices(parent, witness)
         _check_devices(state, witness)
         identity.update(version=2, witness=_identity(witness, Path(third)))
         peers.append(witness)
+    return identity, peers
+
+
+def prepare_replacement(root: Path, parent: int, flags: int, vault: int) -> str:
+    """Seed an unpublished journal inode for its final path, without touching existing bindings."""
+    with ExitStack() as stack:
+        identity, peers = _domains(stack, root, parent)
+        if len(peers) != 2:
+            raise ConfigurationError("Restore requires both quarantine and witness storage")
+        for fd in (parent, *peers):
+            _check_devices(vault, fd)
+        if any(_present(fd, "binding-" + _key(root)) for fd in peers):
+            raise StorageQuarantined("Replacement path already has storage bindings")
+        raw = canonical_json(protected({**identity, "token": uuid4().hex}))
+        pin = sha256(raw).hexdigest()
+        Storage(parent, peers[0], flags, pin, peers[1]).probe()
+        publish_record(parent, flags, _ENROLLING, raw)
+        return pin
+
+
+def open_registry(
+    stack: ExitStack, root: Path, parent: int, flags: int, *, create: bool = False,
+) -> Storage | None:
+    """Pin both sides of enrollment. Never obtain an operator path from a damaged journal."""
+    if _present(parent, _ARCHIVE):
+        raise StorageQuarantined("Backup storage cannot serve as a live journal")
+    local = _present(parent, _LOCAL)
+    pending = _present(parent, _ENROLLING)
+    if _STATE not in os.environ and _WITNESS not in os.environ and not local and not pending and not create:
+        return None
+    identity, peers = _domains(stack, root, parent)
+    state, witness = peers[0], peers[1] if len(peers) == 2 else None
     peer = "binding-" + _key(root)
     existing = {fd for fd in peers if _present(fd, peer)}
     if (local and (pending or len(existing) != len(peers)) or existing and not (local or pending)

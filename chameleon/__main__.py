@@ -125,6 +125,20 @@ def main(argv: list[str] | None = None) -> int:
                     operation = {"enroll-storage": enroll_storage, "storage-health": storage_health,
                                  "begin-repair": begin_repair}[args.action]
                     output = operation(args.runs)
+            elif args.action == "backup-runs":
+                from .application_backup import backup_runs
+
+                output = backup_runs(args.backup, [(Path(p), pin) for p, pin in args.run],
+                                     [(Path(p), pin) for p, pin in args.plan or []])
+            elif args.action in ("verify-backup", "restore-backup"):
+                from .application_backup import restore_backup, verify_backup
+
+                if len(args.sha256) != 1:
+                    raise ConfigurationError("Supply --sha256 exactly once")
+                if args.action == "restore-backup":
+                    output = restore_backup(args.backup, args.destination, args.sha256[0])
+                else:
+                    output = verify_backup(args.backup, args.sha256[0])
             elif args.action == "recover-groups":
                 from .application_coordinator import recover_groups
 

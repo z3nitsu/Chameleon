@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from chameleon.application_backup import backup_runs, restore_backup, verify_backup
 from chameleon.application_quarantine import _MARKER
 from chameleon.application_repair import enroll_storage, storage_health
 from chameleon.application_run import _capture, recover_application, run_application, verify_run
@@ -165,6 +166,27 @@ class RecoveryTests(unittest.TestCase):
         self.launch.side_effect = completed
         self.assertTrue(self.run_guest()["ok"])
         self.assertFalse(storage_health(self.runs)["quarantined"])
+
+    def test_backup_rebuilds_one_private_root_for_multiple_runs_without_reexecution(self):
+        self.witnessed()
+        self.launch.side_effect = completed
+        source = storage_health(self.runs)["enrollment_sha256"]
+        runs = [(self.runs / result["run_id"], result["receipt_sha256"])
+                for result in (self.run_guest(), self.run_guest())]
+        backup = self.runs.parent / "backup"
+        destination = self.runs.parent / "new"
+        pin = backup_runs(backup, runs, [])["backup_sha256"]
+        self.assertEqual(verify_backup(backup, pin)["runs"], 2)
+        self.runs.rename(self.runs.parent / "lost")
+        for name in ("CHAMELEON_STORAGE_STATE", "CHAMELEON_STORAGE_WITNESS"):
+            path = Path(os.environ[name])
+            path.rename(path.with_suffix(".lost"))
+            path.mkdir(mode=0o700)
+        report = restore_backup(backup, destination, pin)
+        self.assertEqual(set(report["enrollments"]), {source})
+        for directory, digest in runs:
+            self.assertTrue(verify_run(destination / source / directory.name, digest)["run_ok"])
+        self.assertEqual(self.launch.call_count, 2)
 
     def check_corruption(self, path, changed, outcome="interrupted"):
         run = json.loads((self.active / "start.json").read_bytes())["run_id"]

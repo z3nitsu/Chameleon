@@ -100,6 +100,17 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     groups = intake.add_parser("recover-groups", help="Reconcile independent witnessed sessions", allow_abbrev=False)
     groups.add_argument("inventory", type=Path, help="Private recovery inventory")
     groups.add_argument("--sha256", required=True, action="append", help="Reviewed digest of exact inventory bytes")
+    archive = intake.add_parser("backup-runs", help="Archive pinned, retired guest journals", allow_abbrev=False)
+    archive.add_argument("backup", type=Path, help="New directory on independent backup storage")
+    archive.add_argument("--run", required=True, action="append", nargs=2, metavar=("DIRECTORY", "RECEIPT_SHA256"))
+    archive.add_argument("--plan", action="append", nargs=2, metavar=("PREVIEW", "PLAN_SHA256"))
+    for action, help_text in (("verify-backup", "Check all backup evidence and group memberships"),
+                              ("restore-backup", "Restore verified journals to fresh witnessed storage")):
+        operation = intake.add_parser(action, help=help_text, allow_abbrev=False)
+        operation.add_argument("backup", type=Path, help="Private backup directory")
+        if action == "restore-backup":
+            operation.add_argument("destination", type=Path, help="New replacement tree or matching interrupted restore")
+        operation.add_argument("--sha256", required=True, action="append", help="Previously retained backup digest")
     for action, description in (
         ("enroll-storage", "Bind a run root to CHAMELEON_STORAGE_STATE on a separate volume"),
         ("storage-health", "Probe both enrolled filesystems without clearing quarantine"),
