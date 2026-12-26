@@ -457,6 +457,21 @@ python -m chameleon application verify-backup "$vault/snapshot" --sha256 "$backu
 
 Verification checks every file, receipt, checkpoint and shared roster using the backup alone. It requires no original host, live registry, witness, application, TLS key or hypervisor. Keep at least one independent verified copy and its trusted pin available before retiring media.
 
+### Replicate and audit a backup
+
+Use a different persistent filesystem for each copy. Keep all copies separate from the live journal, quarantine and witness volumes. Prepare a private 0700 parent on each volume and retain the original manifest digest separately. For example, with `vault` and `mirror` pointing to those private directories, run
+
+```sh
+python -m chameleon application replicate-backup "$vault/snapshot" \
+  "$mirror/snapshot" --sha256 "$backup_sha256"
+python -m chameleon application verify-backup "$vault/snapshot" \
+  --replica "$mirror/snapshot" --sha256 "$backup_sha256"
+```
+
+Replication verifies the entire source, writes a new archive, verifies the staged copy and publishes it without replacing any existing entry. It checks the published copy again. Repeating the command for a matching copy returns `created: false`. If an existing copy fails verification, preserve it for inspection and choose a fresh destination. Replication needs neither live credentials nor access to original journals.
+
+Pass up to 15 `--replica` paths to audit a set. The `verified_copies` array lists successful content checks in argument order, starting with the primary. The `independent` flag requires at least two verified copies and distinct device and filesystem IDs on supported persistent storage for all verified copies. Require both exit status 0 and `ok: true` for the entire set. A missing, unreadable or altered copy or failed separation check yields a degraded report and exit status 1. Invalid arguments or unsafe paths can prevent a report. A successful audit cannot establish physical independence.
+
 ### Restore after permanent storage loss
 
 Stop launches and isolate the original controller and disks. Confirm independently that no guest or other writer can still use the failed storage. Choose the intended backup using trusted external records. Matching a digest cannot establish that a backup is the most recent one.
@@ -471,6 +486,15 @@ python -m chameleon application restore-backup "$vault/snapshot" \
 ```
 
 The command verifies the full backup before creating a destination. It copies the selected evidence into a private staging tree, checks the installed bytes and creates fresh storage bindings for the final paths. It publishes the complete set of roots in one directory rename. A successful response includes each original receipt digest and an `enrollments` map from original storage digests to new ones. Retain the new digests separately.
+
+For automatic fallback, supply the independent copies in preference order on the same invocation.
+
+```sh
+python -m chameleon application restore-backup "$vault/snapshot" \
+  "$replacement/recovered" --replica "$mirror/snapshot" --sha256 "$backup_sha256"
+```
+
+The first complete archive matching the one trusted digest supplies every file. With replicas, `source_index` is 0 for the primary, 1 for the first replica and so on. If no copy verifies, recovery stops before installation. All supplied paths must be disjoint and private. Each accessible backup directory must reside outside the three replacement filesystems. Storage policy failures and errors after selection stop recovery. Resolve those errors before retrying. If a disk disappears during enrollment, another verified copy of the same snapshot can resume the interrupted restore on a later invocation.
 
 Each replacement root is `$replacement/recovered/<original-enrollment-sha256>`. Its run directories retain the original run IDs. The restored `plan-<group-plan-sha256>.json` files are in the top-level destination. Use [individual verification](#verify-a-retained-run) or [session verification](#verify-an-entire-shared-session) with the original receipt pins. Run `application storage-health` on each new root. Update future guest profiles and review their plans before launching.
 
@@ -594,6 +618,8 @@ Add a seventh private disk to the [simultaneous disk loss setup](#qualify-simult
 2. Power off and detach the failed images permanently for the trial. Preserve their hashes. Attach fresh empty disks with distinct filesystem identities. For total loss, supply no original journal, saved plan, quarantine or witness media during restore.
 3. Reject an incorrect pin and an equal-length change to a copied TLS checkpoint before publishing any destination. Restore the intact backup. On a fresh trial interrupt power between the first registry and witness writes. Confirm the destination remains unpublished and a retry resumes the same enrollment.
 4. Verify the original receipt pins, exact journal bytes, TLS history, new enrollment identities and idle health checks. Retry the restore without changing evidence. Check every final unmounted filesystem read-only and confirm the detached source images remain unchanged.
+
+To qualify fallback, add an eighth independent disk, replicate the snapshot and audit both copies. Refuse a replica on the same filesystem as the primary. Repeat the total-loss trial with the primary backup also returning I/O errors. Require a degraded audit and a successful restore from the surviving copy after detaching all failed images. Repeat with a corrupted TLS checkpoint on the primary, then with primary loss between registry and witness writes. Require `source_index` 1, identical evidence and fresh, consistent bindings. Test a supplied copy on each writable recovery volume and require rejection before staging.
 
 ### Qualify recovery after a controller VM loses power
 
