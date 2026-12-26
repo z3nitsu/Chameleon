@@ -69,6 +69,8 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
                                  allow_abbrev=False)
     inspect.add_argument("--inventory-sha256", action=_Once,
                          help="Require the destination inventory from a previous successful inspection")
+    inspect.add_argument("--report-set-sha256", action=_Once,
+                         help="Match published reports and staged name and size across a file-level restore")
     for command in (identify, rebuild, inspect):
         command.add_argument("--destination", type=Path, action=_Once, required=True,
                              help="Private report directory, empty for reconstruction")

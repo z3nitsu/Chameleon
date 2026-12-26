@@ -121,6 +121,20 @@ class _Inventory:
             "entries": {name: state[1:] for name, state in self.entries.items()},
         }))
 
+    def report_set_digest(self, expected: dict[str, tuple[int, str]], *, campaign: str, records: str, plan: str) -> str:
+        # The two inventory passes validated the bytes against this publication
+        # order. A file-level restore can change every inode and timestamp.
+        reports = [[name, size, digest] for name, (size, digest) in expected.items() if name in self.entries]
+        staging = None
+        if self.staging_bytes is not None:
+            name, = self.entries.keys() - expected.keys()
+            staging = [name, self.staging_bytes]
+        return _digest(canonical_json({
+            "schema_version": 1, "kind": "campaign-rebuild-report-set",
+            "campaign_sha256": campaign, "records_sha256": records, "plan_sha256": plan,
+            "reports": reports, "staging": staging,
+        }))
+
 
 def _checked_inventory(root: Path, directory: int, required: dict[str, bytes],
                        optional: dict[str, tuple[int, str]]) -> _Inventory:
@@ -254,6 +268,7 @@ def _rebuild(grant: Grant | None, output: Path, evidence: Path, destination: Pat
                 "records_sha256": records, "expected_campaign_sha256": digest,
                 "inventory_sha256": retained.digest(target[-1].initial, volume=volume_pin, campaign=digest,
                                                     records=records, plan=plan_pin),
+                "report_set_sha256": retained.report_set_digest(expected, campaign=digest, records=records, plan=plan_pin),
                 "destination_volume_sha256": volume_pin, **snapshot,
             }
         for chain in (source, bundles, target):
@@ -307,14 +322,19 @@ def rebuild_campaign(output: Path, evidence: Path, destination: Path, plan_sha25
 def inspect_rebuild(output: Path, evidence: Path, destination: Path, plan_sha256: str, *,
                     destination_mount: Path, destination_volume_sha256: str,
                     records_sha256: str | None = None, campaign_sha256: str | None = None,
-                    inventory_sha256: str | None = None, timeout: int = DEFAULT_TIMEOUT) -> dict:
+                    inventory_sha256: str | None = None, report_set_sha256: str | None = None,
+                    timeout: int = DEFAULT_TIMEOUT) -> dict:
     """Check the returned volume and surviving files under all three leases without writing."""
     if inventory_sha256 is not None and (type(inventory_sha256) is not str or not _DIGEST.fullmatch(inventory_sha256)):
         raise ConfigurationError("Supply a valid retained inventory digest")
+    if report_set_sha256 is not None and (type(report_set_sha256) is not str or not _DIGEST.fullmatch(report_set_sha256)):
+        raise ConfigurationError("Supply a valid retained report set digest")
     result = _supervise(output, evidence, destination, plan_sha256, records_sha256, campaign_sha256,
                         destination_mount, destination_volume_sha256, timeout, publish=False)
     if inventory_sha256 is not None and result["inventory_sha256"] != inventory_sha256:
         raise ConfigurationError("Rebuild inventory differs from the retained inspection. Preserve the destination")
+    if report_set_sha256 is not None and result["report_set_sha256"] != report_set_sha256:
+        raise ConfigurationError("Rebuild report set differs from the retained inspection. Preserve the destination")
     return result
 
 

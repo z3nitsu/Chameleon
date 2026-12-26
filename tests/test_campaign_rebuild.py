@@ -33,6 +33,26 @@ def _files(directory):
 
 
 class InspectionInventoryTests(unittest.TestCase):
+    def test_report_set_encoding_uses_publication_order_and_excludes_filesystem_metadata(self):
+        pins = dict(plan="a" * 64, records="b" * 64, campaign="c" * 64)
+        pending = ".receipt-" + "0" * 32 + ".pending"
+        files = {"plan.json": (12, pins["plan"]), "attempt-01.json": (20, "d" * 64),
+                 "campaign.json": (40, pins["campaign"])}
+        expected = sha256(canonical_json({
+            "schema_version": 1, "kind": "campaign-rebuild-report-set",
+            "plan_sha256": pins["plan"], "records_sha256": pins["records"],
+            "campaign_sha256": pins["campaign"],
+            "reports": [["plan.json", 12, pins["plan"]], ["attempt-01.json", 20, "d" * 64]],
+            "staging": [pending, 0],
+        })).hexdigest()
+        for offset in (0, 100):
+            entries = {name: (7 + offset, inode + offset, 101 + offset, 102, 0o100600, 1, size, 73 + offset, 74)
+                       for inode, (name, size) in enumerate(((pending, 0), ("attempt-01.json", 20), ("plan.json", 12)))}
+            inventory = campaign_rebuild._Inventory(entries, 0)
+            self.assertEqual(inventory.report_set_digest(files, **pins), expected)
+            for key in pins:
+                self.assertNotEqual(inventory.report_set_digest(files, **{**pins, key: "e" * 64}), expected)
+
     def test_inventory_encoding_survives_device_renumbering(self):
         pins = dict(plan="a" * 64, records="b" * 64, campaign="c" * 64, volume="d" * 64)
         pending = ".receipt-" + "0" * 32 + ".pending"
@@ -619,10 +639,10 @@ class CampaignRebuildTests(unittest.TestCase):
         self.assertEqual(staged_snapshot(), retained)
         self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
 
-    def inspect(self, **options):
+    def inspect(self, *, volume="a" * 64, **options):
         return campaign_rebuild.inspect_rebuild(
             self.output, self.evidence, self.destination, self.plan, destination_mount=self.root,
-            destination_volume_sha256="a" * 64, **(options or {"campaign_sha256": self.pin}),
+            destination_volume_sha256=volume, **(options or {"campaign_sha256": self.pin}),
         )
 
     def test_read_only_inspection_handles_empty_partial_and_index_present(self):
@@ -643,6 +663,7 @@ class CampaignRebuildTests(unittest.TestCase):
             self.assertEqual(result["staging_bytes"], size)
             self.assertEqual(result["expected_files"], len(self.expected))
             self.assertEqual(result["expected_campaign_sha256"], self.pin)
+            self.assertRegex(result["report_set_sha256"], r"^[0-9a-f]{64}$")
             self.assertNotIn(str(self.root), json.dumps(result))
             return result["records_sha256"]
 
@@ -726,6 +747,8 @@ class CampaignRebuildTests(unittest.TestCase):
         for value in ("", "F" * 64, "a" * 63, True):
             with self.assertRaisesRegex(ConfigurationError, "valid retained inventory"):
                 self.inspect(campaign_sha256=self.pin, inventory_sha256=value)
+            with self.assertRaisesRegex(ConfigurationError, "valid retained report set"):
+                self.inspect(campaign_sha256=self.pin, report_set_sha256=value)
         with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
             self.rebuild()
             snapshot = self.inspect()
@@ -744,6 +767,72 @@ class CampaignRebuildTests(unittest.TestCase):
             self.assertEqual(_files(self.destination), self.expected)
             with self.assertRaisesRegex(ConfigurationError, "inventory differs"):
                 self.inspect(**options)
+
+    def partial_destination(self, stage):
+        plan = self.destination / "plan.json"
+        pending = self.destination / (".receipt-" + "a" * 32 + ".pending")
+        for path, data in ((plan, self.expected["plan.json"]), (pending, stage)):
+            path.touch(mode=0o600)
+            path.write_bytes(data)
+        return plan, pending
+
+    def test_report_set_survives_restore_but_requires_the_current_volume_and_any_exact_pin(self):
+        self.interrupt()
+        self.partial_destination(b"old")
+        with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
+            original = self.inspect()
+        self.destination = self.root / "restored"
+        self.destination.mkdir(mode=0o700)
+        plan, pending = self.partial_destination(b"new")
+        os.utime(plan, (1, 1))
+        read = campaign_rebuild._read
+
+        def read_published(path, limit):
+            self.assertNotEqual(path, pending)
+            return read(path, limit)
+
+        options = dict(records_sha256=original["records_sha256"], report_set_sha256=original["report_set_sha256"])
+        before = _snapshot(self.root)
+        with patch.object(campaign_rebuild, "_volume", return_value="b" * 64):
+            with self.assertRaisesRegex(ConfigurationError, "volume differs"):
+                self.inspect(**options)
+            with patch.object(campaign_rebuild, "_read", read_published):
+                restored = self.inspect(volume="b" * 64, **options)
+            self.assertEqual(restored["report_set_sha256"], original["report_set_sha256"])
+            self.assertNotEqual(restored["inventory_sha256"], original["inventory_sha256"])
+            with self.assertRaisesRegex(ConfigurationError, "inventory differs"):
+                self.inspect(volume="b" * 64, inventory_sha256=original["inventory_sha256"], **options)
+            self.assertEqual(self.inspect(volume="b" * 64, inventory_sha256=restored["inventory_sha256"],
+                                          **options), restored)
+        self.assertEqual(_snapshot(self.root), before)
+
+    def test_report_set_rejects_changed_stage_shorter_prefix_and_damaged_report(self):
+        self.interrupt()
+        plan, pending = self.partial_destination(b"old")
+        with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
+            original = self.inspect()
+            options = dict(campaign_sha256=self.pin, report_set_sha256=original["report_set_sha256"])
+
+            def changed():
+                current = self.inspect()
+                self.assertNotEqual(current["report_set_sha256"], original["report_set_sha256"])
+                with self.assertRaisesRegex(ConfigurationError, "report set differs"):
+                    self.inspect(inventory_sha256=current["inventory_sha256"], **options)
+
+            renamed = pending.rename(self.destination / (".receipt-" + "b" * 32 + ".pending"))
+            changed()
+            renamed.rename(pending)
+            pending.write_bytes(b"x")
+            changed()
+            pending.unlink()
+            changed()
+            pending.touch(mode=0o600)
+            pending.write_bytes(b"old")
+            plan.write_bytes(b"x" * len(self.expected["plan.json"]))
+            with self.assertRaisesRegex(ConfigurationError, "Cannot inspect rebuild"):
+                self.inspect(**options)
+            plan.unlink()
+            changed()
 
     def test_final_identity_lookup_cannot_hide_an_in_place_change(self):
         self.interrupt()

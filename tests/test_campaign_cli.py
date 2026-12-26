@@ -173,20 +173,23 @@ class CampaignCliTests(unittest.TestCase):
                     Path("private-report"), Path("private-bundles"), Path("private-returned"), _PLAN,
                     records_sha256=records, campaign_sha256=campaign,
                     destination_mount=Path("private-mount"), destination_volume_sha256=_VOLUME,
-                    inventory_sha256=None, timeout=12,
+                    inventory_sha256=None, report_set_sha256=None, timeout=12,
                 )
         rebuild.assert_not_called()
         for backend in self.backends.values():
             backend.assert_not_called()
 
-    def test_only_inspection_accepts_a_retained_inventory(self):
+    def test_only_inspection_accepts_retained_inventory_and_report_set_pins(self):
         args = [*_args(_INSPECT), "--records-sha256", _CAMPAIGN]
-        pin = ["--inventory-sha256", "f" * 64]
+        inventory = ["--inventory-sha256", "f" * 64]
+        reports = ["--report-set-sha256", "e" * 64]
         with patch("chameleon.campaign_rebuild.inspect_rebuild", return_value={"ok": True}) as inspect:
-            self.assertEqual(self.invoke("inspect-rebuild", *args, *pin)[0], 0)
-            self.assertEqual(inspect.call_args.kwargs["inventory_sha256"], pin[1])
-            self.assert_syntax_error("inspect-rebuild", *args, *pin, *pin)
-            self.assert_syntax_error("rebuild", *args, *pin)
+            self.assertEqual(self.invoke("inspect-rebuild", *args, *inventory, *reports)[0], 0)
+            self.assertEqual(inspect.call_args.kwargs["inventory_sha256"], inventory[1])
+            self.assertEqual(inspect.call_args.kwargs["report_set_sha256"], reports[1])
+            for pin in (inventory, reports):
+                self.assert_syntax_error("inspect-rebuild", *args, *pin, *pin)
+                self.assert_syntax_error("rebuild", *args, *pin)
             inspect.assert_called_once()
 
     def test_inspect_rebuild_requires_unique_pins_and_rejects_launch_options(self):
