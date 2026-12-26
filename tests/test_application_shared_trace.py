@@ -23,7 +23,7 @@ from test_application_worlds import world_console
 
 
 def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(12, 0, 0), route=None,
-                  session=None, legacy=False):
+                  session=None, legacy=False, group_sha256=None, member_index=0):
     run = uuid4().hex
     raw = (world_console("blackout").replace(b"3 blackout", b"4 shared")
            .replace(b"NETWORK disabled", b"NETWORK shared").replace(b"END 3", b"END 4"))
@@ -45,9 +45,15 @@ def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(1
     if not legacy:
         admission = stages["admitted"]["facts"]
         admission["session"] = session or uuid4().hex
+        if group_sha256 is not None:
+            admission["group_sha256"] = group_sha256
+            stages["owner"]["facts"].update(pid=43 + member_index, process_inode=91 + member_index,
+                                              pidfd_inode=200 + member_index)
+            receipt["console_lease"]["inode"] = 42 + member_index
         binding = {"version": 1, "session": admission["session"], "group_sha256": admission["group_sha256"]}
         receipt["service_session"] = binding
-        records["start.json"] = canonical_json({**json.loads(records["start.json"]), "service_session": binding})
+        records["start.json"] = canonical_json({**json.loads(records["start.json"]), "service_session": binding,
+                                                "console_lease": receipt["console_lease"]})
         if protocol == "https":
             stages["retired"]["facts"]["services"]["tls_starts"] = [
                 {"attempt": 1, "started_ns": 75, "frame_bytes": 50, "frame_sha256": "c" * 64}

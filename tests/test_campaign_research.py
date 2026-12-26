@@ -8,16 +8,19 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from chameleon.application_campaign import _attempt, _digest, _plan
 from chameleon.application_guest import MEMORY_MIB, plan_settings
+from chameleon.application_packets import PacketScheduler
 from chameleon.application_services import ServicePolicy
 from chameleon.comparison import compare_bundles
 from chameleon.evidence_manifest import canonical_json
 from chameleon.html_report import _render
 from chameleon.research_api import ResearchAPI, ResearchAPIError
-from chameleon.shared_campaign_records import campaign_plan, group_preview
+from chameleon.shared_campaign_records import _load_session, campaign_plan, group_preview
 from test_application_roster import save
+from test_application_shared_trace import shared_bundle
 from test_application_trace import journal, write_bundle
 from test_application_worlds import world_console
 import test_shared_campaign
@@ -56,6 +59,55 @@ def standalone_fixture(primary: Path, output: Path) -> tuple[str, str]:
     comparison = {"baseline": worlds[0], "candidate": worlds[1], "report_sha256": digest, "html_sha256": html}
     index = {"schema_version": 1, "plan_sha256": pin, "runs": runs, "comparisons": [comparison]}
     return pin, publish("campaign.json", canonical_json(index))
+
+
+def shared_fixture(primary: Path, output: Path) -> tuple[str, str]:
+    """Build independent, simultaneous synthetic HTTPS rosters for browser inspection."""
+    scheduler = PacketScheduler(None)
+    groups, sessions, comparisons, cohorts = [], [], [], []
+    seen = set()
+    for number in (1, 2):
+        policies = [
+            ServicePolicy("team", "alpha", "a" * 64, 25 if number == 2 else 0, 0, 1, False),
+            ServicePolicy("team", "beta", "a" * 64, 0, 0, 1, number == 2),
+        ]
+        machines = {}
+        for policy in policies:
+            raw = journal(b"", run_id="a" * 32, **plan_settings(None, policy, scheduler))["plan.json"]
+            machines[policy.machine] = dict(plan=json.loads(raw), plan_sha256=_digest(raw))
+        group = dict(version=2, environment="team", enrollment_sha256=str(number) * 64,
+                     guest_memory_mib=2 * MEMORY_MIB, machines=machines)
+        groups.append(group)
+        save(output / f"group-{number:02}.json", group_preview(group))
+        pin = _digest(canonical_json(group))
+        cohort = {name: [] for name in machines}
+        for _ in range(2):
+            session, members = uuid4().hex, {}
+            for slot, policy in enumerate(policies):
+                bundle = shared_bundle(primary, policy, scheduler=scheduler, session=session,
+                                       group_sha256=pin, member_index=slot)
+                receipt = next(a for a in bundle.manifest.artifacts if a.artifact_id == "application-receipt")
+                members[policy.machine] = dict(run_id=bundle.manifest.run.experiment_id, run_ok=True, outcome="completed",
+                                               cleanup="retired", receipt_sha256=receipt.sha256, service_complete=True)
+                cohort[policy.machine].append(bundle)
+            checkpoint = canonical_json(dict(plan_sha256=pin, session=session, machines=members))
+            save(output / f"session-{len(sessions) + 1:02}.json", checkpoint)
+            sessions.append(_load_session(group, checkpoint, primary, seen)[0])
+        cohorts.append(cohort)
+    plan = canonical_json(campaign_plan(groups, 2))
+    save(output / "plan.json", plan)
+    for name in cohorts[0]:
+        report = compare_bundles(cohorts[0][name], cohorts[1][name]).to_dict()
+        raw = canonical_json(report)
+        html = _render(report, _digest(raw))
+        save(output / f"comparison-02-{name}.json", raw)
+        save(output / f"comparison-02-{name}.html", html)
+        comparisons.append(dict(machine=name, baseline_group=1, candidate_group=2,
+                                report_sha256=_digest(raw), html_sha256=_digest(html)))
+    index = canonical_json(dict(schema_version=1, kind="shared", plan_sha256=_digest(plan),
+                                sessions=sessions, comparisons=comparisons))
+    save(output / "campaign.json", index)
+    return _digest(plan), _digest(index)
 
 
 def _snapshot(root):
@@ -225,6 +277,21 @@ class CampaignResearchTests(unittest.TestCase):
             api.campaign_status()
         with self.assertRaises(ResearchAPIError):
             api.verify_campaign(digest)
+
+    def test_verified_shared_packet_counters_are_scoped_to_session_members(self):
+        pin, digest = shared_fixture(self.primary, self.output)
+        api = self.api(pin)
+        for session in api.campaign_status()["sessions"]:
+            for member in session["members"]:
+                self.assertNotIn("observations", member)
+        result = api.verify_campaign(digest)
+        self.assertEqual(result["layer"], "packet")
+        self.assertEqual(len(result["comparisons"]), 2)
+        for session in result["sessions"]:
+            self.assertEqual([m["machine"] for m in session["members"]], ["alpha", "beta"])
+            for member in session["members"]:
+                self.assertEqual(member["observations"]["tls_starts"], 1)
+                self.assertEqual(member["packet_queue"]["sent"], 12)
 
     def test_shared_incomplete_service_and_mismatched_group(self):
         groups = []
