@@ -385,6 +385,24 @@ CHAMELEON_STORAGE_PRESSURE_TEST=1 python3 -B -m unittest discover -s tests -p 't
 
 Require two passing tests per filesystem. Each must observe `ENOSPC` with the other resource still available, preserve every journal entry through 36 retries, release its own padding and verify an interrupted receipt followed by idle recovery. Skips provide no storage qualification. These checks do not simulate power loss or prove crash durability on other filesystems.
 
+For the shared recovery test, prepare two more empty, independently bounded filesystems at `/mnt/chameleon-blocks` and `/mnt/chameleon-inodes` inside the same disposable VM. Apply the same size, ownership and mount restrictions to each. Never bind two directories from a shared filesystem. Enable both test modes for a three-test run.
+
+```sh
+CHAMELEON_STORAGE_PRESSURE_TEST=1 CHAMELEON_SHARED_PRESSURE_TEST=1 \
+  python3 -B -m unittest discover -s tests -p 'test_application_exhaustion.py' -v
+```
+
+The shared test places synthetic journals on different devices and consumes blocks on one and inodes on the other. Both member orders must report both shortages without changing either journal. Restoring only the blocks must leave the inode shortage visible. Once both filesystems have space, the test verifies the interrupted session and an idle retry.
+
+### Qualify shared recovery on persistent disks
+
+Use the [isolated controller setup](#qualify-recovery-after-a-controller-vm-loses-power) with one fresh preallocated raw disk per member. For example, give each member a 32 MiB ext4 disk with 512 inodes and 4096-byte blocks. Use stable disk identities and verify the controller sees distinct filesystems with the expected limits. Keep the application guests diskless. Use two [independent groups](#test-independent-groups-across-restarts) and preserve plan, run, console and service checkpoint hashes outside the controller.
+
+1. Interrupt HTTPS after the first TLS frame. Stop the controller VM after retirement and before receipt installation. Check the surviving bytes after restart.
+2. Exhaust available blocks on one member and inodes on another with bounded disposable padding outside the journals. Try the same group first, then repeat on fresh disks with one affected member per group. Confirm that independent groups with enough space can finish. Restart with the padding still present and check the refusals again.
+3. Restore one resource at a time. Verify the surviving TLS prefix and all receipt pins after recovery. Require idle retries and check each unmounted disk read-only.
+4. On fresh disks, also consume the second member's space after the first member commits. Verify an actual write failure, restart with the shortage present and retry after restoring space. The first receipt must keep its digest. Only the second member should appear in `recovered`.
+
 ### Qualify recovery after a controller VM loses power
 
 Use a disposable controller VM with no network adapters or shared directories. Give it a fresh, private journal disk for each trial. For example, use a preallocated 64 MiB raw image with ext4, direct host I/O and flushes enabled. Boot the controller from trusted read-only inputs and mount only that disk as persistent state. Keep its device number stable across boots because the console lease includes both device and inode. The nested [application guest](#run-one-reviewed-application) must still pass the normal diskless, zero-NIC admission checks.

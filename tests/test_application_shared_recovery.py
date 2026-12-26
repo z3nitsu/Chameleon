@@ -6,6 +6,7 @@ import errno
 from hashlib import sha256
 from io import StringIO
 import json
+import shutil
 import sys
 from types import SimpleNamespace
 import unittest
@@ -30,12 +31,15 @@ def capacity(blocks, inodes):
     return patch("os.fstatvfs", return_value=sample)
 
 
-def pending(pair):
+def pending(pair, volume=None):
     directory, _ = pair
-    root = directory.parent / ("runs-" + directory.name)
+    root = (volume or directory.parent) / ("runs-" + directory.name)
     root.mkdir(mode=0o700)
     active = root / "active"
-    directory.rename(active)
+    if volume is None:
+        directory.rename(active)
+    else:
+        shutil.copytree(directory, active)
     (active / "receipt.json").unlink()
     facts = json.loads((active / "admitted.json").read_bytes())["facts"]
     start = json.loads((active / "start.json").read_bytes())
