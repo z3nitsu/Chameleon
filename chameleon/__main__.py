@@ -69,11 +69,12 @@ def _campaign(args: argparse.Namespace) -> dict[str, object]:
         from .campaign_rebuild import inspect_rebuild, rebuild_campaign
 
         operation = inspect_rebuild if args.action == "inspect-rebuild" else rebuild_campaign
+        inventory = {"inventory_sha256": args.inventory_sha256} if args.action == "inspect-rebuild" else {}
         return operation(args.output, args.evidence, args.destination, args.plan_sha256,
                          records_sha256=args.records_sha256, campaign_sha256=args.campaign_sha256,
                          destination_mount=args.destination_mount,
                          destination_volume_sha256=args.destination_volume_sha256,
-                         **_recovery_limits(timeout=args.timeout))
+                         **inventory, **_recovery_limits(timeout=args.timeout))
     if args.action == "diagnose":
         from .campaign_diagnosis import diagnose_campaign
 

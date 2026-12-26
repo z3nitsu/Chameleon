@@ -67,6 +67,8 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
     rebuild = actions.add_parser("rebuild", help="Reconstruct reports offline in a fresh directory", allow_abbrev=False)
     inspect = actions.add_parser("inspect-rebuild", help="Check leases and interrupted reports without writing",
                                  allow_abbrev=False)
+    inspect.add_argument("--inventory-sha256", action=_Once,
+                         help="Require the destination inventory from a previous successful inspection")
     for command in (identify, rebuild, inspect):
         command.add_argument("--destination", type=Path, action=_Once, required=True,
                              help="Private report directory, empty for reconstruction")

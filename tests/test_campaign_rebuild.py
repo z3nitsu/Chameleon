@@ -673,6 +673,54 @@ class CampaignRebuildTests(unittest.TestCase):
                 self.inspect()
             self.assertTrue(pending.is_symlink())
 
+    def test_retained_inventory_detects_loss_and_same_size_changes_between_inspections(self):
+        self.interrupt(shared_fixture)
+        pending = self.destination / (".receipt-" + "a" * 32 + ".pending")
+        pending.touch(mode=0o600)
+        pending.write_bytes(b"old")
+        with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
+            first = self.inspect()
+            pin = first["inventory_sha256"]
+            self.assertRegex(pin, r"^[0-9a-f]{64}$")
+            self.assertNotIn(pending.name, json.dumps(first))
+            options = dict(records_sha256=first["records_sha256"], inventory_sha256=pin)
+            self.assertEqual(self.inspect(**options), first)
+            pending.write_bytes(b"new")
+            os.utime(pending, (1, 1))
+            before = _snapshot(self.root)
+            self.assertEqual(self.inspect()["staging_bytes"], first["staging_bytes"])
+            with self.assertRaisesRegex(ConfigurationError, "inventory differs"):
+                self.inspect(**options)
+            self.assertEqual(_snapshot(self.root), before)
+            pending.unlink()
+            self.assertEqual(self.inspect()["destination_state"], "empty")
+            with self.assertRaisesRegex(ConfigurationError, "inventory differs"):
+                self.inspect(**options)
+
+    def test_inventory_pin_rejects_wrong_directory_or_incomplete_metadata_and_never_skips_checks(self):
+        self.interrupt()
+        for value in ("", "F" * 64, "a" * 63, True):
+            with self.assertRaisesRegex(ConfigurationError, "valid retained inventory"):
+                self.inspect(campaign_sha256=self.pin, inventory_sha256=value)
+        with patch.object(campaign_rebuild, "_volume", return_value="a" * 64):
+            self.rebuild()
+            snapshot = self.inspect()
+            options = dict(campaign_sha256=self.pin, inventory_sha256=snapshot["inventory_sha256"])
+            with ExitStack() as stack:
+                lock_root(stack, self.destination)
+                with self.assertRaisesRegex(ConfigurationError, "busy"):
+                    self.inspect(**options)
+            with patch.object(campaign_rebuild, "_volume", side_effect=OSError(errno.EIO, "read failure")):
+                with self.assertRaises(ConfigurationError):
+                    self.inspect(**options)
+            self.assertEqual(self.inspect(**options), snapshot)
+            self.destination = self.root / "second"
+            self.destination.mkdir(mode=0o700)
+            self.rebuild()
+            self.assertEqual(_files(self.destination), self.expected)
+            with self.assertRaisesRegex(ConfigurationError, "inventory differs"):
+                self.inspect(**options)
+
     def test_final_identity_lookup_cannot_hide_an_in_place_change(self):
         self.interrupt()
         plan = self.destination / "plan.json"
