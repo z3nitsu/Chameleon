@@ -140,7 +140,7 @@ class SharedRecoveryTests(unittest.TestCase):
         original = self.journals()
 
         def fail_second_sync(*args, **kwargs):
-            if write.call_count == 1:
+            if write.call_count != 2:
                 return write_private_file(*args, **kwargs)
             with patch("os.fsync", sync):
                 return write_private_file(*args, **kwargs)
@@ -152,9 +152,14 @@ class SharedRecoveryTests(unittest.TestCase):
                 sync = Mock(side_effect=OSError(code, os.strerror(code)))
                 self.refused(self.members)
                 sync.assert_called_once()
-                self.assertEqual(write.call_count, 2)
+                receipts = [c for c in write.call_args_list if "outcome" in json.loads(c.args[3])]
+                self.assertEqual(len(receipts), 2)
+                if code == errno.EIO:
+                    for root, run in self.members:
+                        self.assertEqual(json.loads((root / ".quarantine.json").read_bytes())["run_id"], run)
                 self.assertEqual(self.journals(), original)
         self.assertCountEqual(self.recover(self.members)["recovered"], [run for _, run in self.members])
+        self.assertFalse(any((root / ".quarantine.json").exists() for root, _ in self.members))
 
     def test_cli_rejects_duplicate_session_and_returns_idempotent_report(self):
         args = ["application", "recover-shared", str(self.fixture.path), "--plan-sha256", self.fixture.pin,

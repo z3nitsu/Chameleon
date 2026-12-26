@@ -74,6 +74,7 @@ class JournalCapacityTests(unittest.TestCase):
         self.pin = self.enterContext(patch.object(storage.boot_artifacts, "_directory_chain"))
         self.pin.return_value = [_leaf(9, 21)]
         self.check = self.enterContext(patch.object(storage.boot_artifacts, "_check_chain"))
+        self.healthy = self.enterContext(patch.object(storage, "require_healthy"))
 
     def test_shared_device_minima_and_separate_device_reservations(self):
         self.pin.side_effect = [[_leaf(9, 21)], [_leaf(4, 22)], [_leaf(9, 23)]]
@@ -88,6 +89,7 @@ class JournalCapacityTests(unittest.TestCase):
             ],
         })
         self.assertEqual([call.args for call in self.os.fstatvfs.call_args_list], [(21,), (22,), (23,)])
+        self.assertEqual([c.args for c in self.healthy.call_args_list], list(zip(self.roots, (21, 22, 23))))
         self.assertEqual(self.check.call_count, 3)
 
     def test_exhaustion_and_limit(self):

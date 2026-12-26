@@ -16,11 +16,13 @@ from uuid import uuid4
 from . import boot_artifacts as boot
 from .application_channel import ServiceChannel
 from .application_guest import SERIAL_LIMIT, GuestImage, parse_console, prepare_guest
+from .application_integrity import JournalDamage, StorageQuarantined, checked, journal_digest, protected
 from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
+from .application_quarantine import guard_storage
 from .application_services import SHARED_COLLECTOR, ServicePolicy, tls_summary
 from .application_recovery import (
     ACTIVE as _ACTIVE, CHECKPOINTS, TLS_CHECKPOINTS, STAGES as _STAGES, _read, _validate_prefix, lock_root,
-    checkpoint_records, journal_names, partial_services, publish_record, reconcile, recovery_error,
+    check_installed, checkpoint_records, journal_names, partial_services, publish_record, reconcile, recovery_error,
 )
 from .application_vm import provision
 from .application_worlds import SERVICE_COLLECTOR
@@ -116,7 +118,9 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             parent = chain[-1]
             if os.path.samestat(parent.initial, store.stat()):
                 raise ConfigurationError("Choose a separate private guest run directory")
-            recovered = reconcile(chain, dirs, flags, _validate_receipt)
+            with guard_storage(root, parent.fd, flags) as prior:
+                recovered = reconcile(chain, dirs, flags, _validate_receipt, prior)
+            guard = stack.enter_context(guard_storage(root, parent.fd, flags))
             # Only make a run active after its plan, initial identity and empty
             # locked console are durable. A staging directory can never launch.
             current = ".starting-" + run_id
@@ -126,25 +130,35 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             identity = os.fstat(directory)
             if stat.S_IMODE(identity.st_mode) != 0o700 or identity.st_uid != uid:
                 raise ConfigurationError("Unsafe guest run directory")
+        except StorageQuarantined:
+            raise
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             raise ConfigurationError("Guest run storage is unavailable, busy or has an unresolved active run") from exc
 
         def recheck() -> None:
             boot._check_chain(chain, exact_private=False)
             if boot._identity(boot._entry_stat(current, parent.fd)) != boot._identity(identity):
-                raise ConfigurationError("Guest run directory changed")
+                raise JournalDamage("Guest run directory changed")
 
         journal_failed = Event()
+        intended: dict[str, bytes] = {}
 
         def save(name: str, data: bytes) -> None:
             try:
                 recheck()
                 publish_record(directory, flags, name, data)
+                intended[name] = data
                 recheck()
             except (OSError, ValueError):
                 # A rename may be visible even though its directory sync failed.
                 # Let teardown record retirement, then reconcile from disk.
                 journal_failed.set()
+                try:
+                    boot._entry_stat(name, directory)
+                except FileNotFoundError:
+                    pass
+                else:
+                    intended[name] = data
                 raise
 
         stages: dict[str, dict[str, object]] = {}
@@ -161,6 +175,16 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                 except OSError:
                     # Preserve proof of retirement but never certify this run.
                     journal_failed.set()
+                try:
+                    intended["console.raw"] = _read(directory, flags, "console.raw")
+                except (OSError, ValueError):
+                    # Preserve the cleanup fact even when the evidence cannot
+                    # be bound. An unbound retirement cannot authorize reuse.
+                    journal_failed.set()
+                    event["journal_sha256"] = None
+                else:
+                    event["journal_sha256"] = journal_digest(intended)
+            event = protected(event)
             save(stage + ".json", canonical_json(event))
             stages[stage] = event
 
@@ -176,9 +200,11 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             lease = {"device": info.st_dev, "inode": info.st_ino}
             binding = {"service_session": {"version": 1, "session": channel.identity["session"],
                                            "group_sha256": channel.identity["group_sha256"]}} if channel else {}
-            save("start.json", canonical_json({"run_id": run_id, "plan_sha256": plan_sha256, "time_ns": started,
-                                               "console_lease": lease, **binding}))
+            save("start.json", canonical_json(protected({
+                "run_id": run_id, "plan_sha256": plan_sha256, "time_ns": started, "console_lease": lease, **binding,
+            })))
             rename_noreplace(parent.fd, current, _ACTIVE)
+            guard.identify(run_id)
             current = _ACTIVE
             os.fsync(parent.fd)
             recheck()
@@ -187,10 +213,10 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             try:
                 if channel:
                     channel.checkpoint = lambda item: save(
-                        CHECKPOINTS[item["attempt"] - 1], canonical_json({"run_id": run_id, "observation": item})
+                        CHECKPOINTS[item["attempt"] - 1], canonical_json(protected({"run_id": run_id, "observation": item}))
                     )
                     channel.tls_checkpoint = lambda index, item: save(
-                        TLS_CHECKPOINTS[index - 1], canonical_json({"run_id": run_id, "tls_start": item})
+                        TLS_CHECKPOINTS[index - 1], canonical_json(protected({"run_id": run_id, "tls_start": item}))
                     )
                     provision(image, serial, budget, record, channel)
                 else:
@@ -204,7 +230,10 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                 outcome = "provider-error"
             raw = _capture(directory, serial, flags)
             if journal_failed.is_set():
-                raise ConfigurationError("Journal publication failed during guest execution")
+                raise JournalDamage("Journal publication failed during guest execution")
+            if intended.setdefault("console.raw", raw) != raw:
+                raise JournalDamage("Console differs from the retired output")
+            check_installed(directory, flags, intended)
             result = None
             retired = "retired" in stages
             if tuple(stages) == _STAGES and outcome == "completed":
@@ -220,14 +249,17 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                 "console_bytes": len(raw), "console_sha256": sha256(raw).hexdigest(),
                 "stages": stages, "started_ns": started, "finished_ns": time_ns(), **binding,
             }
-            data = canonical_json(receipt)
+            data = canonical_json(protected(receipt))
             save("receipt.json", data)
+            guard.identify(run_id, sha256(data).hexdigest())
+            check_installed(directory, flags, intended)
             if cleanup != "unconfirmed":
                 rename_noreplace(parent.fd, _ACTIVE, run_id)
                 os.fsync(parent.fd)
                 boot._check_chain(chain, exact_private=False)
                 if boot._identity(boot._entry_stat(run_id, parent.fd)) != boot._identity(identity):
-                    raise ConfigurationError("Published run identity changed")
+                    raise JournalDamage("Published run identity changed")
+                check_installed(directory, flags, intended)
             return {
                 **{k: v for k, v in receipt.items() if k != "console_lease"},
                 "recovered": recovered, "stages": list(stages), "receipt_sha256": sha256(data).hexdigest(),
@@ -243,10 +275,21 @@ def recover_application(runs: Path) -> dict[str, object]:
         raise ConfigurationError("Guest recovery requires Linux")
     try:
         with ExitStack() as stack:
-            chain, dirs, flags = lock_root(stack, private_path(runs, "application runs"))
-            return {"ok": True, "recovered": reconcile(chain, dirs, flags, _validate_receipt)}
+            root = private_path(runs, "application runs")
+            chain, dirs, flags = lock_root(stack, root)
+            guard = stack.enter_context(guard_storage(root, chain[-1].fd, flags, verify=verify_quarantined))
+            return {"ok": True, "recovered": reconcile(chain, dirs, flags, _validate_receipt, guard)}
+    except StorageQuarantined:
+        raise
     except (OSError, TypeError, KeyError, ValueError, RecursionError) as exc:
         raise recovery_error(exc, "Guest recovery remains blocked. Preserve the private run directory") from exc
+
+
+def verify_quarantined(directory: Path, pin: str | None) -> None:
+    if pin is None:
+        raw = read_operator_file(directory / "receipt.json", limit=32768, label="guest receipt", private=True)
+        pin = sha256(raw).hexdigest()
+    read_verified_run(directory, pin)
 
 
 def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) -> None:
@@ -264,6 +307,10 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
     if version == 2:
         lease = receipt["console_lease"]
         fields = _RECEIPT_FIELDS
+        sealed = "integrity" in checked(read("start.json"))
+        if sealed or "integrity" in receipt:
+            checked(canonical_json(receipt), required=True)
+            fields = fields | {"integrity"}
         if "service_session" in receipt:
             fields = fields | {"service_session"}
             binding = receipt["service_session"]
@@ -288,6 +335,8 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
         ):
             raise ValueError
         start["console_lease"] = lease
+        if sealed:
+            start = protected(start)
         observed = _validate_prefix(read, {name + ".json" for name in stages}, run_id)
         if canonical_json(observed) != canonical_json(stages):
             raise ValueError
@@ -377,7 +426,7 @@ def read_verified_run(directory: Path, receipt_sha256: str) -> tuple[dict, dict[
     if sha256(encoded).hexdigest() != receipt_sha256:
         raise ConfigurationError("The guest receipt does not match the supplied digest")
     try:
-        receipt = decode_json_object(encoded)
+        receipt = checked(encoded)
         if canonical_json(receipt) != encoded:
             raise ValueError
         _validate_receipt(directory.name, receipt, read)

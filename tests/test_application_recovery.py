@@ -12,8 +12,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from chameleon.application_run import recover_application, run_application, verify_run
+from chameleon.application_quarantine import _MARKER
+from chameleon.application_run import _capture, recover_application, run_application, verify_run
+from chameleon.application_storage import journal_capacity
 from chameleon.config import ConfigurationError
+from chameleon.evidence_manifest import canonical_json
 from chameleon.linux_file_publication import rename_noreplace
 from chameleon.qemu_guard_identity import QemuGuardIdentity, QemuGuardIdentityError
 from test_application_run import image, stage_facts
@@ -27,6 +30,13 @@ def before_final_rename(fd, source, destination):
     if source == "active":
         raise Crash
     rename_noreplace(fd, source, destination)
+
+
+def completed(image, serial, budget, record):
+    for name, facts in stage_facts().items():
+        if name == "retired":
+            os.write(serial, b"CHAMELEON READY 1\nCHAMELEON RESULT exit 0 -\nCHAMELEON END 1\n")
+        record(name, facts)
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux directory and serial locks")
@@ -62,6 +72,213 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(Crash):
             self.run_guest()
         return json.loads((self.active / "start.json").read_bytes())["run_id"]
+
+    def check_corruption(self, path, changed, outcome="interrupted"):
+        run = json.loads((self.active / "start.json").read_bytes())["run_id"]
+        original = path.read_bytes()
+        self.assertNotEqual(changed, original)
+        self.assertEqual(len(changed), len(original))
+        path.write_bytes(changed)
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        with self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.assertEqual(path.read_bytes(), changed)
+        path.write_bytes(original)
+        with self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.launch.assert_called_once()
+        self.prove.assert_not_called()
+
+        recovered = recover_application(self.runs)["recovered"]
+        self.assertEqual(recovered["run_id"], run)
+        directory = self.runs / run
+        self.assertEqual((directory / path.name).read_bytes(), original)
+        verified = verify_run(directory, recovered["receipt_sha256"])
+        self.assertEqual(verified["outcome"], outcome)
+        self.assertEqual(verified["run_ok"], outcome == "completed")
+
+    def test_changed_owner_blocks_recovery_before_guard_lookup(self):
+        self.crash("owner")
+        owner = self.active / "owner.json"
+        event = json.loads(owner.read_bytes())
+        event["facts"]["pid"] += 1
+        self.check_corruption(owner, canonical_json(event))
+        self.assertEqual(self.prove.call_args.args[0], self.owner)
+
+    def test_changed_console_after_retirement_requires_explicit_recovery(self):
+        def stop(*args):
+            completed(*args)
+            raise Crash
+
+        self.launch.side_effect = stop
+        with self.assertRaises(Crash):
+            self.run_guest()
+        self.assertTrue((self.active / "retired.json").exists())
+        self.assertFalse((self.active / "receipt.json").exists())
+        console = self.active / "console.raw"
+        self.check_corruption(console, console.read_bytes().replace(b"exit 0", b"exit 1"))
+
+    def test_changed_installed_receipt_requires_explicit_recovery(self):
+        self.launch.side_effect = completed
+        with patch("chameleon.application_run.rename_noreplace", before_final_rename), self.assertRaises(Crash):
+            self.run_guest()
+        path = self.active / "receipt.json"
+        receipt = json.loads(path.read_bytes())
+        receipt["finished_ns"] ^= 1
+        self.check_corruption(path, canonical_json(receipt), "completed")
+
+    def test_transient_capture_error_cannot_certify_a_different_result(self):
+        def faulty_capture(*args):
+            return _capture(*args).replace(b"exit 0", b"exit 1")
+
+        self.launch.side_effect = completed
+        with patch("chameleon.application_run._capture", faulty_capture), self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.assertIn(b"exit 0", (self.active / "console.raw").read_bytes())
+        self.assertFalse((self.active / "receipt.json").exists())
+        with self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.launch.assert_called_once()
+        recovered = recover_application(self.runs)["recovered"]
+        verified = verify_run(self.runs / recovered["run_id"], recovered["receipt_sha256"])
+        self.assertEqual((verified["outcome"], verified["cleanup"]), ("interrupted", "retired"))
+
+    def test_unreadable_retirement_console_preserves_cleanup_without_certifying_evidence(self):
+        self.launch.side_effect = completed
+        with patch("chameleon.application_run._read", side_effect=OSError(errno.EIO, "metadata error")):
+            with self.assertRaises(ConfigurationError):
+                self.run_guest()
+        retired = json.loads((self.active / "retired.json").read_bytes())
+        self.assertTrue(retired["facts"]["reaped"])
+        self.assertIsNone(retired["journal_sha256"])
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        with self.assertRaisesRegex(ConfigurationError, "quarantined"):
+            self.run_guest()
+        self.assertFalse((self.active / "receipt.json").exists())
+        self.launch.assert_called_once()
+
+    def test_metadata_failure_quarantines_until_explicit_recovery(self):
+        run = self.crash("dispatch")
+        for code in (errno.ESTALE, errno.EUCLEAN):
+            with self.subTest(code=code), patch("chameleon.application_recovery.journal_names",
+                                                side_effect=OSError(code, "metadata error")):
+                with self.assertRaises(ConfigurationError):
+                    recover_application(self.runs)
+            with self.assertRaisesRegex(ConfigurationError, "quarantined"):
+                journal_capacity([self.runs])
+            with self.assertRaisesRegex(ConfigurationError, "quarantined"):
+                self.run_guest()
+        self.launch.assert_called_once()
+        self.assertEqual(recover_application(self.runs)["recovered"]["run_id"], run)
+        self.assertFalse((self.runs / _MARKER).exists())
+        self.assertTrue(journal_capacity([self.runs])["filesystems"])
+
+    def test_metadata_error_looking_up_marker_also_blocks_automatic_retry(self):
+        from chameleon import boot_artifacts
+
+        self.crash("dispatch")
+        lookup = boot_artifacts._entry_stat
+        failed = False
+
+        def fault(name, parent):
+            nonlocal failed
+            if name == _MARKER and not failed:
+                failed = True
+                raise OSError(errno.EIO, "directory read")
+            return lookup(name, parent)
+
+        with patch.object(boot_artifacts, "_entry_stat", fault), self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        self.assertTrue(failed)
+        with self.assertRaisesRegex(ConfigurationError, "quarantined"):
+            self.run_guest()
+        self.launch.assert_called_once()
+        self.assertEqual(recover_application(self.runs)["recovered"]["outcome"], "interrupted")
+
+    def test_failed_quarantine_clear_sync_restores_marker_and_checks_final_pin(self):
+        run = self.restore_damaged_start()
+        marker = self.runs / _MARKER
+        sync = os.fsync
+        parent = self.runs.stat()
+        failed = False
+
+        def fail_clear(fd):
+            nonlocal failed
+            if not failed and os.path.samestat(os.fstat(fd), parent) and not marker.exists():
+                failed = True
+                raise OSError(errno.EIO, "marker removal sync")
+            sync(fd)
+
+        with patch("os.fsync", side_effect=fail_clear), self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        self.assertTrue(failed)
+        receipt = self.runs / run / "receipt.json"
+        self.assertEqual(json.loads(marker.read_bytes())["receipt_sha256"], sha256(receipt.read_bytes()).hexdigest())
+        with self.assertRaisesRegex(ConfigurationError, "quarantined"):
+            self.run_guest()
+        self.assertIsNone(recover_application(self.runs)["recovered"])
+        self.assertFalse(marker.exists())
+
+    def restore_damaged_start(self):
+        run = self.crash("dispatch")
+        start = self.active / "start.json"
+        original = start.read_bytes()
+        start.write_bytes(original[:-1])
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        start.write_bytes(original)
+        with self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.launch.assert_called_once()
+        return run
+
+    def test_repaired_start_and_crash_after_rename_require_finalized_verification(self):
+        run = self.restore_damaged_start()
+
+        def stop(fd, source, destination):
+            rename_noreplace(fd, source, destination)
+            if source == "active":
+                raise Crash
+
+        with patch("chameleon.application_recovery.rename_noreplace", stop), self.assertRaises(Crash):
+            recover_application(self.runs)
+        self.assertFalse(self.active.exists())
+        path = self.runs / run / "receipt.json"
+        original = path.read_bytes()
+        path.write_bytes(original[:-1])
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        path.write_bytes(original)
+        with self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.launch.assert_called_once()
+        self.assertIsNone(recover_application(self.runs)["recovered"])
+        verified = verify_run(path.parent, sha256(original).hexdigest())
+        self.assertEqual(verified["outcome"], "interrupted")
+        self.launch.side_effect = completed
+        self.assertTrue(self.run_guest()["ok"])
+
+    def test_quarantine_symlink_refused_even_when_target_is_a_valid_marker(self):
+        run = self.restore_damaged_start()
+        marker = self.runs / _MARKER
+        target = self.store / "original-marker"
+        marker.rename(target)
+        original = target.read_bytes()
+        before = target.stat()
+        marker.symlink_to(target)
+        with self.assertRaises(ConfigurationError):
+            recover_application(self.runs)
+        with self.assertRaises(ConfigurationError):
+            self.run_guest()
+        self.launch.assert_called_once()
+        self.assertTrue(marker.is_symlink())
+        self.assertTrue(os.path.samestat(before, target.stat()))
+        self.assertEqual(target.read_bytes(), original)
+        marker.unlink()
+        target.rename(marker)
+        self.assertEqual(recover_application(self.runs)["recovered"]["run_id"], run)
 
     def test_recovery_checks_exact_guard_and_preserves_partial_when_absent(self):
         run = self.crash("owner")
@@ -207,11 +424,6 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((self.runs / run / "receipt.json").read_bytes(), original)
 
     def test_second_crash_keeps_interrupted_receipt_over_staged_success(self):
-        def completed(image, serial, budget, record):
-            for name, facts in stage_facts().items():
-                record(name, facts)
-            os.write(serial, b"CHAMELEON READY 1\nCHAMELEON RESULT exit 0 -\nCHAMELEON END 1\n")
-
         def stop(fd, source, destination):
             if destination == "receipt.json":
                 raise Crash

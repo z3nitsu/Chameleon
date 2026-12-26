@@ -125,9 +125,10 @@ class GuestRunTests(unittest.TestCase):
             raw = b"CHAMELEON READY 1\nCHAMELEON RESULT " + frame + b"\nCHAMELEON END 1\n"
 
             def simulate(image, fd, budget, record):
-                for stage in ("dispatch", "owner", "admitted", "resumed", "retired"):
-                    record(stage, stage_facts()[stage])
-                os.write(fd, raw)
+                for stage, facts in stage_facts().items():
+                    if stage == "retired":
+                        os.write(fd, raw)
+                    record(stage, facts)
 
             self.launch.side_effect = simulate
             result = self.start()
@@ -147,9 +148,10 @@ class GuestRunTests(unittest.TestCase):
 
     def test_verify_rejects_every_modified_record_and_inconsistent_repin(self):
         def simulate(image, fd, budget, record):
-            for stage in ("dispatch", "owner", "admitted", "resumed", "retired"):
-                record(stage, stage_facts()[stage])
-            os.write(fd, b"CHAMELEON READY 1\nCHAMELEON RESULT exit 0 -\nCHAMELEON END 1\n")
+            for stage, facts in stage_facts().items():
+                if stage == "retired":
+                    os.write(fd, b"CHAMELEON READY 1\nCHAMELEON RESULT exit 0 -\nCHAMELEON END 1\n")
+                record(stage, facts)
 
         self.launch.side_effect = simulate
         result = self.start()

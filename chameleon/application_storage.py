@@ -9,6 +9,7 @@ import stat
 from . import boot_artifacts
 from .application_capacity import MAX_GUESTS
 from .application_leases import pool_path
+from .application_quarantine import require_healthy
 from .config import ConfigurationError
 
 _GUEST_BYTES = 2 * 1024**2
@@ -77,6 +78,7 @@ def journal_capacity(roots: list[Path], reserved: int = 0) -> dict:
                 if stat.S_IMODE(info.st_mode) != 0o700 or key in identities:
                     raise ConfigurationError("Each guest requires a distinct private 0700 run root")
                 identities.add(key)
+                require_healthy(root, leaf.fd)
                 space, inodes, _ = _available(leaf.fd)
                 device = devices.setdefault(info.st_dev, {
                     "guests": 0, "reserved_guests": reserved, "free_bytes": space, "free_inodes": inodes,

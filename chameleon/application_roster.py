@@ -11,8 +11,9 @@ import sys
 from .application_capacity import MAX_GUESTS
 from .application_guest import MEMORY_MIB
 from .application_packets import PACKET_COLLECTOR
+from .application_quarantine import guard_storage
 from .application_recovery import STAGES, lock_root, prepare_recovery, recovery_error
-from .application_run import _validate_receipt, read_verified_run
+from .application_run import _validate_receipt, read_verified_run, verify_quarantined
 from .application_services import SHARED_COLLECTOR, tls_summary
 from .application_storage import check_recovery_storage
 from .application_trace import _validate_plan
@@ -165,13 +166,16 @@ def recover_shared(plan_path: Path, pin: str, session: str, members: list[tuple[
                     raise ConfigurationError("Require distinct run roots and exact run IDs")
                 roots.append(root)
                 chain, dirs, flags = lock_root(stack, root)
-                item = stack.enter_context(prepare_recovery(chain, dirs, flags, _validate_receipt))
+                guard = stack.enter_context(guard_storage(root, chain[-1].fd, flags, verify=verify_quarantined))
+                item = stack.enter_context(prepare_recovery(chain, dirs, flags, _validate_receipt, guard))
                 if item is None:
                     # A crash may have committed this member before returning its pin.
                     directory = root / run_id
+                    guard.identify(run_id)
                     data = read_operator_file(directory / "receipt.json", limit=32768, label="guest receipt", private=True)
                     digest = sha256(data).hexdigest()
                     receipt, files = read_verified_run(directory, digest)
+                    guard.identify(run_id, digest)
                     manifest = files["plan.json"]
                 else:
                     try:

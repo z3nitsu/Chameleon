@@ -347,7 +347,7 @@ Verification reads only the retained records. `ok` reports integrity and `run_ok
 
 ## Recover after interruption
 
-The next authorized run reconciles `active` under the exclusive run-root lock before creating a new guest. Its `recovered` field identifies any prior run and receipt. To recover without launching anything, run
+On healthy storage the next authorized run reconciles `active` under the exclusive run-root lock before creating a new guest. Its `recovered` field identifies any prior run and receipt. To recover without launching anything, run
 
 ```sh
 python -m chameleon application recover "$private/runs"
@@ -356,6 +356,20 @@ python -m chameleon application recover "$private/runs"
 Recovery checks the journal, console inode and inherited lock. When a recorded owner lacks a retirement acknowledgement, recovery requires proof that its PID is absent in the original boot and namespace context. It never signals a process. A valid pending receipt keeps its result. Otherwise a recoverable attempt receives an `interrupted` receipt with its original console bytes and no inferred application result. Repeating recovery returns `recovered: null` when idle.
 
 A launch capacity refusal happens before automatic recovery. The interrupted journals remain in their original run roots. Use [shared recovery](#recover-an-admitted-session) for a fully admitted session or `application recover` for an individual root. Neither requires enough headroom to boot another group. Keep the returned receipt pins together with the interrupted plan. Verify that session separately from any subsequent launch.
+
+### Check quarantined storage
+
+New journals add a version 1 `integrity` object to the start record, lifecycle events, service checkpoints and receipt. Its SHA-256 covers the canonical JSON object with that field omitted. The start record binds the plan digest and requires checksums on subsequent records. Retirement also binds the complete pre-retirement inventory in `journal_sha256`, a digest of the canonical mapping from filename to SHA-256. This includes the final console and any installed service and TLS checkpoints. Unpublished staging files are excluded. Recovery compares the surviving inventory before accepting a receipt and checks installed bytes again across the final rename.
+
+On an integrity mismatch or a serious storage error during a locked operation, the controller attempts to persist `.quarantine.json` in the run root. It also blocks capacity admission and automatic recovery for marked roots. A shared failure can mark multiple participating roots. Independent run roots remain usable. Verification commands remain read-only and cannot clear quarantine.
+
+1. Stop launches on the affected storage. Preserve original media, markers, journals and independently retained digests. Check mount identities and filesystem health. If the device is failing, perform inspection on a trusted copy.
+2. Restore only independently verified bytes and the original storage identity. Do not edit checksums or delete markers. If trustworthy restoration is impossible, keep the evidence isolated and enroll a fresh root for future runs.
+3. Run [shared recovery](#recover-an-admitted-session) with the original roster or `application recover` for an individual root. A verified explicit retry removes the marker and syncs its directory. A failed clearance leaves recovery blocked. Check every returned digest against independent pins, including a previously finalized run that is now idle.
+
+If the run root cannot record the marker, the controller attempts a fallback in the operator's [reservation directory](#estimate-shared-guest-capacity), keyed by the absolute root path. This fallback depends on the same operator, path and temporary directory surviving. It can disappear during cleanup or reboot. If neither location can record quarantine, keep the storage isolated manually. The controller never remounts a filesystem or repairs corrupted bytes.
+
+Legacy journals retain their original checks. Checksums cannot authenticate the writer, prove what happened before the first capture or recover missing data. When the final console cannot be read at retirement, a null retirement digest preserves the cleanup observation and blocks reuse of that evidence.
 
 ### Recover from storage exhaustion
 
@@ -371,6 +385,7 @@ Keep the run root on its original filesystem and stop new launches there. Check 
 | Quota exhausted (`EDQUOT`) | Check the operator's block and inode limits even when the volume has free space. |
 | Read-only filesystem (`EROFS`) | Determine why the mount became read-only. Recovery requires writable roots, including on an idle retry. Use verification commands to inspect finalized evidence in place. |
 | I/O failure (`EIO`) | Preserve the surviving journals and independent pins. Check storage health and compare retained bytes before retrying. A later successful sync cannot prove earlier writes survived. |
+| Stale metadata (`ESTALE`) or damaged filesystem (`EUCLEAN`) | Check the original volume, mount and journal identities before attempting explicit recovery. |
 
 The publisher keeps each new staging inode open until installation. Allow one additional descriptor per missing receipt during shared staging. If the descriptor limit prevents pinning the inode, the creator attempts cleanup while its original file handle is still open. On a handled failure the publisher removes only its own unpublished, single-link file if the directory entry still names that inode. A crash or a failed cleanup can leave a private `.writing-*` file. Recovery ignores those files as evidence and retains its bounded directory inventory. An excessive or unexpected inventory requires operator inspection.
 
@@ -423,6 +438,12 @@ Repeat the [persistent disk setup](#qualify-shared-recovery-on-persistent-disks)
 Check that the affected group's original records still match the independently saved hashes, both journals remain active and no new receipt is installed. Verify the healthy group independently. Restore storage, interrupt the controller VM again and compare the surviving journals after reboot. Recover both affected members, verify their interrupted TLS observations and receipt pins, then require idle retries. Cleanly unmount and check each disk read-only. These trials exercise virtual storage and controlled kernel errors. Physical device faults and silent data corruption require separate qualification.
 
 Exercise two later read-only transitions on fresh disks. Remount one volume after its receipt is installed but before its final directory rename. Then repeat with the remount immediately after that rename while another member is still pending. Recovery checks each root again before releasing its lease. Require refusal in both trials, including a retry while read-only. In the second trial, verify the finalized receipts against their pins while the mount is still read-only. Restore writable storage and reboot. Expect one newly finalized member in the first trial and an idle retry in the second. All installed receipts must retain their original digests.
+
+### Qualify metadata failures and silent changes
+
+Use the same [persistent disk setup](#qualify-shared-recovery-on-persistent-disks). Preserve independent file hashes before the first restart. Within the isolated controller VM, resolve a single allocated directory block of the second member's active journal, synchronize storage, temporarily map only that block to the error target and evict cached directory data. Require a kernel I/O error during recovery. Restore the mapping before checking the original bytes. Abort if the target block cannot be identified uniquely.
+
+On fresh volumes, change one byte in the retired console or one digit in a valid owner record or installed receipt without changing the length. Require refusal on repeated recovery attempts and preserve the damaged bytes until inspected. Restore the exact originals from the test fixture. Check that admission stays blocked, recover the independent group, then restart the controller again. A durable marker must still block admission. Explicitly recover the affected roster, verify each receipt and the interrupted TLS prefix, then repeat for an idle result. Verify that every marker cleared and all surviving input hashes match. Check each unmounted filesystem read-only.
 
 ### Qualify recovery after a controller VM loses power
 

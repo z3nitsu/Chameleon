@@ -11,10 +11,12 @@ from pathlib import Path
 import re
 import stat
 from time import monotonic, time_ns
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from . import boot_artifacts as boot
 from .application_guest import SERIAL_LIMIT, scheduler_from_plan
+from .application_integrity import JournalDamage, checked, journal_digest, protected
 from .application_leases import pool_path
 from .application_packets import SERVICE_COLLECTORS, journal_policy
 from .application_services import MAX_EXCHANGES, validate_attempts
@@ -24,6 +26,9 @@ from .evidence_manifest import canonical_json
 from .linux_file_publication import rename_noreplace, write_private_file
 from .qemu_guard_identity import QemuGuardIdentity
 from .qemu_guard_retirement import prove_qemu_guard_absent
+
+if TYPE_CHECKING:
+    from .application_quarantine import JournalGuard
 
 STAGES = ("dispatch", "owner", "admitted", "resumed", "retired")
 ACTIVE = "active"
@@ -36,11 +41,13 @@ def partial_services(read: Callable[[str], bytes], run_id: str, count: int, tls_
     if (plan.get("collector") not in SERVICE_COLLECTORS or not 1 <= max(count, tls_count) <= MAX_EXCHANGES
             or min(count, tls_count) < 0):
         raise ConfigurationError("Unexpected service checkpoints")
+    sealed = "integrity" in checked(read("start.json"))
     attempts = []
     for name in CHECKPOINTS[:count]:
         data = read(name)
-        attempt = decode_json_object(data)["observation"]
-        if data != canonical_json({"run_id": run_id, "observation": attempt}) or "finished_ns" not in attempt:
+        attempt = checked(data, required=sealed)["observation"]
+        expected = {"run_id": run_id, "observation": attempt}
+        if data != canonical_json(protected(expected) if sealed else expected) or "finished_ns" not in attempt:
             raise ConfigurationError("Invalid service checkpoint")
         attempts.append(attempt)
     partial = {"complete": False, "attempts": attempts}
@@ -48,8 +55,9 @@ def partial_services(read: Callable[[str], bytes], run_id: str, count: int, tls_
         starts = []
         for name in TLS_CHECKPOINTS[:tls_count]:
             data = read(name)
-            start = decode_json_object(data)["tls_start"]
-            if data != canonical_json({"run_id": run_id, "tls_start": start}):
+            start = checked(data, required=sealed)["tls_start"]
+            expected = {"run_id": run_id, "tls_start": start}
+            if data != canonical_json(protected(expected) if sealed else expected):
                 raise ConfigurationError("Invalid TLS checkpoint")
             starts.append(start)
         partial["tls_starts"] = starts
@@ -59,10 +67,14 @@ def partial_services(read: Callable[[str], bytes], run_id: str, count: int, tls_
 
 def recovery_error(exc: Exception, fallback: str) -> ConfigurationError:
     """Explain actionable storage failures without exposing paths or raw OS errors."""
+    if isinstance(exc, JournalDamage):
+        return ConfigurationError(f"{fallback}. Check quarantined guest evidence before retrying")
     if isinstance(exc, OSError):
         reason = {
             errno.EIO: "Journal I/O failed. Check storage and verify retained evidence before retrying",
             errno.EROFS: "Journal filesystem is read-only. Restore writable storage before retrying",
+            getattr(errno, "ESTALE", -2): "Stale journal identity. Check the original mount before retrying",
+            getattr(errno, "EUCLEAN", -3): "Journal filesystem metadata is damaged. Check storage before retrying",
             errno.ENOSPC: "Journal storage is full. Restore free blocks and inodes before retrying",
             getattr(errno, "EDQUOT", -1): "Journal quota exhausted. Restore block and inode quota before retrying",
         }.get(exc.errno)
@@ -110,7 +122,9 @@ def _stage_record(directory: int, flags: int, name: str, raw: bytes) -> Iterator
                 nonlocal pinned
                 current = boot._entry_stat(pending, directory)
                 if boot._state(current, exact=True) != boot._state(written, exact=True):
-                    raise ConfigurationError("Staged guest journal changed")
+                    raise JournalDamage("Staged guest journal changed")
+                if _read(directory, flags, pending) != raw:
+                    raise JournalDamage("Staged journal readback differs")
                 rename_noreplace(directory, pending, name)
                 pinned = None
                 handles.close()
@@ -150,15 +164,15 @@ def _read(directory: int, flags: int, name: str) -> bytes:
         or before.st_dev != os.fstat(directory).st_dev or stat.S_IMODE(before.st_mode) != 0o600
         or before.st_size > maximum
     ):
-        raise ConfigurationError("Invalid recovery record")
+        raise JournalDamage("Invalid recovery record")
     fd = os.open(name, flags, dir_fd=directory)
     try:
         expected = boot._state(before, exact=True)
         if boot._state(os.fstat(fd), exact=True) != expected:
-            raise ConfigurationError("Recovery record changed")
+            raise JournalDamage("Recovery record changed")
         data = os.read(fd, maximum + 1)
         if len(data) != before.st_size or boot._state(boot._entry_stat(name, directory), exact=True) != expected:
-            raise ConfigurationError("Recovery record changed")
+            raise JournalDamage("Recovery record changed")
         return data
     finally:
         os.close(fd)
@@ -166,6 +180,7 @@ def _read(directory: int, flags: int, name: str) -> bytes:
 
 def _validate_prefix(read: Callable[[str], bytes], names: set[str], run_id: str) -> dict[str, dict]:
     plan = decode_json_object(read("plan.json"))
+    sealed = "integrity" in checked(read("start.json"))
     scheduler_from_plan(plan)
     shared = plan.get("collector") in SERVICE_COLLECTORS
     stages = {}
@@ -173,9 +188,16 @@ def _validate_prefix(read: Callable[[str], bytes], names: set[str], run_id: str)
         if f"{name}.json" not in names:
             continue
         raw = read(f"{name}.json")
-        event = decode_json_object(raw)
+        event = checked(raw, required=sealed)
+        fields = {"run_id", "stage", "time_ns", "facts"}
+        if sealed:
+            fields.add("integrity")
+            if name == "retired":
+                fields.add("journal_sha256")
+                if not isinstance(event.get("journal_sha256"), str) or not re.fullmatch("[0-9a-f]{64}", event["journal_sha256"]):
+                    raise JournalDamage("Invalid retirement digest")
         if (
-            event.keys() != {"run_id", "stage", "time_ns", "facts"} or event["run_id"] != run_id
+            event.keys() != fields or event["run_id"] != run_id
             or event["stage"] != name or type(event["time_ns"]) is not int or event["time_ns"] <= 0
             or type(event["facts"]) is not dict or canonical_json(event) != raw
             or (name != "retired" and len(stages) != index)
@@ -219,7 +241,7 @@ def journal_names(directory: int) -> set[str]:
     with os.scandir(directory) as entries:
         for entry in entries:
             if entry.name not in allowed and not re.fullmatch(r"\.writing-[0-9a-f]{32}", entry.name):
-                raise ConfigurationError("Unexpected recovery inventory")
+                raise JournalDamage("Unexpected recovery inventory")
             names.add(entry.name)
             # The finalized directory must still fit after installing a receipt.
             if len(names) + int("receipt.json" not in names) > 32:
@@ -227,8 +249,19 @@ def journal_names(directory: int) -> set[str]:
     return names
 
 
+def check_installed(directory: int, flags: int, expected: dict[str, bytes]) -> None:
+    names = {n for n in journal_names(directory) if not n.startswith(".writing-")}
+    if names != expected.keys() or any(_read(directory, flags, n) != expected[n] for n in names):
+        raise JournalDamage("Installed journal differs from the checked records")
+
+
 def checkpoint_records(read: Callable[[str], bytes], names: set[str], run_id: str, stages: dict) -> dict:
     """Check the entire installed prefix, even when retirement has a later observation."""
+    retired = stages.get("retired", {})
+    if "journal_sha256" in retired:
+        prefix = {n: read(n) for n in names - {"retired.json", "receipt.json"} if not n.startswith(".writing-")}
+        if journal_digest(prefix) != retired["journal_sha256"]:
+            raise JournalDamage("Guest journal differs from its retirement digest")
     saved = names.intersection(CHECKPOINTS)
     tls = names.intersection(TLS_CHECKPOINTS)
     extra = {}
@@ -266,6 +299,7 @@ def _require_writable(parent: int) -> None:
 @contextmanager
 def prepare_recovery(
     chain: list[boot._Directory], dirs: int, flags: int, validate: Callable[[str, dict, Callable[[str], bytes]], None],
+    guard: "JournalGuard",
 ) -> Iterator[PendingRecovery | None]:
     """Hold the console lock until the caller has checked the entire session."""
     import fcntl
@@ -287,45 +321,58 @@ def prepare_recovery(
             not os.path.samestat(initial, os.fstat(directory)) or initial.st_uid != os.geteuid()
             or initial.st_dev != os.fstat(parent).st_dev or stat.S_IMODE(initial.st_mode) != 0o700
         ):
-            raise ConfigurationError("Unsafe recovery directory")
+            raise JournalDamage("Unsafe recovery directory")
         names = journal_names(directory)
 
-        def read(name: str) -> bytes:
-            return _read(directory, flags, name)
+        records: dict[str, bytes] = {}
 
-        start = decode_json_object(read("start.json"))
+        def read(name: str) -> bytes:
+            if name not in records:
+                try:
+                    records[name] = _read(directory, flags, name)
+                except FileNotFoundError as exc:
+                    raise JournalDamage("Required recovery record is missing") from exc
+            return records[name]
+
+        start = checked(read("start.json"))
         run_id = start["run_id"]
         manifest = read("plan.json")
         plan = sha256(manifest).hexdigest()
         if not re.fullmatch("[0-9a-f]{32}", run_id) or plan != start["plan_sha256"]:
-            raise ConfigurationError("Recovery plan identity differs")
+            raise JournalDamage("Recovery plan identity differs")
+        guard.identify(run_id)
+        if "console.raw" not in names:
+            raise JournalDamage("Guest console is missing")
         serial = os.open("console.raw", flags, dir_fd=directory)
         stack.callback(os.close, serial)
         fcntl.flock(serial, fcntl.LOCK_EX | fcntl.LOCK_NB)
         info = os.fstat(serial)
         lease = {"device": info.st_dev, "inode": info.st_ino}
         if canonical_json(start["console_lease"]) != canonical_json(lease):
-            raise ConfigurationError("Recovery console identity differs")
+            raise JournalDamage("Recovery console identity differs")
+        os.fsync(serial)
         stages = _validate_prefix(read, names, run_id)
         extra = checkpoint_records(read, names, run_id, stages)
         if "owner" in stages and "retired" not in stages:
             identity = QemuGuardIdentity(**stages["owner"]["facts"])
             if prove_qemu_guard_absent(identity, Budget(run_id, monotonic() + 5)) is not True:
                 raise ConfigurationError("The recorded guest PID is still occupied")
-        os.fsync(serial)
         raw = read("console.raw")
         if not os.path.samestat(info, boot._entry_stat("console.raw", directory)):
-            raise ConfigurationError("Recovery console changed")
+            raise JournalDamage("Recovery console changed")
         if "receipt.json" in names:
             data = read("receipt.json")
-            receipt = decode_json_object(data)
+            receipt = checked(data, required="integrity" in start)
             if (canonical_json(receipt) != data or canonical_json(receipt["stages"]) != canonical_json(stages)
                     or extra and receipt.get("partial_services") != extra["partial_services"]):
-                raise ConfigurationError("Incomplete final guest receipt")
+                raise JournalDamage("Incomplete final guest receipt")
             validate(run_id, receipt, read)
+            guard.identify(run_id, sha256(data).hexdigest())
             # A visible receipt may be the result of an interrupted directory sync.
             os.fsync(directory)
         else:
+            if guard.digest is not None:
+                raise JournalDamage("Quarantined receipt is missing")
             cleanup = "retired" if "retired" in stages else ("absent" if "owner" in stages else "not-started")
             receipt = {
                 "schema_version": 2, "run_id": run_id, "plan_sha256": plan,
@@ -334,13 +381,14 @@ def prepare_recovery(
                 "stages": stages, "started_ns": start["time_ns"], "finished_ns": time_ns(), **extra,
                 **({"service_session": start["service_session"]} if "service_session" in start else {}),
             }
+            receipt = protected(receipt)
             validate(run_id, receipt, read)
             data = canonical_json(receipt)
 
         def check_active() -> None:
             boot._check_chain(chain, exact_private=False)
             if boot._identity(initial) != boot._identity(boot._entry_stat(ACTIVE, parent)):
-                raise ConfigurationError("Active run identity changed")
+                raise JournalDamage("Active run identity changed")
 
         @contextmanager
         def stage() -> Iterator[Callable[[], None]]:
@@ -355,10 +403,13 @@ def prepare_recovery(
                     if install is not None:
                         install()
                         check_active()
+                    check_installed(directory, flags, {**records, "receipt.json": data})
+                    guard.identify(run_id, sha256(data).hexdigest())
                     rename_noreplace(parent, ACTIVE, run_id)
                     os.fsync(parent)
                     if not os.path.samestat(initial, boot._entry_stat(run_id, parent)):
-                        raise ConfigurationError("Recovered run identity changed")
+                        raise JournalDamage("Recovered run identity changed")
+                    check_installed(directory, flags, {**records, "receipt.json": data})
 
                 yield publish
 
@@ -371,9 +422,10 @@ def prepare_recovery(
 
 def reconcile(
     chain: list[boot._Directory], dirs: int, flags: int, validate: Callable[[str, dict, Callable[[str], bytes]], None],
+    guard: "JournalGuard",
 ) -> dict[str, object] | None:
     """Only the run-root lease holder may publish the interrupted attempt."""
-    with prepare_recovery(chain, dirs, flags, validate) as pending:
+    with prepare_recovery(chain, dirs, flags, validate, guard) as pending:
         if pending is None:
             return None
         with pending.stage() as publish:
