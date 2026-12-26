@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+import sys
 from uuid import NAMESPACE_URL, uuid5
 
 from . import boot_artifacts as boot
@@ -330,22 +331,33 @@ def verify_application_trace(bundle: EvidenceBundle, events: tuple[Event, ...]) 
 
 def export_trace(directory: Path, root: Path, receipt_sha256: str) -> dict:
     """Create one new comparison bundle from an operator-pinned, fully retired run."""
-    receipt, records = read_verified_run(directory, receipt_sha256)
     root = private_path(root, "application evidence")
     runs = directory.absolute().parent
     if root.is_relative_to(runs) or runs.is_relative_to(root):
         raise ConfigurationError("Keep application runs separate from comparison evidence")
+    if sys.platform != "linux":
+        raise ConfigurationError("Guest verification requires Linux")
+    with ExitStack() as stack:
+        try:
+            chain, _, _ = lock_root(stack, root)
+        except (ValueError, OSError) as exc:
+            raise ConfigurationError("Cannot lock the private application evidence directory") from exc
+        return _export_locked(directory, root, receipt_sha256, chain)
+
+
+def _export_locked(directory: Path, root: Path, receipt_sha256: str, chain: list[boot._Directory]) -> dict:
+    """Seal a trace under the caller's exclusive evidence-root lease."""
+    receipt, records = read_verified_run(directory, receipt_sha256)
     try:
         metadata, rows, final = _project(directory.name, records)
-        with ExitStack() as stack:
-            chain, _, _ = lock_root(stack, root)
-            writer = EvidenceWriter(root, metadata)
-            for artifact, name in _ARTIFACTS.items():
-                writer.add_artifact(artifact, _SOURCE, BytesIO(records[name]))
-            for event in rows:
-                writer.add_event(event)
-            manifest = writer.seal(**final)
-            boot._check_chain(chain, exact_private=False)
+        boot._check_chain(chain, exact_private=False)
+        writer = EvidenceWriter(root, metadata)
+        for artifact, name in _ARTIFACTS.items():
+            writer.add_artifact(artifact, _SOURCE, BytesIO(records[name]))
+        for event in rows:
+            writer.add_event(event)
+        manifest = writer.seal(**final)
+        boot._check_chain(chain, exact_private=False)
     except (ValueError, TypeError, KeyError, OSError, OverflowError, RecursionError) as exc:
         raise ConfigurationError("Cannot seal this application trace. Check the retired v2 run and private destination") from exc
     return {

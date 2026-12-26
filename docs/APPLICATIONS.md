@@ -171,6 +171,41 @@ python -m chameleon application run --store "$private/objects" --sha256 "$PIN" \
 
 Each explicit world boots the same image with a loopback-only resolver file. Blackout leaves loopback down. The other worlds start a separate unprivileged service inside the guest. It has no upstream resolver, proxy or route to another machine. This provider supports plain single-question IPv4 A lookups without extensions and HTTP/1.0 or HTTP/1.1 GET with one Host header, no body, and a simple path. Hostnames use ASCII letters, digits, dots and hyphens up to 63 characters. Paths use letters, digits, dots, underscores, slashes and hyphens up to 64 characters. HTTP requests have a 2048-byte limit and a 250 ms header deadline. Responses have empty bodies. HTTPS, arbitrary IP interception, shaped worlds and shared services across guests are outside this provider.
 
+## Run a comparison campaign
+
+In the v0.3 development build, a campaign compares the same application in two or three [standalone worlds](#isolated-application-worlds). The first world is the baseline. Choose 2 to 8 runs per world. The controller completes the baseline first, then each candidate in order. Each launch starts a fresh zero-NIC guest. The guest image stays fixed throughout. The shared provider's HTTPS, delay and packet shaping policies require a [separate enrollment](#shared-services-for-isolated-guests).
+
+Start with the imported world example and its matching [profile](#prepare-a-guest-profile). On the qualified Linux host, run the preview as the intended unprivileged operator.
+
+```sh
+WORLDS=ghost-internet,broken-internet,blackout
+python -m chameleon campaign plan --profile "$private/guest.json" \
+  --store "$private/objects" --sha256 "$PIN" --worlds "$WORLDS" --repeat 2
+```
+
+Review the ordered worlds, repetition count, kernel, supervisor, application, runtime when present, firmware and provider settings. The example authorizes six launches when you supply the resulting `plan_sha256` as `PLAN` with the launch flag. The preview itself grants no permission. A changed order, count or profile needs a new review.
+
+Create two empty directories on protected local storage, separate from each other, the application store and the profile's run directory. Budget space for every journal and evidence bundle, plus up to 2 MiB of JSON and 16 MiB of HTML per comparison. Resource checks before each guest cover host headroom and the next journal. They cannot reserve the whole campaign's disk space.
+
+```sh
+mkdir -m 700 "$private/reports" "$private/evidence"
+python -m chameleon campaign run --profile "$private/guest.json" \
+  --store "$private/objects" --sha256 "$PIN" --worlds "$WORLDS" --repeat 2 \
+  --output "$private/reports" --evidence "$private/evidence" \
+  --plan-sha256 "$PLAN" --authorize-guests
+```
+
+Keep the returned `campaign_sha256` separately as `CAMPAIGN`. Run this check against the original directories or protected copies with the same software version. It needs no application, profile, guest, KVM access or network.
+
+```sh
+python -m chameleon campaign verify --output "$private/reports" \
+  --evidence "$private/evidence" --campaign-sha256 "$CAMPAIGN"
+```
+
+Verification reconstructs the schedule, binds every numbered attempt to its receipt, checks each sealed bundle and rebuilds each strict comparison and HTML view byte for byte. It rejects unexpected entries in either directory. Keep notes and additional exports elsewhere. After verification, open `comparison-broken-internet.html` and `comparison-blackout.html` offline. The example should show DNS success and HTTP 200 changing to NXDOMAIN and HTTP 503 in Broken Internet. Blackout has no service response coverage. Use the file events to inspect the application's offline branch.
+
+Campaign `ok` indicates completed collection and comparison. Inspect each `run_ok`, outcome and coverage separately. A nonzero application exit or signal can be a valid observation. An invalid console, timeout, interrupted launch, unconfirmed cleanup or export failure stops later guests. Retain stdout, receipt pins and all three directories. The report directory contains the reviewed `plan.json` and an `attempt-NN.json` checkpoint for each recorded attempt. Only a successfully verified final `campaign.json` with a trusted pin establishes a completed campaign. Use [run recovery](#recover-after-interruption) for an interrupted journal. A new campaign needs fresh output and evidence directories. No command automatically resumes or repeats an interrupted schedule.
+
 ## Shared services for isolated guests
 
 Use `application plan-shared` to review a group of independently enrolled guests. Each guest gets its own run directory, volatile memory, service channel and shaping policy. A single controller supplies DNS, HTTP and HTTPS. Guests cannot address one another. Run separate groups with distinct run directories and test credentials for independent environments. Each invocation creates a fresh service instance.

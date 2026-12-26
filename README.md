@@ -91,6 +91,8 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 [Chameleon v0.2.0](docs/RELEASE-0.2.md) adds disposable application guests, shared simulated services and recovery for interrupted runs.
 
+The **v0.3 development build** can [run a campaign](docs/APPLICATIONS.md#run-a-comparison-campaign) with a repeated baseline and one or two candidate worlds. Each comparison has a JSON report and a self-contained HTML view. The campaign accepts static inputs and a [pinned glibc runtime](docs/APPLICATIONS.md#pinned-glibc-runtime) for a limited set of dynamically linked Linux programs.
+
 Run `python -m chameleon application check-host` as the intended Linux operator to [check application guest prerequisites](docs/APPLICATIONS.md#check-the-application-host). The diagnostic skips QEMU by default. It never starts a guest or authorizes a launch.
 
 The v0.2 CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. Use [guest-only DNS and HTTP](docs/APPLICATIONS.md#isolated-application-worlds) to [compare behavior across Blackout, Ghost Internet and Broken Internet](docs/APPLICATIONS.md#compare-behavior-across-worlds). The next authorized launch [checks interrupted runs](docs/APPLICATIONS.md#recover-after-interruption) before provisioning. [Compare application traces](docs/APPLICATIONS.md#compare-application-traces) to review process exits, scratch file activity, CPU time and peak memory against the retained console.

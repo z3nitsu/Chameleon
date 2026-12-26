@@ -88,6 +88,23 @@ def main(argv: list[str] | None = None) -> int:
             return exit_code
         if args.command == "blackout" and args.action == "measure-storage":
             output = _blackout_storage(args.lab)
+        elif args.command == "campaign":
+            from .application_campaign import plan_campaign, run_campaign, verify_campaign
+
+            if args.action == "verify":
+                output = verify_campaign(args.output, args.evidence, args.campaign_sha256)
+            else:
+                worlds = tuple(args.worlds.split(","))
+                if args.action == "plan":
+                    output = plan_campaign(args.profile, args.store, args.sha256, worlds=worlds, repeat=args.repeat)
+                else:
+                    output = run_campaign(
+                        args.profile, args.store, args.sha256, worlds=worlds, repeat=args.repeat,
+                        plan_sha256=args.plan_sha256, authorized=args.authorize_guests == 1,
+                        output=args.output, evidence=args.evidence,
+                    )
+                    print(json.dumps(output, indent=2, sort_keys=True))
+                    return 0 if output["ok"] else 1
         elif args.command == "application":
             from .applications import import_application, inspect_application, verify_application
 

@@ -2,6 +2,10 @@
 
 Use the [release gates](#release-gates) to qualify each deployment. The [five-world case study](CASE_STUDY.md) shows how to reproduce and interpret the measurements.
 
+## v0.3 application campaigns
+
+Qualify [campaigns](APPLICATIONS.md#run-a-comparison-campaign) with the same reviewed world fixture built as a static executable and as a [PIE with a pinned glibc runtime](APPLICATIONS.md#pinned-glibc-runtime). Check the expected file, DNS and HTTP observations across repeated worlds. Verify every receipt, both report formats, and the final campaign digest. A changed runtime, plan or schedule must fail admission. Test refusal of duplicate attempts, modified evidence and mixed reports using private copies. Demonstrate that cancellation and failed publication preserve earlier evidence and prevent subsequent dispatch. Record scripted failures separately from live KVM trials.
+
 ## v0.2 application workflow
 
 The [application runner](APPLICATIONS.md) extends controlled studies to reviewed static Linux applications in disposable diskless guests. Qualification should cover independent guest plans, interrupted and completed [shared sessions](APPLICATIONS.md#verify-an-entire-shared-session), and repeated [application comparisons](COMPARISON.md#application-network-measurements). Use a separate control for each shaping layer. Confirm that changed evidence, a missing member and receipts from different launches fail verification.
