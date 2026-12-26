@@ -427,10 +427,21 @@ Use `application recover-groups` to run one bounded recovery pass over independe
 Use exactly these fields. Session and run IDs are 32 lowercase hexadecimal characters. Digests are 64. Paths must be canonical. Run IDs must be unique across the inventory and roots must be distinct and nonoverlapping.
 
 ```sh
-python -m chameleon application recover-groups "$private/recovery.json" --sha256 "$inventory_sha256"
+python -m chameleon application recover-groups "$private/recovery.json" \
+  --sha256 "$inventory_sha256" --group-timeout 30 --timeout 120
 ```
 
-The coordinator checks the inventory and digest before processing any group. It then verifies each plan, session, enrolled roots and journals separately in inventory order. An unavailable group returns `blocked` and other groups can proceed. A shared registry outage can block every group using it. A group that finalized members returns `recovered`. An already finalized group returns `verified`. Successful entries include the full group `report` with receipt digests and workload outcomes. Check `report.group_ok` separately. The command exits with status 1 if any group was blocked.
+The coordinator checks the inventory and digest before processing any group. It then verifies each plan, session, enrolled roots and journals separately in inventory order. A shared registry outage can block every group using it. The command exits with status 1 if any group fails to complete. Successful entries include the full group `report` with receipt digests and workload outcomes. Check `report.group_ok` separately.
+
+| Status | Meaning |
+| --- | --- |
+| `recovered` | The coordinator finalized one or more members and verified the group. |
+| `verified` | The group was already finalized and verified. |
+| `blocked` | A storage or evidence check prevented recovery. |
+| `timed_out` | The group exceeded its budget. Some members may have been published. |
+| `not_attempted` | The overall deadline expired before the group could start. |
+
+The inventory read and each session have a 30-second limit by default. The 120-second overall limit includes the inventory and every session. If inventory validation times out, no session starts. A session timeout permits the next independent group to proceed within the remaining budget. See [recovery deadlines](#recovery-deadlines) before retrying.
 
 After storage returns or the coordinator is interrupted, repeat the same pinned command. It verifies completed work and resumes outstanding groups without replaying a guest or network request. Each session commits independently. Preserve the returned pins and compare them across attempts.
 
@@ -491,7 +502,8 @@ For automatic fallback, supply the independent copies in preference order on the
 
 ```sh
 python -m chameleon application restore-backup "$vault/snapshot" \
-  "$replacement/recovered" --replica "$mirror/snapshot" --sha256 "$backup_sha256"
+  "$replacement/recovered" --replica "$mirror/snapshot" --sha256 "$backup_sha256" \
+  --source-timeout 10 --timeout 120
 ```
 
 The first complete archive matching the one trusted digest supplies every file. With replicas, `source_index` is 0 for the primary, 1 for the first replica and so on. If no copy verifies, recovery stops before installation. All supplied paths must be disjoint and private. Each accessible backup directory must reside outside the three replacement filesystems. Storage policy failures and errors after selection stop recovery. Resolve those errors before retrying. If a disk disappears during enrollment, another verified copy of the same snapshot can resume the interrupted restore on a later invocation.
@@ -501,6 +513,20 @@ Each replacement root is `$replacement/recovered/<original-enrollment-sha256>`. 
 After an interruption, repeat the same command with the same settings, destination and pin. A verified but unpublished tree named `.restoring-…` can resume enrollment. An earlier interruption during copying can leave an uncommitted `.restore-…` directory. Preserve it for inspection. A retry creates a new copy. An unchanged published destination is checked in place. If any file changed, a new run has since been added or an incident is outstanding, the retry refuses to overwrite the destination.
 
 Restore copies historical evidence only. Original console identities remain part of that evidence. The command never recreates an active journal, launches guests, replays requests, clears old quarantine or reconstructs work after the backup. The replacement roots share one destination filesystem per invocation. Use separate backups and destinations for independent journal failure domains, keeping each shared session together.
+
+### Recovery deadlines
+
+`recover`, `recover-shared`, `recover-groups`, `verify-backup`, `replicate-backup` and `restore-backup` use a single monotonic deadline. `--timeout` defaults to 120 seconds. All timeout options accept whole seconds from 1 to 3600. Choose limits that allow the largest expected archive or session to finish on healthy storage. These commands require a single-threaded Linux operator process with pidfd support. Keep the executable, libraries, current directory and command output on responsive storage.
+
+For a single journal or shared session, the deadline covers the entire CLI reconciliation. If it expires, check for outstanding workers and verify the same run or roster before resuming use. This limit does not apply to automatic reconciliation during guest launch.
+
+For the three backup commands, `--source-timeout` limits each placement check and each complete source read separately. The default is 10 seconds. A short overall deadline can expire before later copies are tried. The deadline applies to staging, enrollment and publication too. Command startup and scheduling delays can add elapsed time.
+
+- An audit records a timed-out copy as unverified. A restore skips that copy and tries the next one under the same pin. `timed_out_sources` lists the affected zero-based indexes when present. An audit that exhausts the overall deadline fails without claiming results for unchecked copies.
+- If opening a directory stalls, the controller must still establish filesystem separation through a responsive private parent with no intervening mount. An inconclusive check blocks restore. Keep each archive in a child directory on its own volume.
+- Once the controller authorizes a worker to begin installation, an error or timeout ends the operation. No other copy is tried. The final rename may already have happened. Inspect the destination and quarantine state before retrying with the original pin.
+
+Linux can defer process termination until a blocked device responds. A successful restore can include `cleanup_pending: true` when a previous reader has not yet exited. Stop further operations against that volume. Restore device access or isolate the affected controller, confirm the old workers have exited and verify retained evidence before reuse. A timeout provides no proof of device health, worker exit or absence of writes. Repeated invocations can accumulate stuck tasks.
 
 ### Resume an interrupted filesystem repair
 
@@ -620,6 +646,15 @@ Add a seventh private disk to the [simultaneous disk loss setup](#qualify-simult
 4. Verify the original receipt pins, exact journal bytes, TLS history, new enrollment identities and idle health checks. Retry the restore without changing evidence. Check every final unmounted filesystem read-only and confirm the detached source images remain unchanged.
 
 To qualify fallback, add an eighth independent disk, replicate the snapshot and audit both copies. Refuse a replica on the same filesystem as the primary. Repeat the total-loss trial with the primary backup also returning I/O errors. Require a degraded audit and a successful restore from the surviving copy after detaching all failed images. Repeat with a corrupted TLS checkpoint on the primary, then with primary loss between registry and witness writes. Require `source_index` 1, identical evidence and fresh, consistent bindings. Test a supplied copy on each writable recovery volume and require rejection before staging.
+
+### Qualify stalled storage
+
+Use the same disposable controller and private test disks. Suspend only a dedicated virtual device inside the controller. Hold it until the command returns, with a separate outer watchdog to retire the VM if supervision fails. Observe blocked kernel I/O and confirm the device is still suspended at the time of the result.
+
+1. Stall one group's journal during coordinated recovery. Require a timeout for that group and verified recovery for an independent session.
+2. Test a primary backup with cold directory caches and then a cached directory with uncached evidence. Audit both copies and restore while the primary remains stalled. Also stall only the unused copy and verify primary selection.
+3. Stall all supplied archives. Require failure before staging or enrollment. Separately stall the replacement disk during publication and require an explicit uncertain outcome without a second installation.
+4. Resume the devices and verify worker retirement. Retry under the same pins. Compare every recovered journal, receipt, plan and enrollment against independent evidence and check the unmounted filesystems read-only.
 
 ### Qualify recovery after a controller VM loses power
 
