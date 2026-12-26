@@ -145,6 +145,31 @@ class PrivateReceiptOutputTests(unittest.TestCase):
                 publish(_RAW)
         self.assertFalse(self.target.exists())
 
+    def test_parent_guard_stops_before_first_write_and_short_write_retry(self):
+        write = os.write
+
+        def short_write(fd, raw):
+            return write(fd, raw[:3])
+
+        for limit in (0, 3):
+            with self.subTest(limit=limit):
+                directory = self.private / str(limit)
+                directory.mkdir(mode=0o700)
+
+                def check_parent(fd):
+                    self.assertTrue(os.path.samestat(os.fstat(fd), directory.stat()))
+                    if any(p.stat().st_size >= limit for p in directory.iterdir()):
+                        raise OSError(errno.ENODEV, "lost volume")
+
+                with publication.private_receipt_output(directory / "out", check_parent=check_parent) as publish:
+                    with patch("os.write", short_write), self.assertRaisesRegex(OSError, "lost volume"):
+                        publish(_RAW)
+                    with self.assertRaises(EvidenceError):
+                        publish(_RAW)
+                staged, = directory.iterdir()
+                self.assertTrue(staged.name.endswith(".pending"))
+                self.assertEqual(staged.read_bytes(), _RAW[:limit])
+
     def test_identical_bytes_on_a_different_inode_cannot_confirm_publication(self):
         install = publication.rename_noreplace
         original = self.private / "moved"

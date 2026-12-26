@@ -32,7 +32,7 @@ def rename_noreplace(directory_fd: int, source: str, destination: str) -> None:
 
 def write_private_file(
     directory_fd: int, file_flags: int, name: str, raw: bytes, uid: int,
-    *, on_create: Callable[[int], None] | None = None,
+    *, on_create: Callable[[int], None] | None = None, before_write: Callable[[], None] | None = None,
 ) -> os.stat_result:
     """Write one new, operator-owned file under a pinned directory descriptor."""
     if not name or name in (".", "..") or "/" in name or "\x00" in name:
@@ -50,6 +50,8 @@ def write_private_file(
             on_create(descriptor)
         pending = memoryview(raw)
         while pending:
+            if before_write is not None:
+                before_write()
             written = os.write(descriptor, pending)
             if not 0 < written <= len(pending):
                 raise EvidenceError("A private file could not be written completely")
@@ -69,11 +71,14 @@ def write_private_file(
 @contextmanager
 def private_receipt_output(
     path: Path, *, excluded_directory: str | None = None, expected_parent: os.stat_result | None = None,
+    check_parent: Callable[[int], None] | None = None,
 ) -> Iterator[Callable[[bytes], None]]:
     """Publish a single private receipt under a new name in an operator-owned Linux directory.
 
     Only a completed file is installed. Storage failures may leave a private
     staging file. The caller must keep the directory exclusive throughout.
+    An optional guard checks the opened parent before creation, each write
+    and the final rename. A refusal preserves any staged bytes.
     """
     if not isinstance(path, Path) or not boot._canonical_path(path.as_posix()) or path.parent == Path(path.anchor):
         raise EvidenceError("A receipt requires a canonical absolute Linux path")
@@ -107,6 +112,11 @@ def private_receipt_output(
 
         available = True
 
+        def check_destination() -> None:
+            if check_parent is not None:
+                check_parent(parent.fd)
+            boot._check_chain(chain, exact_private=False)
+
         def publish(raw: bytes) -> None:
             nonlocal available
             if not available:
@@ -116,12 +126,13 @@ def private_receipt_output(
                 raise EvidenceError("An empty or invalid receipt cannot be published")
             staging = f".receipt-{uuid4().hex}.pending"
             try:
-                boot._check_chain(chain, exact_private=False)
+                check_destination()
                 if excluded_directory is not None:
                     boot._check_chain(excluded)
-                written = write_private_file(parent.fd, file_flags, staging, raw, uid)
+                written = write_private_file(parent.fd, file_flags, staging, raw, uid,
+                                             before_write=check_destination if check_parent is not None else None)
                 os.fsync(parent.fd)
-                boot._check_chain(chain, exact_private=False)
+                check_destination()
                 if boot._state(boot._entry_stat(staging, parent.fd), exact=True) != boot._state(written, exact=True):
                     raise EvidenceError("The staged receipt changed before publication")
                 rename_noreplace(parent.fd, staging, path.name)
