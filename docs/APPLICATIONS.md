@@ -458,6 +458,15 @@ For standalone campaigns use the original standalone directories and `campaign v
 
 If a write fails, the deadline expires or the reply is lost, preserve the destination. Once the supervisor grants permission to write, loss of the worker or its reply leaves publication unconfirmed. A failed command can leave a complete index on disk. Wait for the writer to stop and the directory leases to be released before inspecting the files.
 
+On a rebuild timeout the CLI exits with status 1 and writes JSON to standard error. Alongside `ok: false` and `error`, it reports `timed_out: true` and two independent observations.
+
+| Field | Meaning |
+| --- | --- |
+| `publication` | `not_authorized` means the worker received no write permission. `unconfirmed` means publication may have started or finished. |
+| `cleanup_pending` | `true` means the supervisor could not confirm worker exit before returning. `false` does not certify the destination or its contents. |
+
+The deadline bounds the supervisor's wait. Linux can defer termination of a worker blocked in storage I/O. Even a new destination may be refused while the old worker holds the input leases. If cleanup is pending, stop retries, restore storage access or isolate the affected controller, then confirm worker exit and lease release. Keep command output on healthy storage.
+
 If you retained the original campaign digest, use it to verify an installed index. If you retained only the separate export digest, rebuild from the original inputs into a fresh private directory. Use the campaign digest from that successful rebuild to verify the earlier destination. An incomplete destination must remain separate from the retry. Never infer success from the presence of `campaign.json` alone.
 
 ### Qualify interrupted reconstruction
@@ -473,6 +482,16 @@ Use an isolated offline VM and a previously verified campaign with complete chec
 An interrupted destination can serve as a second reconstruction source only when it passes the same inventory, checkpoint, evidence and digest checks as the original. In that case, rebuild from it into another empty directory and compare both results byte for byte.
 
 For an early interruption, stop the VM after the plan is installed or remount the destination read-only before the first checkpoint. Confirm that the plan survives, the incomplete tree is refused as a source before any write, and the original inputs still produce the expected campaign. A pending file cannot replace a missing checkpoint. The [reconstruction tests](../tests/test_campaign_rebuild.py) also inject failed directory syncs before the plan rename and after the index rename.
+
+#### Stalled I/O and failed writeback
+
+Use the same offline recovery checks with a dedicated device-mapper linear volume inside the disposable controller. Confirm its only backing device is the destination disk. Keep the supervisor, CLI output and watchdog independent of that disk. Leave the CLI unprivileged. Use an outer watchdog to retire the VM if the test itself stops responding.
+
+* **Before write authorization.** Start with a cold destination directory. Suspend its device before the directory lookup and require a timeout with `publication` set to `not_authorized`. Check for an empty destination after recovery. A cached lookup can allow publication to begin and invalidates this timing test.
+* **After write authorization.** Suspend the device without flushing it before syncing a staged file or the directory containing the renamed index. Require a worker blocked in kernel I/O and a bounded CLI failure while the device remains suspended. Expect `cleanup_pending` to be true and `publication` to be `unconfirmed`. Measure the supervisor deadline separately from command startup. While the writer holds the input leases, one controlled retry on a healthy volume must fail busy without writing. Resume the device, confirm worker exit and reacquire the leases before inspecting files.
+* **Failed file sync.** On ext4 with delayed allocation disabled, identify one allocated block of the staged plan, comparison or index. Abort if the mapping is ambiguous. Temporarily map only that block to the error target before file sync. Require an actual `EIO`, no successful command reply and no promotion of the affected file. Restore the linear mapping and preserve the disk. Staged bytes visible in the page cache can differ from the bytes recovered after reboot.
+
+Verify the original inputs and all surviving published files against independent digests. Keep the pending file as evidence. Exclude it from the rebuilt tree even if it appears complete. Repeat the retry from the original records on healthy storage.
 
 ### Qualify interrupted report publication
 

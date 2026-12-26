@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from chameleon import campaign_rebuild
 from chameleon.application_campaign import verify_campaign
-from chameleon.application_deadline import WriteTimeout
+from chameleon.application_deadline import RecoveryTimeout, WriteTimeout
 from chameleon.application_recovery import lock_root
 from chameleon.campaign_diagnosis import diagnose_campaign
 from chameleon.campaign_rebuild import rebuild_campaign
@@ -54,6 +54,7 @@ class CampaignRebuildTests(unittest.TestCase):
         self.assertEqual(_files(self.destination), self.expected)
         self.assertTrue(verify(self.destination, self.evidence, self.pin)["ok"])
         self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+        return result
 
     def refused(self, *, destination=None, **pins):
         before = _snapshot(self.output), _snapshot(self.evidence), _snapshot(self.destination)
@@ -259,6 +260,35 @@ class CampaignRebuildTests(unittest.TestCase):
         self.check_rebuild(verify_campaign)
         self.assertEqual(_files(partial), {pending.name: self.expected["plan.json"]})
 
+    def test_failed_index_writeback_never_promotes_or_reuses_staged_bytes(self):
+        self.interrupt(shared_fixture)
+        install = campaign_rebuild._install
+
+        def publish(path, data, directory):
+            if path.name != "campaign.json":
+                return install(path, data, directory)
+
+            def fail_file_sync(fd):
+                staged, = path.parent.glob(".receipt-*.pending")
+                self.assertTrue(os.path.samestat(os.fstat(fd), staged.stat()))
+                raise OSError(errno.EIO, "private storage failure")
+
+            with patch("os.fsync", fail_file_sync):
+                install(path, data, directory)
+
+        with patch.object(campaign_rebuild, "_install", publish):
+            with self.assertRaisesRegex(ConfigurationError, "unconfirmed"):
+                self.rebuild()
+        self.assertFalse((self.destination / "campaign.json").exists())
+        pending, = self.destination.glob(".receipt-*.pending")
+        self.assertEqual(pending.read_bytes(), self.expected["campaign.json"])
+        # A failed writeback may leave different bytes on disk after remount.
+        pending.write_bytes(bytes(pending.stat().st_size))
+        self.output = self.destination
+        self.destination = self.root / "retry"
+        self.destination.mkdir(mode=0o700)
+        self.assertTrue(self.check_rebuild(verify_shared_campaign)["source_staging_file"])
+
     def test_index_directory_sync_failure_requires_independent_verification(self):
         self.interrupt(shared_fixture)
         sync = os.fsync
@@ -318,14 +348,70 @@ class CampaignRebuildTests(unittest.TestCase):
         self.assertTrue(verify_campaign(self.destination, self.evidence, self.pin)["ok"])
         self.retry_preserving_destination(verify_campaign)
 
+    def timeout_directory_sync(self, filename, *, installed):
+        parent = os.getpid()
+        install, sync = campaign_rebuild._install, os.fsync
+        before = _snapshot(self.output), _snapshot(self.evidence)
+
+        def publish(path, data, directory):
+            if path.name != filename:
+                return install(path, data, directory)
+            self.assertNotEqual(os.getpid(), parent)
+
+            def stall(fd):
+                if os.path.samestat(os.fstat(fd), directory) and path.exists() == installed:
+                    time.sleep(30)
+                sync(fd)
+
+            with patch("os.fsync", stall):
+                install(path, data, directory)
+
+        with patch.object(campaign_rebuild, "_install", publish):
+            start = time.monotonic()
+            with self.assertRaisesRegex(WriteTimeout, "unconfirmed") as timeout:
+                self.rebuild(timeout=2)
+            self.assertLess(time.monotonic() - start, 7)
+        # A pending kill can outlive the supervisor's deadline. Only inspect
+        # the files once the writer has released every directory lease.
+        until = time.monotonic() + 3
+        while True:
+            try:
+                with ExitStack() as stack:
+                    for root in (self.output, self.evidence, self.destination):
+                        lock_root(stack, root)
+                break
+            except BlockingIOError:
+                self.assertTrue(timeout.exception.cleanup_pending)
+                self.assertLess(time.monotonic(), until, "Timed-out worker still holds directory leases")
+                time.sleep(0.01)
+        self.assertEqual(before, (_snapshot(self.output), _snapshot(self.evidence)))
+
+    def test_timeout_during_staged_comparison_directory_sync(self):
+        self.interrupt()
+        first = "comparison-broken-internet.json"
+        self.timeout_directory_sync(first, installed=False)
+        pending, = self.destination.glob(".receipt-*.pending")
+        metadata = {name: raw for name, raw in self.expected.items() if name.startswith(("plan", "attempt-"))}
+        self.assertEqual(_files(self.destination), {**metadata, pending.name: self.expected[first]})
+        self.retry_preserving_destination(verify_campaign)
+
+    def test_timeout_during_renamed_index_directory_sync(self):
+        self.interrupt(shared_fixture)
+        self.timeout_directory_sync("campaign.json", installed=True)
+        self.assertEqual(_files(self.destination), self.expected)
+        self.assertTrue(verify_shared_campaign(self.destination, self.evidence, self.pin)["ok"])
+        self.retry_preserving_destination(verify_shared_campaign)
+
     def test_deadline_distinguishes_stalled_reads_and_writes(self):
         self.interrupt()
-        for function, error, reason in (("lock_root", ConfigurationError, "before publication"),
+        for function, error, reason in (("lock_root", RecoveryTimeout, "before publication"),
                                         ("_install", WriteTimeout, "unconfirmed")):
             with self.subTest(function=function), patch.object(campaign_rebuild, function, side_effect=lambda *_: time.sleep(30)):
                 start = time.monotonic()
-                with self.assertRaisesRegex(error, reason):
+                with self.assertRaisesRegex(error, reason) as timeout:
                     self.rebuild(timeout=1)
+                self.assertIs(type(timeout.exception), error)
+                self.assertIsInstance(timeout.exception.cleanup_pending, bool)
                 self.assertLess(time.monotonic() - start, 6)
         self.assertFalse(list(self.destination.iterdir()))
 
