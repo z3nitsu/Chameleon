@@ -460,5 +460,6 @@ def verify_run(directory: Path, receipt_sha256: str) -> dict[str, object]:
         "run_ok": receipt["ok"], "outcome": receipt["outcome"], "cleanup": receipt["cleanup"],
         **({"packet_queue": result["packet_queue"]} if "packet_queue" in result else {}),
         **({"service_session": receipt["service_session"]} if "service_session" in receipt else {}),
-        **({"service_complete": services["complete"], **tls_summary(services)} if services else {}),
+        **({"service_complete": "resumed" in receipt["stages"] and services["complete"],
+            **tls_summary(services)} if services else {}),
     }

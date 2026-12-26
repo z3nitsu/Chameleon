@@ -113,10 +113,22 @@ class SharedGuestTests(unittest.TestCase):
                 peer.shutdown(socket.SHUT_WR)
                 if valid:
                     self.assertEqual(peer.recv(1), b"D")
-                result = service.finish()
+                result = service.finish(resumed=True)
                 self.assertIs(result["complete"], valid)
                 self.assertEqual(len(saved), int(valid))
                 validate_attempts(BASE, result)
+
+    @unittest.skipUnless(sys.platform == "linux", "anonymous AF_UNIX streams")
+    def test_eof_after_release_requires_a_recorded_resume_even_for_a_quiet_guest(self):
+        for resumed in (True, False):
+            with self.subTest(resumed=resumed), ExitStack() as stack:
+                service = channel(Barrier(1))
+                peer = service.attach(stack)
+                service.start(Budget("test", monotonic() + 3))
+                service.release()
+                peer.close()
+                self.assertEqual(service.finish(resumed=resumed), {"complete": resumed, "attempts": []})
+                self.assertIs(service.complete, resumed)
 
     @unittest.skipUnless(sys.platform == "linux", "anonymous AF_UNIX streams")
     def test_failed_peer_blocks_admission(self):

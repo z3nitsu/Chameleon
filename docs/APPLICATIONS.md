@@ -264,7 +264,9 @@ Every machine needs a recorded admission. The verifier checks the complete roste
 
 Keep each journal in its own directory. Version 2 verification checks the bounded directory inventory and compares installed service and TLS checkpoints with the receipt. A retired service may have recorded more observations than its last durable checkpoint. Every installed checkpoint must agree with that prefix. A first TLS frame without a corresponding request remains unresolved.
 
-Check both `ok` for journal integrity and `group_ok` for success across all members. An interrupted group can pass integrity checks. Inspect each machine's outcome, cleanup and service coverage. When every resume and retirement is recorded, `recorded_lifecycle_overlap_ns` gives the nonnegative interval from the last resume acknowledgment to the first retirement. Otherwise the value is `null`. Controller wall-clock observations cannot establish simultaneous application execution.
+Check both `ok` for journal integrity and `group_ok` for success across all members. An interrupted group can pass integrity checks. Inspect each machine's outcome, cleanup and service coverage. Both verification commands require a recorded resume and clean channel closure to report `service_complete`. A closed channel after a refused or unacknowledged start counts as incomplete, even for an earlier receipt that recorded a clean end of stream.
+
+When every resume and retirement is recorded, `recorded_lifecycle_overlap_ns` gives the nonnegative interval from the last resume acknowledgment to the first retirement. Otherwise the value is `null`. Controller wall-clock observations cannot establish simultaneous application execution.
 
 ### Recover an admitted session
 

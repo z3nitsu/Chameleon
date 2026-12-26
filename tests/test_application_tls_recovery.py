@@ -70,7 +70,7 @@ class TLSJournalTests(unittest.TestCase):
                     peer.sendall(suffix)
                     self.assertEqual(peer.recv(3), suffix)
                 peer.close()
-                result = service.finish()
+                result = service.finish(resumed=True)
                 validate_attempts(BASE, result)
                 self.assertFalse(result["complete"])
                 self.assertEqual(result["attempts"], [])
@@ -148,7 +148,7 @@ class TLSRecoveryTests(unittest.TestCase):
                 peer.settimeout(3)
                 peer.sendall(pack("!cH", b"T", 1) + b"\x16")
                 self.assertEqual(peer.recv(3), b"")
-                record("retired", {"reaped": True, "services": channel.finish()})
+                record("retired", {"reaped": True, "services": channel.finish(resumed=True)})
 
         with patch("os.fsync", side_effect=fail_once), patch("chameleon.application_run.provision", provider):
             with self.assertRaises(ConfigurationError):

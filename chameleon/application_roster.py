@@ -65,7 +65,7 @@ def _summarize(receipt: dict, pin: str) -> dict:
     result = {
         "run_id": receipt["run_id"], "receipt_sha256": pin, "run_ok": receipt["ok"],
         "outcome": receipt["outcome"], "cleanup": receipt["cleanup"], "resumed": "resumed" in stages,
-        "service_complete": services is not None and services["complete"],
+        "service_complete": "resumed" in stages and services is not None and services["complete"],
         "observations": None,
     }
     if services is not None:

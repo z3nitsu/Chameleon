@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import socket
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic
 import unittest
 
@@ -206,7 +206,10 @@ class QmpMonitorTests(unittest.TestCase):
             self.assertEqual(channel.fileno(), -1)
 
     def test_diskless_refuses_an_event_queued_after_the_final_status_read(self):
+        from test_application_group import channel as service_channel
+
         status_read, queued = Event(), Event()
+        service = service_channel(Barrier(1))
 
         def scenario(peer):
             peer.negotiate()
@@ -221,13 +224,20 @@ class QmpMonitorTests(unittest.TestCase):
             peer.expect_closed()
 
         def final_check():
+            service.release()
             status_read.set()
             self.assertTrue(queued.wait(2))
 
-        with self.script(scenario) as channel, self.monitor(channel) as monitor:
+        service.stream, endpoint = socket.socketpair()
+        service.stream.settimeout(0.25)
+        with service.stream, endpoint, self.script(scenario) as channel, self.monitor(channel) as monitor:
             monitor.require_diskless_q35(self.budget())
+            service.start(self.budget())
             with self.assertRaises(QmpMonitorError):
                 monitor.resume_paused(self.budget(), before_continue=final_check)
+            endpoint.close()
+            self.assertEqual(service.finish(resumed=False), {"complete": False, "attempts": []})
+            self.assertFalse(service.complete)
 
     def test_unsafe_status_never_sends_cont_and_disables_the_adopted_monitor(self):
         for status, running in (("running", True), ("inmigrate", False), ("shutdown", False)):

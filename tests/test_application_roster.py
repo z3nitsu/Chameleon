@@ -51,7 +51,7 @@ class RosterTests(unittest.TestCase):
         save(self.path, canonical_json(dict(ok=True, execution_allowed=False, plan_sha256=self.pin, plan=manifest)))
         self.alpha = self.member("alpha", index=0)
 
-    def member(self, name="beta", *, index=1, signal=False, boot=None, late=False, **admission):
+    def member(self, name="beta", *, index=1, signal=False, boot=None, late=False, refused=False, **admission):
         records = records_for(name, signal)
         receipt = json.loads(records["receipt.json"])
         start = json.loads(records["start.json"])
@@ -67,6 +67,13 @@ class RosterTests(unittest.TestCase):
         identity.update(admission)
         stages["admitted"]["facts"].update(identity)
         stages["retired"]["facts"]["services"] = dict(complete=True, attempts=[observation(BASE)])
+        if refused:
+            # Earlier controllers could record a clean EOF after a refused continue.
+            del stages["resumed"], records["resumed.json"]
+            stages["retired"]["facts"]["services"]["attempts"] = []
+            records["console.raw"] = b""
+            receipt.update(ok=False, result=None, outcome="provider-error",
+                           console_bytes=0, console_sha256=sha256(b"").hexdigest())
         for stage, event in stages.items():
             if late and stage in ("admitted", "resumed", "retired"):
                 event["time_ns"] += 2
@@ -98,6 +105,14 @@ class RosterTests(unittest.TestCase):
                     success = name == "alpha" or not failed
                     self.assertIs(row["run_ok"], success)
                     self.assertEqual(row["outcome"], "completed" if success else "guest-signal")
+
+    def test_legacy_eof_without_resume_is_incomplete_for_both_verifiers(self):
+        beta = self.member(refused=True)
+        self.assertFalse(verify_run(*beta)["service_complete"])
+        report = verify_shared(self.path, self.pin, [self.alpha, beta])
+        self.assertFalse(report["group_ok"])
+        self.assertFalse(report["machines"]["beta"]["service_complete"])
+        self.assertTrue(report["machines"]["alpha"]["service_complete"])
 
     def test_missing_duplicate_and_stale_pins(self):
         beta = self.member()

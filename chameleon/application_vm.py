@@ -167,6 +167,7 @@ def provision(
                 record("retired", {"reaped": True})
                 raise
             stack.callback(os.close, pidfd)
+            resumed = False
 
             def retire() -> None:
                 facts = {"reaped": True}
@@ -174,7 +175,7 @@ def provision(
                     _retire_owned_child(child, pidfd)
                 finally:
                     if channel:
-                        facts["services"] = channel.finish()
+                        facts["services"] = channel.finish(resumed=resumed)
                 record("retired", facts)
 
             stack.callback(retire)
@@ -214,6 +215,7 @@ def provision(
             budget.check()
             qmp.resume_paused(budget, before_continue=channel.release if channel else None)
             record("resumed", {"acknowledged": True})
+            resumed = True
             _wait_child_clean_exit(child, pidfd, identity.pid, budget)
     if channel and not channel.complete:
         raise ContainmentRejected("Service collection did not finish cleanly")

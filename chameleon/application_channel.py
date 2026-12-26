@@ -154,7 +154,7 @@ class ServiceChannel:
                 self.complete = False
                 self.admission.abort()
 
-    def finish(self) -> dict:
+    def finish(self, *, resumed: bool = False) -> dict:
         if not self._released.is_set():
             self._stopped.set()
         if self.worker is not None and self.worker.ident is not None:
@@ -165,5 +165,7 @@ class ServiceChannel:
                 # descriptor. Hold its lease until the final writer has stopped.
                 self.worker.join()
                 self.complete = False
+        # A quiet EOF can also follow a refused or unacknowledged continue.
+        self.complete = self.complete and resumed is True
         return {"complete": self.complete, "attempts": list(self.port.attempts),
                 **({"tls_starts": list(self.tls_starts)} if self.tls_starts else {})}
