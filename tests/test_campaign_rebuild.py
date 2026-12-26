@@ -17,6 +17,7 @@ from chameleon import campaign_rebuild
 from chameleon.application_campaign import verify_campaign
 from chameleon.application_deadline import WriteTimeout
 from chameleon.application_recovery import lock_root
+from chameleon.campaign_diagnosis import diagnose_campaign
 from chameleon.campaign_rebuild import rebuild_campaign
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
@@ -248,6 +249,30 @@ class CampaignRebuildTests(unittest.TestCase):
         self.interrupt(shared_fixture)
         (self.output / "session-04.json").unlink()
         self.refused(campaign_sha256=self.pin)
+
+    def test_reordering_valid_repeats_breaks_both_independent_pins(self):
+        for fixture, prefix in ((standalone_fixture, "attempt"), (shared_fixture, "session")):
+            with self.subTest(prefix=prefix):
+                root = self.root / prefix
+                root.mkdir(mode=0o700)
+                self.output, self.evidence = root / "reports", root / "evidence"
+                self.output.mkdir(mode=0o700)
+                self.evidence.mkdir(mode=0o700)
+                self.interrupt(fixture)
+                records = json.loads(self.expected["campaign.json"])
+                del records["comparisons"]
+                records.pop("kind", None)
+                digest = sha256(canonical_json(records)).hexdigest()
+                for path in self.output.glob("comparison-*"):
+                    path.unlink()
+                first, second = (self.output / f"{prefix}-{n:02}.json" for n in (1, 2))
+                first.write_bytes(self.expected[second.name])
+                second.write_bytes(self.expected[first.name])
+                diagnosis = diagnose_campaign(self.output, self.evidence, self.plan)
+                self.assertEqual(diagnosis["issues"], ["index-absent"])
+                self.assertTrue(all(row["evidence"] == "matched" for row in diagnosis["sessions"]))
+                self.refused(records_sha256=digest)
+                self.refused(campaign_sha256=self.pin)
 
     def test_modified_surviving_report(self):
         self.interrupt()
