@@ -361,15 +361,48 @@ A launch capacity refusal happens before automatic recovery. The interrupted jou
 
 New journals add a version 1 `integrity` object to the start record, lifecycle events, service checkpoints and receipt. Its SHA-256 covers the canonical JSON object with that field omitted. The start record binds the plan digest and requires checksums on subsequent records. Retirement also binds the complete pre-retirement inventory in `journal_sha256`, a digest of the canonical mapping from filename to SHA-256. This includes the final console and any installed service and TLS checkpoints. Unpublished staging files are excluded. Recovery compares the surviving inventory before accepting a receipt and checks installed bytes again across the final rename.
 
-On an integrity mismatch or a serious storage error during a locked operation, the controller attempts to persist `.quarantine.json` in the run root. It also blocks capacity admission and automatic recovery for marked roots. A shared failure can mark multiple participating roots. Independent run roots remain usable. Verification commands remain read-only and cannot clear quarantine.
+On an integrity mismatch or a serious storage error during a locked operation, the controller records quarantine in the [independent storage directory](#enroll-independent-quarantine-storage) when enrolled. It blocks capacity admission and automatic recovery for marked roots. A shared failure can mark multiple participating roots. Independent run roots remain usable. Verification commands remain read-only and cannot clear quarantine.
 
 1. Stop launches on the affected storage. Preserve original media, markers, journals and independently retained digests. Check mount identities and filesystem health. If the device is failing, perform inspection on a trusted copy.
 2. Restore only independently verified bytes and the original storage identity. Do not edit checksums or delete markers. If trustworthy restoration is impossible, keep the evidence isolated and enroll a fresh root for future runs.
 3. Run [shared recovery](#recover-an-admitted-session) with the original roster or `application recover` for an individual root. A verified explicit retry removes the marker and syncs its directory. A failed clearance leaves recovery blocked. Check every returned digest against independent pins, including a previously finalized run that is now idle.
 
-If the run root cannot record the marker, the controller attempts a fallback in the operator's [reservation directory](#estimate-shared-guest-capacity), keyed by the absolute root path. This fallback depends on the same operator, path and temporary directory surviving. It can disappear during cleanup or reboot. If neither location can record quarantine, keep the storage isolated manually. The controller never remounts a filesystem or repairs corrupted bytes.
+For unenrolled roots or a failed independent write, the controller tries `.quarantine.json` in the run root, then the operator's [reservation directory](#estimate-shared-guest-capacity). That last fallback depends on the same operator, absolute root path and temporary directory surviving. It can disappear during cleanup or reboot. If persistence fails, isolate the storage manually. The controller never remounts a filesystem or repairs corrupted bytes.
 
 Legacy journals retain their original checks. Checksums cannot authenticate the writer, prove what happened before the first capture or recover missing data. When the final console cannot be read at retirement, a null retirement digest preserves the cleanup observation and blocks reuse of that evidence.
+
+### Enroll independent quarantine storage
+
+Provision an existing private directory owned by the unprivileged Linux operator, mode 0700, on a persistent ext4, XFS, Btrfs or F2FS filesystem. Give it a separate failure domain from the run roots. The controller checks device and filesystem IDs. Only the operator can verify independence of the underlying disks, controller, power and backups.
+
+Set the absolute path in the environment of every participating controller and recovery command. Enroll each run root separately. All roots used with this setting require enrollment, including every member of a shared session.
+
+```sh
+export CHAMELEON_STORAGE_STATE=/mnt/recovery/chameleon
+python -m chameleon application enroll-storage "$private/runs"
+python -m chameleon application storage-health "$private/runs"
+```
+
+Enrollment binds both directory identities and paths, the operator and a random token. Save `enrollment_sha256` independently. Repeating the command resumes interrupted enrollment. A missing setting on an enrolled root, mismatched records, a replaced directory or a missing peer blocks use. Preserve the enrollment on both filesystems. Unenrolled roots retain their original behaviour when the setting is absent.
+
+Enrolled launches and explicit recovery automatically test both filesystems under the run-root lease. Each probe creates a unique checksummed payload, syncs it, publishes it without replacement, reads back the installed bytes, removes the verified file and syncs its directory. Allow space for this operation on each volume. A failed probe blocks the operation. Capacity estimates remain read-only. The standalone `storage-health` command also writes probes. Its `ok` indicates successful checks and `quarantined` reports whether a separate restriction remains. A successful probe cannot clear a restriction or establish physical disk health.
+
+### Resume an interrupted filesystem repair
+
+Before taking a journal volume offline, stop all users of that volume and preserve independent backups and pins. Run the following command for **each** affected root while its original mount and enrollment are still accessible.
+
+```sh
+python -m chameleon application begin-repair "$private/runs"
+```
+
+Retain the returned `repair_sha256` outside both volumes. A pending record blocks launches, probes and both recovery commands for that root. Repeating `begin-repair` returns the same pin. The operator performs any necessary offline repair separately. After an interruption, confirm that the external repair completed and independently check the unmounted volume before bringing it back. Restore the original identities and compare the retained evidence against the independent pins.
+
+```sh
+python -m chameleon application finish-repair "$private/runs" --repair-sha256 "$repair_sha256"
+python -m chameleon application recover "$private/runs"
+```
+
+For an admitted group, finish every affected root, then use [shared recovery](#recover-an-admitted-session) with the original roster in place of individual recovery. Finishing checks the pin, active directory identity and both filesystems. It atomically moves the intent to a rechecked state that still blocks admission. Repeat with the same pin if the reply was lost. Explicit recovery verifies surviving evidence and rechecks storage before clearing the markers. Repeat recovery after interruption and check all original receipt pins, even when the result is idle. If a required identity or record is lost, keep the volume isolated.
 
 ### Recover from storage exhaustion
 
@@ -444,6 +477,14 @@ Exercise two later read-only transitions on fresh disks. Remount one volume afte
 Use the same [persistent disk setup](#qualify-shared-recovery-on-persistent-disks). Preserve independent file hashes before the first restart. Within the isolated controller VM, resolve a single allocated directory block of the second member's active journal, synchronize storage, temporarily map only that block to the error target and evict cached directory data. Require a kernel I/O error during recovery. Restore the mapping before checking the original bytes. Abort if the target block cannot be identified uniquely.
 
 On fresh volumes, change one byte in the retired console or one digit in a valid owner record or installed receipt without changing the length. Require refusal on repeated recovery attempts and preserve the damaged bytes until inspected. Restore the exact originals from the test fixture. Check that admission stays blocked, recover the independent group, then restart the controller again. A durable marker must still block admission. Explicitly recover the affected roster, verify each receipt and the interrupted TLS prefix, then repeat for an idle result. Verify that every marker cleared and all surviving input hashes match. Check each unmounted filesystem read-only.
+
+### Qualify independent quarantine and repair
+
+Add a fifth preallocated disk to the [four-journal test](#qualify-shared-recovery-on-persistent-disks) for independent state. Mount the separate state volume persistently and enroll each root. Require two independent application groups and a fresh temporary directory at each boot.
+
+1. Remount one journal read-only before shared recovery. On fresh disks, repeat with a write error on one allocated data block of the health probe during file sync. Require an independent marker, no receipt changes and successful recovery of the unaffected group. Restart the controller with healthy media. Confirm admission still fails until explicit recovery.
+2. On new media, create two disposable files outside the journals. Pin a repair with `begin-repair`, power off the controller, confirm the image is detached and preserve the original hashes. Use an isolated test image with known link-count errors restricted to those two files. Interrupt the offline checker at its second correction. Confirm outstanding errors with a read-only check, complete the repair, verify both files and require a clean read-only check before reboot.
+3. Confirm the pending repair still blocks both individual and shared recovery. Reject a mismatched pin, repeat the correct finish and restart before explicit recovery. Repeat on fresh disks with a cut after the last journal rename but before clearing the rechecked marker. Verify all original journal hashes, the recovered receipt pins, idle retries and final admission.
 
 ### Qualify recovery after a controller VM loses power
 
