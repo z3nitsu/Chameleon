@@ -53,6 +53,17 @@ def _lock(fd: int, wait: float = 0) -> bool:
             sleep(0.01)
 
 
+def operator_pool(stack: ExitStack, *, create: bool) -> tuple[int, int | None]:
+    """Pin the operator's private coordination directory under the sticky parent."""
+    flags, _ = _linux_flags()
+    parent = os.open(_PARENT, flags)
+    stack.callback(os.close, parent)
+    info = os.fstat(parent)
+    if info.st_uid != 0 or not info.st_mode & stat.S_ISVTX:
+        raise ConfigurationError("Require a root-owned sticky temporary directory")
+    return parent, _directory(stack, parent, pool_path(os.geteuid()).name, flags, create)
+
+
 class GuestReservations:
     """One lock per guest, retained by the controller through worker shutdown."""
 
@@ -73,19 +84,14 @@ class GuestReservations:
         try:
             flags, _ = _linux_flags()
             with ExitStack() as scan, ExitStack() as selected:
-                parent = os.open(_PARENT, flags)
-                scan.callback(os.close, parent)
-                info = os.fstat(parent)
-                if info.st_uid != 0 or not info.st_mode & stat.S_ISVTX:
-                    raise ConfigurationError("Require a root-owned sticky temporary directory")
-                name = pool_path(os.geteuid()).name
-                pool = _directory(scan, parent, name, flags, bool(count))
+                parent, pool = operator_pool(scan, create=bool(count))
                 if pool is None:
                     if self._held:
                         raise ConfigurationError("Shared guest reservation disappeared")
                     return 0
                 if not _lock(pool, wait=2):
                     raise ConfigurationError("Shared guest admission is busy")
+                name = pool_path(os.geteuid()).name
                 if not os.path.samestat(os.fstat(pool), os.stat(name, dir_fd=parent, follow_symlinks=False)):
                     raise ConfigurationError("Shared guest reservation directory changed")
                 others = 0
