@@ -37,6 +37,12 @@ class ReplicaTests(unittest.TestCase):
     def restore(self):
         return archive.restore_backup(self.primary, self.target, self.pin, replicas=[self.replica])
 
+    def record_install(self, *args, **kwargs):
+        # The publication worker has its own address space.
+        with (self.fixture.base / "installs").open("a") as stream:
+            print("attempt", file=stream)
+        raise OSError(errno.EDQUOT, "quota")
+
     def console(self, tree, index=0):
         return tree / self.fixture.sources[index] / self.fixture.runs[index][0].name / "console.raw"
 
@@ -102,9 +108,11 @@ class ReplicaTests(unittest.TestCase):
                         raise ConfigurationError("overlap")
 
                 with self.subTest(copy=copy, domain=name), patch.object(archive.registry, "_check_devices", check):
-                    with patch.object(archive, "_install") as install, self.assertRaisesRegex(ConfigurationError, "overlap"):
+                    with patch.object(archive, "_install", self.record_install), self.assertRaisesRegex(
+                        ConfigurationError, "overlap"
+                    ):
                         self.restore()
-                    install.assert_not_called()
+                    self.assertFalse((self.fixture.base / "installs").exists())
 
     def test_loss_between_bindings_resumes_from_replica_without_reinstalling(self):
         self.replicate()
@@ -121,9 +129,9 @@ class ReplicaTests(unittest.TestCase):
         tree, = self.fixture.base.glob(".restoring-*")
         mapping = (tree / "restoration.json").read_bytes()
         self.primary.rename(self.primary.with_suffix(".offline"))
-        with patch.object(archive, "_install") as install:
+        with patch.object(archive, "_install", self.record_install):
             result = self.restore()
-        install.assert_not_called()
+        self.assertFalse((self.fixture.base / "installs").exists())
         self.assertEqual(result["source_index"], 1)
         self.assertEqual((self.target / "restoration.json").read_bytes(), mapping)
         self.assertEqual(result, self.restore())
@@ -170,9 +178,9 @@ class ReplicaTests(unittest.TestCase):
             archive.restore_backup(self.primary, self.target, "0" * 64, replicas=[self.replica])
         self.console(self.primary).write_bytes(b"bad alpha")
         self.console(self.replica, 1).write_bytes(b"bad beta")
-        with patch.object(archive, "_install") as install, self.assertRaises(ConfigurationError):
+        with patch.object(archive, "_install", self.record_install), self.assertRaises(ConfigurationError):
             self.restore()
-        install.assert_not_called()
+        self.assertFalse((self.fixture.base / "installs").exists())
         self.assertFalse(self.target.exists())
 
     def test_fallback_cannot_write_under_or_over_an_archive_path(self):
@@ -186,10 +194,9 @@ class ReplicaTests(unittest.TestCase):
 
     def test_destination_quota_error_does_not_trigger_another_install(self):
         self.replicate()
-        error = OSError(errno.EDQUOT, "quota")
-        with patch.object(archive, "_install", side_effect=error) as install, self.assertRaises(ConfigurationError):
+        with patch.object(archive, "_install", self.record_install), self.assertRaises(ConfigurationError):
             self.restore()
-        install.assert_called_once()
+        self.assertEqual((self.fixture.base / "installs").read_text().splitlines(), ["attempt"])
         self.assertFalse(self.target.exists())
 
     def test_replication_write_failure_never_publishes_partial_archive(self):

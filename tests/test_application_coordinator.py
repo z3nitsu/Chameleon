@@ -3,11 +3,13 @@
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from chameleon import application_coordinator as coordinator
 from chameleon.application_capacity import MAX_GUESTS
@@ -27,7 +29,9 @@ def inventory(*groups):
 
 
 def coordinate(raw):
-    return coordinator._coordinate(coordinator._inventory(raw, sha256(raw).hexdigest()))
+    budget = Mock(expired=False)
+    budget.run.side_effect = lambda action, **limits: action(lambda: None)
+    return coordinator._coordinate(coordinator._inventory(raw, sha256(raw).hexdigest()), budget)
 
 
 class CoordinatorTests(unittest.TestCase):
@@ -105,3 +109,75 @@ class CoordinatorTests(unittest.TestCase):
         self.recover.assert_not_called()
         self.recover.return_value = {"ok": True, "group_ok": True, "recovered": []}
         self.assertTrue(coordinator.recover_groups(path, pin)["ok"])
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid(), "unprivileged Linux operator required")
+class CoordinatorDeadlineTests(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.path = base / "inventory.json"
+        self.attempts = base / "attempts"
+        self.first, self.second = group(1), group(2)
+        self.write_inventory(inventory(self.first, self.second))
+        self.blocked = self.first["session"]
+
+        def recover(plan, pin, session, members, *, enrollments):
+            with self.attempts.open("a") as stream:
+                print(session, file=stream)
+            if session == self.blocked:
+                time.sleep(30)
+            return {"ok": True, "group_ok": True, "recovered": []}
+
+        self.enterContext(patch.object(coordinator, "recover_shared", recover))
+
+    def write_inventory(self, raw):
+        self.path.write_bytes(raw)
+        self.path.chmod(0o600)
+        self.pin = sha256(raw).hexdigest()
+
+    def test_stalled_session_does_not_block_independent_session(self):
+        result = coordinator.recover_groups(self.path, self.pin, timeout=5, group_timeout=1)
+        self.assertFalse(result["ok"])
+        self.assertEqual([(item["session"], item["status"]) for item in result["groups"]],
+                         [(self.first["session"], "timed_out"), (self.second["session"], "verified")])
+        self.assertEqual(self.attempts.read_text().splitlines(), [self.first["session"], self.second["session"]])
+
+    def test_total_deadline_prevents_second_attempt(self):
+        start = time.monotonic()
+        result = coordinator.recover_groups(self.path, self.pin, timeout=1, group_timeout=10)
+        self.assertLess(time.monotonic() - start, 4)
+        self.assertFalse(result["ok"])
+        self.assertEqual([item["status"] for item in result["groups"]], ["timed_out", "not_attempted"])
+        self.assertEqual(self.attempts.read_text().splitlines(), [self.first["session"]])
+
+    def test_stalled_inventory_never_starts_recovery(self):
+        started = self.path.with_suffix(".reading")
+        read = coordinator.read_operator_file
+
+        def stall(*args, **kwargs):
+            started.touch()
+            time.sleep(30)
+            return read(*args, **kwargs)
+
+        start = time.monotonic()
+        with patch.object(coordinator, "read_operator_file", stall), self.assertRaises(ConfigurationError):
+            coordinator.recover_groups(self.path, self.pin, timeout=1, group_timeout=10)
+        self.assertLess(time.monotonic() - start, 4)
+        self.assertTrue(started.exists())
+        self.assertFalse(self.attempts.exists())
+        self.assertEqual(sha256(self.path.read_bytes()).hexdigest(), self.pin)
+
+    def test_full_size_pinned_inventory(self):
+        self.write_inventory(inventory(self.second).ljust(256 * 1024, b" "))
+        result = coordinator.recover_groups(self.path, self.pin, timeout=3600, group_timeout=3600)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["groups"][0]["status"], "verified")
+        self.assertEqual(self.attempts.read_text().splitlines(), [self.second["session"]])
+
+    def test_invalid_deadlines_do_not_start_recovery(self):
+        self.blocked = None
+        for key in ("timeout", "group_timeout"):
+            for value in (True, 0, -1, 3601, 1.0, "1"):
+                with self.subTest(key=key, value=value), self.assertRaises(ConfigurationError):
+                    coordinator.recover_groups(self.path, self.pin, **{key: value})
+        self.assertFalse(self.attempts.exists())

@@ -100,6 +100,10 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     groups = intake.add_parser("recover-groups", help="Reconcile independent witnessed sessions", allow_abbrev=False)
     groups.add_argument("inventory", type=Path, help="Private recovery inventory")
     groups.add_argument("--sha256", required=True, action="append", help="Reviewed digest of exact inventory bytes")
+    groups.add_argument("--group-timeout", type=int, action="append", metavar="SECONDS",
+                        help="Limit each inventory read or session (default 30 seconds)")
+    groups.add_argument("--timeout", type=int, action="append", metavar="SECONDS",
+                        help="Total recovery deadline (default 120 seconds)")
     archive = intake.add_parser("backup-runs", help="Archive pinned, retired guest journals", allow_abbrev=False)
     archive.add_argument("backup", type=Path, help="New directory on independent backup storage")
     archive.add_argument("--run", required=True, action="append", nargs=2, metavar=("DIRECTORY", "RECEIPT_SHA256"))
@@ -117,6 +121,10 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             operation.add_argument("--replica", type=Path, action="append",
                                    help="Additional backup to audit or try in order (repeat up to 15 times)")
         operation.add_argument("--sha256", required=True, action="append", help="Previously retained backup digest")
+        operation.add_argument("--source-timeout", type=int, action="append", metavar="SECONDS",
+                               help="Limit each read or placement check (default 10 seconds)")
+        operation.add_argument("--timeout", type=int, action="append", metavar="SECONDS",
+                               help="Total backup operation deadline (default 120 seconds)")
     for action, description in (
         ("enroll-storage", "Bind a run root to CHAMELEON_STORAGE_STATE on a separate volume"),
         ("storage-health", "Probe both enrolled filesystems without clearing quarantine"),

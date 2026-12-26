@@ -7,6 +7,7 @@ import re
 import sys
 
 from .application_capacity import MAX_GUESTS
+from .application_deadline import DEFAULT_TIMEOUT, Deadline, Grant, ReadTimeout, WriteTimeout
 from .application_roster import recover_shared
 from .config import ConfigurationError, decode_json_object
 from .operator_files import read_operator_file
@@ -51,25 +52,45 @@ def _inventory(raw: bytes, pin: str) -> list[dict]:
         raise ConfigurationError("Invalid recovery inventory or overlapping sessions") from exc
 
 
-def _coordinate(groups: list[dict]) -> dict:
+def _reconcile(group: dict, grant: Grant) -> dict:
+    session = group["session"]
+    members = [(Path(item["root"]), item["run_id"]) for item in group["members"]]
+    pins = {Path(item["root"]): item["enrollment_sha256"] for item in group["members"]}
+    grant()
+    try:
+        report = recover_shared(Path(group["plan"]), group["plan_sha256"], session, members, enrollments=pins)
+    except (ConfigurationError, OSError):
+        return {"session": session, "status": "blocked"}
+    status = "recovered" if report["recovered"] else "verified"
+    return {"session": session, "status": status, "report": report}
+
+
+def _coordinate(groups: list[dict], budget: Deadline) -> dict:
     results = []
     for group in groups:
-        session = group["session"]
-        members = [(Path(item["root"]), item["run_id"]) for item in group["members"]]
-        pins = {Path(item["root"]): item["enrollment_sha256"] for item in group["members"]}
-        try:
-            report = recover_shared(Path(group["plan"]), group["plan_sha256"], session, members, enrollments=pins)
-        except (ConfigurationError, OSError):
-            results.append({"session": session, "status": "blocked"})
-            continue
-        status = "recovered" if report["recovered"] else "verified"
-        results.append({"session": session, "status": status, "report": report})
-    return {"ok": all(item["status"] != "blocked" for item in results), "groups": results}
+        if budget.expired:
+            result = {"session": group["session"], "status": "not_attempted"}
+        else:
+            try:
+                result = budget.run(lambda grant: _reconcile(group, grant), writable=True, limit_writes=True)
+            except (ReadTimeout, WriteTimeout):
+                result = {"session": group["session"], "status": "timed_out"}
+        results.append(result)
+    return {"ok": all(item["status"] in ("recovered", "verified") for item in results), "groups": results}
 
 
-def recover_groups(path: Path, pin: str) -> dict:
+def _read_selection(path: Path, pin: str) -> dict:
+    raw = read_operator_file(path, limit=_LIMIT, label="recovery inventory", private=True)
+    return {"groups": _inventory(raw, pin)}
+
+
+def recover_groups(path: Path, pin: str, *, timeout: int = DEFAULT_TIMEOUT, group_timeout: int = 30) -> dict:
     """Validate every selection before allowing the first independent reconciliation."""
     if sys.platform != "linux":
         raise ConfigurationError("Group recovery requires Linux")
-    raw = read_operator_file(path, limit=_LIMIT, label="recovery inventory", private=True)
-    return _coordinate(_inventory(raw, pin))
+    try:
+        budget = Deadline(timeout, group_timeout)
+        selection = budget.run(lambda _: _read_selection(path, pin))
+        return budget.report(_coordinate(selection["groups"], budget))
+    except OSError as exc:
+        raise ConfigurationError("Group recovery supervision failed. Verify storage before retrying") from exc

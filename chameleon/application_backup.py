@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from . import application_registry as registry
 from . import boot_artifacts as boot
+from .application_deadline import DEFAULT_SOURCE_TIMEOUT, DEFAULT_TIMEOUT, Deadline, Grant, ReadTimeout
 from .application_integrity import checked, protected
 from .application_packets import SERVICE_COLLECTORS
 from .application_quarantine import require_healthy
@@ -312,12 +313,22 @@ def _separate(left: int, right: int) -> None:
     registry._check_devices(right, left)
 
 
-def replicate_backup(backup: Path, destination: Path, pin: str) -> dict:
+def replicate_backup(
+    backup: Path, destination: Path, pin: str, *, source_timeout: int = DEFAULT_SOURCE_TIMEOUT,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> dict:
     """Copy one verified snapshot to independent storage without replacing any existing entry."""
-    with _operation(), ExitStack() as stack:
+    with _operation():
+        budget = Deadline(timeout, source_timeout)
         target = private_path(destination, "replica")
         path, = _locations(backup, None, pin, target)
+        return budget.run(lambda grant: _replicate(path, target, pin, grant), writable=True)
+
+
+def _replicate(path: Path, target: Path, pin: str, grant: Grant) -> dict:
+    with _operation(), ExitStack() as stack:
         vault, snapshot, raw = _source(stack, path, pin)
+        grant()
         parent = registry._auxiliary(stack, str(target.parent))
         _separate(vault, parent)
         created = not registry._present(parent, target.name)
@@ -330,77 +341,162 @@ def replicate_backup(backup: Path, destination: Path, pin: str) -> dict:
         return {**_report(verified, pin), "created": created}
 
 
-def verify_backup(backup: Path, pin: str, *, replicas: list[Path] | None = None) -> dict:
-    """Audit all requested copies. A usable copy alone does not establish redundancy."""
+def _verify(path: Path, pin: str) -> dict:
     with _operation(), ExitStack() as stack:
+        vault, snapshot, _ = _source(stack, path, pin)
+        info = os.fstat(vault)
+        return {"report": _report(snapshot, pin), "identity": [info.st_dev, info.st_ino]}
+
+
+def _audit_copy(path: Path, pin: str) -> dict:
+    try:
+        return _verify(path, pin)
+    except ConfigurationError:
+        return {}
+
+
+def _audit_devices(verified: dict[Path, list[int]]) -> dict:
+    try:
+        _check_audit_devices(verified)
+    except ConfigurationError:
+        return {"independent": False}
+    return {"independent": True}
+
+
+def _check_audit_devices(verified: dict[Path, list[int]]) -> None:
+    with _operation(), ExitStack() as stack:
+        devices = []
+        for path, identity in verified.items():
+            vault = _open(stack, path)
+            info = os.fstat(vault)
+            _require(identity == [info.st_dev, info.st_ino])
+            for previous in devices:
+                _separate(previous, vault)
+            devices.append(vault)
+
+
+def verify_backup(
+    backup: Path, pin: str, *, replicas: list[Path] | None = None, source_timeout: int = DEFAULT_SOURCE_TIMEOUT,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> dict:
+    """Audit all requested copies. A usable copy alone does not establish redundancy."""
+    with _operation():
+        budget = Deadline(timeout, source_timeout)
         paths = _locations(backup, replicas, pin)
         if not replicas:
-            snapshot, _, _ = _load(paths[0], pin)
-            return _report(snapshot, pin)
-        copies = []
-        devices = []
-        independent = True
-        for path in paths:
+            return budget.run(lambda _: _verify(paths[0], pin))["report"]
+        verified = {}
+        for index, path in enumerate(paths):
             try:
-                vault, _, _ = _source(stack, path, pin)
-            except ConfigurationError:
-                copies.append(False)
+                result = budget.run(lambda _: _audit_copy(path, pin))
+            except ReadTimeout:
+                budget.timed_out.append(index)
                 continue
-            copies.append(True)
+            if result:
+                verified[path] = result["identity"]
+        independent = False
+        if len(verified) >= 2:
             try:
-                with _operation():
-                    for previous in devices:
-                        _separate(previous, vault)
-            except ConfigurationError:
-                independent = False
-            devices.append(vault)
-        return {"ok": all(copies) and independent, "backup_sha256": pin, "verified_copies": copies,
-                "independent": independent and len(devices) >= 2}
+                independent = budget.run(lambda _: _audit_devices(verified))["independent"]
+            except ReadTimeout:
+                pass
+        copies = [path in verified for path in paths]
+        return budget.report({"ok": all(copies) and independent, "backup_sha256": pin,
+                              "verified_copies": copies, "independent": independent})
 
 
-def _select(stack: ExitStack, paths: list[Path], pin: str) -> tuple[int, int, _Snapshot, bytes]:
-    for index, path in enumerate(paths):
-        try:
-            return index, *_source(stack, path, pin)
-        except ConfigurationError:
-            if len(paths) == 1:
-                raise
-    raise ConfigurationError("No complete backup matches the retained digest")
-
-
-def _check_restore_devices(
-    stack: ExitStack, paths: list[Path], index: int, vault: int, target: Path, parent: int,
-) -> None:
-    """Keep accessible copies, including damaged evidence, off all writable storage."""
+def _domains(stack: ExitStack, target: Path) -> tuple[list[int], list[list[int]]]:
+    parent = registry._auxiliary(stack, str(target.parent))
     _, peers = registry._domains(stack, target, parent)
     _require(len(peers) == 2)
-    for position, path in enumerate(paths):
-        if position == index:
-            copy = vault
+    directories = [parent, *peers]
+    identities = []
+    for fd in directories:
+        info = os.fstat(fd)
+        identities.append([info.st_dev, info.st_ino, os.fstatvfs(fd).f_fsid])
+    return directories, identities
+
+
+def _enclosing_volume(stack: ExitStack, path: Path) -> int:
+    # A stalled directory lookup cannot be retried in the winning worker. Its
+    # private parent proves placement only if no mount intervenes at this entry.
+    parent = registry._auxiliary(stack, str(path.parent))
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+        for line in mounts:
+            point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4])
+            _require(not Path(point).is_relative_to(path))
+    return parent
+
+
+def _placement(path: Path, target: Path, *, enclosing: bool = False) -> dict:
+    with _operation(), ExitStack() as stack:
+        directories, identities = _domains(stack, target)
+        if enclosing:
+            copy = _enclosing_volume(stack, path)
         else:
             try:
                 copy = _open(stack, path)
             except OSError as exc:
-                # Skip offline media only. Permission and resource failures must
-                # never silently disable the separation check.
-                if exc.errno in (errno.ENOENT, errno.EIO, errno.ENODEV, errno.ENXIO, errno.ESTALE, errno.ETIMEDOUT):
-                    continue
-                raise
-        for directory in (parent, *peers):
+                if exc.errno not in (errno.ENOENT, errno.EIO, errno.ENODEV, errno.ENXIO, errno.ESTALE, errno.ETIMEDOUT):
+                    raise
+                return {"domains": identities, "available": False}
+        for directory in directories:
             registry._check_devices(copy, directory)
+        return {"domains": identities, "available": not enclosing}
 
 
-def restore_backup(backup: Path, destination: Path, pin: str, *, replicas: list[Path] | None = None) -> dict:
-    """Install exact evidence first. Only fresh, verified replacement roots can be enrolled."""
-    with _operation(), ExitStack() as stack:
+def restore_backup(
+    backup: Path, destination: Path, pin: str, *, replicas: list[Path] | None = None,
+    source_timeout: int = DEFAULT_SOURCE_TIMEOUT, timeout: int = DEFAULT_TIMEOUT,
+) -> dict:
+    """Bound source selection and grant at most one worker permission to publish."""
+    with _operation():
+        budget = Deadline(timeout, source_timeout)
         target = private_path(destination, "replacement")
         ready = ".restoring-" + registry._key(target)
         peers = [Path(os.environ[key]) for key in (registry._STATE, registry._WITNESS) if key in os.environ]
         paths = _locations(backup, replicas, pin, target, target.parent / ready, *peers)
-        # No failure after selection may initiate another installation.
-        index, vault, snapshot, raw = _select(stack, paths, pin)
-        parent = registry._auxiliary(stack, str(target.parent))
-        _check_restore_devices(stack, paths, index, vault, target, parent)
+        domains = None
+        available = []
+        for index, path in enumerate(paths):
+            try:
+                placement = budget.run(lambda _: _placement(path, target))
+            except ReadTimeout:
+                budget.timed_out.append(index)
+                placement = budget.run(lambda _: _placement(path, target, enclosing=True))
+            if domains is None:
+                domains = placement["domains"]
+            _require(domains == placement["domains"])
+            if placement["available"]:
+                available.append(index)
+        for index in available:
+            try:
+                result = budget.run(lambda grant: _restore(paths[index], target, pin, ready, domains, grant),
+                                    writable=True)
+            except ReadTimeout:
+                budget.timed_out.append(index)
+                continue
+            if result:
+                if replicas:
+                    result["source_index"] = index
+                return budget.report(result)
+        if budget.timed_out:
+            raise ConfigurationError("Backup sources timed out and no complete copy verified")
+        raise ConfigurationError("No complete backup matches the retained digest")
+
+
+def _restore(path: Path, target: Path, pin: str, ready: str, expected_domains: list[list[int]], grant: Grant) -> dict:
+    with _operation(), ExitStack() as stack:
+        try:
+            vault, snapshot, raw = _source(stack, path, pin)
+        except ConfigurationError:
+            return {}
+        grant()
+        directories, identities = _domains(stack, target)
+        _require(identities == expected_domains)
+        for directory in directories:
+            registry._check_devices(vault, directory)
+        parent = directories[0]
         published = registry._present(parent, target.name)
         if published:
             _require(not registry._present(parent, ready))
@@ -436,7 +532,4 @@ def restore_backup(backup: Path, destination: Path, pin: str, *, replicas: list[
         _require(os.path.samestat(os.fstat(tree), boot._entry_stat(target.name, parent)))
         verified, _, current = _load(target, pin, replacement=True)
         _require(current == bindings)
-        result = {**_report(verified, pin), "enrollments": bindings}
-        if replicas:
-            result["source_index"] = index
-        return result
+        return {**_report(verified, pin), "enrollments": bindings}
