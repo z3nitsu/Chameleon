@@ -26,6 +26,7 @@ from .windows_inputs import INPUT_LIMITS
 
 _LIMITS = {"disk.raw": MAX_DISK_BYTES, "uefi-vars.fd": INPUT_LIMITS["uefi_vars"], "tpm2-00.permall": 16 * 1024**2}
 _STAGING = ".chameleon-cold-"
+_CLAIM = ".chameleon-restore.json"
 _CHUNK = 1024**2
 
 
@@ -73,26 +74,35 @@ class _File:
 
 
 def _check_set(directory: int, files: dict[str, _File]) -> None:
-    _require(_inventory(directory) == files.keys())
+    _require(_inventory(directory, extra=_CLAIM) == files.keys())
     for name, item in files.items():
         item.check(directory, name)
 
 
 def _open_state(
     stack: ExitStack, directory: int, flags: int, mode: int, *, capture: bool, exclusive: bool = False,
+    claim: bytes | None = None,
 ) -> dict[str, _File]:
     import fcntl
 
-    lock = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    claimed = claim is not None
+    _require(not claimed or (not capture and not exclusive and mode == 0o600))
+    lock = fcntl.LOCK_EX if exclusive or claimed else fcntl.LOCK_SH
     fcntl.flock(directory, lock | fcntl.LOCK_NB)
-    names = _inventory(directory)
-    _require(names == _LIMITS.keys() or (capture and names == {*_LIMITS, ".lock"}))
+    names = _inventory(directory, extra=_CLAIM if claimed else None)
+    required = set(_LIMITS)
+    if claimed:
+        required.add(_CLAIM)
+    _require(names == required or ((capture or claimed) and names == required | {".lock"}))
     files = {}
     for name in sorted(names):
         info = boot._entry_stat(name, directory)
+        expected_mode = 0o400 if name == _CLAIM else mode
         _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
-                 and info.st_dev == os.fstat(directory).st_dev and stat.S_IMODE(info.st_mode) == mode)
-        if name == ".lock":
+                 and info.st_dev == os.fstat(directory).st_dev and stat.S_IMODE(info.st_mode) == expected_mode)
+        if name == _CLAIM:
+            _require(claim is not None and info.st_size == len(claim))
+        elif name == ".lock":
             # swtpm leaves an empty lock file after a cold shutdown. Never clone it.
             _require(info.st_size == 0)
         else:
@@ -103,6 +113,9 @@ def _open_state(
         files[name].check(directory, name)
         fcntl.flock(fd, lock | fcntl.LOCK_NB)
         fcntl.lockf(fd, (fcntl.LOCK_EX if writable else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    if claim is not None:
+        _require(os.pread(files[_CLAIM].fd, len(claim) + 1, 0) == claim)
+        files[_CLAIM].check(directory, _CLAIM)
     return files
 
 

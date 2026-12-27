@@ -4,10 +4,12 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
 import stat
+from time import monotonic
 
 from . import boot_artifacts as boot
 from . import windows_snapshot as cold
@@ -20,7 +22,6 @@ from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget, _file_states, _verify_bytes
 
 
-_MARKER = ".chameleon-restore.json"
 _TPM = "tpm2-00.permall"
 _EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 _BASIC_DATA = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
@@ -61,7 +62,7 @@ class RestoredFiles:
         self._budget.check()
         directory = self.state_fd
         boot._check_chain(self._chain, exact_private=False)
-        names = cold._inventory(directory, extra=_MARKER)
+        names = cold._inventory(directory, extra=cold._CLAIM)
         tpm_locked = handoff and ".lock" in names
         if tpm_locked:
             lock = boot._entry_stat(".lock", directory)
@@ -110,6 +111,59 @@ class RestoredFiles:
             raise ConfigurationError(_ERROR) from None
 
 
+def _validate_claim(run_id: str, snapshot_sha256: str) -> None:
+    _require(type(run_id) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id) is not None)
+    _require(type(snapshot_sha256) is str and boot._SHA256.fullmatch(snapshot_sha256) is not None)
+
+
+def _claim_record(
+    directory: os.stat_result, run_id: str, vm_uuid: str, deployment_sha256: str, snapshot_sha256: str,
+) -> bytes:
+    return canonical_json({
+        "schema_version": 1, "kind": "windows-restore-claim", "run_id": run_id,
+        "vm_uuid": vm_uuid, "deployment_sha256": deployment_sha256, "snapshot_sha256": snapshot_sha256,
+        "device": directory.st_dev, "inode": directory.st_ino,
+    })
+
+
+def _check_layout(disk: cold._File) -> None:
+    layout = inspect_gpt(disk.fd, disk.info.st_size)
+    _require({_EFI, _BASIC_DATA} <= {part["type_guid"] for part in layout})
+
+
+def verify_claimed_restore(
+    state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str,
+) -> dict[str, object]:
+    """Compare a consumed copy to its cold pin after independent shutdown verification."""
+    _validate_claim(run_id, snapshot_sha256)
+    plan = read_deployment(deployment, deployment_sha256)["deployment"]
+    budget = Budget(run_id, monotonic() + 7200)
+    try:
+        with ExitStack() as stack:
+            dirs, flags = boot._linux_flags()
+            chain = boot._directory_chain(str(cold._path(state)), os.geteuid(), dirs, stack)
+            root = chain[-1]
+            _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
+            record = _claim_record(root.initial, run_id, plan["vm_uuid"], deployment_sha256, snapshot_sha256)
+            files = cold._open_state(stack, root.fd, flags, 0o600, capture=False, claim=record)
+            manifest, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
+            _require(actual == snapshot_sha256)
+            _check_layout(files["disk.raw"])
+            cold._check_set(root.fd, files)
+            boot._check_chain(chain)
+            budget.check()
+    except TimeoutError:
+        raise ConfigurationError("Claimed restore verification timed out") from None
+    except (boot.BootArtifactError, OSError, OverflowError, ValueError):
+        raise ConfigurationError("Cannot verify the restore claim and unchanged machine state") from None
+    return {
+        "schema_version": 1, "action": "verify-claimed-restore", "ok": True, "run_id": run_id,
+        "deployment_sha256": deployment_sha256, "snapshot_sha256": actual, "files": manifest["files"],
+        "claim_sha256": sha256(record).hexdigest(), "unchanged": True, "reusable": False,
+        "execution_allowed": False, "guest_started": False,
+    }
+
+
 def _claim(
     stack: ExitStack, state: str, plan: dict, deployment_sha256: str, snapshot_sha256: str,
     code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget,
@@ -132,27 +186,22 @@ def _claim(
     manifest, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
     _require(actual == snapshot_sha256)
     pinned = RestoredFiles(profile, chain, files, states, peers, manifest["files"][_TPM]["sha256"], budget)
-    layout = inspect_gpt(profile.disk_fd, profile.disk_bytes)
-    _require({_EFI, _BASIC_DATA} <= {part["type_guid"] for part in layout})
+    _check_layout(files["disk.raw"])
     pinned.recheck()
     boot._check_chain(chain)
     budget.check()
 
     # Consume the restore before exposing any descriptors. Even a partial marker
     # prevents a retry after a crash or an unconfirmed directory sync.
-    record = canonical_json({
-        "schema_version": 1, "kind": "windows-restore-claim", "run_id": budget.run_id,
-        "vm_uuid": profile.vm_uuid, "deployment_sha256": deployment_sha256, "snapshot_sha256": snapshot_sha256,
-        "device": root.initial.st_dev, "inode": root.initial.st_ino,
-    })
-    fd = cold._open(stack, root.fd, _MARKER, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL)
+    record = _claim_record(root.initial, budget.run_id, profile.vm_uuid, deployment_sha256, snapshot_sha256)
+    fd = cold._open(stack, root.fd, cold._CLAIM, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL)
     cold._write_bytes(fd, record, budget)
     os.fchmod(fd, 0o400)
     os.fsync(fd)
     os.fsync(root.fd)
     info = os.fstat(fd)
     _require(info.st_nlink == 1 and os.pread(fd, len(record) + 1, 0) == record)
-    files[_MARKER] = cold._File(fd, info)
+    files[cold._CLAIM] = cold._File(fd, info)
 
     # QEMU acquires its own byte-range locks. Retain the exclusive flock on
     # the restore directory and every original file until both children exit.
@@ -171,8 +220,7 @@ def claim_restored_files(
 ) -> Iterator[RestoredFiles]:
     """Consume one fresh v2 restore. The caller owns the firmware and channel FDs."""
     _check_budget(budget)
-    _require(type(budget.run_id) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", budget.run_id) is not None)
-    _require(type(snapshot_sha256) is str and boot._SHA256.fullmatch(snapshot_sha256) is not None)
+    _validate_claim(budget.run_id, snapshot_sha256)
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     with ExitStack() as stack:
         try:

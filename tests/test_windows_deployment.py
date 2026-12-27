@@ -75,7 +75,7 @@ def replace(args, flag, value):
 
 class DeploymentSyntaxTests(unittest.TestCase):
     def test_misplaced_identity_flags_never_echo_their_values(self):
-        for flag in ("--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid"):
+        for flag in ("--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid", "--run-id"):
             value = "private-identity"
             for args in ([flag, value], [f"{flag}={value}"]):
                 err = StringIO()

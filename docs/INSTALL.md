@@ -199,6 +199,20 @@ Use the returned `profile` to build arguments. Call `recheck()` before handing o
 
 After checking the host processes, use `open_restored_monitor` in `chameleon.qemu_monitor`. It rejects installer profiles and requires exactly the firmware, variable and system disk nodes. Both Windows profiles reject events during QMP negotiation and repeat the hardware checks before the synchronous host approval callback. For a prelaunch inspection only, use `request_quit` while paused and confirm both processes have exited. A successful hardware check grants no permission to start a guest or run an application.
 
+### Check a consumed restore after a paused inspection
+
+After a paused hardware inspection, independently confirm that QEMU and the software TPM have exited. To compare the consumed copy with its original cold snapshot, run the following as the same unprivileged Linux operator. Supply the run ID from the controller journal and the original deployment and snapshot pins.
+
+```sh
+chameleon windows verify-claimed-restore "$USED_STATE" --run-id "$RUN_ID" \
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --snapshot-sha256 "$SNAPSHOT_SHA256"
+```
+
+This read-only command requires the exact claim for this directory and a version 2 snapshot. It acquires nonblocking locks, checks the complete disk, UEFI variables and TPM state, and repeats the partition layout checks. It permits an empty private TPM lock file. A successful receipt includes the claim digest and reports `unchanged: true` and `reusable: false`. The comparison describes current file contents only. Confirm the earlier paused state and shutdown from independent records. The command cannot establish whether a guest ever ran.
+
+Keep the marker and any partial evidence after success or failure. Use a new restore for every subsequent launch. A guest that ran may have changed its storage legitimately.
+
 ### Capture and restore a powered-off Windows guest
 
 Use the Linux CLI as an unprivileged operator. Confirm independently that the VM is powered off, its software TPM has shut down cleanly and no process can change its storage. A paused or suspended machine does not meet this requirement. Keep the original files, snapshot, restored state and receipts private. The commands never boot a machine.

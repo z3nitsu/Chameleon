@@ -15,7 +15,7 @@ _WINDOWS_INPUTS = {
     "--uefi-code": "UEFI firmware code",
     "--uefi-vars": "UEFI variable template",
 }
-_PRIVATE_IDENTITIES = {*_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid"}
+_PRIVATE_IDENTITIES = {*_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid", "--run-id"}
 
 
 def _controller_option(operation: argparse.ArgumentParser) -> None:
@@ -152,7 +152,13 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         "prepare-install", help="Create blank Windows disk and variable storage without booting", allow_abbrev=False,
     )
     prepare.add_argument("destination", help="New machine directory under a private parent")
-    for command in (verify, prepare):
+    claimed = operations.add_parser(
+        "verify-claimed-restore", help="Check a consumed Windows copy after a paused inspection", allow_abbrev=False,
+    )
+    claimed.add_argument("source", help="Powered-off, previously claimed restore directory")
+    claimed.add_argument("--run-id", action=_Once, required=True, help="Independently recorded claim run ID")
+    claimed.add_argument("--snapshot-sha256", action=_Once, required=True, help="Independently retained v2 snapshot digest")
+    for command in (verify, prepare, claimed):
         command.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private plan-deployment receipt")
         command.add_argument("--deployment-sha256", action=_Once, required=True, help="Independently retained deployment digest")
     for option, description in _WINDOWS_INPUTS.items():

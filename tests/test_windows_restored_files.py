@@ -18,7 +18,7 @@ from chameleon.config import ConfigurationError
 from chameleon.controller import Budget, RunCancelled
 from chameleon.evidence_manifest import canonical_json
 from chameleon.windows_installer import RestoredProfile
-from test_windows_deployment import MACHINE, VM_UUID, invoke
+from test_windows_deployment import MACHINE, VM_UUID, invoke, replace
 from test_windows_gpt import disk, entries
 from test_windows_installer_files import CODE, MEDIA, VARS
 
@@ -77,6 +77,110 @@ class WindowsRestoredFileTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError), self.claim(**overrides):
             self.fail("invalid state claimed")
         self.assertEqual({path.name for path in self.state.iterdir()}, STATE.keys())
+
+    def verify_args(self, state=None):
+        return ["verify-claimed-restore", state or self.state, *self.binding, "--snapshot-sha256", self.snapshot,
+                "--run-id", "restore-test"]
+
+    def test_verification_requires_retirement_and_keeps_claim_consumed_with_or_without_lock(self):
+        args = self.verify_args()
+        invoke(*args, expected=1)
+        self.assertEqual({path.name for path in self.state.iterdir()}, STATE.keys())
+        with self.claim() as claimed:
+            invoke(*args, expected=1)
+            claimed.recheck()
+
+        def contents():
+            return {p.name: (p.stat().st_ino, p.stat().st_ctime_ns, p.read_bytes()) for p in self.state.iterdir()}
+
+        marker_digest = sha256((self.state / MARKER).read_bytes()).hexdigest()
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                if locked:
+                    write(self.state / ".lock", b"")
+                before = contents()
+                result = invoke(*args)
+                self.assertIs(result["reusable"], False)
+                self.assertIs(result["unchanged"], True)
+                self.assertEqual(result["run_id"], "restore-test")
+                self.assertEqual(result["claim_sha256"], marker_digest)
+                self.assertEqual(result["snapshot_sha256"], self.snapshot)
+                self.assertEqual(contents(), before)
+                with self.assertRaises(ConfigurationError), self.claim():
+                    self.fail("verification made a consumed restore reusable")
+
+    def test_consumed_copy_cannot_be_recaptured_or_presented_as_a_fresh_restore(self):
+        with self.claim():
+            pass
+        destination = self.root / "recapture"
+        invoke("capture-snapshot", self.state, destination, *self.binding, expected=1)
+        self.assertFalse(destination.exists())
+        invoke("verify-snapshot", self.state, "--restored", *self.binding, "--snapshot-sha256", self.snapshot, expected=1)
+        invoke(*self.verify_args())
+
+    def test_claim_replacement_after_hashing_fails_even_when_identical(self):
+        from chameleon import windows_snapshot
+
+        with self.claim():
+            pass
+        marker = self.state / MARKER
+        duplicate = write(self.root / "duplicate", marker.read_bytes(), 0o400)
+        original = windows_snapshot._snapshot_manifest
+
+        def change(*args):
+            result = original(*args)
+            duplicate.replace(marker)
+            return result
+
+        with patch.object(windows_snapshot, "_snapshot_manifest", side_effect=change) as check:
+            invoke(*self.verify_args(), expected=1)
+        check.assert_called_once()
+        self.assertFalse(duplicate.exists())
+
+    def test_verification_requires_one_matching_run_id_and_both_external_pins(self):
+        with self.claim():
+            pass
+        args = self.verify_args()
+        invoke(*args[:-2], expected=2)
+        invoke(*args, "--run-id", "restore-test", expected=2)
+        for flag, wrong in (("--run-id", "different-run"), ("--deployment-sha256", "0" * 64),
+                            ("--snapshot-sha256", "1" * 64)):
+            with self.subTest(flag=flag):
+                invoke(*replace(args, flag, wrong), expected=1)
+
+    def test_verification_requires_exact_canonical_marker_bound_to_this_directory(self):
+        with self.claim():
+            pass
+        marker = self.state / MARKER
+        original = marker.read_bytes()
+        other = self.restore("other")
+        write(other / MARKER, original, 0o400)
+        invoke(*self.verify_args(other), expected=1)
+        for raw in (original + b"\n", canonical_json(json.loads(original) | {"snapshot_sha256": "0" * 64})):
+            marker.chmod(0o600)
+            write(marker, raw, 0o400)
+            invoke(*self.verify_args(), expected=1)
+            self.assertEqual(marker.read_bytes(), raw)
+
+    def test_verification_rejects_same_size_drift_extra_files_and_malformed_locks(self):
+        with self.claim():
+            pass
+        args = self.verify_args()
+        for name, raw in STATE.items():
+            with self.subTest(file=name):
+                path = self.state / name
+                changed = bytearray(raw)
+                changed[len(raw) // 2] ^= 1
+                path.write_bytes(changed)
+                invoke(*args, expected=1)
+                path.write_bytes(raw)
+        for name, data, mode in (("extra", b"", 0o600), (".lock", b"x", 0o600), (".lock", b"", 0o640)):
+            with self.subTest(file=name, data=data, mode=mode):
+                path = write(self.state / name, data, mode)
+                invoke(*args, expected=1)
+                self.assertEqual(path.read_bytes(), data)
+                path.unlink()
+        invoke(*args)
 
     def test_pinned_descriptors_exclusive_claim_and_durable_single_use(self):
         original = {role: os.fstat(fd) for role, fd in self.fds.items()}
@@ -322,6 +426,20 @@ class WindowsRestoredFileTests(unittest.TestCase):
             with self.subTest(deadline=value):
                 self.reject_unclaimed(budget=Budget("restore", value))
         self.reject_unclaimed(budget=Budget("../invalid", monotonic() + 30))
+
+    def test_canonical_claim_cannot_authorize_a_freshly_pinned_blank_layout(self):
+        source = self.root / "source"
+        write(source / "disk.raw", bytes(len(STATE["disk.raw"])))
+        self.cold = self.root / "cold-blank"
+        self.snapshot = invoke("capture-snapshot", source, self.cold, *self.binding)["snapshot_sha256"]
+        self.state = self.restore("blank")
+        info = self.state.stat()
+        write(self.state / MARKER, canonical_json({
+            "schema_version": 1, "kind": "windows-restore-claim", "run_id": "restore-test",
+            "vm_uuid": VM_UUID, "deployment_sha256": self.pin, "snapshot_sha256": self.snapshot,
+            "device": info.st_dev, "inode": info.st_ino,
+        }), 0o400)
+        invoke(*self.verify_args(), expected=1)
 
     def test_matching_pin_with_missing_boot_or_data_partition_is_insufficient(self):
         for index in (0, 127):

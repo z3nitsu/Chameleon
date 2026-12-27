@@ -174,6 +174,12 @@ def main(argv: list[str] | None = None) -> int:
                     args.destination, args.deployment, args.deployment_sha256, media=args.media,
                     uefi_code=args.uefi_code, uefi_vars=args.uefi_vars,
                 )
+            elif args.action == "verify-claimed-restore":
+                from .windows_restored_files import verify_claimed_restore
+
+                output = verify_claimed_restore(
+                    args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
+                )
             elif args.action == "verify-deployment":
                 from .windows_deployment import verify_deployment
 
