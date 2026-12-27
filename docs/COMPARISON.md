@@ -65,6 +65,8 @@ Patterns preserve the recorded protocol, request fields, outcome and code. Times
 
 Follow a run's `exchanges` in collector sequence order. The one-based ordinal counts recorded exchanges across protocols. A scheduled outage counts only plain HTTP requests. Use `request_ref` or `response_ref` with the run ID and manifest pin to [inspect the source event](#try-a-comparison-without-a-vm).
 
+For each HTTP or HTTPS attempt, `earlier_dns_ordinals` links to all earlier DNS questions for the same host in that run. Follow the one-based ordinals in `exchanges` to inspect their codes, outcomes and original bytes. Matching ignores ASCII case and removes the recorded HTTPS `:443` suffix. The original names and patterns stay unchanged. Even a failed or dropped query appears in this list. An empty list means the trace contains no earlier match. The ordering alone cannot prove that the application needed DNS, received an answer or used it.
+
 - In a standalone trace, a request and response come from one console line with one guest timestamp. Their time difference cannot measure latency. Separate lines can have equal timestamps.
 - In a shared trace, the simulator records an attempt on its own clock. An explicit response drop has a request, a null code and no response reference. Packet queue counters cannot attribute a loss to a particular request. A recorded write leaves delivery to the guest unconfirmed.
 - The trace order describes each run independently. Do not merge guest and simulator timestamps into one chronology or infer that a DNS observation caused a later request.

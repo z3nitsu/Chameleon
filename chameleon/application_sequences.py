@@ -81,7 +81,19 @@ def _run(bundle: EvidenceBundle) -> dict:
         if following is not None and following.raw_ref == request.raw_ref:
             response = following
             following = next(events, None)
-        exchanges.append(_exchange(bundle, len(exchanges) + 1, request, response))
+        exchange = _exchange(bundle, len(exchanges) + 1, request, response)
+        if isinstance(request.payload, HttpRequest):
+            host = request.payload.host
+            if not host:
+                raise EvidenceError("Missing application service host")
+            name = (host.removesuffix(":443") if exchange["protocol"] == "https" else host).lower()
+            # Keep every earlier query, including failures. The trace cannot
+            # identify which answer, if any, the application used.
+            exchange["earlier_dns_ordinals"] = [
+                item["ordinal"] for item in exchanges
+                if item["protocol"] == "dns" and item["request"]["name"].lower() == name
+            ]
+        exchanges.append(exchange)
         request = following
     return {
         "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest.sha256,
@@ -112,6 +124,7 @@ def service_sequences(baseline: tuple[EvidenceBundle, ...], candidate: tuple[Evi
             "Patterns group exact recorded requests and service outcomes, including partial traces.",
             "A service write does not prove guest receipt. Empty traces establish no response pattern.",
             "Standalone request and reply share a send observation. Their timestamps cannot measure latency.",
+            "Earlier same-name DNS queries do not establish resolution, delivery or a dependency.",
             "Clock domains are local to a run. Equal timestamps do not establish a time gap.",
         ],
         "baseline": _cohort(baseline), "candidate": _cohort(candidate),

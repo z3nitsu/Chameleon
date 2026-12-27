@@ -13,8 +13,9 @@ from chameleon.application_packets import PacketScheduler
 from chameleon.comparison import compare_bundles
 from chameleon.comparison_verification import summarize_report
 from chameleon.evidence_manifest import canonical_json
+from test_application_group import observation
 from test_application_services import BASE
-from test_application_shared_trace import shared_bundle
+from test_application_shared_trace import seal_shared_records, shared_bundle, shared_records
 from test_application_trace import write_bundle
 from test_application_worlds import world_console
 
@@ -58,6 +59,10 @@ class ApplicationSequenceTests(unittest.TestCase):
         for ordinal, exchange in enumerate(run["exchanges"], 1):
             self.assertEqual(exchange["ordinal"], ordinal)
             dns = exchange["protocol"] == "dns"
+            if dns:
+                self.assertNotIn("earlier_dns_ordinals", exchange)
+            else:
+                self.assertIsInstance(exchange["earlier_dns_ordinals"], list)
             request, raw = check_reference(exchange["request_ref"], "dns-query" if dns else "http-request")
             self.assertEqual(exchange["request"], request)
             records.append(raw)
@@ -73,6 +78,56 @@ class ApplicationSequenceTests(unittest.TestCase):
                 self.assertEqual(reply["request_event_id"], exchange["request_ref"]["event_id"])
         self.assertIsNone(next(events, None))
         return records
+
+    def test_prior_queries_are_run_local_even_for_tied_partial_nxdomain_exchanges(self):
+        raw = (
+            b"HTTP 12 Api.fixture.test /before 503\n"
+            b"DNS 12 API.fixture.test 3\n"
+            b"DNS 12 fixture.test 3\n"
+            b"HTTP 12 api.FIXTURE.test /first 503\n"
+            b"DNS 12 api.fixture.test 3\n"
+            b"HTTP 12 Api.fixture.test /retry 503\n"
+            b"DNS 12 api.fixture.test 3\n"
+        )
+        settings = plan_settings("broken-internet")
+        partial = write_bundle(self.root, world_console("broken-internet", exchanges=raw + b"PARTIAL\n"),
+                               run_id="a" * 32, **settings)
+        alone = b"HTTP 13 api.fixture.test /retry 503\n"
+        other = write_bundle(self.root, world_console("broken-internet", exchanges=alone), run_id="b" * 32, **settings)
+        control = write_bundle(self.root, world_console(), **plan_settings("ghost-internet"))
+        first, second = self.summarize([other, partial], [control])["baseline"]["runs"]
+        self.assertEqual(self.assert_records(first, partial, "partial"), raw.splitlines(keepends=True))
+        exchanges = first["exchanges"]
+        self.assertEqual([item["earlier_dns_ordinals"] for item in exchanges if item["protocol"] == "http"],
+                         [[], [2], [2, 5]])
+        self.assertEqual([exchanges[i]["code"] for i in (1, 4, 6)], [3, 3, 3])
+        self.assertEqual(exchanges[1]["request"]["name"], "API.fixture.test")
+        self.assertEqual(exchanges[3]["request"]["host"], "api.FIXTURE.test")
+        self.assertEqual(self.assert_records(second, other, "complete"), [alone])
+        self.assertEqual(second["exchanges"][0]["earlier_dns_ordinals"], [])
+
+    def test_shared_https_matches_dns_without_changing_the_recorded_authority(self):
+        route = {"host": "api.fixture.test", "target": "/health"}
+        run_id, records = shared_records(BASE, route=route)
+        receipt = json.loads(records["receipt.json"])
+        retired = receipt["stages"]["retired"]
+        services = retired["facts"]["services"]
+        dns = dict(observation(BASE), host=route["host"], started_ns=50, ready_ns=50, finished_ns=51)
+        services["attempts"][0]["attempt"] = 2
+        services["tls_starts"][0]["attempt"] = 2
+        services["attempts"].insert(0, dns)
+        records["retired.json"] = canonical_json(retired)
+        records["receipt.json"] = canonical_json(receipt)
+        bundle = seal_shared_records(self.root, run_id, records)
+        control = shared_bundle(self.root, BASE, route=route)
+        sequences = self.summarize([bundle], [control])
+        run, = sequences["baseline"]["runs"]
+        self.assertEqual(self.assert_records(run, bundle, "partial"), list(map(canonical_json, services["attempts"])))
+        query, request = run["exchanges"]
+        self.assertEqual(query["request"]["name"], "api.fixture.test")
+        self.assertEqual(request["request"]["host"], "api.fixture.test:443")
+        self.assertEqual(request["earlier_dns_ordinals"], [1])
+        self.assertEqual(sequences["candidate"]["runs"][0]["exchanges"][0]["earlier_dns_ordinals"], [])
 
     def test_shared_same_codes_different_outage_order_and_repeated_patterns(self):
         def cohort(first, codes):

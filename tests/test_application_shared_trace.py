@@ -77,7 +77,10 @@ def shared_records(policy, protocol="https", *, scheduler=None, counters=(12, 0,
 
 
 def shared_bundle(root, policy, protocol="https", **options):
-    run, records = shared_records(policy, protocol, **options)
+    return seal_shared_records(root, *shared_records(policy, protocol, **options))
+
+
+def seal_shared_records(root, run, records):
     metadata, rows, final = _project(run, records)
     writer = EvidenceWriter(root, metadata)
     for key, name in _ARTIFACTS.items():
