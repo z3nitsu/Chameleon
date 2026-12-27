@@ -9,7 +9,7 @@ import stat
 import sys
 
 from .application_console import SERIAL_LIMIT, parse_console as parse_console
-from .application_inputs import INPUT_COLLECTOR, SCRATCH_FILE_BYTES, check_inputs, encode_inputs
+from .application_inputs import EXTENDED_SECONDS, INPUT_COLLECTOR, SCRATCH_FILE_BYTES, check_inputs, encode_inputs
 from .application_packets import PACKET_COLLECTOR, PacketScheduler, port_policy
 from .application_runtime import validate_runtime
 from .application_services import SHARED_COLLECTOR, ServicePolicy, check_certificate
@@ -54,7 +54,9 @@ def _static_executable(data: bytes) -> None:
 
 
 def plan_settings(world: str | None, service: ServicePolicy | None = None, scheduler: PacketScheduler | None = None,
-                  *, inputs_sha256: str | None = None, inputs_version: int = 1) -> dict:
+                  *, inputs_sha256: str | None = None, inputs_version: int = 1, timeout_seconds: int = 3) -> dict:
+    if type(timeout_seconds) is not int or (timeout_seconds != 3 and inputs_sha256 is None):
+        raise ConfigurationError("An extended deadline requires explicit guest inputs")
     if (type(inputs_version) is not int or inputs_version not in (1, 2, 3)
             or (inputs_version != 1 and inputs_sha256 is None)):
         raise ConfigurationError("Invalid input mode for guest plan")
@@ -63,9 +65,13 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
             raise ConfigurationError("Guest inputs require a standalone run with --world blackout")
         if type(inputs_sha256) is not str or not _PIN.fullmatch(inputs_sha256):
             raise ConfigurationError("Invalid guest input digest")
+        policy = application_world(world, timeout_seconds=timeout_seconds)
+        extended = timeout_seconds == EXTENDED_SECONDS
+        command = f"{BOOT_ARGS} -- blackout inputs-v{inputs_version} {{run_id}}"
         return {
-            **plan_settings(world), "collector": INPUT_COLLECTOR, "inputs_sha256": inputs_sha256,
-            "kernel_arguments": f"{BOOT_ARGS} -- blackout inputs-v{inputs_version} {{run_id}}",
+            **PLAN_SETTINGS, "world_sha256": policy.sha256, "collector": INPUT_COLLECTOR,
+            "inputs_sha256": inputs_sha256, "kernel_arguments": command + (f" {timeout_seconds}" if extended else ""),
+            **({"timeout_seconds": timeout_seconds} if extended else {}),
             **({"inputs_version": inputs_version} if inputs_version != 1 else {}),
             **({"scratch_file_bytes": SCRATCH_FILE_BYTES} if inputs_version == 3 else {}),
         }
@@ -119,7 +125,7 @@ def runtime_schema(plan: dict) -> int:
 
 def input_plan_pin(plan: dict) -> str | None:
     """Reject missing acknowledgements and downgrades of the input collector."""
-    if (not {"inputs_sha256", "inputs_version", "scratch_file_bytes"}.intersection(plan)
+    if (not {"inputs_sha256", "inputs_version", "scratch_file_bytes", "timeout_seconds"}.intersection(plan)
             and plan.get("collector") != INPUT_COLLECTOR
             and not str(plan.get("kernel_arguments", "")).startswith(BOOT_ARGS + " -- blackout inputs-v")):
         return None
@@ -128,7 +134,10 @@ def input_plan_pin(plan: dict) -> str | None:
         raise ConfigurationError("Invalid guest input plan")
     if "inputs_version" in plan and plan["inputs_version"] not in (2, 3):
         raise ConfigurationError("Invalid guest input version marker")
-    settings = plan_settings("blackout", inputs_sha256=pin, inputs_version=plan.get("inputs_version", 1))
+    if "timeout_seconds" in plan and plan["timeout_seconds"] != EXTENDED_SECONDS:
+        raise ConfigurationError("Invalid guest timeout marker")
+    settings = plan_settings("blackout", inputs_sha256=pin, inputs_version=plan.get("inputs_version", 1),
+                             timeout_seconds=plan.get("timeout_seconds", 3))
     if ("scratch_file_bytes" in plan) != ("scratch_file_bytes" in settings):
         raise ConfigurationError("Guest scratch allowance disagrees with input mode")
     settings["schema_version"] = runtime_schema(plan)
@@ -290,8 +299,9 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
         raise ConfigurationError("Guest profile or authorized application identity is invalid") from exc
     inputs = encode_inputs(cfg["inputs"]) if "inputs" in cfg else None
     inputs_sha256 = sha256(inputs).hexdigest() if inputs is not None else None
+    selected = cfg.get("inputs", {})
     settings = plan_settings(world, service, scheduler, inputs_sha256=inputs_sha256,
-                             inputs_version=cfg["inputs"]["version"] if inputs is not None else 1)
+                             inputs_version=selected.get("version", 1), timeout_seconds=selected.get("timeout_seconds", 3))
     application, _ = _read_application(store, pin)
     init = read_operator_file(Path(cfg["init"]), limit=4 * 1024 * 1024, label="guest supervisor")
     kernel = read_operator_file(Path(cfg["kernel"]), limit=64 * 1024 * 1024, label="guest kernel")

@@ -46,7 +46,8 @@ def _validate_plan(raw: bytes) -> dict:
     firmware = plan["firmware_sha256"]
     inputs_sha256 = input_plan_pin(plan)
     if inputs_sha256 is not None:
-        settings = plan_settings("blackout", inputs_sha256=inputs_sha256, inputs_version=plan.get("inputs_version", 1))
+        settings = plan_settings("blackout", inputs_sha256=inputs_sha256, inputs_version=plan.get("inputs_version", 1),
+                                 timeout_seconds=plan.get("timeout_seconds", 3))
     elif plan["collector"] in SERVICE_COLLECTORS:
         scheduler = scheduler_from_plan(plan)
         settings = plan_settings(None, ServicePolicy(**plan["service"]), scheduler)
@@ -208,7 +209,8 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     packets = plan["collector"] == PACKET_COLLECTOR
     collector = {"id": _SOURCE, "version": plan["collector"][-1]}
     if plan["collector"] == INPUT_COLLECTOR:
-        trace = parse_input_trace(raw, run_id, plan["inputs_sha256"], version=plan.get("inputs_version", 1))
+        trace = parse_input_trace(raw, run_id, plan["inputs_sha256"], version=plan.get("inputs_version", 1),
+                                  timeout_seconds=plan.get("timeout_seconds", 3))
     elif packets:
         trace = parse_packet_trace(raw, service)
     elif service:
@@ -226,7 +228,7 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     ):
         raise ValueError
 
-    world = service.world() if service else application_world(plan["world"])
+    world = service.world() if service else application_world(plan["world"], timeout_seconds=plan.get("timeout_seconds", 3))
     # The reviewed plan pin is unique to the selected world. Derive a
     # comparison identity from exactly the same validated, non-world inputs.
     template = receipt["plan_sha256"]

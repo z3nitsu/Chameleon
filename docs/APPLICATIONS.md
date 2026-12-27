@@ -162,7 +162,7 @@ python -m chameleon application run --store "$private/objects" --sha256 "$PIN" \
   --profile "$private/guest.json" --plan-sha256 "$PLAN" --authorize-guest
 ```
 
-The command constructs a fresh in-memory boot image and starts one paused KVM guest with one vCPU and 256 MiB memory. There is no persistent domain, disk, NIC, shared folder or host command fallback. The [host admission checks](THREAT_MODEL.md#assets-and-trust-boundaries) precede resume. The supervisor checks guest mounts, interfaces and routes. It runs `/application` with UID and GID 65534, cleared supplementary groups, no new privileges, no command arguments, `LANG=C` and null stdin. It limits execution to three seconds and retains at most 4096 combined stdout and stderr bytes. Overflow ends the run with a guest error. The host enforces a 16 KiB console cap and a separate 45-second provider budget. Use a host quota for aggregate storage.
+The command constructs a fresh in-memory boot image and starts one paused KVM guest with one vCPU and 256 MiB memory. There is no persistent domain, disk, NIC, shared folder or host command fallback. The [host admission checks](THREAT_MODEL.md#assets-and-trust-boundaries) precede resume. The supervisor checks guest mounts, interfaces and routes. It runs `/application` with UID and GID 65534, cleared supplementary groups, no new privileges, no command arguments, `LANG=C` and null stdin. The default deadline is three seconds. Standalone Blackout also supports an [extended deadline](#extend-the-blackout-deadline). The supervisor retains at most 4096 combined stdout and stderr bytes. Overflow ends the run with a guest error. The host enforces a 16 KiB console cap and a separate 45-second provider budget. Use a host quota for aggregate storage.
 
 Exit status zero requires a successful guest exit, complete console protocol and confirmed QEMU retirement. A timeout, nonzero exit, signal, cancellation or uncertain result returns a nonzero CLI status. A lost resume acknowledgement never triggers automatic redispatch. A new invocation is a new run.
 
@@ -182,7 +182,7 @@ For one explicit Blackout run, add an `inputs` object to the private guest profi
 
 Each argument is one literal string passed to the guest program after `/application`. There is no shell expansion by the supervisor. Programs can interpret arguments as code. Review them as carefully as the program. Use only non-sensitive values. Both the private profile and the retained raw console expose the values.
 
-Supply up to eight arguments of 0 to 128 printable ASCII bytes each. The environment always includes `LANG=C` and accepts any subset of `LC_ALL=C`, `TMPDIR=/tmp` and `TZ=UTC0`. Supply at least one argument or environment entry or omit `inputs`. The maximum encoded length is 768 bytes. Standard input still reads from `/dev/null`. Shared services, other worlds and campaign schedules reject this profile.
+Supply up to eight arguments of 0 to 128 printable ASCII bytes each. The environment always includes `LANG=C` and accepts any subset of `LC_ALL=C`, `TMPDIR=/tmp` and `TZ=UTC0`. Supply at least one argument or environment entry unless selecting an extended deadline. The maximum encoded length is 768 bytes. Standard input still reads from `/dev/null`. Shared services, other worlds and campaign schedules reject this profile.
 
 Check `inputs_sha256` in the plan along with the profile, supervisor and boot image hashes. It covers the ASCII prefix `CHI1`, one byte each for argument and variable counts, the ordered arguments and then sorted `NAME=value` entries. Each string ends in a zero byte. The controller fills the plan's `{run_id}` placeholder with the run's 32 hexadecimal digits at launch. The version six supervisor acknowledges that identity and the exact input bytes before starting the child. Verification checks the acknowledgement against the selected plan. Confirm the program's effect separately in the trace. An earlier supervisor will refuse the new mode.
 
@@ -221,6 +221,25 @@ To permit file growth in one standalone Blackout guest, use the following input 
 Version 3 sets the application's soft and hard file size limits to 16 KiB each. This is the only accepted value. The `CHI3` record places that value in four little-endian bytes after the two counts. Check the plan for the same allowance, `inputs-v3` and the reviewed digest. Other input versions retain a zero-byte file growth limit. All modes retain a private 256 KiB, 32-inode tmpfs at `/tmp` with execution, devices and set-ID disabled.
 
 Build the [scratch example](../fixtures/application_scratch_example.c) using the [static example build](#prepare-a-guest-profile) with the new source filename. Import it with its own digest, a static guest profile and these input settings. It checks the root and scratch permissions before writing, reads back 16 KiB, expects the next byte to fail with `EFBIG`, then removes the file and prints `bounded-scratch-ok`. The expected trace includes create, modify and delete for `/tmp/scratch.bin`. File notifications alone cannot show the number or contents of bytes written. Scratch contents disappear at guest shutdown.
+
+### Extend the Blackout deadline
+
+For a standalone Blackout program that needs more wall time, add `"timeout_seconds": 10` inside the reviewed `inputs` object. This option works with versions 1 through 3. Omitting it preserves the three-second deadline. It leaves the four-second CPU limit, provider budget and output limits unchanged. Only 10 is accepted as an explicit value.
+
+```json
+{
+  "inputs": {
+    "version": 1,
+    "arguments": [],
+    "environment": {},
+    "timeout_seconds": 10
+  }
+}
+```
+
+Review the new plan digest and world hash. The plan and supervisor must agree on the deadline. The extended record uses `CHT1`, `CHT2` or `CHT3` followed by a single byte of value 10 before the entry counts. The 768-byte total still applies. The effective timeout is part of the exported world and must match across comparison cohorts.
+
+The [wait example](../fixtures/application_wait_example.c) takes four seconds. Use the [static example build](#prepare-a-guest-profile) with its source file and enroll its own digest. Expect a guest timeout with default settings and `wait-ok` with the above inputs. Replanning with `"arguments": ["overrun"]` makes the example wait twelve seconds, beyond the extended deadline. Verify the timed-out receipts and cleanup separately. Timed-out runs cannot supply a complete comparison trace.
 
 ## Isolated application worlds
 

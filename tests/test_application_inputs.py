@@ -30,6 +30,18 @@ def _console(wire=_WIRE, run=_RUN):
 
 
 class InputEncodingTests(unittest.TestCase):
+    def test_timeout_requires_exact_opt_in_and_counts_toward_the_same_limit(self):
+        empty = {"version": 1, "arguments": [], "environment": {}, "timeout_seconds": 10}
+        self.assertEqual(encode_inputs(empty), b"CHT1\x0a\0\0")
+        self.assertEqual(encode_inputs(dict(empty, version=2, stdin="x")), b"CHT2\x0a\0\0x")
+        self.assertEqual(encode_inputs(dict(empty, version=3, scratch_file_bytes=16384, stdin="x")),
+                         b"CHT3\x0a\0\0\0\x40\0\0x")
+        for seconds in (None, False, 0, 3, 9, 10.0, "10", 11):
+            with self.subTest(seconds=seconds), self.assertRaises(ConfigurationError):
+                encode_inputs(dict(_VALUE, timeout_seconds=seconds))
+        with self.assertRaises(ConfigurationError):
+            encode_inputs(dict(empty, arguments=["x" * 128] * 5 + ["y" * 116]))
+
     def test_only_explicit_version_three_can_set_the_fixed_scratch_limit(self):
         spec = {"version": 3, "arguments": [], "environment": {}, "scratch_file_bytes": 16384}
         block = b"CHI3\0\0\0\x40\0\0"
@@ -104,6 +116,32 @@ class InputEncodingTests(unittest.TestCase):
 
 
 class InputTraceTests(unittest.TestCase):
+    def test_longer_deadline_is_part_of_the_world_and_cannot_be_silently_downgraded(self):
+        block = b"CHT1\x0a" + _WIRE[4:]
+        digest = sha256(block).hexdigest()
+        settings = plan_settings("blackout", inputs_sha256=digest, timeout_seconds=10)
+        default = plan_settings("blackout", inputs_sha256=digest)
+        self.assertNotEqual(settings["world_sha256"], default["world_sha256"])
+        raw = _console(block)
+        records = journal(raw, run_id=_RUN, **settings)
+        meta, _, _ = _project(_RUN, records)
+        self.assertEqual(meta["world"]["experiment"]["timeout_seconds"], 10)
+        self.assertEqual(meta["world_sha256"], settings["world_sha256"])
+        for bad in (default, dict(settings, timeout_seconds=3), dict(settings, timeout_seconds=True),
+                    dict(settings, world_sha256=default["world_sha256"]),
+                    dict(settings, kernel_arguments=default["kernel_arguments"])):
+            with self.assertRaises(ValueError):
+                _project(_RUN, journal(raw, run_id=_RUN, **bad))
+        timeout = raw.replace(b"exit 0", b"timeout 0").replace(b"2048 complete", b"2048 partial")
+        self.assertEqual(_guest_outcome(timeout, records["plan.json"], run_id=_RUN), ("invalid-console", None))
+        expired = timeout.replace(b"EXIT 20 ", b"EXIT 10000000010 ")
+        self.assertEqual(_guest_outcome(expired, records["plan.json"], run_id=_RUN)[0], "guest-timeout")
+        with self.assertRaises(ConfigurationError):
+            plan_settings("ghost-internet", inputs_sha256=digest, timeout_seconds=10)
+        for bad in (_WIRE, block.replace(b"CHT1\n", b"CHT1\x09")):
+            with self.assertRaises(ConfigurationError):
+                parse_input_trace(_console(bad), _RUN, sha256(bad).hexdigest(), timeout_seconds=10)
+
     def test_scratch_limit_binds_the_boot_policy_and_does_not_infer_written_bytes(self):
         wire = b"CHI3\0\0\0\x40\0\0"
         digest = sha256(wire).hexdigest()

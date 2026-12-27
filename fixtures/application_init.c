@@ -178,22 +178,26 @@ static int limit(int resource, rlim_t value)
 static unsigned char input_bytes[768];
 static size_t input_size, stdin_size;
 static rlim_t application_file_limit;
+static int64_t application_wall_ns = 3000000000LL;
 static char *application_argv[10] = {"/application"};
 static char *application_env[5] = {"LANG=C"};
 
-static int parse_inputs(size_t size, int version)
+static int parse_inputs(size_t size, int version, int extended)
 {
     static const char *const magic[] = {"CHI1", "CHI2", "CHI3"};
-    if (version < 1 || version > 3 || size < 6 || size > sizeof input_bytes ||
-        memcmp(input_bytes, magic[version - 1], 4))
+    static const char *const timed_magic[] = {"CHT1", "CHT2", "CHT3"};
+    size_t pos = extended ? 5 : 4;
+    if (version < 1 || version > 3 || size < pos + 2 || size > sizeof input_bytes ||
+        memcmp(input_bytes, (extended ? timed_magic : magic)[version - 1], 4) ||
+        (extended && input_bytes[4] != 10))
         return 0;
-    unsigned args = input_bytes[4], vars = input_bytes[5];
-    if (args > 8 || vars > 3 || (version == 1 && !(args + vars)))
+    unsigned args = input_bytes[pos], vars = input_bytes[pos + 1];
+    pos += 2;
+    if (args > 8 || vars > 3 || (version == 1 && !extended && !(args + vars)))
         return 0;
-    size_t pos = 6;
     if (version == 3) {
         /* Only the fixed 16 KiB little-endian policy is supported. */
-        if (size < 10 || memcmp(input_bytes + pos, "\x00\x40\x00\x00", 4))
+        if (size < pos + 4 || memcmp(input_bytes + pos, "\x00\x40\x00\x00", 4))
             return 0;
         pos += 4;
     }
@@ -234,7 +238,7 @@ static int parse_inputs(size_t size, int version)
     return 1;
 }
 
-static int read_inputs(const char *run_id, int version)
+static int read_inputs(const char *run_id, int version, int extended)
 {
     if (strlen(run_id) != 32 || strspn(run_id, hex) != 32)
         return 0;
@@ -247,8 +251,10 @@ static int read_inputs(const char *run_id, int version)
              st.st_uid == 0 && st.st_gid == 0 && st.st_nlink == 1 &&
              st.st_size >= 6 && st.st_size <= (off_t)sizeof input_bytes &&
              read(fd, input_bytes, (size_t)st.st_size) == st.st_size && read(fd, &extra, 1) == 0;
-    if (close(fd) || !ok || !parse_inputs((size_t)st.st_size, version))
+    if (close(fd) || !ok || !parse_inputs((size_t)st.st_size, version, extended))
         return 0;
+    if (extended)
+        application_wall_ns = 10000000000LL;
     application_file_limit = version == 3 ? 16384 : 0;
     input_size = (size_t)st.st_size;
     return 1;
@@ -532,7 +538,7 @@ static void supervise(void)
         int64_t now = nanoseconds();
         if (now < start)
             goto stop;
-        if (now - start >= 3000000000LL) {
+        if (now - start >= application_wall_ns) {
             kind = "timeout";
             code = 0;
             goto stop;
@@ -686,11 +692,12 @@ int main(int argc, char **argv)
     packets_enabled = world && !strcmp(world, "packets");
     shared = packets_enabled || (world && !strcmp(world, "shared"));
     int inputs = 0;
-    if (argc == 4 && !strcmp(world, "blackout"))
+    int extended = argc == 5 && !strcmp(argv[4], "10");
+    if ((argc == 4 || extended) && !strcmp(world, "blackout"))
         inputs = !strcmp(argv[2], "inputs-v1") ? 1 : !strcmp(argv[2], "inputs-v2") ? 2 :
                  !strcmp(argv[2], "inputs-v3") ? 3 : 0;
     if ((packets_enabled ? argc != 6 || !packet_arguments(argv) : argc > 2 && !inputs) ||
-        (inputs ? !read_inputs(argv[3], inputs) : !lstat("/inputs.bin", &st) || errno != ENOENT) ||
+        (inputs ? !read_inputs(argv[3], inputs, extended) : !lstat("/inputs.bin", &st) || errno != ENOENT) ||
         (world && !shared && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&
                      strcmp(world, "broken-internet")) || !preflight() ||
         (world && strcmp(world, "blackout") && !start_services()) || !scratch_ready()) {
