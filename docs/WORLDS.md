@@ -171,7 +171,7 @@ Each sender sends an allowed datagram to its receiver before and after three den
 
 Before writing the packet, the broker capture verifier checks that each denied datagram reached the exact enrolled ingress as valid UDP, and that it produced no recorded write. It replays the original bytes to verify each positive write and requires a complete capture of every enrolled port. The verifier binds the fixed topology and cases to the adapter's current ports. [Capture verification](../chameleon/broker_isolation_capture.py)
 
-The `local-udp-broker-isolation` version 1 packet retains exact ingress frames, any completed writes, attributed ports, per-port completion times, and the bytes read independently from the peer streams. The verifier checks each port's fixed sequence and returns byte locators for the recorded cases. The TEST-NET address exists only in the fixture frame. These observations cover the local broker and its owned streams. Live guest delivery and containment on the native deployment require separate qualification. [Native qualification](#qualify-concurrent-native-udp-environments)
+The `local-udp-broker-isolation` version 1 packet retains exact ingress frames, any completed writes, attributed ports, per-port completion times, and the bytes read independently from the peer streams. The verifier checks each port's fixed sequence and returns byte locators for the recorded cases. The TEST-NET address exists only in the fixture frame. These observations cover the local broker and its owned streams. Live guest delivery and containment on the native deployment require separate qualification. [Native qualification](#run-the-managed-udp-isolation-study)
 
 Open `isolation.json` under **Local broker isolation study** in the workspace's **UDP probes** view to verify the same packet and inspect the original trace rows for either environment. [Browser workspace](RESEARCH.md#browser-workspace)
 
@@ -191,6 +191,20 @@ The isolation boot profile verifies the fixed role, its `/32` targets, and each 
 ### Run the managed UDP isolation study
 
 Use the dedicated unprivileged KVM account and an enrolled loopback-only host namespace. Initialize one native state journal with six `--member` entries, one for each of `sender`, `receiver`, and `witness` in both `alpha` and `beta`. Assign every role a distinct dedicated domain UUID. Keep each environment's adapter segments and port identities independent. [Native state initialization](#initialize-a-native-udp-deployment) · [Native host prerequisites](INSTALL.md#native-udp-peer-probe)
+
+Before initializing a new deployment, check the total vCPUs and memory of all six guests against the enrolled limits and the available host capacity. Use six different dedicated UUIDs and a new state path. For an existing deployment, keep the original enrollment and journal.
+
+```sh
+chameleon network init-native-state "$STATE_ROOT" \
+  --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --member alpha sender "$ALPHA_SENDER_UUID" \
+  --member alpha receiver "$ALPHA_RECEIVER_UUID" \
+  --member alpha witness "$ALPHA_WITNESS_UUID" \
+  --member beta sender "$BETA_SENDER_UUID" \
+  --member beta receiver "$BETA_RECEIVER_UUID" \
+  --member beta witness "$BETA_WITNESS_UUID" \
+  --operator-authorized
+```
 
 The protected `RECIPE` JSON uses `version: 1`, `state`, `policy`, `images_manifest`, `images_manifest_sha256`, and `guests`. Use the returned state enrollment and the native launch policy with pinned firmware. Set `images_manifest` to the canonical absolute path of the reviewed `complete.json` and supply its independently recorded SHA-256. Each of the six `guests` entries contains `port`, `domain_uuid`, `boot_artifacts`, `console_path`, `vcpus`, `memory_mib`, and `pci_slot`. Use the same port and boot file formats as the native UDP lab. Match each port's instance, role, and two MAC addresses to the manifest. The installed initrd must keep its recorded filename, bytes, and extent. Its SHA-256 may come from the pinned manifest. Supply six existing empty private console files. [Native lab record fields](#run-and-retain-a-managed-udp-probe) · [Isolation enrollment](../chameleon/qemu_isolation_lab.py)
 
@@ -212,7 +226,7 @@ chameleon network qualify-isolation-study --lab "$LAB" --enrollment-sha256 "$ISO
 chameleon network verify-isolation-study "$EVIDENCE_ROOT/$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
-Use an existing private `0700` evidence root owned by the controller account. Read `RUN_ID` and `MANIFEST_SHA256` from the successful qualification report. The packet retains original broker frames, the stopped consoles, and the controller's recorded exit receipts and host monotonic timing. The verifier replays all 14 controls and reports the original broker row and console byte ranges. The three denied destinations per environment must appear on the enrolled ingress as valid UDP and produce no write. Each witness must also report receiving its permitted control. Use the run's independent host and lifecycle observations when assessing the deployment's containment. [Broker capture checks](../chameleon/broker_isolation_capture.py)
+Use an existing private `0700` evidence root owned by the controller account. Read `RUN_ID` and `MANIFEST_SHA256` from the successful qualification report. The packet retains original broker frames, the stopped consoles, and the controller's recorded exit receipts and host monotonic timing. The verifier replays all 14 controls and reports the original broker row and console byte ranges. Require eight forwards, six denied ingresses, clean exits of all six admitted guest generations, verified retirement and no active run. The fixed `udp-qualification-v1` scope checks UDP peer isolation. It cannot qualify TCP services, shaping, proxies or HTTP outages. The three denied destinations per environment must appear on the enrolled ingress as valid UDP and produce no write. Each witness must also report receiving its permitted control. Use the run's independent host and lifecycle observations when assessing the deployment's containment. [Broker capture checks](../chameleon/broker_isolation_capture.py)
 
 Version 3 packets record the four exact console samples the controller accepted before releasing the senders. Each record pins the prefix length, SHA-256, and monotonic read time. The verifier replays those bytes from offset zero of the stopped console, checks that the enrolled listener was ready, and checks that the read fell between the last listener resume and the sender barrier. Versions 1 and 2 remain readable with their stopped-console records and original resume timing.
 
