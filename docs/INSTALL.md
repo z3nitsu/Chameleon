@@ -111,6 +111,18 @@ Enroll a dedicated KVM/QEMU deployment with reviewed guest boot artifacts. Use l
 
 For disposable application guests, run [`chameleon application check-host`](APPLICATIONS.md#check-the-application-host) to check the operator, kernel facilities and capacity before preparing a profile. The default check skips QEMU and never authorizes execution.
 
+### Inspect a reviewed Windows application
+
+Use a private, single-link local copy on Windows or Linux. Retain a trusted whole-file SHA-256 independently, including any certificate or trailing bytes. Supply a lowercase digest. On Linux keep the file and its directory under operator control without group or other write access.
+
+```sh
+chameleon windows inspect-application "$APPLICATION" --application-sha256 "$APPLICATION_SHA256"
+```
+
+The command reads up to 64 MiB as data. Its [PE32+](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) profile accepts x64 Windows console and GUI executables with a standard 240-byte optional header, 16 directory slots, page-aligned sections and a file-backed entry point in executable memory. It checks section extents and image size. It excludes DLLs, drivers, 32-bit images and programs with only a managed entry point.
+
+`application.sha256` identifies the exact file. Use this value as `application_sha256` in the [Windows evidence context](EVIDENCE.md#import-selected-sysmon-xml-records). `descriptor_sha256` identifies the canonical JSON description of the file. Neither digest grants execution approval. This check does not validate signatures, dependencies, runtime compatibility or safety. It leaves the original file in place and never starts the guest or loads the application.
+
 ### Verify staged Windows inputs
 
 On Linux, stage private, read-only copies of the authorized installation image, UEFI code and initial variable template. Obtain each expected SHA-256 from an independently reviewed source. Choose the original template before any VM has changed its variables. Keep the image and pins out of version control.

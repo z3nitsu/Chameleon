@@ -138,6 +138,11 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
 
     windows = commands.add_parser("windows", help="Verify Windows inputs and manage powered-off state", allow_abbrev=False)
     operations = windows.add_subparsers(dest="action", required=True)
+    application = operations.add_parser(
+        "inspect-application", help="Check a pinned x64 Windows executable without loading it", allow_abbrev=False,
+    )
+    application.add_argument("source", type=Path, help="Local copy of the reviewed Windows application")
+    application.add_argument("--application-sha256", action=_Once, required=True, help="Independent whole-file digest")
     inputs = operations.add_parser(
         "verify-inputs", help="Verify three read-only files on Linux without launching a guest", allow_abbrev=False,
     )

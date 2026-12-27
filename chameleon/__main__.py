@@ -153,7 +153,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(output, indent=2, sort_keys=True))
             return 0 if output["ok"] else 1
         elif args.command == "windows":
-            if args.action == "verify-inputs":
+            if args.action == "inspect-application":
+                from .windows_application import inspect_application
+
+                output = inspect_application(args.source, sha256_pin=args.application_sha256)
+            elif args.action == "verify-inputs":
                 from .windows_inputs import verify_windows_inputs
 
                 output = verify_windows_inputs(
