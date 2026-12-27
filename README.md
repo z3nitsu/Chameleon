@@ -2,7 +2,7 @@
 
 **How does the same application behave when the network changes?** Chameleon compares repeated runs in isolated virtual environments. Follow a difference in process, file or network activity back to the bytes that support it.
 
-[Download the latest stable release](https://github.com/z3nitsu/Chameleon/releases/latest) · [Offline demo](#start-without-a-vm) · [Live experiments](#live-experiments) · [Threat model](docs/THREAT_MODEL.md)
+[Download the latest stable release](https://github.com/z3nitsu/Chameleon/releases/latest) · [Windows quick start](#windows-quick-start) · [Offline demo](#start-without-a-vm) · [Live experiments](#live-experiments) · [Threat model](docs/THREAT_MODEL.md)
 
 ![Synthetic Broken Internet run with a DNS error, HTTP 503 and a retry process in the evidence timeline](docs/media/runs.png)
 
@@ -29,6 +29,21 @@ With the [workspace assets](docs/RESEARCH.md#browser-workspace) installed or bui
 ![The comparison shows two HTTP 503 responses in the candidate runs and none in the three baselines. The evidence graph opens the raw response.](docs/media/comparison.gif)
 
 </details>
+
+## Windows quick start
+
+With **v0.7.0 stable**, you can run the [offline comparison demo](#start-without-a-vm) in PowerShell. **This v0.8 development checkout** also supports importing [Windows JSON Lines traces](docs/EVIDENCE.md#import-windows-observations-for-comparison) and [selected Sysmon XML records](docs/EVIDENCE.md#import-selected-sysmon-xml-records) for offline comparison.
+
+From PowerShell at the checkout root, use Python 3.12 or later with SQLite support. Generate and verify a synthetic comparison in a fresh directory. The last command shows the Windows trace import options on `develop`. These commands run offline without starting a VM.
+
+```powershell
+$demo = Join-Path $env:TEMP ("chameleon-" + [guid]::NewGuid())
+python -B -m chameleon demo comparison $demo
+python -B -m chameleon verify-report "$demo\comparison.json" "$demo\evidence"
+python -B -m chameleon evidence import-windows-trace --help
+```
+
+Use an unprivileged Linux account for [Windows deployment checks](docs/INSTALL.md#plan-a-disconnected-windows-deployment) and [installation storage preparation](docs/INSTALL.md#prepare-windows-installation-storage). [Live Windows guest experiments](docs/ROADMAP.md#v08-windows-guest-analysis) remain unqualified.
 
 ## How the experiment works
 
