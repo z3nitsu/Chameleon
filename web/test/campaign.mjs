@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { checkApplicationIntake } from './application-intake.mjs';
 import { testCampaignEditor } from './campaign-editor.mjs';
 
 export async function checkCampaign(options) {
@@ -224,6 +225,7 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     const report = 'comparison-broken-internet.json';
     const expected = createHash('sha256').update(await readFile(join(pending, report))).digest('hex');
     await text('Waiting for plan').waitFor();
+    await checkApplicationIntake(page, { temporary, python, pythonOptions, cliProgram, cliPrefix, serverOptions });
     await button('Design').click();
     await testCampaignEditor(page);
     await button('Monitor').click();

@@ -7,7 +7,7 @@
 .campaign-workspace > .section-head, .campaign-monitor > .section-head { align-items: center; }
 .campaign-workspace :is(code, .campaign-policy, .campaign-member) { overflow-wrap: anywhere; }
 .campaign-workspace code { font-size: 12px; }
-.campaign-modes { background: #eeeae4; padding: 3px; border-radius: 6px; display: inline-flex; }
+.campaign-modes { flex-wrap: wrap; background: #eeeae4; padding: 3px; border-radius: 6px; display: inline-flex; }
 .campaign-modes button {
   padding: 6px 18px;
   border: 1px solid transparent;
@@ -59,6 +59,27 @@
 .campaign-group h3 { color: var(--accent); }
 .campaign-policy { margin-top: 6px; font-size: 13px; }
 .campaign-policy p, .campaign-member span { color: var(--muted); }
+.campaign-intake {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.campaign-intake > section, .campaign-intake form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.campaign-intake > section { padding: 16px; }
+.campaign-intake input { min-width: 0; width: 100%; font-weight: 400; }
+.campaign-intake input[type=text] { font-family: var(--mono); }
+.campaign-intake > section > code { background: var(--surface); padding: 12px; border-radius: 4px; }
+.campaign-intake [role=status]:empty { display: none; }
+.campaign-intake [role=status] strong { color: var(--positive); }
+@media (max-width: 460px) {
+  .campaign-modes button { padding-inline: 11px; }
+}
+
 .campaign-sessions {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));

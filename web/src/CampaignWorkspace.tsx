@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { isDigest, type CampaignMember, type CampaignStatus, type CampaignSummary,
   type ComparisonReport, type ReportDocument, type ResearchClient } from './api';
+import { ApplicationIntake } from './ApplicationIntake';
 import { CampaignEditor } from './CampaignEditor';
 import { ComparisonResults, type CampaignPosition } from './CompareWorkspace';
 import { downloadReport } from './downloadReport';
@@ -367,18 +368,20 @@ function Monitor({ active, client, onEvidence, design }: Props & { design: () =>
 }
 
 export function CampaignWorkspace({ client, active, onEvidence }: Props) {
-  const [design, setDesign] = useState(false);
+  const [view, setView] = useState<'Monitor' | 'Intake' | 'Design'>('Monitor');
   return <div className="campaign-workspace">
     <div className="section-head">
       <div><h1>Campaigns</h1><p className="subtle">Plan repeated experiments and compare behavior across network conditions.</p></div>
       <div className="campaign-modes" role="group" aria-label="Campaign view">
-        <button type="button" aria-pressed={!design} onClick={() => setDesign(false)}>Monitor</button>
-        <button type="button" aria-pressed={design} onClick={() => setDesign(true)}>Design</button>
+        {(['Monitor', 'Intake', 'Design'] as const).map(name => (
+          <button key={name} type="button" aria-pressed={view === name} onClick={() => setView(name)}>{name}</button>
+        ))}
       </div>
     </div>
-    <div hidden={!design}><CampaignEditor client={client} /></div>
-    <div hidden={design}>
-      <Monitor client={client} active={active && !design} onEvidence={onEvidence} design={() => setDesign(true)} />
+    {view === 'Intake' && <ApplicationIntake />}
+    <div hidden={view !== 'Design'}><CampaignEditor client={client} /></div>
+    <div hidden={view !== 'Monitor'}>
+      <Monitor client={client} active={active && view === 'Monitor'} onEvidence={onEvidence} design={() => setView('Design')} />
     </div>
   </div>;
 }

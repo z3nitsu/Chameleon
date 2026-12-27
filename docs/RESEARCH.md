@@ -284,6 +284,10 @@ The checkout supplies the test fixture generators in both modes. The test seals 
 
 ### Campaigns
 
+Use **Campaigns → Intake** for a reviewed Linux application. Run [application inspect](APPLICATIONS.md#inspect-a-file) in a private directory. Save its unmodified UTF-8 JSON output as `inspection.json` (up to 4 KiB). Select the **receipt only** and enter the application SHA-256 from an independent build record. Select **Check receipt**. The browser checks the version, fields and digest locally. It sends neither the receipt nor the digest to the service.
+
+A match compares metadata. It cannot establish the origin of the receipt or confirm that an application was stored. [Import and verify the original file](APPLICATIONS.md#retain-and-verify-on-linux) using the displayed Linux commands. Review any loader and dependencies separately. **Clear receipt** removes both inputs. Changing the schedule never authorizes execution or enrolls a guest.
+
 Choose **Campaigns → Design** to arrange standalone worlds or shared service groups. The first condition is the baseline. Choose 2 to 8 repetitions. For shared campaigns, keep the same machine IDs in each group. Adjust delay, seeded loss and broken service responses per machine. The enrollment determines whether shaping applies to service responses or guest packets.
 
 **Validate schedule** checks the design without reading guest files or starting any guests. **Download JSON** saves the canonical schedule. Changing a field clears the validation result. Follow [Use a workspace schedule](APPLICATIONS.md#use-a-workspace-schedule) to bind the design to private inputs and review the complete plan in the CLI. You can also monitor campaigns planned entirely in the CLI.
