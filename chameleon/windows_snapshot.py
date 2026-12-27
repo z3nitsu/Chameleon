@@ -304,20 +304,30 @@ def _snapshot_manifest(
 
 
 def windows_snapshot(
-    action: Literal["capture-snapshot", "restore-snapshot", "verify-snapshot"], source: str, *,
+    action: Literal["inspect-state", "capture-snapshot", "restore-snapshot", "verify-snapshot"], source: str, *,
     deployment_sha256: str, deployment: Path | None = None, destination: str | None = None,
-    snapshot_sha256: str | None = None, restored: bool = False, inspect_gpt: bool = False,
+    snapshot_sha256: str | None = None, require_state_sha256: str | None = None,
+    restored: bool = False, inspect_gpt: bool = False,
 ) -> dict[str, object]:
     """Bind one cold state to a reviewed deployment. No guest admission is implied."""
-    capture, verify = action == "capture-snapshot", action == "verify-snapshot"
-    _require(action in ("capture-snapshot", "restore-snapshot", "verify-snapshot"))
-    _require(type(restored) is bool and (not restored or verify) and verify == (destination is None))
-    if type(inspect_gpt) is not bool or (inspect_gpt and (not verify or deployment is None)):
-        raise ConfigurationError("GPT inspection requires verify-snapshot with a pinned deployment plan")
+    _require(action in ("inspect-state", "capture-snapshot", "restore-snapshot", "verify-snapshot"))
+    stopped = action in ("inspect-state", "capture-snapshot")
+    read_only = action in ("inspect-state", "verify-snapshot")
+    _require(type(restored) is bool and (not restored or action == "verify-snapshot"))
+    _require(read_only == (destination is None))
+    if type(inspect_gpt) is not bool or (inspect_gpt and (not read_only or deployment is None)):
+        raise ConfigurationError("GPT inspection requires a read-only check with a pinned deployment plan")
+    if (action == "inspect-state" or require_state_sha256 is not None) and deployment is None:
+        raise ConfigurationError("Windows state inspection and pinned capture require a deployment plan")
+    if require_state_sha256 is not None and (
+        action != "capture-snapshot" or type(require_state_sha256) is not str
+        or not boot._SHA256.fullmatch(require_state_sha256)
+    ):
+        raise ConfigurationError("Supply a lowercase state SHA-256 for snapshot capture")
     inspection = {}
     if not isinstance(deployment_sha256, str) or not boot._SHA256.fullmatch(deployment_sha256):
         raise ConfigurationError("Supply a lowercase deployment SHA-256")
-    if capture:
+    if stopped:
         _require(snapshot_sha256 is None)
     elif not isinstance(snapshot_sha256, str) or not boot._SHA256.fullmatch(snapshot_sha256):
         raise ConfigurationError("Supply a lowercase snapshot SHA-256")
@@ -336,12 +346,16 @@ def windows_snapshot(
             chain = boot._directory_chain(str(path), uid, dirs, stack)
             root = chain[-1]
             _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
-            files = _open_state(stack, root.fd, flags, 0o600 if capture or restored else 0o400, capture=capture)
+            files = _open_state(stack, root.fd, flags, 0o600 if stopped or restored else 0o400, capture=stopped)
             manifest, digest = _snapshot_manifest(files, plan, deployment_sha256, budget)
             _check_set(root.fd, files)
             boot._check_chain(chain)
             budget.check()
-            if not capture and snapshot_sha256 != digest:
+            if require_state_sha256 is not None:
+                if require_state_sha256 != digest:
+                    raise ConfigurationError("Windows state differs from the reviewed state digest")
+                inspection["required_state_sha256"] = require_state_sha256
+            if not stopped and snapshot_sha256 != digest:
                 raise ConfigurationError("Windows state differs from the pinned snapshot or deployment")
             if inspect_gpt:
                 disk = files["disk.raw"]
@@ -358,11 +372,18 @@ def windows_snapshot(
                                   manifest["files"][name]["sha256"])
                     for name in _LIMITS
                 }
-                _publish(stack, target, 0o400 if capture else 0o600, outputs, budget, source=(chain, files))
+                mode = 0o400 if action == "capture-snapshot" else 0o600
+                _publish(stack, target, mode, outputs, budget, source=(chain, files))
     except TimeoutError:
         raise ConfigurationError("Windows state operation timed out. Preserve private staging files") from None
     except (boot.BootArtifactError, OSError):
         raise ConfigurationError("Cannot access protected Windows state on Linux. Preserve private staging files") from None
+    if action == "inspect-state":
+        return {
+            "ok": True, "action": action, "deployment_sha256": deployment_sha256,
+            "files": manifest["files"], "state_sha256": digest, "snapshot_created": False,
+            "guest_started": False, "execution_allowed": False, **inspection,
+        }
     layout = "writable" if restored or action == "restore-snapshot" else "snapshot"
     return {**manifest, **inspection, "ok": True, "snapshot_sha256": digest, "action": action, "layout": layout,
             "guest_started": False, "execution_allowed": False}

@@ -59,6 +59,30 @@ class SnapshotCLI(unittest.TestCase):
 
 
 class SnapshotParserTests(SnapshotCLI):
+    def test_state_options_are_private_unique_and_action_specific(self):
+        inspect = ["inspect-state", "/private-source"]
+        plan = ["--deployment", "/private-plan"]
+        required = ["--require-state-sha256", "private-pin"]
+        self.invoke(*inspect, *DEPLOY, expected=2)
+        self.invoke(*inspect, *plan, expected=2)
+        for extra in (plan, DEPLOY, required, ["--inspect-gpt"] * 2, ["--restored"], [SNAP, "private-pin"]):
+            self.invoke(*inspect, *plan, *DEPLOY, *extra, expected=2)
+        capture = ["capture-snapshot", "/private-source", "/private-cold", *plan, *DEPLOY]
+        self.invoke(*capture, *required, *required, expected=2)
+        self.invoke(*capture, "--require-state", "private-pin", expected=2)
+        self.invoke(*capture, "--require-state-sha256", expected=2)
+        for command in (["verify-snapshot", "/private-cold"], ["restore-snapshot", "/private-cold", "/private-copy"]):
+            self.invoke(*command, *plan, *DEPLOY, SNAP, "a" * 64, *required, expected=2)
+        for args in (required, ["--require-state-sha256=private-pin"]):
+            err = StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                main(args)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertNotIn("private-", err.getvalue())
+        self.reject(*capture, *required)
+        with patch.object(sys, "platform", "win32"):
+            self.reject(*inspect, *plan, *DEPLOY, "--inspect-gpt")
+
     def test_required_unique_unabbreviated_options_and_private_failures(self):
         for action in ("capture-snapshot", "restore-snapshot", "verify-snapshot"):
             base = [action, "/private-source"]
@@ -101,6 +125,78 @@ class DeploymentSnapshotTests(unittest.TestCase):
             path.chmod(0o600)
         os.truncate(self.state / "disk.raw", self.size)
         self.capture = ["capture-snapshot", self.state, self.cold, *self.binding]
+        self.inspect = ["inspect-state", self.state, *self.binding]
+
+    def test_inspect_state_without_copy_then_capture_the_reviewed_bytes(self):
+        (self.state / "disk.raw").write_bytes(gpt_disk())
+        (self.state / ".lock").touch(mode=0o600)
+        before = set(self.root.iterdir())
+        with patch("chameleon.windows_snapshot._publish") as publish, patch("chameleon.windows_snapshot._copy") as copy:
+            result = invoke(*self.inspect)
+            checked = invoke(*self.inspect, "--inspect-gpt")
+            publish.assert_not_called()
+            copy.assert_not_called()
+        self.assertEqual(set(self.root.iterdir()), before)
+        self.assertEqual(result["action"], "inspect-state")
+        self.assertEqual(result["deployment_sha256"], self.pin)
+        self.assertIs(result["snapshot_created"], False)
+        self.assertNotIn("snapshot_sha256", result)
+        self.assertNotIn("gpt", result)
+        self.assertEqual(set(result["files"]), set(FILES))
+        self.assertEqual(checked["state_sha256"], result["state_sha256"])
+        self.assertEqual(checked["gpt"]["disk_sha256"], result["files"]["disk.raw"]["sha256"])
+        sealed = invoke(*self.capture, "--require-state-sha256", result["state_sha256"])
+        self.assertEqual(sealed["schema_version"], 2)
+        self.assertEqual(sealed["required_state_sha256"], result["state_sha256"])
+        self.assertEqual(sealed["snapshot_sha256"], result["state_sha256"])
+        self.assertEqual(sealed["files"], result["files"])
+        self.assertEqual({path.name for path in self.cold.iterdir()}, set(FILES))
+
+    def test_changed_state_or_missing_plan_refused_before_publication(self):
+        pin = invoke(*self.inspect)["state_sha256"]
+        required = ["--require-state-sha256", pin]
+        with patch("chameleon.windows_snapshot._publish") as publish:
+            invoke("capture-snapshot", self.state, self.cold, *self.binding[2:], *required, expected=1)
+            invoke(*self.capture, "--require-state-sha256", "private-pin", expected=1)
+            for name in FILES:
+                with self.subTest(file=name):
+                    path = self.state / name
+                    raw = path.read_bytes()
+                    path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+                    invoke(*self.capture, *required, expected=1)
+                    path.write_bytes(raw)
+            publish.assert_not_called()
+        self.assertFalse(self.cold.exists())
+
+    def test_state_digest_covers_the_deployment_even_with_identical_files(self):
+        pin = invoke(*self.inspect)["state_sha256"]
+        inputs = self.root / "other"
+        inputs.mkdir(mode=0o700)
+        args = plan_args(inputs, self.size)
+        args[args.index("--vm-uuid") + 1] = "12345678-1234-4234-8234-987654321abc"
+        other = invoke(*args)
+        alternate = self.root / "private-alternate.json"
+        alternate.write_bytes(canonical_json(other))
+        alternate.chmod(0o600)
+        binding = ["--deployment", alternate, "--deployment-sha256", other["deployment_sha256"]]
+        self.assertNotEqual(invoke("inspect-state", self.state, *binding)["state_sha256"], pin)
+        invoke("capture-snapshot", self.state, self.cold, *binding, "--require-state-sha256", pin, expected=1)
+        self.assertFalse(self.cold.exists())
+
+    def test_inspection_requires_unclaimed_private_writable_state(self):
+        invoke(*self.inspect[:-1], "0" * 64, expected=1)
+        invoke(*self.inspect, "--inspect-gpt", expected=1)
+        tpm = self.state / "tpm2-00.permall"
+        tpm.chmod(0o400)
+        invoke(*self.inspect, expected=1)
+        tpm.chmod(0o600)
+        lock = self.state / ".lock"
+        lock.write_bytes(b"private-lock")
+        lock.chmod(0o600)
+        invoke(*self.inspect, expected=1)
+        lock.write_bytes(b"")
+        (self.state / ".chameleon-restore.json").touch(mode=0o400)
+        invoke(*self.inspect, expected=1)
 
     def test_gpt_is_optional_and_bound_to_verified_disk_and_plan(self):
         (self.state / "disk.raw").write_bytes(gpt_disk())

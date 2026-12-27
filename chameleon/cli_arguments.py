@@ -16,7 +16,8 @@ _WINDOWS_INPUTS = {
     "--uefi-vars": "UEFI variable template",
 }
 _PRIVATE_IDENTITIES = {
-    *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid", "--run-id",
+    *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
+    "--vm-uuid", "--run-id",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--application-sha256", "--windows-xml", "--windows-evtx",
 }
@@ -179,20 +180,26 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             command.add_argument(option, required=True, action=_Once, metavar="PATH", help=description)
 
     for action, help_text in (
+        ("inspect-state", "Fingerprint a powered-off machine before copying its state"),
         ("capture-snapshot", "Copy powered-off state into a new read-only snapshot"),
         ("restore-snapshot", "Create an independent writable copy of a pinned snapshot"),
         ("verify-snapshot", "Check the snapshot or a fresh restore against its pin"),
     ):
         snapshot = operations.add_parser(action, help=help_text, allow_abbrev=False)
         snapshot.add_argument("source", help="Private directory containing disk, UEFI variables and TPM state")
-        if action != "verify-snapshot":
+        if action in ("capture-snapshot", "restore-snapshot"):
             snapshot.add_argument("destination", help="New directory under a private parent")
-        else:
+        if action == "verify-snapshot":
             snapshot.add_argument("--restored", action=_Once, nargs=0, help="Expect a fresh writable restore")
-            snapshot.add_argument("--inspect-gpt", action=_Once, nargs=0, help="Check mirrored partition tables after v2 verification")
-        snapshot.add_argument("--deployment", type=Path, action=_Once, help="Pinned plan-deployment receipt for version 2 snapshots")
+        if action in ("inspect-state", "verify-snapshot"):
+            snapshot.add_argument("--inspect-gpt", action=_Once, nargs=0, help="Check mirrored partition tables with a pinned deployment")
+        if action == "capture-snapshot":
+            snapshot.add_argument("--require-state-sha256", action=_Once,
+                                  help="Require the reviewed inspect-state digest before copying with a pinned deployment")
+        snapshot.add_argument("--deployment", type=Path, action=_Once, required=action == "inspect-state",
+                              help="Pinned plan-deployment receipt for version 2 snapshots")
         snapshot.add_argument("--deployment-sha256", action=_Once, required=True, help="Reviewed machine binding")
-        if action != "capture-snapshot":
+        if action in ("restore-snapshot", "verify-snapshot"):
             snapshot.add_argument("--snapshot-sha256", action=_Once, required=True, help="Independently retained snapshot digest")
 
     application = commands.add_parser("application", help="Inspect, retain and provision reviewed Linux applications")

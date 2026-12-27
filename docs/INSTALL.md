@@ -245,10 +245,24 @@ For a version 2 snapshot, supply the saved [deployment plan](#plan-a-disconnecte
 
 The snapshot commands check the plan, the raw disk's logical length and the UEFI variable store length before hashing the machine state or creating a copy. Mutable variable contents can differ from the installation template. The snapshot binds their actual bytes along with the disk and TPM state. Run `verify-deployment` separately to recheck the staged installation inputs.
 
+For a handoff between operators, first inspect the stopped machine on the preparation host. Use the reviewed deployment plan and keep its digest separate from the files being handed over.
+
+```sh
+chameleon windows inspect-state "$STOPPED_STATE" \
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" --inspect-gpt
+```
+
+This read-only command reports the three file digests, lengths and a combined `state_sha256` bound to the deployment. It creates no snapshot. The optional GPT check uses the layout described below. Verify the VM identity, clean shutdown and desktop setup independently. A digest alone cannot establish any of these facts.
+
+Retain the reviewed `state_sha256` separately as `STATE_SHA256`. Pass it to capture on the receiving host to reject a different disk, variable store, TPM state or deployment before creating a destination. Capture reads the files again under lock and verifies the new copy. Compare `required_state_sha256` and `snapshot_sha256` in the receipt with the independently retained value. Both use the same version 2 digest. The empty TPM lock file is excluded from both.
+
 ```sh
 chameleon windows capture-snapshot "$STOPPED_STATE" "$SNAPSHOT" \
-  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256"
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --require-state-sha256 "$STATE_SHA256"
 ```
+
+For a direct local capture without a prior inspection, omit `--require-state-sha256`. That operation records the source as found and cannot check it against an earlier handoff.
 
 Review the file sizes and digests against the intended baseline. Retain the returned `snapshot_sha256` separately as `SNAPSHOT_SHA256`. The digest covers compact, key-sorted JSON containing only `schema_version`, `kind`, `deployment_sha256` and `files`, without a line terminator. The snapshot files have mode `0400`. A restore creates independent `0600` files for a single trial.
 
