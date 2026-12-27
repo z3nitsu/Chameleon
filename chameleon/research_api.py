@@ -264,6 +264,20 @@ def _evidence_id(value: str, label: str) -> str:
         raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, f"Invalid {label}.") from None
 
 
+def _contains_text(value: object, query: str) -> bool:
+    """Match one decoded field at a time, without searching serialized JSON delimiters."""
+    if isinstance(value, dict):
+        return any(query in key.casefold() or _contains_text(item, query) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_text(item, query) for item in value)
+    return query in str(value).casefold()
+
+
+def _matches_text(event: Event, query: str) -> bool:
+    return (query in event.event_id.casefold() or query in event.event_type.value.casefold()
+            or query in event.collector.id.casefold() or _contains_text(event.to_dict()["payload"], query))
+
+
 def _verified_timeline(bundle: EvidenceBundle) -> VerifiedTimeline:
     try:
         return read_verified_timeline(bundle)
@@ -732,9 +746,15 @@ class ResearchAPI:
         limit: int = 32,
         source: str = "primary",
         manifest_sha256: str | None = None,
+        text: str | None = None,
     ) -> EventPage:
-        """Page observations in stored order using a count over the filtered stream."""
+        """Page verified observations in stored order. Text filters never narrow coverage."""
         run_id = _run_id(run_id)
+        if text is not None and (manifest_sha256 is None or type(text) is not str
+                                 or not 1 <= len(text) <= 256 or not text.strip() or not text.isprintable()):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST,
+                                   "Search requires a manifest digest and 1 to 256 printable characters.")
+        query = text.casefold() if text is not None else None
         _bounded_integer(after, 0, MAX_EVENTS, "Event cursor")
         _bounded_integer(limit, 1, MAX_EVENT_PAGE, "Event page limit")
         if event_type is not None and (not isinstance(event_type, str) or len(event_type) > 32):
@@ -752,6 +772,7 @@ class ResearchAPI:
             event for event in timeline.events
             if (kind is None or kind is event.event_type)
             and (collector_id is None or collector_id == event.collector.id)
+            and (query is None or _matches_text(event, query))
         ]
         end = after + limit
         manifest = bundle.manifest

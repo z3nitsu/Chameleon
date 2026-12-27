@@ -50,6 +50,7 @@ _FIELD_VALUE = re.compile(rb"[\x09\x20-\x7e]*")
 _LENGTH = re.compile(rb"(?:0|[1-9][0-9]{0,8})")
 _CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
 _EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
+_EVENT_SEARCH = re.compile(rb"/api/v1/runs/([^/]+)/events/search")
 _EVENT_WINDOW = re.compile(rb"/api/v1/runs/([^/]+)/event-window")
 _ACTIVITY = re.compile(rb"/api/v1/runs/([^/]+)/(process-tree|file-activity)")
 _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
@@ -450,6 +451,19 @@ class _ResearchHandler(BaseRequestHandler):
                 raise _invalid(str(exc)) from None
 
         length = self._body_length(headers)
+
+        search = _EVENT_SEARCH.fullmatch(path)
+        if search:
+            _method(method, b"POST")
+            _query(query)
+            body = self._json_body(headers, prefix, length, deadline)
+            required = {"source", "manifest_sha256", "text"}
+            if (not required <= body.keys() <= required | {"event_type", "collector_id", "after", "limit"}
+                    or any(type(value) is not (int if field in {"after", "limit"} else str)
+                           for field, value in body.items())):
+                raise _invalid("Invalid event search fields.")
+            page = api.events(search[1].decode("ascii"), **body)
+            return {**page.to_dict(), "source": body["source"], "manifest_sha256": body["manifest_sha256"]}
 
         if path == b"/api/v1/campaign/status":
             _method(method, b"GET")

@@ -5,7 +5,7 @@
 | Operation | Result and limits |
 | --- | --- |
 | `list_runs(after_run_id=None, limit=20)` | Lists direct run directories in ascending experiment ID order. It validates sealed manifests and initial metadata and reports unavailable runs without metadata. It scans at most 512 directory entries and returns up to 20 rows. |
-| `events(run_id, event_type=None, collector_id=None, after=0, limit=32, manifest_sha256=None)` | Returns up to 64 verified events in stored order, matching coverage records, collector versions, execution and cleanup outcomes, and an offset in the filtered stream for the next page. Use the same filters and manifest digest for subsequent pages. Interpret timestamps using each event's clock basis and domain. |
+| `events(run_id, event_type=None, collector_id=None, after=0, limit=32, source="primary", manifest_sha256=None, text=None)` | Returns up to 64 verified events in stored order, matching coverage records, collector versions, execution and cleanup outcomes, and an offset in the filtered stream for the next page. Use the same filters and manifest digest for subsequent pages. Interpret timestamps using each event's clock basis and domain. |
 | `event_window(run_id, anchor_event_id, limit=64, manifest_sha256=None)` | Returns a bounded window centered around a verified event, in stored order, on its exact collector and clock. The zero-based `start_index` and `matching_count` describe the window within that retained source. |
 | `file_activity(run_id, manifest_sha256=..., source="primary", after=0, limit=64)` | Pages file observations in stored order with the original [process start](#file-activity) when attributable. |
 | `process_tree(run_id, manifest_sha256=..., source="primary", after=0, limit=64)` | Reconstructs process links across the verified run before returning up to 64 nodes. Each node includes the original start, exit or both. [Process relationships](#process-relationships) |
@@ -33,6 +33,10 @@
 | `prepare_replay(run_id)` | Reads the verified source and returns its recorded lab, fixture, world, collector and coverage requirements. The [Blackout controller](COMPARISON.md) owns execution and admission. |
 
 Typed results serialize with `to_dict()`. Methods such as fixture profiles and network corroboration return report dictionaries. `ResearchAPIError.problem` carries a stable error code for invalid requests, unknown run or event IDs, unavailable evidence, budget limits, and incompatible operations. Inventory labels its verification scope as `manifest-only`. Event pages, event windows, and inspection verify the event log and raw artifacts, so their I/O cost depends on the full run even for a small response.
+
+To search a run, supply its pinned manifest digest and 1 to 256 printable characters, including at least one non-space character. The HTTP search takes the text in the request body. It compares literal substrings without regard to case in each event ID, kind, collector ID, payload key and decoded payload value. It does not read arbitrary raw bytes as text. The service verifies the timeline before filtering and counts matches before pagination. For the next page, keep the same query, filters, source and digest and use the returned `next_cursor` as `after`.
+
+Coverage and observed absence describe the original collector and event type, independently of text filtering. Zero matches say only that the verified observations contained no matching field. A search cannot establish that an event never happened.
 
 For managed Blackout smoke and quiet runs, the API reconstructs observations from the retained supervisor frames before applying an event filter, opening a timeline window, or inspecting bytes. It refuses a missing or changed event even if the stored event log matches its manifest. Partial collections can still expose verified observations. An empty filtered page alone does not establish absence. [Blackout verification](COLLECTION.md#verify-retained-blackout-observations)
 
@@ -122,6 +126,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `POST /api/v1/campaign/validate` | A version 1 schedule object up to 64 KiB. Returns the normalized schedule, its SHA-256, session and guest counts, and `execution_allowed: false`. |
 | `GET /api/v1/campaign/status` | Empty query and body. Returns `configured` and the current provisional checkpoint summary when enrolled. |
 | `POST /api/v1/campaign/verify` | Only `{"campaign_sha256":"…"}` with the independently retained lowercase digest. Rebuilds the index and returns its exact canonical ASCII text in `index_json` alongside verified sessions, manifest pins and per-machine comparison digests. Hash the decoded string without a trailing newline. |
+| `POST /api/v1/runs/{run_id}/events/search` | JSON body with `text`, `source` and `manifest_sha256`. Optional `event_type`, `collector_id`, `after` and `limit`. Returns the verified event page with its source and manifest digest. |
 | `GET /api/v1/runs/{run_id}/events` | Optional `event_type`, `collector_id`, `after`, `limit`, `source`, and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/event-window` | Required `anchor_event_id` and optional `limit`, `source`, and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/file-activity` | Required `manifest_sha256` and optional `source`, `after` and `limit`. Pages [file activity](#file-activity) with up to 64 operations per request. |
