@@ -4,6 +4,8 @@ Each bundle is a direct child of a private, operator-owned local evidence root. 
 
 ## Provenance and coverage
 
+Raw event inspection reads the entire referenced artifact and retains only the requested byte range from the chunks used to compute its digest. The reader checks the full length and SHA-256 before returning any of those bytes. A change outside the requested range also invalidates the inspection. Keep the evidence directory under exclusive control throughout verification.
+
 - The initial record binds the experiment ID, fixture SHA-256, effective world and hash, lab binding digest, VM UUID, snapshot, baseline image digest, start timestamp, collector versions, required collection scopes, and optional replay source.
 - Each event records a collector, a positive source sequence, its clock basis and domain, and an exact byte range of a raw artifact from that collector. Events cover process, filesystem, Windows registry, DNS, HTTP, connections, private Ethernet exchanges, fixture exit, resource measurements, and lifecycle. A UTC timestamp retains its supplied precision and spelling. Monotonic timestamps use nanoseconds in the identified source clock domain.
 - Collection status is declared by collector and event class. Complete and partial scopes refer to a collector-owned raw artifact and a half-open observation window in one clock domain. Unavailable and unsupported scopes carry no window. An empty complete window records observed absence only for its declared scope. Missing coverage carries no absence claim.

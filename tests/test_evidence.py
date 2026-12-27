@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from chameleon.__main__ import main
 from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter, inspect_pending
-from chameleon.events import Event
+from chameleon.events import Event, RawReference
 from chameleon.worlds import load_world
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -157,6 +157,37 @@ class BundleTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "already exists"):
             EvidenceWriter(self.root, metadata())
         self.assertEqual((self.run_path / "artifact-source-log.raw").read_bytes(), ARTIFACT)
+
+    def test_inspection_returns_only_the_bytes_used_for_the_digest(self) -> None:
+        self._write_event()
+        seal(self.writer, [coverage()])
+        bundle = EvidenceBundle.open(self.root, RUN_ID)
+        reference = bundle.events()[0].raw_ref
+
+        class ChangedAfterEnd(io.BytesIO):
+            def read(self, size=-1):
+                chunk = super().read(size)
+                if not chunk and self.tell() == len(ARTIFACT):
+                    self.seek(reference.offset)
+                    self.write(b"changed\n")
+                    self.seek(0, os.SEEK_END)
+                return chunk
+
+        with patch("chameleon.evidence._read_regular", return_value=ChangedAfterEnd(ARTIFACT)):
+            self.assertEqual(bundle.inspect(reference), b"execute\n")
+
+    def test_inspection_covers_chunk_edges_and_checks_the_remaining_bytes(self) -> None:
+        self._write_event()
+        seal(self.writer, [coverage()])
+        bundle = EvidenceBundle.open(self.root, RUN_ID)
+        with patch("chameleon.evidence._CHUNK_BYTES", 4):
+            for offset, length in ((0, 1), (0, 4), (4, 4), (6, 8), (0, len(ARTIFACT)), (len(ARTIFACT) - 1, 1)):
+                with self.subTest(offset=offset, length=length):
+                    reference = RawReference("source-log", offset, length)
+                    self.assertEqual(bundle.inspect(reference), ARTIFACT[offset:offset + length])
+            (self.run_path / "artifact-source-log.raw").write_bytes(ARTIFACT[:-1] + b"!")
+            with self.assertRaisesRegex(EvidenceError, "integrity"):
+                bundle.inspect(RawReference("source-log", 0, 1))
 
     def test_process_death_retains_only_indexed_artifacts_as_verified(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

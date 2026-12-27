@@ -110,19 +110,31 @@ def _read_regular(path: Path, maximum: int, *, directory_fd: int | None = None) 
         raise EvidenceError("Could not read evidence file") from exc
 
 
-def _verify_file_content(stream: BinaryIO, record: ArtifactRecord) -> None:
-    """Check the full contents of an open evidence file and rewind on success."""
+def _verify_file_content(
+    stream: BinaryIO, record: ArtifactRecord, *, capture: RawReference | None = None,
+) -> bytes:
+    """Verify the entire file and optionally retain a range from the same reads."""
     stream.seek(0)
     checksum = sha256()
     size = 0
+    selected = bytearray()
     while chunk := stream.read(min(_CHUNK_BYTES, record.size_bytes + 1 - size)):
+        start = size
         size += len(chunk)
         if size > record.size_bytes:
             raise EvidenceError("Evidence file exceeds its recorded size")
         checksum.update(chunk)
+        if capture is not None:
+            left = max(start, capture.offset)
+            right = min(size, capture.offset + capture.length)
+            if left < right:
+                selected.extend(chunk[left - start:right - start])
     if size != record.size_bytes or checksum.hexdigest() != record.sha256:
         raise EvidenceError("Evidence file failed integrity verification")
+    if capture is not None and len(selected) != capture.length:
+        raise EvidenceError("Raw evidence locator exceeds the artifact")
     stream.seek(0)
+    return bytes(selected)
 
 
 @contextmanager
@@ -478,12 +490,8 @@ class EvidenceBundle:
         record = self._artifacts.get(reference.artifact_id)
         if record is None or reference.offset + reference.length > record.size_bytes or reference.length > MAX_EVENT_BYTES:
             raise EvidenceError("Raw evidence locator exceeds the artifact or inspection limit")
-        with _checked_file(_raw_path(self._path, reference.artifact_id), record) as stream:
-            stream.seek(reference.offset)
-            payload = stream.read(reference.length)
-        if len(payload) != reference.length:
-            raise EvidenceError("Raw evidence changed during inspection")
-        return payload
+        with _read_regular(_raw_path(self._path, reference.artifact_id), record.size_bytes) as stream:
+            return _verify_file_content(stream, record, capture=reference)
 
 
 @dataclass(frozen=True, slots=True)
