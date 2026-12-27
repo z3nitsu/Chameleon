@@ -9,7 +9,7 @@ import stat
 import sys
 
 from .application_console import SERIAL_LIMIT, parse_console as parse_console
-from .application_inputs import INPUT_COLLECTOR, check_inputs, encode_inputs
+from .application_inputs import INPUT_COLLECTOR, SCRATCH_FILE_BYTES, check_inputs, encode_inputs
 from .application_packets import PACKET_COLLECTOR, PacketScheduler, port_policy
 from .application_runtime import validate_runtime
 from .application_services import SHARED_COLLECTOR, ServicePolicy, check_certificate
@@ -55,7 +55,8 @@ def _static_executable(data: bytes) -> None:
 
 def plan_settings(world: str | None, service: ServicePolicy | None = None, scheduler: PacketScheduler | None = None,
                   *, inputs_sha256: str | None = None, inputs_version: int = 1) -> dict:
-    if type(inputs_version) is not int or inputs_version not in (1, 2) or (inputs_version == 2 and inputs_sha256 is None):
+    if (type(inputs_version) is not int or inputs_version not in (1, 2, 3)
+            or (inputs_version != 1 and inputs_sha256 is None)):
         raise ConfigurationError("Invalid input mode for guest plan")
     if inputs_sha256 is not None:
         if world != "blackout" or service is not None or scheduler is not None:
@@ -65,7 +66,8 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
         return {
             **plan_settings(world), "collector": INPUT_COLLECTOR, "inputs_sha256": inputs_sha256,
             "kernel_arguments": f"{BOOT_ARGS} -- blackout inputs-v{inputs_version} {{run_id}}",
-            **({"inputs_version": 2} if inputs_version == 2 else {}),
+            **({"inputs_version": inputs_version} if inputs_version != 1 else {}),
+            **({"scratch_file_bytes": SCRATCH_FILE_BYTES} if inputs_version == 3 else {}),
         }
     if scheduler and not service:
         raise ConfigurationError("Packet shaping requires a shared application service")
@@ -117,15 +119,18 @@ def runtime_schema(plan: dict) -> int:
 
 def input_plan_pin(plan: dict) -> str | None:
     """Reject missing acknowledgements and downgrades of the input collector."""
-    if ("inputs_sha256" not in plan and "inputs_version" not in plan and plan.get("collector") != INPUT_COLLECTOR
+    if (not {"inputs_sha256", "inputs_version", "scratch_file_bytes"}.intersection(plan)
+            and plan.get("collector") != INPUT_COLLECTOR
             and not str(plan.get("kernel_arguments", "")).startswith(BOOT_ARGS + " -- blackout inputs-v")):
         return None
     pin = plan.get("inputs_sha256")
     if pin is None or "service" in plan or "scheduler" in plan:
         raise ConfigurationError("Invalid guest input plan")
-    if "inputs_version" in plan and plan["inputs_version"] != 2:
+    if "inputs_version" in plan and plan["inputs_version"] not in (2, 3):
         raise ConfigurationError("Invalid guest input version marker")
     settings = plan_settings("blackout", inputs_sha256=pin, inputs_version=plan.get("inputs_version", 1))
+    if ("scratch_file_bytes" in plan) != ("scratch_file_bytes" in settings):
+        raise ConfigurationError("Guest scratch allowance disagrees with input mode")
     settings["schema_version"] = runtime_schema(plan)
     if canonical_json({k: plan.get(k) for k in settings}) != canonical_json(settings):
         raise ConfigurationError("Guest inputs disagree with boot settings")

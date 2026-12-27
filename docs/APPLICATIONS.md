@@ -203,6 +203,25 @@ Use version 2 of the same `inputs` object to send text through a private pipe. F
 
 Supply 1 to 512 bytes of printable ASCII, tabs, carriage returns or newlines. The supervisor preserves line endings and supplies EOF after the last byte. The arguments and environment may both be empty. The 768-byte combined limit still applies. The `CHI2` record uses the same counts and zero-terminated entries as `CHI1`, followed by the exact stdin bytes without a terminator. The plan selects `inputs-v2` and pins the combined bytes. The private console contains a reversible copy of the input. Never supply secrets.
 
+### Allow bounded scratch files
+
+To permit file growth in one standalone Blackout guest, use the following input settings with `--world blackout`. Rebuild the supervisor and review the new plan. Add the optional `stdin` field only when supplying [text input](#supply-standard-input).
+
+```json
+{
+  "inputs": {
+    "version": 3,
+    "arguments": [],
+    "environment": {},
+    "scratch_file_bytes": 16384
+  }
+}
+```
+
+Version 3 sets the application's soft and hard file size limits to 16 KiB each. This is the only accepted value. The `CHI3` record places that value in four little-endian bytes after the two counts. Check the plan for the same allowance, `inputs-v3` and the reviewed digest. Other input versions retain a zero-byte file growth limit. All modes retain a private 256 KiB, 32-inode tmpfs at `/tmp` with execution, devices and set-ID disabled.
+
+Build the [scratch example](../fixtures/application_scratch_example.c) using the [static example build](#prepare-a-guest-profile) with the new source filename. Import it with its own digest, a static guest profile and these input settings. It checks the root and scratch permissions before writing, reads back 16 KiB, expects the next byte to fail with `EFBIG`, then removes the file and prints `bounded-scratch-ok`. The expected trace includes create, modify and delete for `/tmp/scratch.bin`. File notifications alone cannot show the number or contents of bytes written. Scratch contents disappear at guest shutdown.
+
 ## Isolated application worlds
 
 Build the current supervisor with its adjacent [service implementation](../fixtures/application_services.h). To exercise DNS and HTTP, substitute the [world example](../fixtures/application_world_example.c) for `application_example.c` in the build steps. Review the resulting hashes, update the private profile and import the new example. The example checks its guest privileges, requests an A record for `fixture.test` and then requests `/` directly from loopback even if DNS failed. It creates, truncates and unlinks an empty file named for the outcome.
@@ -894,7 +913,7 @@ In every trial independently verify the unaffected group's complete observations
 
 The `application-console-v2` plan requires a rebuilt supervisor and a new plan review. The supervisor records the child PID, guest monotonic launch and completion observations, exit or signal, combined CPU time and peak resident bytes from `wait4`. Times bracket the fork and final collection. They are not syscall timestamps. The supervisor sends the detailed records after reaping the child. An interrupted boot can leave only a console prefix.
 
-The only writable scratch area is a 256 KiB, 32-inode guest tmpfs at `/tmp` with execution, devices and set-ID disabled. File growth is limited to zero bytes. The example creates, truncates and removes an empty file. The supervisor observes up to 16 top-level create, modify and delete notifications. Moves count as departure and arrival. Inotify can coalesce events. Times record notification collection. Unrepresentable names, directory activity, overflow, watch errors and forced termination mark file coverage partial. No scratch data survives shutdown.
+The only writable scratch area is a 256 KiB, 32-inode guest tmpfs at `/tmp` with execution, devices and set-ID disabled. File growth is limited to zero bytes unless the operator enables [bounded scratch files](#allow-bounded-scratch-files). The original example creates, truncates and removes an empty file. The supervisor observes up to 16 top-level create, modify and delete notifications. Moves count as departure and arrival. Inotify can coalesce events. Times record notification collection. Unrepresentable names, directory activity, overflow, watch errors and forced termination mark file coverage partial. No scratch data survives shutdown.
 
 ## Verify a retained run
 

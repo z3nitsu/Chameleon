@@ -254,6 +254,10 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
         "Guest times bound launch and collection. CPU time and peak resident bytes describe the single supervised child.",
         "Top-level /tmp notifications may coalesce and lack writer PIDs. Moves count as departures or arrivals.",
     ]
+    if plan.get("inputs_version") == 3:
+        limitations.append(
+            "Scratch file notifications establish neither the number of bytes written nor the file contents."
+        )
     if trace.queue is not None:
         sent, drops, queued = trace.queue
         limitations.append(

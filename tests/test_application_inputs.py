@@ -30,6 +30,21 @@ def _console(wire=_WIRE, run=_RUN):
 
 
 class InputEncodingTests(unittest.TestCase):
+    def test_only_explicit_version_three_can_set_the_fixed_scratch_limit(self):
+        spec = {"version": 3, "arguments": [], "environment": {}, "scratch_file_bytes": 16384}
+        block = b"CHI3\0\0\0\x40\0\0"
+        self.assertEqual(encode_inputs(spec), block)
+        self.assertEqual(encode_inputs(dict(spec, stdin="hello")), block + b"hello")
+        self.assertEqual(encode_inputs(dict(spec, arguments=["x"], environment={"TZ": "UTC0"}, stdin="y")),
+                         b"CHI3\x01\x01\0\x40\0\0x\0TZ=UTC0\0y")
+        for limit in (0, False, None, "16384", 16384.0, 16383, 16385, -1):
+            with self.subTest(limit=limit), self.assertRaises(ConfigurationError):
+                encode_inputs(dict(spec, scratch_file_bytes=limit))
+        for bad in (dict(_VALUE, version=3), dict(_VALUE, scratch_file_bytes=16384),
+                    dict(spec, version=2, stdin="x"), dict(spec, stdin=""), dict(spec, stdin="x" * 513)):
+            with self.assertRaises(ConfigurationError):
+                encode_inputs(bad)
+
     def test_standard_input_has_an_exact_byte_limit_and_preserves_line_endings(self):
         text = "\t  $term\r\n" + "x" * 502
         spec = {"version": 2, "arguments": [], "environment": {}, "stdin": text}
@@ -89,6 +104,31 @@ class InputEncodingTests(unittest.TestCase):
 
 
 class InputTraceTests(unittest.TestCase):
+    def test_scratch_limit_binds_the_boot_policy_and_does_not_infer_written_bytes(self):
+        wire = b"CHI3\0\0\0\x40\0\0"
+        digest = sha256(wire).hexdigest()
+        raw = _console(wire)
+        settings = plan_settings("blackout", inputs_sha256=digest, inputs_version=3)
+        self.assertEqual(settings["scratch_file_bytes"], 16384)
+        records = journal(raw, run_id=_RUN, **settings)
+        self.assertEqual(_guest_outcome(raw, records["plan.json"], run_id=_RUN)[0], "completed")
+        _, rows, final = _project(_RUN, records)
+        self.assertEqual(rows[1]["payload"], {"path": "/tmp/a"})
+        self.assertTrue(any("number of bytes" in reason for reason in final["limitations"]))
+        partial = raw.replace(b"2048 complete", b"2048 partial")
+        _, _, incomplete = _project(_RUN, journal(partial, run_id=_RUN, **settings))
+        self.assertTrue(any("Missing file events" in item for item in incomplete["limitations"]))
+        for block in (wire[:-1], wire[:6], wire[:6] + bytes(4), wire.replace(b"\x40", b"\x41"), _WIRE):
+            with self.assertRaises(ConfigurationError):
+                parse_input_trace(_console(block), _RUN, sha256(block).hexdigest(), version=3)
+        for plan in (dict(settings, scratch_file_bytes=16384.0), dict(settings, scratch_file_bytes=16385),
+                     dict(settings, inputs_version=2), dict(settings, nics=1),
+                     {k: v for k, v in settings.items() if k != "scratch_file_bytes"},
+                     dict(plan_settings("blackout"), scratch_file_bytes=16384)):
+            self.assertEqual(_guest_outcome(raw, canonical_json(plan), run_id=_RUN), ("invalid-console", None))
+            with self.assertRaises(ValueError):
+                _project(_RUN, journal(raw, run_id=_RUN, **plan))
+
     def test_stdin_requires_matching_plan_mode_and_readback_even_with_valid_digest(self):
         block = b"CHI2" + _WIRE[4:] + b"example\r\n"
         digest = sha256(block).hexdigest()

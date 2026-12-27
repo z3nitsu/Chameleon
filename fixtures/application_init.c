@@ -177,17 +177,26 @@ static int limit(int resource, rlim_t value)
  * the buffer used for execve. The extra array slots hold argv[0]/LANG and NULL. */
 static unsigned char input_bytes[768];
 static size_t input_size, stdin_size;
+static rlim_t application_file_limit;
 static char *application_argv[10] = {"/application"};
 static char *application_env[5] = {"LANG=C"};
 
-static int parse_inputs(size_t size, int with_stdin)
+static int parse_inputs(size_t size, int version)
 {
-    if (size < 6 || size > sizeof input_bytes || memcmp(input_bytes, with_stdin ? "CHI2" : "CHI1", 4))
+    static const char *const magic[] = {"CHI1", "CHI2", "CHI3"};
+    if (version < 1 || version > 3 || size < 6 || size > sizeof input_bytes ||
+        memcmp(input_bytes, magic[version - 1], 4))
         return 0;
     unsigned args = input_bytes[4], vars = input_bytes[5];
-    if (args > 8 || vars > 3 || (!with_stdin && !(args + vars)))
+    if (args > 8 || vars > 3 || (version == 1 && !(args + vars)))
         return 0;
     size_t pos = 6;
+    if (version == 3) {
+        /* Only the fixed 16 KiB little-endian policy is supported. */
+        if (size < 10 || memcmp(input_bytes + pos, "\x00\x40\x00\x00", 4))
+            return 0;
+        pos += 4;
+    }
     for (unsigned i = 0; i < args + vars; i++) {
         size_t begin = pos;
         while (pos < size && input_bytes[pos]) {
@@ -212,9 +221,9 @@ static int parse_inputs(size_t size, int with_stdin)
     application_argv[args + 1] = NULL;
     application_env[vars + 1] = NULL;
     stdin_size = 0;
-    if (!with_stdin)
+    if (version == 1)
         return pos == size;
-    if (pos == size || size - pos > 512)
+    if ((version == 2 && pos == size) || size - pos > 512)
         return 0;
     for (size_t i = pos; i < size; i++) {
         unsigned char c = input_bytes[i];
@@ -225,7 +234,7 @@ static int parse_inputs(size_t size, int with_stdin)
     return 1;
 }
 
-static int read_inputs(const char *run_id, int with_stdin)
+static int read_inputs(const char *run_id, int version)
 {
     if (strlen(run_id) != 32 || strspn(run_id, hex) != 32)
         return 0;
@@ -238,8 +247,9 @@ static int read_inputs(const char *run_id, int with_stdin)
              st.st_uid == 0 && st.st_gid == 0 && st.st_nlink == 1 &&
              st.st_size >= 6 && st.st_size <= (off_t)sizeof input_bytes &&
              read(fd, input_bytes, (size_t)st.st_size) == st.st_size && read(fd, &extra, 1) == 0;
-    if (close(fd) || !ok || !parse_inputs((size_t)st.st_size, with_stdin))
+    if (close(fd) || !ok || !parse_inputs((size_t)st.st_size, version))
         return 0;
+    application_file_limit = version == 3 ? 16384 : 0;
     input_size = (size_t)st.st_size;
     return 1;
 }
@@ -281,7 +291,7 @@ static int setup_stdin(void)
 static void launch(int out, int failure)
 {
     if (setup_stdin() && dup2(out, 1) == 1 && dup2(out, 2) == 2 &&
-        !limit(RLIMIT_CORE, 0) && !limit(RLIMIT_FSIZE, 0) &&
+        !limit(RLIMIT_CORE, 0) && !limit(RLIMIT_FSIZE, application_file_limit) &&
         !limit(RLIMIT_AS, 64 * 1024 * 1024) && !limit(RLIMIT_CPU, 4) &&
         !limit(RLIMIT_NOFILE, 16) && !limit(RLIMIT_NPROC, 1) &&
         !setgroups(0, NULL) && !setresgid(65534, 65534, 65534) &&
@@ -294,10 +304,20 @@ static void launch(int out, int failure)
     _exit(127);
 }
 
+static int directory_matches(const char *path, mode_t mode, uid_t uid, gid_t gid)
+{
+    struct stat st;
+    return !lstat(path, &st) && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == mode &&
+           st.st_uid == uid && st.st_gid == gid;
+}
+
 static int scratch_ready(void)
 {
     if (mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
               "size=256k,nr_inodes=32,mode=0700,uid=65534,gid=65534"))
+        return 0;
+    if (application_file_limit && (chmod("/", 0755) || !directory_matches("/", 0755, 0, 0) ||
+                                   !directory_matches("/tmp", 0700, 65534, 65534)))
         return 0;
     watch_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (watch_fd < 0)
@@ -665,11 +685,12 @@ int main(int argc, char **argv)
         world = argv[1];
     packets_enabled = world && !strcmp(world, "packets");
     shared = packets_enabled || (world && !strcmp(world, "shared"));
-    int input_mode = argc == 4 && !strcmp(world, "blackout");
-    int with_stdin = input_mode && !strcmp(argv[2], "inputs-v2");
-    int inputs = input_mode && (with_stdin || !strcmp(argv[2], "inputs-v1"));
+    int inputs = 0;
+    if (argc == 4 && !strcmp(world, "blackout"))
+        inputs = !strcmp(argv[2], "inputs-v1") ? 1 : !strcmp(argv[2], "inputs-v2") ? 2 :
+                 !strcmp(argv[2], "inputs-v3") ? 3 : 0;
     if ((packets_enabled ? argc != 6 || !packet_arguments(argv) : argc > 2 && !inputs) ||
-        (inputs ? !read_inputs(argv[3], with_stdin) : !lstat("/inputs.bin", &st) || errno != ENOENT) ||
+        (inputs ? !read_inputs(argv[3], inputs) : !lstat("/inputs.bin", &st) || errno != ENOENT) ||
         (world && !shared && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&
                      strcmp(world, "broken-internet")) || !preflight() ||
         (world && strcmp(world, "blackout") && !start_services()) || !scratch_ready()) {

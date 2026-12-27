@@ -115,6 +115,28 @@ class ApplicationPlanTests(unittest.TestCase):
                 run_application(*args, plan_sha256=image.digest, authorized=True, world="blackout")
             launch.assert_not_called()
 
+    def test_scratch_is_opt_in_per_plan_and_unavailable_to_network_worlds(self):
+        self.cfg.update(inputs={"version": 3, "arguments": [], "environment": {}, "scratch_file_bytes": 16384})
+        self.profile.write_text(json.dumps(self.cfg))
+        self.profile.chmod(0o600)
+        args = self.profile, self.store, self.pin
+        image = prepare_guest(*args, world="blackout")
+        plan = _validate_plan(image.manifest)
+        self.assertEqual(plan["scratch_file_bytes"], 16384)
+        self.assertTrue(plan["kernel_arguments"].endswith(" -- blackout inputs-v3 {run_id}"))
+        for world in (None, "ghost-internet", "broken-internet"):
+            with self.assertRaises(ConfigurationError):
+                prepare_guest(*args, world=world)
+        self.cfg.pop("inputs")
+        self.profile.write_text(json.dumps(self.cfg))
+        previous = prepare_guest(*args, world="blackout")
+        self.assertNotIn("scratch_file_bytes", _validate_plan(previous.manifest))
+        self.assertNotEqual(previous.digest, image.digest)
+        with patch("chameleon.application_run._run_prepared") as launch:
+            with self.assertRaises(ConfigurationError):
+                run_application(*args, plan_sha256=image.digest, authorized=True, world="blackout")
+            launch.assert_not_called()
+
     def dynamic_profile(self, schema=2):
         factory, names = {
             2: (runtime_images, ("loader", "libc")),
