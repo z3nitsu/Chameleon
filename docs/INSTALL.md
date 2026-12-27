@@ -126,6 +126,37 @@ Use absolute paths with letters, digits, dots, underscores and hyphens in each c
 
 The command streams the files, rechecks their identities and reports the sizes and matching digests. It checks a ten-minute deadline between reads. A blocked filesystem call can outlast that deadline. A successful check always reports `guest_started: false` and `execution_allowed: false`. This checks only the [staged bytes](THREAT_MODEL.md). Windows guest execution remains [unqualified](ROADMAP.md#v08-windows-guest-analysis).
 
+### Plan a disconnected Windows deployment
+
+On Linux, use an unprivileged account and the [three staged inputs](#verify-staged-windows-inputs). Choose a new, canonical lowercase VM UUID. Record an explicit versioned QEMU machine type available on the deployment host. Save the receipt under a private mode `0700` directory. The example uses a 64 GiB raw disk.
+
+```sh
+(
+  umask 077
+  set -C
+  chameleon windows plan-deployment \
+    --vm-uuid "$VM_UUID" --machine pc-q35-10.2 \
+    --vcpus 2 --memory-mib 4096 --disk-bytes 68719476736 \
+    --media "$INSTALL_IMAGE" "$IMAGE_SHA256" \
+    --uefi-code "$UEFI_CODE" "$CODE_SHA256" \
+    --uefi-vars "$UEFI_VARS" "$VARS_SHA256" > "$DEPLOYMENT"
+)
+```
+
+Review the complete receipt. Independently retain its `deployment_sha256` as `DEPLOYMENT_SHA256`. The digest covers the `deployment` object serialized as compact, key-sorted JSON without a newline. It binds the role, byte length and SHA-256 of every input. Moving unchanged inputs between protected directories preserves the digest. Swapping roles or changing the machine configuration invalidates it.
+
+The profile describes an intended x86-64 KVM machine after installation. It uses a versioned `pc-q35-MAJOR.MINOR` machine, host CPU, UEFI flash, SATA raw disk and software TPM 2.0 with a CRB device. The installation media is detached. The profile permits no network interfaces or shared devices. The input bounds are 1 to 64 vCPUs, 256 to 262144 MiB of memory and a positive disk length up to 256 GiB in multiples of 512 bytes. Check operating system requirements and available capacity separately.
+
+Recheck the saved mode `0600` receipt and current files with the independent digest. Supply only the three paths in this step. The verifier takes their expected hashes and lengths from the pinned plan.
+
+```sh
+chameleon windows verify-deployment \
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --media "$INSTALL_IMAGE" --uefi-code "$UEFI_CODE" --uefi-vars "$UEFI_VARS"
+```
+
+Both commands are offline. Neither allocates storage, starts a VM, checks host support nor grants execution authority. See the [deployment trust boundary](THREAT_MODEL.md#assets-and-trust-boundaries).
+
 ### Capture and restore a powered-off Windows guest
 
 Use the Linux CLI as an unprivileged operator. Confirm independently that the VM is powered off, its software TPM has shut down cleanly and no process can change its storage. A paused or suspended machine does not meet this requirement. Keep the original files, snapshot, restored state and receipts private. The commands never boot a machine.

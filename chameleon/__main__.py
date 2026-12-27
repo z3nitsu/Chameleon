@@ -159,6 +159,21 @@ def main(argv: list[str] | None = None) -> int:
                 output = verify_windows_inputs(
                     media=tuple(args.media), uefi_code=tuple(args.uefi_code), uefi_vars=tuple(args.uefi_vars),
                 )
+            elif args.action == "plan-deployment":
+                from .windows_deployment import plan_deployment
+
+                output = plan_deployment(
+                    vm_uuid=args.vm_uuid, machine=args.machine, vcpus=args.vcpus, memory_mib=args.memory_mib,
+                    disk_bytes=args.disk_bytes, media=tuple(args.media), uefi_code=tuple(args.uefi_code),
+                    uefi_vars=tuple(args.uefi_vars),
+                )
+            elif args.action == "verify-deployment":
+                from .windows_deployment import verify_deployment
+
+                output = verify_deployment(
+                    args.deployment, args.deployment_sha256, media=args.media,
+                    uefi_code=args.uefi_code, uefi_vars=args.uefi_vars,
+                )
             else:
                 from .windows_snapshot import windows_snapshot
 

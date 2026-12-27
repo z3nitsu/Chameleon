@@ -15,6 +15,7 @@ _WINDOWS_INPUTS = {
     "--uefi-code": "UEFI firmware code",
     "--uefi-vars": "UEFI variable template",
 }
+_PRIVATE_IDENTITIES = {*_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid"}
 
 
 def _controller_option(operation: argparse.ArgumentParser) -> None:
@@ -125,7 +126,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         ("evidence", "verify-device-refusals"),
     }
     # Misplaced input options can make argparse interpret a private path as the command.
-    private = private or any(arg.partition("=")[0] in _WINDOWS_INPUTS for arg in argv)
+    private = private or any(arg.partition("=")[0] in _PRIVATE_IDENTITIES for arg in argv)
     parser_type = _PrivateArgumentParser if private else argparse.ArgumentParser
     parser = parser_type(prog="python -m chameleon")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -136,8 +137,23 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     inputs = operations.add_parser(
         "verify-inputs", help="Verify three read-only files on Linux without launching a guest", allow_abbrev=False,
     )
+    plan = operations.add_parser(
+        "plan-deployment", help="Bind staged inputs to a disconnected Windows machine profile", allow_abbrev=False,
+    )
+    plan.add_argument("--vm-uuid", action=_Once, required=True, help="Canonical, nonzero machine UUID")
+    plan.add_argument("--machine", action=_Once, required=True, help="Exact QEMU pc-q35 major.minor machine type")
+    plan.add_argument("--vcpus", type=int, action=_Once, required=True, help="Virtual CPU count")
+    plan.add_argument("--memory-mib", type=int, action=_Once, required=True, help="Guest memory in MiB")
+    plan.add_argument("--disk-bytes", type=int, action=_Once, required=True, help="Raw disk logical length in bytes")
+    verify = operations.add_parser(
+        "verify-deployment", help="Recheck all staged inputs against a pinned deployment plan", allow_abbrev=False,
+    )
+    verify.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private plan-deployment receipt")
+    verify.add_argument("--deployment-sha256", action=_Once, required=True, help="Independently retained deployment digest")
     for option, description in _WINDOWS_INPUTS.items():
-        inputs.add_argument(option, required=True, action=_Once, nargs=2, metavar=("PATH", "SHA256"), help=description)
+        for command in (inputs, plan):
+            command.add_argument(option, required=True, action=_Once, nargs=2, metavar=("PATH", "SHA256"), help=description)
+        verify.add_argument(option, required=True, action=_Once, metavar="PATH", help=description)
 
     for action, help_text in (
         ("capture-snapshot", "Copy powered-off state into a new read-only snapshot"),

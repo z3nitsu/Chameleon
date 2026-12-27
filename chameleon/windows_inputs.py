@@ -15,8 +15,7 @@ from .config import ConfigurationError
 from .controller import Budget
 
 
-_MEDIA_LIMIT = 16 * 1024**3
-_FIRMWARE_LIMIT = 16 * 1024**2
+INPUT_LIMITS = {"media": 16 * 1024**3, "uefi_code": 16 * 1024**2, "uefi_vars": 16 * 1024**2}
 
 
 def _pin(pair: tuple[str, str], owner: int) -> BootArtifactPin:
@@ -50,7 +49,7 @@ def verify_windows_inputs(
                 chain = _directory_chain(str(path.parent), owner, directory_flags, stack)
                 parent = chain[-1]
                 info = _entry_stat(path.name, parent.fd)
-                limit = _MEDIA_LIMIT if role == "media" else _FIRMWARE_LIMIT
+                limit = INPUT_LIMITS[role]
                 if (
                     not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != owner
                     or stat.S_IMODE(info.st_mode) not in (0o400, 0o444) or info.st_dev != parent.initial.st_dev
