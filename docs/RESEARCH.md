@@ -271,7 +271,7 @@ The checkout supplies the test fixture generators in both modes. The test seals 
 
 ### Campaigns
 
-In the v0.3 development workspace, choose **Campaigns → Design** to arrange standalone worlds or shared service groups. The first condition is the baseline. Choose 2 to 8 repetitions. For shared campaigns, keep the same machine IDs in each group. Adjust delay, seeded loss and broken service responses per machine. The enrollment determines whether shaping applies to service responses or guest packets.
+Choose **Campaigns → Design** to arrange standalone worlds or shared service groups. The first condition is the baseline. Choose 2 to 8 repetitions. For shared campaigns, keep the same machine IDs in each group. Adjust delay, seeded loss and broken service responses per machine. The enrollment determines whether shaping applies to service responses or guest packets.
 
 **Validate schedule** checks the design without reading guest files or starting any guests. **Download JSON** saves the canonical schedule. Changing a field clears the validation result. Follow [Use a workspace schedule](APPLICATIONS.md#use-a-workspace-schedule) to bind the design to private inputs and review the complete plan in the CLI. You can also monitor campaigns planned entirely in the CLI.
 

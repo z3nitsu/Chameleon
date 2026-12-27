@@ -109,7 +109,7 @@ Create `$private/guest.json` with mode 0600. Replace the placeholders with absol
 
 ### Pinned glibc runtime
 
-The v0.3 development build also accepts a dynamically linked x86-64 PIE or `ET_EXEC` program with a single dependency on `libc.so.6`. Keep the same static supervisor. For a harmless example build the [world fixture](../fixtures/application_world_example.c) with the following command.
+A version 2 guest profile accepts a dynamically linked x86-64 PIE or `ET_EXEC` program with a single dependency on `libc.so.6`. Keep the same static supervisor. For a harmless example build the [world fixture](../fixtures/application_world_example.c) with the following command.
 
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie -o "$private/example-pie" fixtures/application_world_example.c
@@ -197,7 +197,7 @@ Review the complete preview and save its `plan_sha256` before launch. The export
 
 ## Run a comparison campaign
 
-In the v0.3 development build, a standalone campaign compares the same application in two or three [standalone worlds](#isolated-application-worlds). The first world is the baseline. Choose 2 to 8 runs per world. The controller completes the baseline first, then each candidate in order. Each launch starts a fresh zero-NIC guest. The guest image stays fixed throughout. For HTTPS, configurable delay or packet loss, [run a shared service campaign](#run-a-shared-service-campaign).
+A standalone campaign compares the same application in two or three [standalone worlds](#isolated-application-worlds). The first world is the baseline. Choose 2 to 8 runs per world. The controller completes the baseline first, then each candidate in order. Each launch starts a fresh zero-NIC guest. The guest image stays fixed throughout. For HTTPS, configurable delay or packet loss, [run a shared service campaign](#run-a-shared-service-campaign).
 
 Start with the imported world example and its matching [profile](#prepare-a-guest-profile). On the qualified Linux host, run the preview as the intended unprivileged operator.
 
@@ -345,7 +345,7 @@ The controller submits all guest workers before allowing any of them to open a r
 
 ### Run a shared service campaign
 
-The v0.3 development build runs 2 to 8 ordered group enrollments with 2 to 8 sessions each. The first group is the baseline. Each session starts a fresh simulator and runs its enrolled guests concurrently. Sessions execute sequentially. The controller reserves one roster's capacity and checks host headroom and journal space before every session.
+A shared campaign runs 2 to 8 ordered group enrollments with 2 to 8 sessions each. The first group is the baseline. Each session starts a fresh simulator and runs its enrolled guests concurrently. Sessions execute sequentially. The controller reserves one roster's capacity and checks host headroom and journal space before every session.
 
 Start with the [test origin](#prepare-a-test-origin), its imported HTTPS example and matching guest profiles. Make three private copies of `group.json` named as shown below. Set the four policy fields for each machine. Use a separate campaign for [packet shaping](#shape-packets-inside-each-guest) by configuring version 2 and the same reviewed scheduler in **all** copies.
 
