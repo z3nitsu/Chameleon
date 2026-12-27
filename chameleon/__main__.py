@@ -316,7 +316,11 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "verify-broker-isolation":
                 from .broker_isolation import verify_broker_isolation_packet
 
-                output = verify_broker_isolation_packet(args.packet)
+                if args.packet_sha256 is not None and len(args.packet_sha256) != 1:
+                    raise ConfigurationError("Supply --packet-sha256 only once")
+                output = verify_broker_isolation_packet(
+                    args.packet, expected_packet_sha256=args.packet_sha256[0] if args.packet_sha256 else None,
+                )
             elif args.action == "demo-enterprise":
                 from .enterprise_demo import run_enterprise_demo
 

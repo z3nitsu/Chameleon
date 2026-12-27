@@ -93,6 +93,12 @@ python -m chameleon network demo-broker-isolation > "$demo_dir/isolation.json"
 python -m chameleon network verify-broker-isolation "$demo_dir/isolation.json"
 ```
 
+Save the returned `packet_sha256` separately. For later verification, set `PIN` to that trusted digest and run the command below. It checks the exact saved bytes, including whitespace, before replaying the controls. Without a pin, the verifier still checks the controls and reports the current digest.
+
+```sh
+python -m chameleon network verify-broker-isolation "$demo_dir/isolation.json" --packet-sha256 "$PIN"
+```
+
 Each sender sends an allowed datagram to its receiver before and after three denied attempts. The denied destinations are the ungranted local witness, the other instance's witness, and a TEST-NET address outside both plans. The receiver also sends allowed control datagrams to the sender and to the local witness. The study reads every output stream through clean EOF and checks that it carries only its expected frames.
 
 Before writing the packet, the broker capture verifier checks that each denied datagram reached the exact enrolled ingress as valid UDP, and that it produced no recorded write. It replays the original bytes to verify each positive write and requires a complete capture of every enrolled port. The verifier binds the fixed topology and cases to the adapter's current ports. [Capture verification](../chameleon/broker_isolation_capture.py)

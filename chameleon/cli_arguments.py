@@ -246,8 +246,11 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     verify_demo.add_argument("--instance", help="Environment ID, such as alpha, beta or instance-03")
     verify_demo.add_argument("--outcome", help="Exchange outcome from the verified report")
     network_actions.add_parser("demo-broker-isolation", help="Record fixed isolation controls on local Unix socketpairs")
-    verify_isolation = network_actions.add_parser("verify-broker-isolation", help="Replay a saved local broker isolation packet")
+    verify_isolation = network_actions.add_parser(
+        "verify-broker-isolation", help="Replay a saved local broker isolation packet", allow_abbrev=False,
+    )
     verify_isolation.add_argument("packet", type=Path, help="Path to the saved isolation packet JSON")
+    verify_isolation.add_argument("--packet-sha256", action="append", help="Previously recorded SHA-256 of the packet bytes")
     enterprise_demo = network_actions.add_parser("demo-enterprise", help="Exercise shared services and peer policy on private Unix sockets")
     enterprise_demo.add_argument("config", metavar="TOPOLOGY", type=Path, help="Path to the reviewed enterprise topology JSON")
     enterprise_demo.add_argument("--instances", metavar="COUNT", type=int, default=2,

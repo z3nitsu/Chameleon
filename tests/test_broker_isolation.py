@@ -11,9 +11,12 @@ import socket
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from chameleon.__main__ import main
+from chameleon.broker_isolation import verify_broker_isolation_bytes, verify_broker_isolation_packet
 from chameleon.broker_isolation_fixture import isolation_fixture
+from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
 from chameleon.network_frames import UdpFrame, decode_network_frame
 from chameleon.network_peer_port import EthernetPeerRouter
@@ -41,10 +44,10 @@ def _port(environment, machine):
     return next(port for port in environment["ports"] if port["machine_id"] == machine)
 
 
-def _verify(path):
+def _verify(path, *args):
     stdout, stderr = StringIO(), StringIO()
     with redirect_stdout(stdout), redirect_stderr(stderr):
-        code = main(["network", "verify-broker-isolation", str(path)])
+        code = main(["network", "verify-broker-isolation", str(path), *args])
     return code, stdout.getvalue(), stderr.getvalue()
 
 
@@ -141,6 +144,54 @@ class BrokerIsolationVerificationTests(unittest.TestCase):
         code, stdout, stderr = _verify(self.path)
         self.assertEqual((code, stdout), (1, ""))
         self.assertIs(json.loads(stderr)["ok"], False)
+
+    def assert_pin_refused(self, raw, pin):
+        with self.assertRaises(ConfigurationError):
+            verify_broker_isolation_bytes(raw, expected_packet_sha256=pin)
+        with self.assertRaises(ConfigurationError):
+            verify_broker_isolation_packet(self.path, expected_packet_sha256=pin)
+        if isinstance(pin, str):
+            code, stdout, stderr = _verify(self.path, "--packet-sha256", pin)
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIs(json.loads(stderr)["ok"], False)
+
+    def test_optional_pin_binds_exact_packet_bytes_across_both_apis_and_cli(self):
+        raw = self.write(self.packet)
+        pin = sha256(raw).hexdigest()
+        report = verify_broker_isolation_bytes(raw)
+        self.assertEqual(report["packet_sha256"], pin)
+        self.assertEqual(verify_broker_isolation_packet(self.path), report)
+        self.assertEqual(verify_broker_isolation_bytes(raw, expected_packet_sha256=pin), report)
+        self.assertEqual(verify_broker_isolation_packet(self.path, expected_packet_sha256=pin), report)
+        code, stdout, stderr = _verify(self.path, "--packet-sha256", pin)
+        self.assertEqual((code, stderr), (0, ""), stderr)
+        self.assertEqual(json.loads(stdout), report)
+        self.assert_pin_refused(raw, "0" * 64)
+
+        changed = raw + b" "
+        self.path.write_bytes(changed)
+        changed_report = {**report, "packet_sha256": sha256(changed).hexdigest()}
+        self.assertEqual(verify_broker_isolation_packet(self.path), changed_report)
+        self.assert_pin_refused(changed, pin)
+
+    def test_malformed_pin_is_rejected_before_reading_the_packet(self):
+        raw = canonical_json(self.packet) + b"\n"
+        pin = sha256(raw).hexdigest()
+        with patch("chameleon.broker_isolation._read_file") as read:
+            for invalid in ("", pin[:-1], pin + "0", pin.upper(), "g" * 64, pin + "\n", " " + pin, pin.encode(), False):
+                with self.subTest(pin=invalid):
+                    self.assert_pin_refused(raw, invalid)
+                    read.assert_not_called()
+
+    def test_repeated_pin_and_wrong_bytes_fail_before_replay(self):
+        raw = self.write(self.packet)
+        pin = sha256(raw).hexdigest()
+        with patch("chameleon.broker_isolation.decode_json_object") as parse:
+            code, stdout, stderr = _verify(self.path, "--packet-sha256", "0" * 64, "--packet-sha256", pin)
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("only once", json.loads(stderr)["error"])
+            self.assert_pin_refused(raw, "0" * 64)
+            parse.assert_not_called()
 
     def test_portable_verifier_checks_each_exact_control_and_receive_transcript(self):
         raw = self.write(self.packet)

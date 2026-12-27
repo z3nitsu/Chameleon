@@ -15,7 +15,7 @@ from .controller import Budget, RunCancelled
 from .ethernet_broker_service import EthernetPortCapture, EthernetServiceResult
 from .ethernet_stream import EthernetFrameStream
 from .events import MAX_COUNTER
-from .evidence_manifest import _fields, canonical_json
+from .evidence_manifest import _SHA256, _fields, canonical_json
 from .network_ethernet import EthernetPort
 from .network_peer_port import EthernetPeerRouter
 from .run_cancellation import cancellation_signals
@@ -201,18 +201,30 @@ def _verify_packet(packet: dict[str, object], *, include_raw_rows: bool = False)
                              for fixture, document in zip(fixtures, environments, strict=True)]}
 
 
-def verify_broker_isolation_bytes(raw: bytes, *, include_raw_rows: bool = False) -> dict[str, object]:
-    """Verify the fixed packet from a bounded byte string and hash those exact bytes."""
+def _require_packet_pin(digest: str | None) -> None:
+    if digest is not None and (type(digest) is not str or _SHA256.fullmatch(digest) is None):
+        raise ConfigurationError("Broker isolation packet pin must be a lowercase SHA-256 digest")
+
+
+def verify_broker_isolation_bytes(
+    raw: bytes, *, expected_packet_sha256: str | None = None, include_raw_rows: bool = False,
+) -> dict[str, object]:
+    """Check the original bytes before interpreting any isolation controls."""
+    _require_packet_pin(expected_packet_sha256)
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_BROKER_ISOLATION_PACKET_BYTES:
         raise ConfigurationError("The broker isolation packet is empty or exceeds its byte bound")
+    digest = sha256(raw).hexdigest()
+    if expected_packet_sha256 is not None and digest != expected_packet_sha256:
+        raise ConfigurationError("Broker isolation packet differs from its recorded SHA-256")
     try:
         report = _verify_packet(decode_json_object(raw), include_raw_rows=include_raw_rows)
     except (ValueError, RecursionError) as exc:
         raise ConfigurationError(str(exc)) from exc
-    return {**report, "packet_sha256": sha256(raw).hexdigest()}
+    return {**report, "packet_sha256": digest}
 
 
-def verify_broker_isolation_packet(path: Path) -> dict[str, object]:
+def verify_broker_isolation_packet(path: Path, *, expected_packet_sha256: str | None = None) -> dict[str, object]:
     """Replay an isolation packet offline and identify the original per-port row ranges."""
+    _require_packet_pin(expected_packet_sha256)
     raw = _read_file(path, MAX_BROKER_ISOLATION_PACKET_BYTES, "broker isolation packet")
-    return verify_broker_isolation_bytes(raw)
+    return verify_broker_isolation_bytes(raw, expected_packet_sha256=expected_packet_sha256)
