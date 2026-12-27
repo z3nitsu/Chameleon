@@ -10,6 +10,13 @@ from .paired_launch import add_qualification_arguments, add_transfer_requirement
 from .worlds import DEFAULT_TIMEOUT_SECONDS
 
 
+_WINDOWS_INPUTS = {
+    "--media": "Installation image",
+    "--uefi-code": "UEFI firmware code",
+    "--uefi-vars": "UEFI variable template",
+}
+
+
 def _controller_option(operation: argparse.ArgumentParser) -> None:
     operation.add_argument(
         "--measure-controller", action="store_true",
@@ -112,15 +119,24 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
 def parse_arguments(argv: list[str]) -> argparse.Namespace:
     # argparse can report unknown options at the root and invalid values in
     # subparsers. Use the same diagnostic policy throughout this invocation.
-    private = argv[:1] in (["application"], ["campaign"], ["export-html"]) or tuple(argv[:2]) in {
+    private = argv[:1] in (["application"], ["campaign"], ["export-html"], ["windows"]) or tuple(argv[:2]) in {
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
         ("evidence", "verify-device-refusals"),
     }
+    # Misplaced input options can make argparse interpret a private path as the command.
+    private = private or any(arg.partition("=")[0] in _WINDOWS_INPUTS for arg in argv)
     parser_type = _PrivateArgumentParser if private else argparse.ArgumentParser
     parser = parser_type(prog="python -m chameleon")
     commands = parser.add_subparsers(dest="command", required=True)
     _campaign_options(commands.add_parser("campaign", help="Compare standalone worlds or shared service groups", allow_abbrev=False))
+
+    windows = commands.add_parser("windows", help="Check staged Windows guest inputs", allow_abbrev=False)
+    inputs = windows.add_subparsers(dest="action", required=True).add_parser(
+        "verify-inputs", help="Verify three read-only files on Linux without launching a guest", allow_abbrev=False,
+    )
+    for option, description in _WINDOWS_INPUTS.items():
+        inputs.add_argument(option, required=True, action=_Once, nargs=2, metavar=("PATH", "SHA256"), help=description)
 
     application = commands.add_parser("application", help="Inspect, retain and provision reviewed Linux applications")
     intake = application.add_subparsers(dest="action", required=True)

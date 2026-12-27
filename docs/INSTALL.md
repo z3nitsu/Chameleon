@@ -111,6 +111,21 @@ Enroll a dedicated KVM/QEMU deployment with reviewed guest boot artifacts. Use l
 
 For disposable application guests, run [`chameleon application check-host`](APPLICATIONS.md#check-the-application-host) to check the operator, kernel facilities and capacity before preparing a profile. The default check skips QEMU and never authorizes execution.
 
+### Verify staged Windows inputs
+
+On Linux, stage private, read-only copies of the authorized installation image, UEFI code and initial variable template. Obtain each expected SHA-256 from an independently reviewed source. Choose the original template before any VM has changed its variables. Keep the image and pins out of version control.
+
+```sh
+chameleon windows verify-inputs \
+  --media "$INSTALL_IMAGE" "$IMAGE_SHA256" \
+  --uefi-code "$UEFI_CODE" "$CODE_SHA256" \
+  --uefi-vars "$UEFI_VARS" "$VARS_SHA256"
+```
+
+Use absolute paths with letters, digits, dots, underscores and hyphens in each component. The invoking account must own the three distinct single-link files and their immediate directories. Use file mode `0400` or `0444` and a private directory such as mode `0700` on stable local storage. Symlinks and writable shared directories are refused. The image may be up to 16 GiB and each firmware file up to 16 MiB. Use 64 lowercase hexadecimal digits per digest.
+
+The command streams the files, rechecks their identities and reports the sizes and matching digests. It checks a ten-minute deadline between reads. A blocked filesystem call can outlast that deadline. A successful check always reports `guest_started: false` and `execution_allowed: false`. This checks only the [staged bytes](THREAT_MODEL.md). Windows guest execution remains [unqualified](ROADMAP.md#v08-windows-guest-analysis).
+
 ### Blackout
 
 #### Stage the Blackout runtime

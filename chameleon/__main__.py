@@ -152,6 +152,12 @@ def main(argv: list[str] | None = None) -> int:
             output = _campaign(args)
             print(json.dumps(output, indent=2, sort_keys=True))
             return 0 if output["ok"] else 1
+        elif args.command == "windows":
+            from .windows_inputs import verify_windows_inputs
+
+            output = verify_windows_inputs(
+                media=tuple(args.media), uefi_code=tuple(args.uefi_code), uefi_vars=tuple(args.uefi_vars),
+            )
         elif args.command == "application":
             from .applications import import_application, inspect_application, verify_application
 
