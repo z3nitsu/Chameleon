@@ -93,6 +93,10 @@ class EventType(StrEnum):
     FILE_CREATE = "file-create"
     FILE_MODIFY = "file-modify"
     FILE_DELETE = "file-delete"
+    REGISTRY_KEY_CREATE = "registry-key-create"
+    REGISTRY_KEY_DELETE = "registry-key-delete"
+    REGISTRY_VALUE_SET = "registry-value-set"
+    REGISTRY_VALUE_DELETE = "registry-value-delete"
     DNS_QUERY = "dns-query"
     DNS_RESPONSE = "dns-response"
     HTTP_REQUEST = "http-request"
@@ -205,6 +209,14 @@ class FileActivity:
 
 
 @dataclass(frozen=True, slots=True)
+class RegistryActivity:
+    key_path: str
+    view: str
+    value_name: str | None
+    pid: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class DnsQuery:
     name: str
     query_type: int
@@ -285,7 +297,7 @@ class Lifecycle:
 
 
 Payload = (
-    ProcessStart | ProcessExit | FileActivity | DnsQuery | DnsResponse | HttpRequest
+    ProcessStart | ProcessExit | FileActivity | RegistryActivity | DnsQuery | DnsResponse | HttpRequest
     | HttpResponse | ConnectionAttempt | ConnectionOutcome | EthernetBrokerExchange | FixtureExit | ResourceSample | Lifecycle
 )
 
@@ -335,6 +347,21 @@ def _process_exit(value: object) -> ProcessExit:
 def _file_activity(value: object) -> FileActivity:
     data = _object(value, "payload", ("path",), ("pid",))
     return FileActivity(_path(data["path"], "payload.path"), _optional(data, "pid", _pid))
+
+
+def _registry_activity(value: object, *, named: bool = False) -> RegistryActivity:
+    required = ("key_path", "view", "value_name") if named else ("key_path", "view")
+    data = _object(value, "payload", required, ("pid",))
+    path = _path(data["key_path"], "payload.key_path")
+    hive, *parts = path.split("\\")
+    if hive not in ("HKEY_LOCAL_MACHINE", "HKEY_USERS") or not parts or not all(parts):
+        raise EventValidationError("payload.key_path requires a supported registry hive and nonempty subkeys")
+    view = _choice(data["view"], "payload.view", ("32-bit", "64-bit", "shared"))
+    # The unnamed value has an empty name. A key operation has no name field.
+    name = None
+    if named:
+        name = "" if data["value_name"] == "" else _text(data["value_name"], "payload.value_name", MAX_PATH_BYTES)
+    return RegistryActivity(path, view, name, _optional(data, "pid", _pid))
 
 
 def _dns_query(value: object) -> DnsQuery:
@@ -468,6 +495,10 @@ _PAYLOAD_PARSERS: dict[EventType, Callable[[object], Payload]] = {
     EventType.FILE_CREATE: _file_activity,
     EventType.FILE_MODIFY: _file_activity,
     EventType.FILE_DELETE: _file_activity,
+    EventType.REGISTRY_KEY_CREATE: _registry_activity,
+    EventType.REGISTRY_KEY_DELETE: _registry_activity,
+    EventType.REGISTRY_VALUE_SET: lambda value: _registry_activity(value, named=True),
+    EventType.REGISTRY_VALUE_DELETE: lambda value: _registry_activity(value, named=True),
     EventType.DNS_QUERY: _dns_query,
     EventType.DNS_RESPONSE: _dns_response,
     EventType.HTTP_REQUEST: _http_request,

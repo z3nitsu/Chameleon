@@ -25,6 +25,7 @@ from chameleon.events import (
     ObservationTime,
     ProcessExit,
     ProcessStart,
+    RegistryActivity,
     ResourceSample,
 )
 
@@ -45,12 +46,17 @@ def sample(event_type: str = "lifecycle", payload: dict[str, object] | None = No
 
 class NormalizedEventTests(unittest.TestCase):
     def test_each_event_has_a_typed_payload_and_round_trips(self) -> None:
+        key = {"key_path": r"HKEY_LOCAL_MACHINE\Software\Example", "view": "64-bit"}
         cases = [
             (EventType.PROCESS_START, {"pid": 3, "parent_pid": 1, "executable": "/usr/bin/python3"}, ProcessStart),
             (EventType.PROCESS_EXIT, {"pid": 3, "exit_code": 0}, ProcessExit),
             (EventType.FILE_CREATE, {"path": "activity.txt", "pid": 3}, FileActivity),
             (EventType.FILE_MODIFY, {"path": "activity.txt"}, FileActivity),
             (EventType.FILE_DELETE, {"path": "activity.txt"}, FileActivity),
+            (EventType.REGISTRY_KEY_CREATE, key, RegistryActivity),
+            (EventType.REGISTRY_KEY_DELETE, key, RegistryActivity),
+            (EventType.REGISTRY_VALUE_SET, dict(key, value_name="Example"), RegistryActivity),
+            (EventType.REGISTRY_VALUE_DELETE, dict(key, value_name=""), RegistryActivity),
             (EventType.DNS_QUERY, {"name": "fixture.test.", "query_type": 1}, DnsQuery),
             (EventType.DNS_RESPONSE, {"name": "fixture.test.", "query_type": 1, "response_code": 3}, DnsResponse),
             (EventType.HTTP_REQUEST, {"method": "GET", "target": "/fixture", "host": "fixture.test"}, HttpRequest),

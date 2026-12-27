@@ -626,6 +626,34 @@ async function checkInvalidGuestEvidence(page, origin, endpoint, packet, mutatio
   }
 }
 
+async function checkRegistry(page, registryRow, registryId) {
+  await registryRow.click();
+  const registryPane = page.getByRole('region', { name: 'Run evidence', exact: true });
+  await registryPane.getByText(registryId, { exact: true }).waitFor();
+  const operation = registryPane.getByRole('combobox', { name: 'Kind', exact: true });
+  const registryEvents = registryPane.getByRole('table', { name: 'Timeline observations', exact: true });
+  await registryEvents.getByRole('button', { name: /<mark>test<\/mark>/ }).waitFor();
+  assert.equal(await registryEvents.locator('mark').count(), 0);
+  await operation.selectOption('registry-value-set');
+  const unnamed = registryEvents.getByRole('button', { name: /shared view · Unnamed value/ });
+  const literal = registryEvents.getByRole('button', { name: /32-bit view · Value "\(Default\)"/ });
+  await unnamed.waitFor();
+  await literal.waitFor();
+  assert.equal(await registryEvents.getByRole('button').count(), 2);
+  await literal.press('Enter');
+  const inspector = registryPane.getByRole('region', { name: 'Selected evidence' });
+  await inspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
+  const selected = JSON.parse(await inspector.locator('pre.run-preview-text:visible').textContent());
+  assert.equal(selected.operation, 'registry-value-set');
+  assert.equal(selected.value_name, '(Default)');
+  assert.equal(selected.view, '32-bit');
+  await inspector.getByRole('button', { name: 'Close', exact: true }).click();
+  await registryPane.getByLabel('Search full timeline').fill('no-such-value');
+  await registryPane.getByRole('button', { name: 'Search run', exact: true }).click();
+  await registryPane.getByRole('status').filter({ hasText: /No matching events.*Coverage is incomplete/ }).waitFor();
+  assert.equal(await registryPane.getByRole('button', { name: 'Prepare replay' }).count(), 0);
+}
+
 async function checkRecordedOutage(page, session) {
   // Keep the fixture in canonical key order so the expected bytes and digest
   // are independent of the browser's world serializer.
@@ -3322,6 +3350,16 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   assert.deepEqual(reportPosts, requestedReports);
   await checkRecordedOutage(page, session);
   // Add examples to a mixed inventory after the earlier pagination and coverage checks.
+  const registry = spawnSync(python, ['-B', '-c', `
+from pathlib import Path
+import sys
+sys.path.insert(0, 'tests')
+from test_registry_events import registry_bundle
+print(registry_bundle(Path(sys.argv[1])).manifest.run.experiment_id)
+`, primaryRoot], { ...pythonOptions, encoding: 'utf8', timeout: 10000 });
+  assert.equal(registry.status, 0, registry.error?.message ?? registry.stderr);
+  const registryId = registry.stdout.trim();
+  assert.match(registryId, /^[a-f0-9]{32}$/);
   const demo = join(temporary, 'comparison-demo');
   const generated = spawnSync(cliProgram, [...cliPrefix, 'demo', 'comparison', demo], {
     ...serverOptions, encoding: 'utf8', timeout: 15000,
@@ -3344,11 +3382,13 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   const demoRow = page.getByRole('button', { name: new RegExp(receipt.inspect.experiment_id + ' .*Synthetic demo') });
   await page.locator('.run-row').first().waitFor();
   const moreRuns = page.getByRole('button', { name: 'Load more runs' });
-  while (await demoRow.count() === 0 && await moreRuns.isVisible()) {
+  const registryRow = page.getByRole('button', { name: new RegExp(' run ' + registryId + '$') });
+  while ((await demoRow.count() === 0 || await registryRow.count() === 0) && await moreRuns.isVisible()) {
     const rows = await page.locator('.run-row').count();
     await moreRuns.click();
     await page.locator('.run-row').nth(rows).waitFor();
   }
+  await checkRegistry(page, registryRow, registryId);
   await demoRow.click();
   const demoNotice = page.locator('.run-workspace > p').filter({ hasText: 'Synthetic demo · No VM ran.' });
   await demoNotice.waitFor();

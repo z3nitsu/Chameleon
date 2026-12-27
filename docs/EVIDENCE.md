@@ -5,7 +5,7 @@ Each bundle is a direct child of a private, operator-owned local evidence root. 
 ## Provenance and coverage
 
 - The initial record binds the experiment ID, fixture SHA-256, effective world and hash, lab binding digest, VM UUID, snapshot, baseline image digest, start timestamp, collector versions, required collection scopes, and optional replay source.
-- Each event records a collector, a positive source sequence, its clock basis and domain, and an exact byte range of a raw artifact from that collector. Events cover process, filesystem, DNS, HTTP, connections, private Ethernet exchanges, fixture exit, resource measurements, and lifecycle. A UTC timestamp retains its supplied precision and spelling. Monotonic timestamps use nanoseconds in the identified source clock domain.
+- Each event records a collector, a positive source sequence, its clock basis and domain, and an exact byte range of a raw artifact from that collector. Events cover process, filesystem, Windows registry, DNS, HTTP, connections, private Ethernet exchanges, fixture exit, resource measurements, and lifecycle. A UTC timestamp retains its supplied precision and spelling. Monotonic timestamps use nanoseconds in the identified source clock domain.
 - Collection status is declared by collector and event class. Complete and partial scopes refer to a collector-owned raw artifact and a half-open observation window in one clock domain. Unavailable and unsupported scopes carry no window. An empty complete window records observed absence only for its declared scope. Missing coverage carries no absence claim.
 - A successful `completed` outcome requires verified cleanup, an observed fixture exit code, and complete coverage of every required scope recorded before the run. Required coverage can be complete even when an optional scope is unavailable. An interrupted or failed outcome can still retain observed events and partial coverage.
 
@@ -20,6 +20,21 @@ Before replying to the first nonempty TLS input frame of a connection, the contr
 The controller records protocol, attempt number, request and response digests, outcome and monotonic times. The HTTPS request digest covers decrypted HTTP and the response digest covers the TLS bytes sent to the channel. A dropped response has no code or response digest. Each completed attempt is checkpointed separately in private storage. Interruption can lose an observation between a write and durable publication. Recovery binds any contiguous saved prefix to an interrupted receipt with incomplete service coverage. The final retirement record is authoritative for a completed run. Its byte ranges back the exported network events. They describe service observations and contain neither packet captures nor proof of client receipt. Process and file evidence retains the guest clock and console references.
 
 Version five uses the same channel records with response impairment disabled. The protected plan pins the guest packet configuration through its scheduler and supervisor arguments. The terminal `CHAMELEON NETEM` line records the loopback handle, queue limit, delay, loss percentage, seed and final packet counters. Verification checks these fields against the plan, parses the bounded counters and reproduces the receipt's `packet_queue`. A completed service exchange with zero transmitted packets conflicts with the guest report. Interrupted runs can retain earlier simulator observations without a final queue readback. Packet counts do not identify individual flows, establish delivery or describe a wire capture.
+
+## Registry observations
+
+The version 1 event envelope supports four additional operation names. Use `registry-key-create` and `registry-key-delete` for keys. Use `registry-value-set` and `registry-value-delete` for values. A set operation records a write and cannot establish whether the previous data differed. The payload excludes registry value data.
+
+| Field | Meaning |
+| --- | --- |
+| `key_path` | Literal `HKEY_LOCAL_MACHINE` or `HKEY_USERS` followed by one or more nonempty backslash-separated subkeys. Supply the resolved hive. |
+| `view` | The observed registry view, one of `32-bit`, `64-bit` or `shared`. Omit the observation if the view is unknown and mark the corresponding coverage incomplete. |
+| `value_name` | Required for value operations only. An empty string denotes the unnamed value. The name `(Default)` is a distinct literal. |
+| `pid` | Optional observed process ID. The normalizer resolves it within the same collector stream. A gap invalidates active process links. |
+
+Paths and names each allow up to 4,096 UTF-8 bytes with no NUL. Comparisons preserve spelling and view. They make no inference about aliases or case-insensitive equivalence. Check the event type, collector coverage and source bytes in the timeline. A missing actor cannot establish a change in process attribution. Key paths and value names can themselves be sensitive. Raw records are retained without redaction and can contain value data. Review the collector's output before retaining or sharing a bundle.
+
+This is an offline interchange format. Older readers can refuse bundles containing new event types. Schema checks alone cannot prove a registry change or qualify a Windows collector.
 
 ## Integrity and limits
 

@@ -124,6 +124,37 @@ class ComparisonTests(unittest.TestCase):
     def file(path: str, **details) -> tuple[str, dict]:
         return "file-create", {"path": path, **details}
 
+    def test_registry_actor_gaps_limit_only_compatible_value_observations(self) -> None:
+        key = {"key_path": r"HKEY_USERS\S-1-5-18\Software\Example", "view": "shared", "value_name": "Flag"}
+        baseline = self.bundle("ghost-internet", (("registry-value-set", key),))
+        candidate = self.bundle("broken-internet", (
+            ("process-start", {"pid": 5, "parent_pid": 0, "executable": r"C:\Fixture\Example.exe"}),
+            ("registry-value-set", dict(key, pid=5)),
+            ("registry-value-set", dict(key, pid=5, value_name="Other")),
+        ))
+        report = compare_bundles([baseline], [candidate]).to_dict()
+        rows = [f for f in report["findings"] if f["event_type"] == "registry-value-set"]
+        same = [f for f in rows if f["normalized"]["value_name"] == "Flag"]
+        self.assertEqual([f["classification"] for f in same], ["indeterminate", "indeterminate"])
+        other, = [f for f in rows if f["normalized"]["value_name"] == "Other"]
+        self.assertEqual(other["classification"], "candidate-only")
+
+    def test_registry_views_are_distinct_from_each_other_and_file_activity(self) -> None:
+        key = {"key_path": r"HKEY_LOCAL_MACHINE\Software\Example", "view": "32-bit", "value_name": "Flag"}
+        change = ("registry-value-set", key)
+        other = ("registry-value-set", dict(key, view="64-bit"))
+        baseline = self.bundle("ghost-internet", (change, self.file(key["key_path"])))
+        candidate = self.bundle("broken-internet", (other,))
+        report = compare_bundles([baseline], [candidate]).to_dict()
+        rows = [f for f in report["findings"] if f["event_type"] == "registry-value-set"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({f["normalized"]["view"] for f in rows}, {"32-bit", "64-bit"})
+        for row in rows:
+            side = "baseline" if row["normalized"]["view"] == "32-bit" else "candidate"
+            self.assertEqual(row[side]["observed_runs"], 1)
+            self.assertEqual(row[side]["runs"][0]["references"][0]["event_id"], "event-1")
+        self.assertEqual(sum(f["event_type"] == "file-create" for f in report["findings"]), 1)
+
     def test_repeated_baseline_counts_presence_absence_and_raw_provenance(self) -> None:
         b1 = self.bundle("ghost-internet", (
             self.file("/shared"), self.file("/ordinary-variation"), self.file("/ordinary-variation"),

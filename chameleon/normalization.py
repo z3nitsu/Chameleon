@@ -22,6 +22,7 @@ from .events import (
     HttpResponse,
     ProcessExit,
     ProcessStart,
+    RegistryActivity,
     ResourceSample,
 )
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
@@ -164,7 +165,7 @@ def _normalize_event(
         key_payload.pop("parent_pid", None)
     elif isinstance(payload, ProcessExit):
         process = source.active.pop(payload.pid, _NO_PROCESS)
-    elif isinstance(payload, (FileActivity, ConnectionAttempt, ConnectionOutcome, ResourceSample)):
+    elif isinstance(payload, (FileActivity, RegistryActivity, ConnectionAttempt, ConnectionOutcome, ResourceSample)):
         if payload.pid is not None:
             process = source.active.get(payload.pid, _NO_PROCESS)
     if process is not None:

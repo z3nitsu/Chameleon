@@ -7,9 +7,25 @@ const bundle = await build({
   absWorkingDir: import.meta.dirname, entryPoints: ['../src/comparisonFindings.ts'],
   bundle: true, write: false, format: 'esm',
 });
-const { presenceChange, validComparisonFindings, validOutageWorld } = await import(
+const { presenceChange, validComparisonFindings, validOutageWorld, validRegistryFinding } = await import(
   'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64')
 );
+
+test('registry findings preserve views and reject unexpected value data', () => {
+  const key = { key_path: 'HKEY_USERS\\S-1-5-18\\Example', view: '64-bit' };
+  const named = { ...key, value_name: 'Flag', process: { lineage: ['Example.exe'] } };
+  assert.ok(validRegistryFinding('registry-key-create', key));
+  assert.ok(validRegistryFinding('registry-value-delete', { ...key, value_name: '' }));
+  assert.ok(validRegistryFinding('registry-value-set', named));
+  assert.equal(validRegistryFinding('registry-key-delete', named), false);
+  assert.equal(validRegistryFinding('registry-value-set', key), false);
+  for (const invalid of [
+    { key_path: 'HKU\\Example' }, { key_path: 'HKEY_USERS\\\\Example' }, { view: 'unknown' },
+    { value_name: null }, { value_name: '\0' }, { value_name: 'é'.repeat(2049) },
+    { value_data: 'unexpected' }, { pid: 4 }, { process: { lineage: [] } },
+    { process: { ...named.process, value_data: 'unexpected' } },
+  ]) assert.equal(validRegistryFinding('registry-value-set', { ...named, ...invalid }), false);
+});
 
 test('presence bounds cover exactly the extremes of every assignment to indeterminate runs', () => {
   const cohorts = [];

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import type { ComparisonReport, Coverage, EventReference, ObservationTime } from './api';
-import { integer } from './processTree';
+import { integer, validPath } from './processTree';
 import { isWorkloadCounter } from './workloadCounters';
 
 type Run = ComparisonReport['baseline']['runs'][number];
@@ -22,10 +22,29 @@ export function presenceChange({ baseline, candidate }: Finding) {
   };
 }
 
+export function validRegistryFinding(kind: string, fields: Record<string, unknown>): boolean {
+  const value = kind === 'registry-value-set' || kind === 'registry-value-delete';
+  if (!value && kind !== 'registry-key-create' && kind !== 'registry-key-delete') return false;
+  const { key_path, view, value_name, process } = fields;
+  if (!validPath(key_path) || (view !== '32-bit' && view !== '64-bit' && view !== 'shared')) return false;
+  const [hive, ...parts] = key_path.split('\\');
+  if ((hive !== 'HKEY_LOCAL_MACHINE' && hive !== 'HKEY_USERS') || !parts.length || parts.some(part => !part)) return false;
+  if (value && value_name !== '' && !validPath(value_name)) return false;
+  if (process !== undefined) {
+    if (!process || typeof process !== 'object' || Array.isArray(process) || !('lineage' in process)) return false;
+    const { lineage } = process;
+    if (!Array.isArray(lineage) || !lineage.length || lineage.length > 16 || !lineage.every(validPath)) return false;
+    if ('anchor' in process && !validPath(process.anchor)) return false;
+    if (Object.keys(process).length !== ('anchor' in process ? 2 : 1)) return false;
+  }
+  return Object.keys(fields).length === 2 + Number(value) + Number(process !== undefined);
+}
+
 const MAX_EVENTS = 20_000;
 const outcomes = new Set(['completed', 'rejected', 'failed', 'cancelled', 'timed-out', 'interrupted']);
 const eventTypes = new Set([
   'process-start', 'process-exit', 'file-create', 'file-modify', 'file-delete', 'dns-query', 'dns-response',
+  'registry-key-create', 'registry-key-delete', 'registry-value-set', 'registry-value-delete',
   'http-request', 'http-response', 'connection-attempt', 'connection-outcome', 'ethernet-exchange',
   'fixture-exit', 'resource-sample', 'lifecycle',
 ]);
@@ -438,6 +457,7 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
   for (const finding of report.findings) {
     if (!collectors.has(finding?.collector_id) || !eventTypes.has(finding.event_type) || finding.event_type === 'resource-sample'
       || !finding.normalized || typeof finding.normalized !== 'object' || Array.isArray(finding.normalized)) return false;
+    if (finding.event_type.startsWith('registry-') && !validRegistryFinding(finding.event_type, finding.normalized)) return false;
     const key = finding.collector_id + '/' + finding.event_type;
     const scope = scopes.get(key);
     if (!scope) missing.add(key);

@@ -24,9 +24,10 @@ type Clock = Observation['observed_at'];
 
 const processKinds = ['process-start', 'process-exit'] as const;
 const fileKinds = ['file-create', 'file-modify', 'file-delete'] as const;
+const registryKinds = ['registry-key-create', 'registry-key-delete', 'registry-value-set', 'registry-value-delete'] as const;
 const networkKinds = ['dns-query', 'dns-response', 'http-request', 'http-response', 'connection-attempt', 'connection-outcome', 'ethernet-exchange'] as const;
 const views = {
-  Timeline: [...processKinds, ...fileKinds, ...networkKinds, 'fixture-exit', 'resource-sample', 'lifecycle'],
+  Timeline: [...processKinds, ...fileKinds, ...registryKinds, ...networkKinds, 'fixture-exit', 'resource-sample', 'lifecycle'],
   Processes: processKinds,
   'Process tree': processKinds,
   Filesystem: fileKinds,
@@ -132,6 +133,12 @@ function describe(event: Observation): string {
     case 'process-start': return `${string('executable') || 'Executable unobserved'} · PID ${number('pid')}`;
     case 'process-exit': return `PID ${number('pid')}${number('exit_code') ? ` · Exit ${number('exit_code')}` : ''}${number('signal') ? ` · Signal ${number('signal')}` : ''}`;
     case 'file-create': case 'file-modify': case 'file-delete': return string('path');
+    case 'registry-key-create': case 'registry-key-delete':
+      return `${string('key_path')} · ${string('view')} view`;
+    case 'registry-value-set': case 'registry-value-delete': {
+      const name = data.value_name === '' ? 'Unnamed value' : 'Value ' + JSON.stringify(string('value_name'));
+      return `${string('key_path')} · ${string('view')} view · ${name}`;
+    }
     case 'dns-query': return `${string('name')} · Type ${number('query_type')}`;
     case 'dns-response': return `${string('name')} · RCODE ${number('response_code')}`;
     case 'http-request': return `${string('method')} ${string('target')}`;
