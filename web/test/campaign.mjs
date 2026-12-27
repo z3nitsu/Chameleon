@@ -169,7 +169,9 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     await text('Guest service responses').waitFor();
     await text('GET fixture.test/').waitFor();
     const [download] = await Promise.all([page.waitForEvent('download'), button('Export report JSON').click()]);
-    assert.equal(createHash('sha256').update(await readFile(await download.path())).digest('hex'), expected);
+    const exported = await readFile(await download.path());
+    assert.equal(createHash('sha256').update(exported).digest('hex'), expected);
+    const reference = JSON.parse(exported).findings[0].baseline.runs[0].references[0];
     if (process.env.CHAMELEON_CAMPAIGN_SCREENSHOT) {
       await page.screenshot({ path: process.env.CHAMELEON_CAMPAIGN_SCREENSHOT });
     }
@@ -182,9 +184,26 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     assert.equal(response.status(), 200);
     const url = new URL(response.url());
     const runs = JSON.parse(await readFile(join(output, 'campaign.json'), 'utf8')).runs;
-    const run = runs.find(item => item.run_id === url.pathname.split('/')[4]);
+    const run = runs.find(item => item.run_id === reference.experiment_id);
+    assert.equal(url.pathname, `/api/v1/runs/${reference.experiment_id}/events/${reference.event_id}/raw`);
     assert.equal(url.searchParams.get('manifest_sha256'), run.manifest_sha256);
     assert.equal(url.searchParams.get('source'), 'primary');
+    assert.ok((await response.request().headerValue('authorization')) === `Bearer ${session.bearer_token}`,
+      'The campaign observation request did not carry the workspace credential.');
+    const observation = await response.json();
+    assert.equal(observation.experiment_id, reference.experiment_id);
+    assert.equal(observation.event_id, reference.event_id);
+    assert.deepEqual(observation.raw_ref, reference.raw_ref);
+    assert.equal(observation.encoding, 'base64');
+    const { artifact_id: artifact, offset, length } = reference.raw_ref;
+    assert.equal(artifact, 'application-console');
+    const original = await readFile(join(evidence, run.run_id, 'artifact-application-console.raw'));
+    const span = original.subarray(offset, offset + length);
+    assert.ok(length > 0 && span.length === length);
+    assert.deepEqual(Buffer.from(observation.data, 'base64'), span);
+    const inspector = page.getByRole('region', { name: 'Selected evidence' });
+    await inspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
+    assert.equal(await inspector.locator('pre.run-preview-text:visible').textContent(), span.toString('utf8'));
     await button('Campaigns').click();
     await text(expected).waitFor();
     await button('Refresh records').click();
