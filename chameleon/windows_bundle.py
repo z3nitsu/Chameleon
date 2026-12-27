@@ -22,6 +22,7 @@ from .worlds import validate_world
 _CONTEXT_FIELDS = {
     "schema_version", "experiment_id", "application_sha256", "lab", "world", "started_at", "ended_at", "trace_sha256",
 }
+_SYSMON_FIELDS = _CONTEXT_FIELDS | {"source_format", "computer", "root_process_guid", "registry_views"}
 
 
 def _coverage(events: tuple[Event, ...]) -> tuple[CoverageRecord, ...]:
@@ -62,7 +63,11 @@ def _project(
         raise EvidenceError("Windows context does not match the expected SHA-256")
     try:
         data = decode_json_object(context)
-        if data.keys() != _CONTEXT_FIELDS or type(data["schema_version"]) is not int or data["schema_version"] != 1:
+        version = data.get("schema_version")
+        if type(version) is not int or not (
+            version == 1 and data.keys() == _CONTEXT_FIELDS
+            or version == 2 and data.keys() == _SYSMON_FIELDS and data["source_format"] == "sysmon-xml"
+        ):
             raise EvidenceError("Invalid Windows context fields or version")
         world = validate_world(data["world"])
     except ConfigurationError as exc:
@@ -71,12 +76,17 @@ def _project(
         "experiment_id": data["experiment_id"], "started_at": data["started_at"], "lab": data["lab"],
         "fixture": {"id": WINDOWS_FIXTURE, "sha256": data["application_sha256"]},
         "world": world.settings(), "world_sha256": world.sha256, "replay_of": None,
-        "collectors": [{"id": WINDOWS_TRACE, "version": "1"}], "required_coverage": [],
+        "collectors": [{"id": WINDOWS_TRACE, "version": str(version)}], "required_coverage": [],
     })
     ended = _utc(data["ended_at"])
     if datetime.fromisoformat(ended) < datetime.fromisoformat(run.started_at):
         raise EvidenceError("Windows context ends before its recorded start")
-    events = parse_windows_trace(trace, sha256_pin=data["trace_sha256"], experiment_id=run.experiment_id)
+    if version == 2:
+        from .windows_sysmon import parse_sysmon
+
+        events = parse_sysmon(trace, data)
+    else:
+        events = parse_windows_trace(trace, sha256_pin=data["trace_sha256"], experiment_id=run.experiment_id)
     return run, ended, events, _coverage(events)
 
 

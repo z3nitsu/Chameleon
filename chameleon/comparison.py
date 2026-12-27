@@ -19,7 +19,8 @@ from .controller import SYNTHETIC_COMPARISON_FIXTURE, Outcome
 from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import (
-    SYNTHETIC_COMPARISON_NOTICE, WINDOWS_FIXTURE, WINDOWS_NOTICE, CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json,
+    SYNTHETIC_COMPARISON_NOTICE, WINDOWS_FIXTURE, WINDOWS_NOTICE, WINDOWS_TRACE,
+    CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json,
 )
 from .events import ClockBasis, Event, EventType, ResourceSample
 from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
@@ -629,6 +630,11 @@ def compare_bundles(
         limitations.append("Guest file observations cover only top-level /tmp notifications and can be coalesced.")
     elif baseline[0].manifest.run.fixture_id == WINDOWS_FIXTURE:
         limitations.insert(0, WINDOWS_NOTICE)
+        if baseline[0].manifest.run.collectors == ((WINDOWS_TRACE, "2"),):
+            limitations.append(
+                "Sysmon selections match the recorded application image, without its parent lineage. "
+                "Record IDs can skip unselected activity. Registry views come from the pinned context."
+            )
     else:
         limitations.append("Resource summaries contain measured sample extrema for guest and host scopes.")
     if baseline[0].manifest.run.fixture_id == SYNTHETIC_COMPARISON_FIXTURE:

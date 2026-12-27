@@ -25,6 +25,7 @@ from .events import (
     RegistryActivity,
     ResourceSample,
 )
+from .evidence_manifest import SYSMON_COLLECTOR, WINDOWS_FIXTURE
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_trace import COLLECTOR_ID as NETWORK_TRACE_ID, FILES_COLLECTOR_VERSION
 
@@ -142,7 +143,9 @@ def _normalize_event(
     )
 
     if isinstance(payload, ProcessStart):
-        if event is blackout_root and payload.executable is not None:
+        if fixture_id == WINDOWS_FIXTURE and event.collector == SYSMON_COLLECTOR and payload.executable is not None:
+            process = _bounded_lineage((payload.executable,), anchor="selected-sysmon-process")
+        elif event is blackout_root and payload.executable is not None:
             process = _bounded_lineage((payload.executable,), anchor="reviewed-blackout-fixture-root")
         elif (
             fixture_id == "application-guest" and event.collector.id == "application-trace"
@@ -221,8 +224,9 @@ def normalize_events(
     Compare keys only within one event kind and compatible collector scope. Process
     signatures group equivalent observed lineages and do not identify distinct
     instances across runs. Process relationships use one PID namespace per source.
-    A sequence gap invalidates active PID lifetimes because a start or exit may
-    be missing. Observation times and raw locators stay on the original event.
+    A sequence gap invalidates PID-only attribution. Verified Sysmon selections
+    bind each record to the same process GUID, PID and image independently.
+    Observation times and raw locators stay on the original event.
     Only pass a Blackout root from verify_blackout_comparison_root on this exact stream.
     """
     if verified_blackout_root is not None:
@@ -250,7 +254,8 @@ def normalize_events(
             source = sources[source_key] = _Source()
         if event.source_sequence <= source.sequence:
             raise NormalizationError("Normalization requires increasing event sequences per source")
-        if source.sequence and event.source_sequence > source.sequence + 1:
+        selected_process = fixture_id == WINDOWS_FIXTURE and event.collector == SYSMON_COLLECTOR
+        if source.sequence and event.source_sequence > source.sequence + 1 and not selected_process:
             source.active.clear()
         source.sequence = event.source_sequence
         normalized.append(_normalize_event(event, fixture_id, source, fixture_sha256, verified_blackout_root))

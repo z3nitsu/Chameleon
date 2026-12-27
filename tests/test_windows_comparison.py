@@ -19,6 +19,7 @@ from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProble
 from chameleon.windows_bundle import import_windows_trace
 from test_registry_events import KEY, registry_bundle
 from test_windows_bundle import context_for, digest
+from test_windows_sysmon import GUID, sysmon_context, sysmon_event, sysmon_trace
 from test_windows_trace import line, record
 
 
@@ -97,6 +98,61 @@ class WindowsComparisonTests(unittest.TestCase):
         changed["classification"] = "candidate-only"
         with self.assertRaises(ResearchAPIError):
             self.api.verify_saved_report(canonical_json(report))
+
+    def test_selected_sysmon_process_matches_across_filtered_records_and_different_pids(self):
+        for run_id, pid, guid in ((BEFORE, "45", GUID), (AFTER, "77", GUID.replace("0123", "abcd"))):
+            identity = {"ProcessId": pid, "ProcessGuid": guid}
+            rows = [sysmon_event(1, 244, **identity), sysmon_event(3, 257, **identity)]
+            if run_id == AFTER:
+                rows.append(sysmon_event(26, 266, **identity))
+            trace = sysmon_trace(*rows, sysmon_event(5, 271, **identity))
+            context = line(sysmon_context(trace, experiment_id=run_id, root_process_guid=guid))
+            (self.root / "context.json").write_bytes(context)
+            (self.root / "selection.xml").write_bytes(trace)
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                result = main(["evidence", "import-windows-trace", str(self.root), str(self.root / "context.json"),
+                               str(self.root / "selection.xml"), "--context-sha256", digest(context)])
+            self.assertEqual(result, 0, err.getvalue())
+            receipt = json.loads(out.getvalue())
+            self.assertEqual((receipt["outcome"], receipt["cleanup"]), ("unverified", "unverified"))
+            pin = {"manifest_sha256": receipt["manifest_sha256"]}
+            tree = self.api.process_tree(run_id, **pin)
+            self.assertEqual(tree["matching_count"], 1)
+            self.assertEqual(tree["nodes"][0]["parent_status"], "unresolved")
+            self.assertEqual(tree["nodes"][0]["exit"]["event_id"], "windows-271")
+            self.assertEqual(b64decode(self.api.inspect(run_id, "windows-257", **pin).data), rows[1])
+
+        deletion = self.api.file_activity(AFTER, **pin)["records"][0]
+        self.assertEqual(deletion["process_start"]["event_id"], "windows-244")
+        report = self.api.compare([BEFORE], [AFTER]).to_dict()
+        findings = {f["event_type"]: f for f in report["findings"]}
+        self.assertEqual(findings["connection-attempt"]["classification"], "observed-in-both")
+        self.assertEqual(findings["process-start"]["normalized"]["process"]["anchor"], "selected-sysmon-process")
+        self.assertEqual(findings["file-delete"]["classification"], "indeterminate")
+        self.assertEqual(self.api.verify_saved_report(canonical_json(report))["report"], report)
+        context, trace = sources("d7" * 16)
+        imported = import_windows_trace(self.root, context, trace, context_sha256=digest(context))
+        with self.assertRaises(ResearchAPIError) as mixed:
+            self.api.compare([AFTER], [imported.run.experiment_id])
+        self.assertEqual(mixed.exception.problem, ResearchProblem.INCOMPATIBLE)
+
+    def test_rehashed_xml_and_context_cannot_change_the_sealed_observations(self):
+        trace = sysmon_trace(sysmon_event(1, 20), sysmon_event(3, 21))
+        context = line(sysmon_context(trace, experiment_id=BEFORE))
+        manifest = import_windows_trace(self.root, context, trace, context_sha256=digest(context)).to_dict()
+        changed = trace.replace(b"192.0.2.10", b"192.0.2.11")
+        updated = context.replace(digest(trace).encode(), digest(changed).encode())
+        for entry in manifest["artifacts"]:
+            name = entry["artifact_id"]
+            raw = {"windows-trace": changed, "windows-context": updated}[name]
+            (self.root / BEFORE / f"artifact-{name}.raw").write_bytes(raw)
+            entry["sha256"] = digest(raw)
+        (self.root / BEFORE / "manifest.json").write_bytes(canonical_json(manifest) + b"\n")
+        with self.assertRaisesRegex(EvidenceError, "disagrees"):
+            EvidenceBundle.open(self.root, BEFORE).verify()
+        with self.assertRaises(ResearchAPIError):
+            self.api.inspect(BEFORE, "windows-20")
 
     def test_incompatible_sources_cannot_be_pooled(self):
         windows_comparison(self.root)

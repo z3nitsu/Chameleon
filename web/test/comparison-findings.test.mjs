@@ -90,11 +90,11 @@ function report(version) {
   };
 }
 
-function windowsReport() {
+function windowsReport(version = '1', operation = version === '2' ? 'registry-key-delete' : 'registry-value-set') {
   const input = report('1');
   const collector_id = 'windows-trace';
   input.comparison_identity = {
-    fixture: { id: 'windows-observations', sha256: digest }, collectors: [{ id: collector_id, version: '1' }],
+    fixture: { id: 'windows-observations', sha256: digest }, collectors: [{ id: collector_id, version }],
     required_coverage: [],
   };
   input.resource_measurements = [];
@@ -110,7 +110,7 @@ function windowsReport() {
   input.scopes = types.map(event_type => ({
     collector_id, event_type, matched_controller_window_us: null,
     runs: runs.map(({ experiment_id }, i) => {
-      const seen = event_type === 'process-start' || (event_type === 'registry-value-set' && i === 0);
+      const seen = event_type === 'process-start' || (event_type === operation && i === 0);
       const status = seen ? 'partial' : 'unavailable';
       return {
         experiment_id, normalization_limitations: [], unmatchable_event_count: 0, unmatchable_examples: [],
@@ -123,8 +123,14 @@ function windowsReport() {
       };
     }),
   }));
-  const process = { anchor: 'observed-parent-pid-zero', lineage: ['Example.exe'] };
-  for (const [sequence, scope] of [[1, input.scopes[6]], [2, input.scopes[10]]]) {
+  const process = { anchor: version === '2' ? 'selected-sysmon-process' : 'observed-parent-pid-zero', lineage: ['Example.exe'] };
+  const detail = operation.startsWith('registry-')
+    ? { key_path: 'HKEY_USERS\\Example', view: 'shared', ...(operation.startsWith('registry-value-') ? { value_name: '' } : {}) }
+    : operation.startsWith('file-') ? { path: 'C:\\Example.txt' }
+    : operation === 'connection-attempt' ? { protocol: 'tcp', destination_ip: '192.0.2.1', destination_port: 443 }
+    : operation === 'connection-outcome' ? { outcome: 'failed' } : {};
+  for (const [sequence, kind] of [[1, 'process-start'], [2, operation]]) {
+    const scope = input.scopes.find(row => row.event_type === kind);
     const [baseline, candidate] = scope.runs.map(({ experiment_id, absence_blocked_by, coverage }) => {
       const seen = coverage.status === 'partial';
       return {
@@ -143,7 +149,7 @@ function windowsReport() {
     input.findings.push({
       collector_id, event_type: scope.event_type, baseline, candidate, matched_controller_window_us: null,
       classification: sequence === 1 ? 'observed-in-both' : 'indeterminate',
-      normalized: sequence === 1 ? { process } : { process, key_path: 'HKEY_USERS\\Example', value_name: '', view: 'shared' },
+      normalized: sequence === 1 ? { process } : { process, ...detail },
     });
   }
   return input;
@@ -157,7 +163,7 @@ test('offline Windows comparisons require the single trace profile and no execut
   assert.equal(validComparisonFindings(v2), false);
   for (const change of [
     (_, id) => { id.fixture.id = 'other'; }, (_, id) => { id.collectors[0].id = 'other'; },
-    (_, id) => { id.collectors[0].version = '2'; }, (_, id) => id.collectors.push({ id: 'other', version: '1' }),
+    (_, id) => { id.collectors[0].version = '3'; }, (_, id) => id.collectors.push({ id: 'other', version: '1' }),
     (_, id) => { delete id.required_coverage; }, (_, id) => id.required_coverage.push({ collector_id: 'windows-trace' }),
     input => { input.replay_of = '3'.repeat(32); }, (_, id) => { id.replay_of = '3'.repeat(32); },
     (_, id, run) => { run.replay_of = '3'.repeat(32); }, (_, id, run) => { run.replay_source_manifest_sha256 = digest; },
@@ -175,6 +181,59 @@ test('offline Windows comparisons require the single trace profile and no execut
   const legacy = report('2');
   legacy.comparison_identity.collectors.push({ id: 'windows-trace', version: '1' });
   assert.equal(validComparisonFindings(legacy), false);
+});
+
+test('Windows trace v2 accepts only Sysmon observations, including when scopes are omitted', () => {
+  for (const kind of ['process-exit', 'connection-attempt', 'registry-key-create', 'registry-key-delete', 'file-delete']) {
+    const input = windowsReport('2', kind);
+    assert.equal(input.scopes.length, 11);
+    assert.ok(validComparisonFindings(input), kind);
+    input.scopes = [];
+    input.omitted_scopes = 11;
+    assert.ok(validComparisonFindings(input), kind);
+    input.comparison_identity.collectors.push({ id: 'windows-trace', version: '1' });
+    assert.equal(validComparisonFindings(input), false);
+  }
+  for (const kind of ['connection-outcome', 'file-create', 'file-modify', 'registry-value-set', 'registry-value-delete']) {
+    const input = windowsReport('1', kind);
+    assert.ok(validComparisonFindings(input), kind);
+    input.comparison_identity.collectors[0].version = '2';
+    const scopeOnly = structuredClone(input);
+    scopeOnly.findings.pop();
+    scopeOnly.omitted_findings++;
+    assert.equal(validComparisonFindings(scopeOnly), false, kind);
+    input.scopes = [];
+    input.omitted_scopes = 11;
+    assert.equal(validComparisonFindings(input), false, kind);
+  }
+  const input = windowsReport('2');
+  const absent = windowsReport('2');
+  const starts = absent.scopes.find(scope => scope.event_type === 'process-start');
+  starts.runs[0].coverage.status = 'unavailable';
+  assert.equal(validComparisonFindings(absent), false);
+  input.scopes.find(scope => scope.event_type === 'file-modify').runs[0].distinct_keys_with_unknown_optional_fields = 1;
+  assert.equal(validComparisonFindings(input), false);
+});
+
+test('Sysmon EventRecordIDs must be positive safe integers in findings and unmatchable examples', () => {
+  const input = windowsReport('2');
+  const ref = input.findings[1].baseline.runs[0].references[0];
+  function checkIds() {
+    ref.event_id = 'windows-9007199254740991';
+    assert.ok(validComparisonFindings(input));
+    for (const id of ['0', '01', '-1', '1.5', '9007199254740992', '9223372036854775807']) {
+      ref.event_id = 'windows-' + id;
+      assert.equal(validComparisonFindings(input), false, id);
+    }
+  }
+  checkIds();
+  const finding = input.findings.pop();
+  Object.assign(input.scopes.find(scope => scope.event_type === finding.event_type).runs[0], {
+    unmatchable_event_count: 1, unmatchable_examples: [ref], normalization_limitations: ['Unresolved process'],
+  });
+  checkIds();
+  input.comparison_identity.collectors[0].version = '1';
+  assert.ok(validComparisonFindings(input), 'v1 retains its signed 64-bit sequence range');
 });
 
 test('Windows findings retain partial observations and never infer absence, even with truncated scopes', () => {

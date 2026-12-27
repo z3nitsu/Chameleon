@@ -136,7 +136,8 @@ class WindowsBundleTests(unittest.TestCase):
     def test_manifest_inventory_rejects_mixed_collectors_and_replay_claims(self):
         sealed = self.store()
         for change in (
-            {"collectors": [{"id": "windows-trace", "version": "2"}]},
+            {"collectors": [{"id": "windows-trace", "version": "2"}]},  # Incompatible file-create coverage.
+            {"collectors": [{"id": "windows-trace", "version": "3"}]},
             {"collectors": [{"id": "windows-trace", "version": "1"}, {"id": "application-trace", "version": "1"}]},
             {"fixture": {"id": "application-guest", "sha256": "a" * 64}},
             {"replay_of": "c" * 32, "replay_source_manifest_sha256": "d" * 64},

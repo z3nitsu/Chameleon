@@ -5,7 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from .events import Collector, Event, FileActivity, ProcessExit, ProcessStart
-from .evidence_manifest import MAX_EVENTS, _SHA256, experiment_id as check_experiment_id
+from .evidence_manifest import MAX_EVENTS, SYSMON_COLLECTOR, _SHA256, experiment_id as check_experiment_id
 
 
 MAX_PROCESS_PAGE = 64
@@ -34,10 +34,12 @@ class _Source:
     sequence: int = 0
     active: dict[int, _Node] = field(default_factory=dict)
 
-    def advance(self, sequence: int) -> None:
+    def advance(self, event: Event) -> None:
+        sequence = event.source_sequence
         if sequence <= self.sequence:
             raise ValueError("Process observations require increasing source sequences")
-        if self.sequence and sequence != self.sequence + 1:
+        # Each selected Sysmon record independently names the same verified process GUID.
+        if self.sequence and sequence != self.sequence + 1 and event.collector != SYSMON_COLLECTOR:
             for node in self.active.values():
                 if node.lifetime_status == "no-exit":
                     node.lifetime_status = "gap"
@@ -93,7 +95,7 @@ def _forest(
             raise ValueError("Process observations require distinct events from the selected experiment")
         identities.add(event.event_id)
         source = sources[event.collector]
-        source.advance(event.source_sequence)
+        source.advance(event)
         payload = event.payload
         if isinstance(payload, ProcessStart):
             status, parent = source.parent(payload)

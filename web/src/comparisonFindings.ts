@@ -6,7 +6,7 @@ import { isWorkloadCounter } from './workloadCounters';
 type Run = ComparisonReport['baseline']['runs'][number];
 type Finding = ComparisonReport['findings'][number];
 type Scope = ComparisonReport['scopes'][number];
-type Evidence = { seen: Set<string>; count: number };
+type Evidence = { seen: Set<string>; count: number; sysmon: boolean };
 type World = ComparisonReport['baseline']['world'];
 type OutageWorld = Extract<World, { version: 2 }>;
 type ResponseRow = NonNullable<ComparisonReport['application_responses']>[number];
@@ -46,6 +46,10 @@ const windowsEventTypes = new Set([
   'process-start', 'process-exit', 'file-create', 'file-modify', 'file-delete',
   'registry-key-create', 'registry-key-delete', 'registry-value-set', 'registry-value-delete',
   'connection-attempt', 'connection-outcome',
+]);
+// The Sysmon profile retains all Windows coverage rows but observes only these operations.
+const sysmonEventTypes = new Set([
+  'process-start', 'process-exit', 'connection-attempt', 'registry-key-create', 'registry-key-delete', 'file-delete',
 ]);
 const eventTypes = new Set([
   ...windowsEventTypes, 'dns-query', 'dns-response', 'http-request', 'http-response', 'ethernet-exchange',
@@ -105,15 +109,18 @@ function validRunSummary(run: Run, offline: boolean): boolean {
     && integer(run.process_resource_samples_not_aggregated, 0, run.evidence_status === 'unavailable' ? 0 : MAX_EVENTS);
 }
 
-function validReference(run: Run, ref: EventReference, coverage?: Coverage | null): boolean {
+function validReference(run: Run, ref: EventReference, coverage?: Coverage | null, sysmon = false): boolean {
   if (ref?.experiment_id !== run.experiment_id || !id(ref.event_id) || Object.keys(ref).length !== 4) return false;
   const raw = ref.raw_ref;
   const time = instant(ref.observed_at);
   if (time === null || !id(raw?.artifact_id) || Object.keys(raw).length !== 3
     || !integer(raw.length, 1, 32 * 1024) || !integer(raw.offset, 0, 64 * 1024 * 1024 - raw.length)) return false;
-  if (run.outcome === 'unverified' && (raw.artifact_id !== 'windows-trace' || raw.offset + raw.length > 4 * 1024 * 1024
-    || ref.observed_at.basis !== 'utc' || ref.observed_at.clock_domain !== 'windows-guest'
-    || !/^windows-[1-9][0-9]{0,18}$/.test(ref.event_id) || BigInt(ref.event_id.slice(8)) >= (1n << 63n))) return false;
+  if (run.outcome === 'unverified') {
+    const maximum = sysmon ? BigInt(Number.MAX_SAFE_INTEGER) : (1n << 63n) - 1n;
+    if (raw.artifact_id !== 'windows-trace' || raw.offset + raw.length > 4 * 1024 * 1024
+      || ref.observed_at.basis !== 'utc' || ref.observed_at.clock_domain !== 'windows-guest'
+      || !/^windows-[1-9][0-9]{0,18}$/.test(ref.event_id) || BigInt(ref.event_id.slice(8)) > maximum) return false;
+  }
   if (!coverage) return true;
   const start = coverage.window_start;
   const lower = instant(start);
@@ -129,7 +136,7 @@ function validReferences(evidence: Evidence, run: Run, count: number, refs: Even
   evidence.count += count;
   if (evidence.count > MAX_EVENTS) return false;
   for (const ref of refs) {
-    if (!validReference(run, ref, coverage)) return false;
+    if (!validReference(run, ref, coverage, evidence.sysmon)) return false;
     const identity = ref.experiment_id + '/' + ref.event_id;
     if (evidence.seen.has(identity)) return false;
     evidence.seen.add(identity);
@@ -154,6 +161,10 @@ function validScope(scope: Scope, runs: Run[], baselineSize: number, evidence: E
       || !row.normalization_limitations.every(text => typeof text === 'string')
       || !integer(row.distinct_keys_with_unknown_optional_fields, 0, MAX_EVENTS)) return false;
     const coverage = row.coverage;
+    if (evidence.sysmon && scope.event_type === 'process-start' && coverage?.status !== 'partial') return false;
+    if (evidence.sysmon && !sysmonEventTypes.has(scope.event_type)
+      && (coverage?.status !== 'unavailable' || row.unmatchable_event_count !== 0
+        || row.distinct_keys_with_unknown_optional_fields !== 0 || row.normalization_limitations.length)) return false;
     if (scope.collector_id === 'windows-trace' && coverage?.status !== 'unavailable'
       && (coverage?.status !== 'partial' || coverage.artifact_id !== 'windows-trace'
         || coverage.window_start?.basis !== 'utc' || coverage.window_start.clock_domain !== 'windows-guest')) return false;
@@ -464,7 +475,7 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
   if (scopeCount > collectors.size * kinds.size) return false;
   if (offline) {
     const required = report.comparison_identity.required_coverage;
-    if (roster.length !== 1 || roster[0].version !== '1' || !Array.isArray(required) || required.length
+    if (roster.length !== 1 || !['1', '2'].includes(roster[0].version) || !Array.isArray(required) || required.length
       || claimsReplay(report) || claimsReplay(report.comparison_identity) || scopeCount !== kinds.size
       || report.resource_measurements?.length !== 0 || report.omitted_resource_measurements !== 0
       || ('broker_measurements' in report && report.broker_measurements?.length !== 0)
@@ -473,7 +484,8 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
   const before = report.baseline.runs, after = report.candidate.runs;
   const runs = [...before, ...after];
   // Every omitted group represents at least one additional event.
-  const evidence: Evidence = { seen: new Set(), count: report.omitted_findings };
+  const sysmon = offline && roster[0].version === '2';
+  const evidence: Evidence = { seen: new Set(), count: report.omitted_findings, sysmon };
   const scopes = new Map<string, Scope>();
   for (const scope of report.scopes) {
     if (!collectors.has(scope?.collector_id) || !kinds.has(scope.event_type)) return false;
@@ -485,6 +497,7 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
   const missing = new Set<string>();
   for (const finding of report.findings) {
     if (!collectors.has(finding?.collector_id) || !kinds.has(finding.event_type) || finding.event_type === 'resource-sample'
+      || (sysmon && !sysmonEventTypes.has(finding.event_type))
       || !finding.normalized || typeof finding.normalized !== 'object' || Array.isArray(finding.normalized)) return false;
     if (finding.event_type.startsWith('registry-') && !validRegistryFinding(finding.event_type, finding.normalized)) return false;
     const key = finding.collector_id + '/' + finding.event_type;

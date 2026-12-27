@@ -704,7 +704,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     )
     ingest.add_argument("root", type=Path, help="Existing private local evidence directory")
     ingest.add_argument("context", type=Path, help="Windows observation context including the trace digest")
-    ingest.add_argument("trace", type=Path, help="Windows trace in JSON Lines format")
+    ingest.add_argument("trace", type=Path, help="Windows JSON Lines trace or selected Sysmon XML records")
     ingest.add_argument("--context-sha256", action=_Once, required=True, help="Independent SHA-256 of the context file")
     windows = operations.add_parser(
         "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",

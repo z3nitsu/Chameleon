@@ -32,6 +32,7 @@ MAX_MANIFEST_BYTES = 1024 * 1024
 WINDOWS_FIXTURE = "windows-observations"
 WINDOWS_TRACE = "windows-trace"
 WINDOWS_CONTEXT = "windows-context"
+SYSMON_COLLECTOR = Collector(WINDOWS_TRACE, "2")
 WINDOWS_NOTICE = (
     "Offline Windows observations. Guest identity, execution, containment and cleanup are unverified. "
     "Missing observations cannot establish absence."
@@ -45,6 +46,10 @@ WINDOWS_KINDS = (
     EventType.REGISTRY_KEY_CREATE, EventType.REGISTRY_KEY_DELETE,
     EventType.REGISTRY_VALUE_SET, EventType.REGISTRY_VALUE_DELETE,
     EventType.CONNECTION_ATTEMPT, EventType.CONNECTION_OUTCOME,
+)
+SYSMON_KINDS = (
+    EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FILE_DELETE,
+    EventType.REGISTRY_KEY_CREATE, EventType.REGISTRY_KEY_DELETE, EventType.CONNECTION_ATTEMPT,
 )
 _WINDOWS_LIMITS = {WINDOWS_CONTEXT: MAX_CONFIG_BYTES, WINDOWS_TRACE: MAX_WINDOWS_TRACE_BYTES}
 
@@ -270,7 +275,10 @@ class RunMetadata:
                 raise EvidenceError("Duplicate required scope or unknown required collector")
             required.add(key)
         if fixture_id == WINDOWS_FIXTURE or WINDOWS_TRACE in sources:
-            if fixture_id != WINDOWS_FIXTURE or sources != {WINDOWS_TRACE: "1"} or required or replay_of is not None:
+            if (
+                fixture_id != WINDOWS_FIXTURE or len(sources) != 1 or sources.get(WINDOWS_TRACE) not in ("1", "2")
+                or required or replay_of is not None
+            ):
                 raise EvidenceError("Invalid offline Windows observation identity")
         start = _utc(data["started_at"])
         ordered = tuple(sorted(sources.items()))
@@ -419,6 +427,10 @@ def _validate_windows_manifest(manifest: EvidenceManifest) -> None:
         or {row.event_type for row in manifest.coverage} != set(WINDOWS_KINDS)
     ):
         raise EvidenceError("Invalid offline Windows evidence inventory")
+    if manifest.run.collectors == ((WINDOWS_TRACE, "2"),):
+        present = {row.event_type for row in manifest.coverage if row.status is not CoverageStatus.UNAVAILABLE}
+        if EventType.PROCESS_START not in present or not present.issubset(SYSMON_KINDS):
+            raise EvidenceError("Invalid Sysmon observation coverage")
     for row in manifest.coverage:
         if row.status is CoverageStatus.UNAVAILABLE:
             continue

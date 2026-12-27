@@ -42,11 +42,11 @@ Use the [event payloads](../chameleon/events.py) for process starts and exits, f
 
 The summary lists counts by operation. Observed operations have partial coverage. Unseen operations are unavailable. A selected sequence also returns the event and its original line in `raw_base64`, including the terminator. The event's byte range refers to the pinned file. An invalid later record prevents inspection of an earlier one. Keep the file and digest together with the independently retained run identity.
 
-This command inspects a standalone trace. It creates no experiment bundle, grants no launch authority and supplies no proof of guest identity, containment, cleanup or complete observation. Windows Event Log files require a separate conversion before inspection.
+This command inspects a standalone trace. It creates no experiment bundle, grants no launch authority and supplies no proof of guest identity, containment, cleanup or complete observation. For selected Windows event records, use [Sysmon XML import](#import-selected-sysmon-xml-records).
 
 ## Import Windows observations for comparison
 
-Use `evidence import-windows-trace` when the trace has a separate, independently pinned context record. Keep both inputs private. The command verifies the context digest, then checks the trace against the digest and run ID in that context. Only the operator supplies filesystem paths.
+Use `evidence import-windows-trace` when the trace has a separate, independently pinned context record. Keep both inputs private. The command verifies the context digest, then checks the trace against the digest and identity fields in that context. Only the operator supplies filesystem paths.
 
 ```sh
 chameleon evidence import-windows-trace "$ROOT" context.json observations.jsonl --context-sha256 "$CONTEXT_SHA256"
@@ -55,7 +55,7 @@ chameleon evidence verify "$ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
 
 Use an existing private directory for `ROOT` (mode 0700 on Linux). Keep mounts and directories stable during import. The command creates one new directory for the recorded run ID and refuses to overwrite an existing run. Retain the returned manifest digest independently as `MANIFEST_SHA256`. An I/O failure after directory creation can leave an unsealed run. Preserve it for inspection with `evidence pending` and use a separate private root for recovery.
 
-The context is a UTF-8 JSON object of up to 64 KiB. Include exactly these fields.
+The context is a UTF-8 JSON object of up to 64 KiB. For a JSON Lines trace include exactly these fields.
 
 | Field | Required value |
 | --- | --- |
@@ -72,6 +72,36 @@ Supply lowercase hex SHA-256 digests. Keep the lab binding specific to the Windo
 The `windows-observations` profile retains the original context and trace. It rebuilds every event, source range and operation's coverage from those bytes during verification. For each observed operation the partial extent starts at the earliest guest timestamp and ends one microsecond after the latest. Unseen operations have no window. The guest clock can differ from controller UTC. The extent cannot establish continuous monitoring.
 
 Open the run in the research workspace or [compare sealed runs](COMPARISON.md). Execution and cleanup remain `unverified`, even if the trace contains a process exit. The import cannot serve as a replay source or successor. Earlier readers may reject the profile.
+
+## Import selected Sysmon XML records
+
+Use context version 2 with a selection from one saved guest log. Keep the original EVTX, its independently retained digest, the selection criteria and the collector configuration private. The bundle preserves the selected XML. It cannot reproduce a conversion from binary EVTX or establish what the selection omitted.
+
+1. Select one reviewed process from `Microsoft-Windows-Sysmon/Operational`. Use the [Sysmon event reference](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) to check that the saved configuration captured the needed operations and the application's SHA-256. Network collection is optional.
+2. Export the selected records in increasing `EventRecordID` order as [Windows Event XML](https://learn.microsoft.com/en-us/windows/win32/wes/eventschema-event-element), for example with [EventLogRecord.ToXml()](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.eventing.reader.eventlogrecord.toxml). Place the unmodified event elements inside one unqualified `<Events>` wrapper. Write UTF-8 without XML declarations, processing instructions, comments or DTDs. Use the default Windows event namespace on each `Event` and one `System` and `EventData` per record. Keep the provider name and GUID, computer, channel and unique named data fields intact.
+3. Use the [context fields above](#import-windows-observations-for-comparison) with `schema_version` set to integer 2. The experiment ID comes from the context. Compute `trace_sha256` over the entire wrapped XML file. Add exactly these four fields, then retain the digest of the context separately.
+
+| Field | Required value |
+| --- | --- |
+| `source_format` | `sysmon-xml` |
+| `computer` | Exact `System/Computer` text shared by the selection |
+| `root_process_guid` | Nonzero `ProcessGuid` in lowercase, hyphenated and enclosed in braces |
+| `registry_views` | Map each selected registry record ID to its independently recorded view, for example `{"253":"64-bit"}`. Use `{}` for no registry records. Never infer a view from a path. |
+
+```sh
+chameleon evidence import-windows-trace "$ROOT" context.json selection.xml --context-sha256 "$CONTEXT_SHA256"
+chameleon evidence verify "$ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+The first record must be process creation (ID 1). Its `Hashes` must contain a single matching SHA-256. Every record must agree on process GUID, PID and image. A selected exit (ID 5) must be last and supplies no exit code. The importer accepts only these additional operations.
+
+| Sysmon event | Observation |
+| --- | --- |
+| 3 | Outgoing TCP or UDP with `Initiated=true`. Records the destination and protocol as a connection attempt. No outcome is inferred. |
+| 12 | `CreateKey` or `DeleteKey` under `HKLM` or `HKU`, with a view supplied in the context. |
+| 23 or 26 | File deletion at the recorded `TargetFilename`. |
+
+The reader rejects unsupported records, including ID 11 because it can describe either creation or overwrite. It preserves each `Event` element's exact bytes and uses the guest's millisecond `UtcTime` as the event clock. The source sequence and `windows-<number>` ID use the positive event record number up to 9,007,199,254,740,991. Gaps are allowed. The selection must contain 1 to 4,096 events within 4 MiB, with at most 32 KiB and 256 elements per event and 16 attributes per element. [Compare selections](COMPARISON.md) only with other version 2 traces from compatible deployments.
 
 ## Registry observations
 
