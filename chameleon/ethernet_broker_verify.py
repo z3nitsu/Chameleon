@@ -290,6 +290,11 @@ def verify_ethernet_broker_events(
                         _verify_broker_loss(ingress, egress, ingress_frame, egress_frame, policy)
                     else:
                         _verify_broker_write(ingress, egress, payload.delivery_kind, ingress_frame, egress_frame, policy)
+                        profile = policy.impairment_at_attachment(ingress.instance_id, ingress.attachment)
+                        if profile is None or (profile.rate_bps is not None and (
+                            payload.wait_ns is None or payload.wait_ns < profile.minimum_wait_ns(len(egress_frame))
+                        )):
+                            raise EvidenceError("Ethernet write contradicts the enrolled link rate")
             if stream.read(1) or offset != artifacts[name].size_bytes:
                 raise EvidenceError("Ethernet broker frame artifact contains unreferenced bytes")
         if digest.hexdigest() != artifacts[name].sha256:

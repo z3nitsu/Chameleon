@@ -17,6 +17,7 @@ class NetworkCapability(StrEnum):
     PEER_TCP = "peer-tcp"
     LATENCY = "latency"
     SEEDED_LOSS = "seeded-loss"
+    RATE_LIMIT = "rate-limit"
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +69,8 @@ def network_requirements(plan: NetworkEnvironmentPlan) -> tuple[NetworkRequireme
             requirements.append(NetworkRequirement(NetworkCapability.LATENCY, machine_id))
         if network["packet_loss_percent"]:
             requirements.append(NetworkRequirement(NetworkCapability.SEEDED_LOSS, machine_id))
+        if machine.get("rate_bps") is not None:
+            requirements.append(NetworkRequirement(NetworkCapability.RATE_LIMIT, machine_id))
 
     for rule in plan.rules:
         capability = NetworkCapability.PEER_UDP if rule.protocol == "udp" else NetworkCapability.PEER_TCP

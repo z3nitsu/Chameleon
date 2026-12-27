@@ -62,6 +62,16 @@ class ConfiguredNetworkFlowTests(unittest.TestCase):
         })
         self.assertEqual(shaped["shaping"], {"delay_ms": 250, "packet_loss_percent": 5, "loss_seed": 17})
 
+    def test_only_allowed_flows_expose_the_source_link_rate(self):
+        doc = self.plan.settings()
+        doc["version"] = 2
+        for machine in doc["machines"]:
+            machine["rate_bps"] = 64_000 if machine["id"] == "workstation-a" else None
+        self.plan = validate_network_environment(doc)
+        self.assertEqual(inspect_network_flow(self.plan, _DIRECTED_FLOW)["shaping"], dict(_UNSHAPED, rate_bps=64_000))
+        self.assertIsNone(inspect_network_flow(self.plan, _DIRECTED_FLOW | {"port": 8444})["shaping"])
+        self.assertEqual(self.inspect("workstation-b", "10.40.10.2", "udp", DNS_PORT)["shaping"], _UNSHAPED)
+
     def test_other_segment_frontends_and_outside_topology_are_denied(self):
         for destination, protocol, port in (
             ("10.40.20.2", "udp", DNS_PORT), ("10.40.20.3", "tcp", HTTP_PORT),

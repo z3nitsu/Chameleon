@@ -152,6 +152,29 @@ function Remove({ label, remove, blocked }: { label: string; remove: () => void;
   );
 }
 
+export function validBandwidth(rate: TopologyMachine['rate_bps']) {
+  return rate == null || (Number.isSafeInteger(rate) && rate >= 8000 && rate <= 1_000_000_000);
+}
+
+function BandwidthField({ machine, update }: { machine: TopologyMachine; update: (next: TopologyMachine) => void }) {
+  const hint = useId();
+  const [text, setText] = useState(String(machine.rate_bps ?? ''));
+  const invalid = !validBandwidth(machine.rate_bps);
+  return (
+    <label className="field">
+      Bandwidth cap (bps)
+      <input className="mono" type="text" inputMode="numeric" placeholder="Uncapped" value={text}
+        aria-label="Bandwidth cap (bps)" aria-invalid={invalid || undefined} aria-describedby={invalid ? hint : undefined}
+        onChange={event => {
+          const next = event.currentTarget.value;
+          setText(next);
+          update({ ...machine, rate_bps: next === '' ? null : /^\d+$/.test(next) ? Number(next) : NaN });
+        }} />
+      {invalid && <span id={hint} className="subtle" role="status">Enter 8,000–1,000,000,000 whole bps or leave blank.</span>}
+    </label>
+  );
+}
+
 function MachineFields({ machine, networks, services, referenced, update }: {
   machine: TopologyMachine; networks: readonly string[]; services: readonly TopologyService[];
   referenced: boolean; update: (next: TopologyMachine) => void;
@@ -197,6 +220,7 @@ function MachineFields({ machine, networks, services, referenced, update }: {
         placeholder={connected ? 'Choose a segment' : 'Disconnected'} choose={network => update({ ...machine, network: network || null })} />
       <TextField label="IPv4 address" value={machine.address ?? ''} maxLength={15} disabled={!connected}
         change={address => update({ ...machine, address: address || null })} />
+      {connected && machine.network !== null && <BandwidthField machine={machine} update={update} />}
       {world.name === 'custom' && (
         <>
           <label className="field">DNS response

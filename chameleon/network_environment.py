@@ -75,7 +75,7 @@ class _Service:
 
 def _fields(value: object, fields: set[str], label: str) -> dict[str, object]:
     if type(value) is not dict or value.keys() != fields:
-        raise ConfigurationError(f"{label} must contain exactly its version 1 fields")
+        raise ConfigurationError(f"{label} must contain exactly the fields for its schema")
     return value
 
 
@@ -177,15 +177,24 @@ def _service_selection(
 
 def _machines(
     items: list[object], networks: dict[str, IPv4Network], services: dict[str, _Service], used: set[IPv4Address],
+    version: int,
 ) -> dict[str, dict[str, object]]:
     machines: dict[str, dict[str, object]] = {}
+    fields = {"id", "network", "address", "world", "dns", "http"}
+    if version == 2:
+        fields.add("rate_bps")
     for item in items:
-        data = _fields(item, {"id", "network", "address", "world", "dns", "http"}, "Machine")
+        data = _fields(item, fields, "Machine")
+        rate = data.get("rate_bps")
+        if rate is not None and (type(rate) is not int or not MIN_RATE_BPS <= rate <= MAX_RATE_BPS):
+            raise ConfigurationError(f"Machine rate_bps must be null or an integer from {MIN_RATE_BPS} to {MAX_RATE_BPS}")
         name = _identifier(data["id"], "Machine ID")
         if name in machines:
             raise ConfigurationError("Machine IDs must be unique")
         world = validate_world(data["world"]).settings()
         if world["name"] == "blackout":
+            if rate is not None:
+                raise ConfigurationError("A detached machine cannot have a link rate")
             if any(data[field] is not None for field in ("network", "address", "dns", "http")):
                 raise ConfigurationError("Blackout machines require null network, address, DNS and HTTP fields")
             machines[name] = {**data, "world": world}
@@ -197,6 +206,10 @@ def _machines(
         dns = _service_selection(data["dns"], "dns", dns_options["mode"] == "simulated", network, services)
         http = _service_selection(data["http"], "http", http_options["enabled"] is True, network, services)
         machines[name] = {"id": name, "network": network, "address": address, "world": world, "dns": dns, "http": http}
+        if version == 2:
+            machines[name]["rate_bps"] = rate
+    if version == 2 and all(m["rate_bps"] is None for m in machines.values()):
+        raise ConfigurationError("Network environment version 2 requires at least one capped link")
     return machines
 
 
@@ -222,18 +235,19 @@ def _rules(items: list[object], machines: dict[str, dict[str, object]]) -> tuple
 
 
 def validate_network_environment(value: object) -> NetworkEnvironmentPlan:
-    """Compile the bounded version 1 environment into canonical settings."""
+    """Compile the bounded network environment into canonical settings."""
     data = _fields(value, {"version", "name", "networks", "machines", "services", "allow"}, "Network environment")
-    if type(data["version"]) is not int or data["version"] != 1:
-        raise ConfigurationError("Only network environment version 1 is supported")
+    version = data["version"]
+    if type(version) is not int or version not in (1, 2):
+        raise ConfigurationError("Expected network environment version 1 or 2")
     name = _identifier(data["name"], "Environment name")
     networks = _networks(_items(data["networks"], MAX_NETWORKS, "Networks"))
     used: set[IPv4Address] = set()
     services = _services(_items(data["services"], MAX_SERVICES, "Services"), networks, used)
-    machines = _machines(_items(data["machines"], MAX_MACHINES, "Machines", minimum=1), networks, services, used)
+    machines = _machines(_items(data["machines"], MAX_MACHINES, "Machines", minimum=1), networks, services, used, version)
     rules = _rules(_items(data["allow"], MAX_ALLOW_RULES, "Machine allow rules"), machines)
     encoded = canonical_json({
-        "version": 1,
+        "version": version,
         "name": name,
         "networks": [{"id": key, "subnet": str(subnet)} for key, subnet in sorted(networks.items())],
         "machines": [machines[key] for key in sorted(machines)],

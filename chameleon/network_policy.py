@@ -120,7 +120,7 @@ def _instance(environment: NetworkEnvironmentBindings) -> _InstancePolicy:
         network = cast(dict[str, object], world.settings()["network"])
         shaping = NetworkImpairment(
             cast(int, network["latency_ms"]), cast(int, network["packet_loss_percent"]),
-            cast(int | None, network.get("loss_seed")),
+            cast(int | None, network.get("loss_seed")), cast(int | None, machine.get("rate_bps")),
         )
         http = None
         http_id = cast(str | None, machine["http"])

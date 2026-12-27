@@ -73,6 +73,7 @@ def summarize_broker_measurements(
             "ingress_network": port.attachment.network_id,
             "plan_sha256": inventory.plan_sha256[instance],
             "configured_delay_ms": profile.delay_ms,
+            **({"configured_rate_bps": profile.rate_bps} if profile.rate_bps is not None else {}),
             "configured_loss_percent": profile.packet_loss_percent,
             "configured_loss_seed": profile.loss_seed,
             "observed_writes": port_measurements.counts["written"],

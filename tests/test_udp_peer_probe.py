@@ -73,6 +73,15 @@ class UdpPeerProbeEnrollmentTests(unittest.TestCase):
                 self.assertEqual((routes.environment_sha256, routes.destinations), (plan.sha256, destinations))
                 require_probe_routes(probe, routes)
 
+    def test_fixed_udp_qualification_rejects_a_rate_limit_on_either_participant(self):
+        for limited in (GHOST, FINANCE):
+            data = document(FORWARD, REVERSE_CONTROL)
+            data["version"] = 2
+            for machine in data["machines"]:
+                machine["rate_bps"] = 64_000 if machine["id"] == limited else None
+            with self.subTest(machine=limited), self.assertRaises(UdpPeerProbeEnrollmentError):
+                compile_probes(validate_network_environment(data))
+
     def test_compiled_roles_bind_both_directions_to_exact_route_sidecars(self):
         self.assertEqual((SENDER_PORT, RECEIVER_PORT, CONTROL_PORT), (40531, 40532, 40533))
         cases = ((self.sender, "sender", GHOST, SENDER_MAC, SENDER_IP, RECEIVER_IP),

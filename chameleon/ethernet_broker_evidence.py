@@ -81,6 +81,7 @@ def _exchange_rows(
             or not _is_frame(exchange.ingress_frame)
         ):
             raise EvidenceError("Invalid attributed Ethernet broker exchange")
+        wait_start = result.window_start_ns if profile.rate_bps is None else last_time
         last_time = completed
         delivery, observation = exchange.delivery, exchange.impairment
         payload: dict[str, object] = {
@@ -128,7 +129,7 @@ def _exchange_rows(
                 raise EvidenceError("Ethernet impairment does not match the completed broker write")
             if (observation.outcome == "loss") != _seeded_ethernet_drop(attachment.machine_id, profile, observation.attempt):
                 raise EvidenceError("Ethernet broker impairment outcome differs from the enrolled seeded loss draw")
-            if observation.wait_ns > completed - result.window_start_ns:
+            if observation.wait_ns > completed - wait_start:
                 raise EvidenceError("Ethernet broker impairment wait exceeds the elapsed collection window")
             last_attempt = observation.attempt
             payload.update(impairment_attempt=observation.attempt, wait_ns=observation.wait_ns)

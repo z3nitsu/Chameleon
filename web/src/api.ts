@@ -413,6 +413,7 @@ export interface TopologyNetwork {
 
 export interface TopologyMachine {
   id: string;
+  rate_bps?: number | null;
   network: string | null;
   address: string | null;
   dns: string | null;
@@ -434,7 +435,7 @@ export interface TopologyRule {
 }
 
 export interface NetworkTopology {
-  version: 1;
+  version: 1 | 2;
   name: string;
   networks: TopologyNetwork[];
   machines: TopologyMachine[];
@@ -467,7 +468,7 @@ export interface TopologyFlowInspection {
   flow: TopologyFlow;
   source: { network_id: string | null; address: string | null };
   decision: TopologyFlowDecision;
-  shaping: { delay_ms: number; packet_loss_percent: number; loss_seed: number | null } | null;
+  shaping: { delay_ms: number; packet_loss_percent: number; loss_seed: number | null; rate_bps?: number } | null;
 }
 
 export const MAX_TOPOLOGY_BYTES = 64 * 1024;
@@ -695,6 +696,7 @@ export interface BrokerMeasurement {
   ingress_network: string;
   plan_sha256: string;
   configured_delay_ms: number;
+  configured_rate_bps?: number;
   configured_loss_percent: number;
   configured_loss_seed: number | null;
   observed_writes: number;
@@ -1257,6 +1259,9 @@ function isBrokerMeasurement(row: BrokerMeasurement, runIds: ReadonlySet<string>
     || !isLogicalId(row.environment_id) || !isLogicalId(row.ingress_machine) || !isLogicalId(row.ingress_network)
     || !isDigest(row.plan_sha256)) return false;
   const counts = [row.observed_writes, row.observed_simulated_losses, row.observed_no_outputs];
+  const rate = row.configured_rate_bps;
+  if (rate !== undefined && (!validLinkRate(rate)
+    || (row.observed_writes > 0 && row.wait?.sample_count !== row.observed_writes))) return false;
   const delay = row.configured_delay_ms;
   const loss = row.configured_loss_percent;
   const seed = row.configured_loss_seed;
@@ -1288,6 +1293,17 @@ function isComparisonReport(report: ComparisonReport | FixtureProfileReport | un
   return report.broker_measurements.every(row => isBrokerMeasurement(row, runIds));
 }
 
+function validLinkRate(rate: unknown): rate is number {
+  return typeof rate === 'number' && Number.isInteger(rate) && rate >= 8_000 && rate <= 1_000_000_000;
+}
+
+function validTopologyRates(environment: NetworkTopology): boolean {
+  if (environment.version === 1) return environment.machines.every(machine => machine && !Object.hasOwn(machine, 'rate_bps'));
+  return environment.version === 2 && environment.machines.every(machine => machine && (
+    machine.rate_bps === null || (machine.network !== null && validLinkRate(machine.rate_bps))
+  )) && environment.machines.some(machine => machine.rate_bps !== null);
+}
+
 function isFlowDecision(result: TopologyFlowInspection, source: TopologyMachine, settings: NetworkTopology): boolean {
   const decision = result.decision;
   if (decision?.kind === 'denied') {
@@ -1295,7 +1311,7 @@ function isFlowDecision(result: TopologyFlowInspection, source: TopologyMachine,
       && decision.reason === (source.network === null ? 'detached-source' : 'no-matching-policy');
   }
   const shaping = result.shaping;
-  if (source.network === null || !shaping
+  if (source.network === null || !shaping || shaping.rate_bps !== (source.rate_bps ?? undefined)
     || !Number.isInteger(shaping.delay_ms) || shaping.delay_ms < 0 || shaping.delay_ms > 2000
     || !Number.isInteger(shaping.packet_loss_percent) || shaping.packet_loss_percent < 0 || shaping.packet_loss_percent > 100
     || (shaping.loss_seed !== null && (!Number.isInteger(shaping.loss_seed) || shaping.loss_seed < 1 || shaping.loss_seed > 0xffff_ffff))) {
@@ -2404,9 +2420,9 @@ export class ResearchClient {
     // Keep import bytes intact so the server can reject duplicate JSON properties.
     const validation = await this.request<Omit<TopologyValidation, 'file'>>('/network/validate', signal, source);
     const environment = validation?.environment;
-    if (!isDigest(validation?.environment_sha256) || environment?.version !== 1
+    if (!isDigest(validation?.environment_sha256) || !environment
       || !isLogicalId(environment.name) || !Array.isArray(environment.networks) || !Array.isArray(environment.machines)
-      || !Array.isArray(environment.services) || !Array.isArray(environment.allow)) {
+      || !Array.isArray(environment.services) || !Array.isArray(environment.allow) || !validTopologyRates(environment)) {
       throw new ResearchError('response', 'The topology validation response is incomplete.');
     }
     const bytes = encoder.encode(canonicalConfigJson(environment));

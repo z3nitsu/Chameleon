@@ -7,6 +7,8 @@ from dataclasses import replace
 from chameleon.config import ConfigurationError
 from chameleon.network_capabilities import NetworkCapability as Capability, NetworkRequirement, network_requirements
 from chameleon.network_environment import validate_network_environment
+from chameleon.qemu_network_scope import require_qemu_network_scope, unsupported_qemu_network_requirements
+from chameleon.qemu_stream_network import QemuFrameStreamError
 from test_network_environment import enterprise, reverse_collections
 from test_network_policy import FINANCE, GHOST, SLOW
 
@@ -36,6 +38,20 @@ class NetworkCapabilityTests(unittest.TestCase):
         self.assertEqual({item.capability.value for item in actual},
                          {"dns-udp", "dns-tcp", "http-tcp", "peer-udp", "peer-tcp", "latency", "seeded-loss"})
         self.assertEqual(actual, network_requirements(validate_network_environment(reverse_collections(document))))
+
+    def test_rate_cap_requires_a_complete_shaping_adapter(self):
+        document = enterprise()
+        document["version"] = 2
+        for machine in document["machines"]:
+            machine["rate_bps"] = 10_000 if machine["id"] == GHOST else None
+        plan = validate_network_environment(document)
+        limited = NetworkRequirement(Capability.RATE_LIMIT, GHOST)
+        self.assertIn(limited, unsupported_qemu_network_requirements(plan, peer_routing=False))
+        self.assertEqual(unsupported_qemu_network_requirements(plan, peer_routing=True), ())
+        for scope in ("udp-qualification-v1", "tcp-peer-qualification-v1"):
+            with self.assertRaisesRegex(QemuFrameStreamError, "rate-limit"):
+                require_qemu_network_scope(plan, scope=scope, peer_routing=True, source_machine_id=GHOST)
+        require_qemu_network_scope(plan, scope="complete", peer_routing=True)
 
     def test_blackout_without_attached_services_needs_no_network_capability(self):
         document = enterprise()

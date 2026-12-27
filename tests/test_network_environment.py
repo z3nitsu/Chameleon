@@ -104,6 +104,46 @@ class NetworkEnvironmentTests(unittest.TestCase):
         machines["dev-client"]["dns"] = "changed-outside-plan"
         self.assertEqual(plan.settings()["machines"][0]["dns"], "shared-dns")
 
+    def test_rate_limits_are_explicit_on_every_v2_machine_and_change_only_the_plan(self):
+        doc = enterprise()
+        original = validate_network_environment(doc)
+        doc["version"] = 2
+        for machine in doc["machines"]:
+            machine["rate_bps"] = None
+        with self.assertRaises(ConfigurationError):
+            validate_network_environment(doc)
+        for rate in (8000, 1_000_000_000):
+            doc["machines"][2]["rate_bps"] = rate
+            plan = validate_network_environment(doc)
+            self.assertEqual(plan, validate_network_environment(reverse_collections(doc)))
+            self.assertNotEqual(plan.sha256, original.sha256)
+            self.assertEqual(plan.rules, original.rules)
+            uncapped = plan.settings()
+            uncapped["version"] = 1
+            for machine in uncapped["machines"]:
+                self.assertEqual(machine.pop("rate_bps"), rate if machine["id"] == "dev-client" else None)
+            self.assertEqual(validate_network_environment(uncapped), original)
+        with self.assertRaises(ConfigurationError):
+            validate_network_environment(dict(doc, version=1))
+        for invalid in (False, True, "8000", 8000.0, 0, 7999, 1_000_000_001):
+            doc["machines"][1]["rate_bps"] = invalid
+            with self.subTest(rate=invalid), self.assertRaises(ConfigurationError):
+                validate_network_environment(doc)
+        doc["machines"][1]["rate_bps"] = None
+        doc["machines"][0]["rate_bps"] = 64_000
+        with self.assertRaises(ConfigurationError):
+            validate_network_environment(doc)
+        del doc["machines"][0]["rate_bps"]
+        with self.assertRaises(ConfigurationError):
+            validate_network_environment(doc)
+
+    def test_rate_example_preserves_directed_peer_policy(self):
+        plan = validate_network_environment(read_json_object(EXAMPLES / "networks" / "rate-limited.v2.json"))
+        self.assertEqual({m["id"]: m["rate_bps"] for m in plan.settings()["machines"]},
+                         {"sender": 32_000, "receiver": None})
+        self.assertTrue(plan.allows_machine_flow("sender", "receiver", "udp", 40532))
+        self.assertFalse(plan.allows_machine_flow("receiver", "sender", "udp", 40532))
+
     def test_rule_list_only_grants_explicit_direction_protocol_and_port(self):
         data = enterprise()
         plan = validate_network_environment(data)

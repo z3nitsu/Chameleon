@@ -49,6 +49,8 @@ def open_local_ethernet_environments(
         raise EthernetFrameStreamError("The local Ethernet adapter exceeds its batch port limit")
     # Validate disjoint instance, segment, and port identities before socket allocation.
     NetworkAttributor(tuple(environment for environment, _ in groups))
+    if not complete and any(environment.plan.settings()["version"] == 2 for environment, _ in groups):
+        raise EthernetFrameStreamError("Rate-limited environments require complete Ethernet service")
     with ExitStack() as owned:
         peers: _LocalPeers = {}
         runtimes = []

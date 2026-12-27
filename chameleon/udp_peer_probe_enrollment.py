@@ -140,8 +140,8 @@ def compile_udp_peer_probe(
     for machine in (first, second):
         world = cast(dict[str, dict[str, object]], machine["world"])
         network = world["network"]
-        if network["latency_ms"] or network["packet_loss_percent"]:
-            raise UdpPeerProbeEnrollmentError("The UDP probe requires both machines to have zero delay and loss")
+        if network["latency_ms"] or network["packet_loss_percent"] or machine.get("rate_bps") is not None:
+            raise UdpPeerProbeEnrollmentError("The UDP probe requires both machines to have zero delay and loss and no rate cap")
     if (
         not environment.allows_machine_flow(sender, receiver, "udp", RECEIVER_PORT)
         or not environment.allows_machine_flow(receiver, sender, "udp", CONTROL_PORT)

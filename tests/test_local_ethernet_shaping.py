@@ -13,11 +13,13 @@ from threading import Event
 from time import monotonic, monotonic_ns
 
 from chameleon.comparison import compare_bundles
+from chameleon.comparison_verification import verify_comparison_report
 from chameleon.config import read_json_object
 from chameleon.controller import Budget
 from chameleon.ethernet_broker_evidence import ingest_ethernet_broker_capture
-from chameleon.ethernet_broker_format import ETHERNET_BROKER_COLLECTOR
+from chameleon.ethernet_broker_format import ETHERNET_BROKER_COLLECTOR, ROW_HEADER
 from chameleon.ethernet_broker_inventory import verify_ethernet_broker_observations
+from chameleon.ethernet_stream import EthernetFrameStreamError
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import CoverageStatus, canonical_json
 from chameleon.events import Collector, EventType
@@ -42,7 +44,7 @@ _LIFECYCLE = Collector("local-broker-lifecycle", "1.0.0")
 _OUTCOMES = ("loss", "written", "written", "written", "written", "written", "written", "loss")
 
 
-def _groups(*, shaped):
+def _groups(*, shaped, alpha_rate=None):
     document = read_json_object(_TOPOLOGY)
     sender = next(machine for machine in document["machines"] if machine["id"] == "sender")
     if shaped:
@@ -52,6 +54,13 @@ def _groups(*, shaped):
     plan = validate_network_environment(document)
     groups = []
     for instance in ("alpha", "beta"):
+        instance_plan = plan
+        if instance == "alpha" and alpha_rate is not None:
+            capped = plan.settings()
+            capped["version"] = 2
+            for machine in capped["machines"]:
+                machine["rate_bps"] = alpha_rate if machine["id"] == "sender" else None
+            instance_plan = validate_network_environment(capped)
         attachments = tuple(
             NetworkAttachment(machine, f"{machine}-segment", "local-stream", f"{instance}-{machine}", machine, "generation")
             for machine in _ADDRESSES
@@ -60,7 +69,7 @@ def _groups(*, shaped):
             EthernetPort(instance, attachment, bytes((2, 0, 0, 0, 0, index)), bytes((2, 0, 0, 0, 1, index)))
             for index, attachment in enumerate(attachments, 1)
         )
-        groups.append((NetworkEnvironmentBindings(instance, plan, attachments), ports))
+        groups.append((NetworkEnvironmentBindings(instance, instance_plan, attachments), ports))
     return tuple(groups), validate_world(sender["world"])
 
 
@@ -79,6 +88,58 @@ def _routed(frame, target):
 
 @unittest.skipUnless(sys.platform == "linux" and hasattr(socket, "AF_UNIX"), "Requires Linux anonymous Unix sockets")
 class LocalEthernetShapingTests(unittest.TestCase):
+    def test_limited_adapter_refuses_the_whole_rate_capped_batch(self):
+        groups, _ = _groups(shaped=False, alpha_rate=32_000)
+        with self.assertRaisesRegex(EthernetFrameStreamError, "complete Ethernet"):
+            with open_local_ethernet_environments(groups[::-1]):
+                self.fail("Unexpected partial batch admission")
+
+    def test_rate_only_applies_to_the_enrolled_sender_across_overlapping_groups(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        rate = 32_000
+        baseline, plain = self._capture_bundle(root, run_id="a" * 32, shaped=False, padding=16)
+        candidate, capped = self._capture_bundle(root, run_id="b" * 32, shaped=False, padding=16, alpha_rate=rate)
+        self.assertNotEqual(plain, capped)
+        report = compare_bundles([baseline], [candidate]).to_dict()
+        saved = root / "comparison.json"
+        saved.write_bytes(canonical_json(report))
+        verify_comparison_report(saved, root)
+        self.assertEqual(report["omitted_broker_measurements"], 0)
+        rows = {(row["experiment_id"], row["environment_id"], row["ingress_machine"]): row
+                for row in report["broker_measurements"]}
+        self.assertEqual(len(rows), 8)
+        for bundle in (baseline, candidate):
+            run_id = bundle.manifest.run.experiment_id
+            events = [event for event in bundle.verify() if event.event_type is EventType.ETHERNET_EXCHANGE]
+            for instance in ("alpha", "beta"):
+                for machine in ("sender", "receiver"):
+                    row = rows[run_id, instance, machine]
+                    limited_group = bundle is candidate and instance == "alpha"
+                    self.assertEqual(row["plan_sha256"], capped if limited_group else plain)
+                    self.assertEqual((row["configured_delay_ms"], row["configured_loss_percent"]), (0, 0))
+                    self.assertEqual(row["observed_writes"], 8 if machine == "sender" else 1)
+                    scoped = [event for event in events if (event.payload.environment_id, event.payload.ingress_machine)
+                              == (instance, machine)]
+                    if not limited_group or machine != "sender":
+                        self.assertNotIn("configured_rate_bps", row)
+                        self.assertIsNone(row["wait"])
+                        self.assertTrue(all(event.payload.wait_ns is None for event in scoped))
+                        continue
+                    self.assertEqual(row["configured_rate_bps"], rate)
+                    denied, *writes = scoped
+                    self.assertEqual((denied.payload.disposition, denied.payload.wait_ns), ("no-output", None))
+                    for index, event in enumerate(writes, 1):
+                        _, _, _, size = ROW_HEADER.unpack_from(bundle.inspect(event.raw_ref))
+                        self.assertEqual(event.payload.impairment_attempt, index)
+                        self.assertGreaterEqual(event.payload.wait_ns * rate, size * 8_000_000_000)
+                    low = min(writes, key=lambda event: event.payload.wait_ns)
+                    high = max(writes, key=lambda event: event.payload.wait_ns)
+                    wait = row["wait"]
+                    self.assertEqual((wait["sample_count"], wait["min_ns"], wait["max_ns"]),
+                                     (8, low.payload.wait_ns, high.payload.wait_ns))
+                    self._assert_reference(bundle, wait["min_reference"], low)
+                    self._assert_reference(bundle, wait["max_reference"], high)
+
     def test_identical_addresses_get_independent_seeded_loss_and_real_delayed_delivery(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         baseline, baseline_plan = self._capture_bundle(root, run_id="a" * 32, shaped=False)
@@ -132,15 +193,15 @@ class LocalEthernetShapingTests(unittest.TestCase):
         })
         self.assertTrue(bundle.inspect(event.raw_ref).startswith(b"CHE1"))
 
-    def _capture_bundle(self, root, *, run_id, shaped):
-        groups, world = _groups(shaped=shaped)
+    def _capture_bundle(self, root, *, run_id, shaped, alpha_rate=None, padding=0):
+        groups, world = _groups(shaped=shaped, alpha_rate=alpha_rate)
         outcomes = _OUTCOMES if shaped else ("written",) * len(_OUTCOMES)
         ports = tuple(pair for _, pair in groups)
         self.assertEqual(tuple(port.guest_mac for port in ports[0]), tuple(port.guest_mac for port in ports[1]))
         controls = {sender: _udp(receiver, sender, CONTROL_PORT, "control") for sender, receiver in ports}
         denied = {sender: _udp(sender, receiver, RECEIVER_PORT + 2, "outside grant") for sender, receiver in ports}
         forwards = {
-            sender: tuple(_udp(sender, receiver, RECEIVER_PORT, f"attempt {attempt}")
+            sender: tuple(_udp(sender, receiver, RECEIVER_PORT, f"attempt {attempt}" + "." * (padding * attempt))
                           for attempt in range(1, len(_OUTCOMES) + 1))
             for sender, receiver in ports
         }
@@ -172,6 +233,8 @@ class LocalEthernetShapingTests(unittest.TestCase):
                             self.assertEqual(frame, _routed(forwards[sender][index], receiver))
                             if shaped:
                                 self.assertGreaterEqual(elapsed_ns, _DELAY_NS - 20_000_000)
+                            if alpha_rate is not None and sender.instance_id == "alpha":
+                                self.assertGreaterEqual(elapsed_ns * alpha_rate, len(frame) * 8_000_000_000)
 
                 for _, channel in peers.values():
                     channel.shutdown(socket.SHUT_WR)
@@ -202,6 +265,15 @@ class LocalEthernetShapingTests(unittest.TestCase):
                         self.assertGreaterEqual(observation.wait_ns, _DELAY_NS)
                     else:
                         self.assertEqual(observation.wait_ns, 0)
+                elif alpha_rate is not None and sender.instance_id == "alpha":
+                    self.assertIsNotNone(observation)
+                    self.assertEqual(observation.profile, NetworkImpairment(0, 0, None, rate_bps=alpha_rate))
+                    self.assertEqual((observation.attempt, observation.outcome), (attempt, "written"))
+                    self.assertEqual((observation.egress, observation.frame), expected)
+                    self.assertGreaterEqual(observation.wait_ns * alpha_rate, len(expected[1]) * 8_000_000_000)
+                    # The first capture is the denied probe, so each write has a previous completion.
+                    times = send_capture.completed_ns
+                    self.assertGreaterEqual(times[attempt] - times[attempt - 1], observation.wait_ns)
                 else:
                     self.assertIsNone(observation)
                 if outcome == "loss":
@@ -215,6 +287,8 @@ class LocalEthernetShapingTests(unittest.TestCase):
             self.assertEqual((reverse.delivery.egress, reverse.delivery.frame), (sender, _routed(controls[sender], sender)))
 
         environments = tuple(environment for environment, _ in groups)
+        if alpha_rate is None:
+            self.assertEqual(environments[0].plan, environments[1].plan)
         bundle = self._seal_capture(root, run_id, environments, results, world, shaped=shaped)
         return bundle, environments[0].plan.sha256
 
@@ -249,12 +323,14 @@ class LocalEthernetShapingTests(unittest.TestCase):
         events = bundle.verify()
         verify_ethernet_broker_observations(bundle, events)
         plan = prepare_bundle_replay(bundle, manifest_sha256=bundle.manifest.sha256).to_dict()
-        shared_plan = environments[0].plan
-        self.assertTrue(all(environment.plan == shared_plan for environment in environments))
+        plans = {environment.plan.sha256: environment.plan for environment in environments}
         self.assertEqual(plan["schema_version"], 2)
-        self.assertEqual(plan["network_plans"], [{"plan_sha256": shared_plan.sha256, "plan": shared_plan.settings()}])
+        self.assertEqual(plan["network_plans"], [
+            {"plan_sha256": digest, "plan": enrolled.settings()} for digest, enrolled in sorted(plans.items())
+        ])
         self.assertEqual(plan["network_environments"], [
-            {"instance_id": environment.instance_id, "plan_sha256": shared_plan.sha256} for environment in environments
+            {"instance_id": environment.instance_id, "plan_sha256": environment.plan.sha256}
+            for environment in environments
         ])
         payloads = tuple(event.to_dict()["payload"] for event in events if event.event_type is EventType.ETHERNET_EXCHANGE)
         for environment in environments:

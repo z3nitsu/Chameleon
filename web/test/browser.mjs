@@ -2883,6 +2883,49 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   await simulatedDns.waitFor();
   await flowPolicy.getByText(/NXDOMAIN/i).waitFor();
 
+  const bandwidth = id => page.getByRole('group', { name: id, exact: true })
+    .getByLabel('Bandwidth cap (bps)', { exact: true });
+  assert.equal(await bandwidth('offline-control').count(), 0);
+  const rate = bandwidth('workstation-a');
+  assert.equal(await rate.inputValue(), '');
+  for (const invalidRate of ['7999', '8000.5', '1000000001', '8e3']) {
+    await rate.fill(invalidRate);
+    assert.equal(await rate.getAttribute('aria-invalid'), 'true');
+    assert.equal(await validateTopologyButton.isDisabled(), true);
+    assert.equal(await exportTopology.isDisabled(), true);
+  }
+  await flowPolicy.waitFor({ state: 'hidden' });
+  const cappedPath = join(temporary, 'capped-topology.json');
+  await writeFile(cappedPath, JSON.stringify({
+    ...enterprise.environment, version: 2,
+    machines: enterprise.environment.machines.map(machine => ({
+      ...machine, rate_bps: machine.id === 'workstation-a' ? 8000 : null,
+    })),
+  }), { flag: 'wx' });
+  const capped = validateTopologyFile(cappedPath);
+  await rate.fill('8000');
+  await assertValidatedTopology(capped);
+  assert.equal((await inspectFlow(capped, enterpriseGrant)).shaping.rate_bps, 8000);
+  await flowPolicy.getByText(/bandwidth cap 8000 bps/).waitFor();
+  const cappedPending = page.waitForEvent('download');
+  await exportTopology.click();
+  const cappedFile = await cappedPending;
+  const cappedBytes = await readFile(await cappedFile.path());
+  assert.equal(cappedFile.suggestedFilename(), `${capped.environment.name}.v2.${capped.environment_sha256}.json`);
+  assert.equal(createHash('sha256').update(cappedBytes).digest('hex'), capped.environment_sha256);
+  assert.deepEqual(JSON.parse(cappedBytes.toString('utf8')), capped.environment);
+  await rate.fill('');
+  await assertValidatedTopology(capped, () => topologyImport.setInputFiles({
+    name: cappedFile.suggestedFilename(), mimeType: 'application/json', buffer: cappedBytes,
+  }));
+  assert.equal(await rate.inputValue(), '8000');
+  await bandwidth('workstation-b').fill('1000000000');
+  assert.equal(await validateTopologyButton.isEnabled(), true);
+  await bandwidth('workstation-b').fill('');
+  await assertValidatedTopology(capped);
+  await rate.fill('');
+  await assertValidatedTopology(enterprise);
+
   const renamed = 'application-api';
   const serverId = page.getByRole('group', { name: 'application-server', exact: true }).getByLabel('Machine ID', { exact: true });
   await serverId.fill(renamed);

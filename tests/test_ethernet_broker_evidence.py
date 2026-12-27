@@ -661,6 +661,67 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         self.assertEqual((code, output), (1, ""))
         self.assertIn("wait", json.loads(error)["error"])
 
+    def test_rate_wait_covers_the_egress_frame_without_overlapping_the_same_ingress(self):
+        topology = self.primary.plan.settings()
+        topology["version"] = 2
+        rate = 1_000_003  # Exercise rounding up to the next nanosecond.
+        for machine in topology["machines"]:
+            machine["rate_bps"] = rate if machine["id"] in (GHOST, BROKEN) else None
+        environment = replace(self.primary, plan=validate_network_environment(topology))
+        world = validate_world(machine_settings(environment, GHOST)["world"])
+        policy = NetworkPolicy((environment,))
+        captures = []
+        for name, port in ports_for(environment).items():
+            if name not in (GHOST, BROKEN):
+                captures.append(EthernetPortCapture(port, (), False))
+                continue
+            request = udp_query(source=machine_settings(environment, name)["address"],
+                                source_mac=port.guest_mac, dest_mac=port.frontend_mac)
+            reply = respond_to_dns_frame(policy, port, request, apply_shaping=True)
+            self.assertIsNotNone(reply)
+            profile = reply.decision.shaping
+            self.assertEqual(profile.rate_bps, rate)
+            wait = profile.minimum_wait_ns(len(reply.frame))
+            self.assertLess((wait - 1) * rate, len(reply.frame) * 8_000_000_000)
+            self.assertGreaterEqual(wait * rate, len(reply.frame) * 8_000_000_000)
+            delivery = EthernetDelivery(port, port, reply.decision, reply.kind, reply.frame)
+            # Both ports start together. Consecutive writes on one port touch exactly.
+            exchanges = tuple(
+                EthernetExchange(port, request, delivery, ImpairmentObservation(
+                    profile, attempt, port, reply.frame, "written", wait,
+                )) for attempt in (1, 2)
+            )
+            completed = (_WINDOW_START + wait, _WINDOW_START + 2 * wait)
+            captures.append(EthernetPortCapture(port, exchanges, False, completed))
+        end = max(stamp for cap in captures for stamp in cap.completed_ns) + 1
+        capture = EthernetServiceResult(environment.instance_id, "deadline", None, tuple(captures), False,
+                                        _WINDOW_START, end, environment.plan.sha256)
+        original = self._seal("a6" * 16, world, environment, capture)
+        status, _, error = self._cli_read(original)
+        self.assertEqual((status, error), (0, ""))
+        event, = [item for item in original.verify() if item.event_type is EventType.ETHERNET_EXCHANGE
+                  and item.payload.ingress_machine == GHOST and item.payload.impairment_attempt == 2]
+        metadata, ingress, egress = _read_row(original.inspect(event.raw_ref))
+        self.assertGreater(len(egress), len(ingress))
+        owner = next(cap for cap in captures if cap.port.attachment.machine_id == GHOST)
+        first, second = owner.exchanges
+        for index, (reason, delta) in enumerate((("short", -1), ("overlap", 1))):
+            changed = event.payload.wait_ns + delta
+            with self.subTest(reason=reason, operation="ingest"):
+                forged = replace(second, impairment=replace(second.impairment, wait_ns=changed))
+                new_owner = replace(owner, exchanges=(first, forged))
+                invalid = replace(capture, captures=tuple(new_owner if cap is owner else cap for cap in captures))
+                writer = self._writer(f"{index + 1:032x}", world)
+                with self.assertRaisesRegex(EvidenceError, "impairment"):
+                    ingest_ethernet_broker_capture(writer, (environment,), (invalid,))
+            with self.subTest(reason=reason, operation="readback"):
+                altered = {**metadata, "payload": {**metadata["payload"], "wait_ns": changed}}
+                run_id = f"{index + 7:02x}" * 16
+                resealed = self._reseal_exchange(original, world, run_id, event, altered, ingress, egress)
+                status, output, error = self._cli_read(resealed)
+                self.assertEqual((status, output), (1, ""))
+                self.assertIn("link rate" if delta < 0 else "wait", json.loads(error)["error"])
+
     def test_frontend_replies_are_verified_against_original_requests_and_policy(self):
         world, enrolled, capture = self._frontend_capture()
         original = self._seal("01" * 16, world, enrolled, capture)

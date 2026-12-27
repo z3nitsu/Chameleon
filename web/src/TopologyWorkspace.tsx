@@ -5,7 +5,7 @@ import enterprise from '../../examples/enterprise-network.v1.json';
 import { MAX_TOPOLOGY_BYTES } from './api';
 import type { NetworkTopology, ResearchClient, TopologyValidation } from './api';
 import { TopologyFlowInspector } from './TopologyFlowInspector';
-import { TopologyPanels } from './TopologyPanels';
+import { TopologyPanels, validBandwidth } from './TopologyPanels';
 import './topology-workspace.css';
 
 const emptyTopology: NetworkTopology = {
@@ -74,7 +74,7 @@ function downloadTopology(validation: TopologyValidation) {
   const url = URL.createObjectURL(validation.file);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `${validation.environment.name}.v1.${validation.environment_sha256}.json`;
+  link.download = `${validation.environment.name}.v${validation.environment.version}.${validation.environment_sha256}.json`;
   document.body.append(link);
   link.click();
   link.remove();
@@ -123,7 +123,12 @@ export function TopologyWorkspace({ client }: { client: ResearchClient }) {
 
   function edit(next: NetworkTopology) {
     invalidate();
-    setDraft(next);
+    // Only capped topologies use v2. Its rate field is required even on detached machines.
+    const capped = next.machines.some(machine => machine.network !== null && machine.rate_bps != null);
+    const machines = next.machines.map(({ rate_bps, ...machine }) => capped
+      ? { ...machine, rate_bps: machine.network === null ? null : rate_bps ?? null }
+      : machine);
+    setDraft({ ...next, version: capped ? 2 : 1, machines });
   }
 
   function replaceDraft(next: NetworkTopology) {
@@ -169,7 +174,8 @@ export function TopologyWorkspace({ client }: { client: ResearchClient }) {
             if (file) void validate(file);
           }} />
         </label>
-        <button type="button" className="button primary" disabled={busy || idEdits.size > 0}
+        <button type="button" className="button primary"
+          disabled={busy || idEdits.size > 0 || draft.machines.some(machine => !validBandwidth(machine.rate_bps))}
           onClick={() => void validate(JSON.stringify(draft))}>Validate topology</button>
         <button type="button" className="button" disabled={!verified || busy}
           onClick={() => { if (verified) downloadTopology(verified); }}>Download topology JSON</button>

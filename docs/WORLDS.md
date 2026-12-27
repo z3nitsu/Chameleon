@@ -52,6 +52,19 @@ The simulator's ingress policy resolves a shared service using the enrolled sour
 
 The Ethernet qualification worker answers ARP and unshaped UDP DNS for the enrolled frontend on a private QEMU-format stream. Native guest attachment and provider verification are a separate qualification step. [QEMU DNS session](../chameleon/qemu_dns_session.py)
 
+### Per-machine bandwidth limits
+
+In the topology editor, enter a bandwidth cap for a connected machine. Use a whole number from 8,000 to 1,000,000,000 bits per second. Leave it blank to remove the cap. With at least one cap the editor exports a version 2 topology. Each machine then requires `rate_bps`, set to `null` on uncapped and detached machines. Removing the last cap restores version 1 and its original format. Individual world profiles stay at version 1. Recheck the topology digest after any rate change.
+
+The [rate-limited example](../examples/networks/rate-limited.v2.json) gives the sender a 32,000 bit/s cap across its approved outputs. The receiver remains uncapped. The forward data and reverse control rules grant separate UDP destination ports.
+
+```sh
+chameleon network validate examples/networks/rate-limited.v2.json
+chameleon network check-adapter examples/networks/rate-limited.v2.json --adapter qemu-ethernet
+```
+
+Only the complete Ethernet adapter path supports this cap. The fixed DNS and UDP guest probes require unshaped participants. A rate limit grants no additional access. Broker evidence binds the cap to the environment and ingress machine. Verification checks each retained output length against its recorded wait and rejects overlapping waits on one ingress. Two independent ports may wait concurrently. A completed write records the broker's action. Check receiver evidence separately for delivery.
+
 ### Local broker demonstration
 
 Run this Linux demonstration from the repository root using Python 3.12 or later. The same commands work with the installed `chameleon` executable. It runs 2–32 independent copies of the same reviewed two-machine UDP topology. The copies use the same logical addresses, MACs, ports, and directed rules. Each has its own traffic tag and two real anonymous Unix socketpairs. Run it as an ordinary user. [Fixture topology](../examples/networks/udp-peer.json)

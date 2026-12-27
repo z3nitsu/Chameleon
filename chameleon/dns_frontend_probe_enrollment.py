@@ -124,7 +124,7 @@ def _dns_frontend(
     http = cast(dict[str, object], network["http"])
     if (
         type(service_id) is not str or dns["mode"] != "simulated" or machine["http"] is not None or http["enabled"] is not False
-        or network["latency_ms"] or network["packet_loss_percent"]
+        or network["latency_ms"] or network["packet_loss_percent"] or machine.get("rate_bps") is not None
         or any(machine_id in (rule.source, rule.destination) for rule in plan.rules)
     ):
         raise DnsFrontendProbeEnrollmentError("The DNS probe requires an unshaped DNS-only machine without peer grants")

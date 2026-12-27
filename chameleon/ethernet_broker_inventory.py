@@ -145,6 +145,7 @@ def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event
     coverage = {(collector, EventType.ETHERNET_EXCHANGE.value): expected}
     counts: Counter[_PortKey] = Counter()
     last_attempt: dict[_PortKey, int] = {}
+    last_completion: dict[_PortKey, int] = {}
     for event in rows:
         payload = event.payload
         assert isinstance(payload, EthernetBrokerExchange)
@@ -180,7 +181,11 @@ def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event
             if (payload.disposition == "simulated-loss") != _seeded_ethernet_drop(payload.ingress_machine, profile, attempt):
                 raise EvidenceError("Ethernet broker impairment outcome differs from the enrolled seeded loss draw")
             last_attempt[key] = attempt
-        if wait_ns is not None and wait_ns > completed - inventory.window[0]:
+        earliest = inventory.window[0]
+        if profile.rate_bps is not None:
+            earliest = last_completion.get(key, earliest)
+            last_completion[key] = completed
+        if wait_ns is not None and wait_ns > completed - earliest:
             raise EvidenceError("Ethernet broker impairment wait exceeds elapsed time in its retained collection window")
         counts[key] += 1
     if any(counts[key] != expected for key, expected in inventory.counts.items()):

@@ -107,7 +107,11 @@ class DnsFrontendProbeTests(unittest.TestCase):
             grants["allow"] = [{"source": source, "destination": destination, "protocol": "udp", "port": 40532}]
             with self.subTest(source=source), self.assertRaisesRegex(DnsFrontendProbeEnrollmentError, "without peer grants"):
                 self.compile(validate_network_environment(grants))
-        for settings in (shaped, http):
+        capped = deepcopy(self.settings)
+        capped["version"] = 2
+        for machine in capped["machines"]:
+            machine["rate_bps"] = 32_000 if machine["id"] == "sender" else None
+        for settings in (shaped, http, capped):
             with self.subTest(settings=settings), self.assertRaisesRegex(DnsFrontendProbeEnrollmentError, "unshaped DNS-only"):
                 self.compile(validate_network_environment(settings))
 

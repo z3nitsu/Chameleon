@@ -142,6 +142,7 @@ export function TopologyFlowInspector({ client, validation }: FlowScope) {
           {current.value.shaping && <p className="subtle">
             Configured shaping {current.value.shaping.delay_ms} ms delay, {current.value.shaping.packet_loss_percent}% loss
             {current.value.shaping.loss_seed !== null && `, seed ${current.value.shaping.loss_seed}`}
+            {current.value.shaping.rate_bps != null && `, bandwidth cap ${current.value.shaping.rate_bps} bps`}
           </p>}
         </div>}
       </div>

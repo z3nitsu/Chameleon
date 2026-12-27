@@ -480,6 +480,7 @@ function BrokerMeasurements({ report, onEvidence }: { report: ComparisonReport; 
               </td>
               <td>
                 <div>{row.configured_delay_ms} ms · {row.configured_loss_percent}% loss</div>
+                {row.configured_rate_bps !== undefined && <div>{row.configured_rate_bps} bit/s cap</div>}
                 {row.configured_loss_seed !== null && <div className="subtle">Seed {row.configured_loss_seed}</div>}
               </td>
               <td>{row.observed_writes}</td>
