@@ -173,10 +173,68 @@ static int limit(int resource, rlim_t value)
     return setrlimit(resource, &bound);
 }
 
+/* PID 1 keeps the validated bytes alive through fork and acknowledges exactly
+ * the buffer used for execve. The extra array slots hold argv[0]/LANG and NULL. */
+static unsigned char input_bytes[768];
+static size_t input_size;
+static char *application_argv[10] = {"/application"};
+static char *application_env[5] = {"LANG=C"};
+
+static int parse_inputs(size_t size)
+{
+    if (size < 6 || size > sizeof input_bytes || memcmp(input_bytes, "CHI1", 4))
+        return 0;
+    unsigned args = input_bytes[4], vars = input_bytes[5];
+    if (args > 8 || vars > 3 || !(args + vars))
+        return 0;
+    size_t pos = 6;
+    for (unsigned i = 0; i < args + vars; i++) {
+        size_t begin = pos;
+        while (pos < size && input_bytes[pos]) {
+            if (pos - begin >= 128 || input_bytes[pos] < 32 || input_bytes[pos] > 126)
+                return 0;
+            pos++;
+        }
+        if (pos == size)
+            return 0;
+        pos++;
+        char *value = (char *)input_bytes + begin;
+        if (i < args) {
+            application_argv[i + 1] = value;
+        } else {
+            unsigned j = i - args;
+            if ((strcmp(value, "LC_ALL=C") && strcmp(value, "TMPDIR=/tmp") && strcmp(value, "TZ=UTC0")) ||
+                (j && strcmp(application_env[j], value) >= 0))
+                return 0;
+            application_env[j + 1] = value;
+        }
+    }
+    application_argv[args + 1] = NULL;
+    application_env[vars + 1] = NULL;
+    return pos == size;
+}
+
+static int read_inputs(const char *run_id)
+{
+    if (strlen(run_id) != 32 || strspn(run_id, hex) != 32)
+        return 0;
+    int fd = open("/inputs.bin", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0)
+        return 0;
+    struct stat st;
+    unsigned char extra;
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0400 &&
+             st.st_uid == 0 && st.st_gid == 0 && st.st_nlink == 1 &&
+             st.st_size >= 6 && st.st_size <= (off_t)sizeof input_bytes &&
+             read(fd, input_bytes, (size_t)st.st_size) == st.st_size && read(fd, &extra, 1) == 0;
+    if (close(fd) || !ok || !parse_inputs((size_t)st.st_size))
+        return 0;
+    input_size = (size_t)st.st_size;
+    return 1;
+}
+
 static void launch(int out, int failure)
 {
-    char *const argv[] = {"/application", NULL};
-    char *const env[] = {"LANG=C", NULL};
     int input = open("/dev/null", O_RDONLY | O_NOFOLLOW);
     if (input >= 0 && dup2(input, 0) == 0 && dup2(out, 1) == 1 &&
         dup2(out, 2) == 2 && close(input) == 0 &&
@@ -186,7 +244,7 @@ static void launch(int out, int failure)
         !setgroups(0, NULL) && !setresgid(65534, 65534, 65534) &&
         !setresuid(65534, 65534, 65534) &&
         !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
-        execve(argv[0], argv, env);
+        execve(application_argv[0], application_argv, application_env);
     int error = errno;
     if (write(failure, &error, sizeof error) != sizeof error)
         _exit(126);
@@ -483,6 +541,19 @@ static int send_line(const char *line)
     return 1;
 }
 
+static int inputs_ready(const char *run_id)
+{
+    char encoded[2 * sizeof input_bytes + 2];
+    for (size_t i = 0; i < input_size; i++) {
+        encoded[2 * i] = hex[input_bytes[i] >> 4];
+        encoded[2 * i + 1] = hex[input_bytes[i] & 15];
+    }
+    encoded[2 * input_size] = '\n';
+    encoded[2 * input_size + 1] = '\0';
+    return send_line("CHAMELEON READY 6 blackout ") && send_line(run_id) &&
+           send_line(" ") && send_line(encoded);
+}
+
 static void report(void)
 {
     if (child <= 0 || finish <= 0 || finish < start)
@@ -525,7 +596,8 @@ static void report(void)
         line[n++] = '-';
     line[n++] = '\n';
     line[n] = '\0';
-    if (send_line(line) && send_line(packets_enabled ? "CHAMELEON END 5\n" : shared ? "CHAMELEON END 4\n" :
+    if (send_line(line) && send_line(input_size ? "CHAMELEON END 6\n" :
+                                    packets_enabled ? "CHAMELEON END 5\n" : shared ? "CHAMELEON END 4\n" :
                                     world ? "CHAMELEON END 3\n" : "CHAMELEON END 2\n"))
         tcdrain(1);
 }
@@ -550,7 +622,9 @@ int main(int argc, char **argv)
         world = argv[1];
     packets_enabled = world && !strcmp(world, "packets");
     shared = packets_enabled || (world && !strcmp(world, "shared"));
-    if ((packets_enabled ? argc != 6 || !packet_arguments(argv) : argc > 2) ||
+    int inputs = argc == 4 && !strcmp(world, "blackout") && !strcmp(argv[2], "inputs-v1");
+    if ((packets_enabled ? argc != 6 || !packet_arguments(argv) : argc > 2 && !inputs) ||
+        (inputs ? !read_inputs(argv[3]) : !lstat("/inputs.bin", &st) || errno != ENOENT) ||
         (world && !shared && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&
                      strcmp(world, "broken-internet")) || !preflight() ||
         (world && strcmp(world, "blackout") && !start_services()) || !scratch_ready()) {
@@ -558,7 +632,8 @@ int main(int argc, char **argv)
             tcdrain(1);
         goto poweroff;
     }
-    if (world ? (!send_line(packets_enabled ? "CHAMELEON READY 5 " :
+    if (input_size ? !inputs_ready(argv[3]) :
+        world ? (!send_line(packets_enabled ? "CHAMELEON READY 5 " :
                             shared ? "CHAMELEON READY 4 " : "CHAMELEON READY 3 ") ||
                  !send_line(world) || !send_line("\n"))
               : !send_line("CHAMELEON READY 2\n"))

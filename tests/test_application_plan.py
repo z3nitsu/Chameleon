@@ -56,6 +56,40 @@ class ApplicationPlanTests(unittest.TestCase):
         self.assertNotEqual(self.prepare(qemu_sha256="1" * 64).digest, image.digest)
         self.assertNotEqual(self.prepare(runs="/different").digest, image.digest)
 
+    def test_input_profile_requires_explicit_blackout_and_fresh_approval(self):
+        from chameleon.application_inputs import encode_inputs
+        from chameleon.application_vm import _argv
+        from test_blackout_probe_build import archive_entries
+
+        for dynamic in (False, True):
+            if dynamic:
+                self.dynamic_profile(math=True)
+            inputs = {"version": 1, "arguments": ["literal $NAME", ""], "environment": {"TZ": "UTC0"}}
+            with self.assertRaises(ConfigurationError):
+                self.prepare(inputs=inputs)
+            args = self.profile, self.store, self.pin
+            with self.assertRaises(ConfigurationError):
+                prepare_guest(*args, world="ghost-internet")
+            image = prepare_guest(*args, world="blackout")
+            plan = _validate_plan(image.manifest)
+            self.assertNotIn(b"literal", image.manifest)
+            fields, payload = archive_entries(image.initramfs)["inputs.bin"]
+            self.assertEqual(fields[1:4], (0o100400, 0, 0))
+            self.assertEqual(payload, encode_inputs(inputs))
+            self.assertEqual(plan["inputs_sha256"], sha256(payload).hexdigest())
+            argv = _argv(image, "a" * 32, 4, 5, 6, 7)
+            self.assertEqual(argv[argv.index("-append") + 1], plan["kernel_arguments"].replace("{run_id}", "a" * 32))
+            self.assertNotIn("literal", " ".join(argv))
+            self.assertEqual(argv[-2:], ("-nic", "none"))
+            inputs["arguments"].reverse()
+            with self.assertRaises(ConfigurationError):
+                self.prepare(inputs=inputs)
+            self.assertNotEqual(prepare_guest(*args, world="blackout").digest, image.digest)
+            with patch("chameleon.application_run._run_prepared") as launch:
+                with self.assertRaises(ConfigurationError):
+                    run_application(*args, plan_sha256=image.digest, authorized=True, world="blackout")
+                launch.assert_not_called()
+
     def dynamic_profile(self, *, math=False):
         application, *libraries = runtime_math_images() if math else runtime_images()
         source = self.profile.parent / "pie"

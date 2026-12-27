@@ -4,6 +4,7 @@
 from dataclasses import dataclass, replace
 import re
 
+from .application_inputs import verify_readback
 from .application_worlds import application_world
 from .application_services import ServicePolicy
 from .config import ConfigurationError
@@ -138,6 +139,24 @@ def parse_world_trace(raw: bytes, world: str) -> ApplicationTrace:
     exchanges = tuple(_exchange(line, world == "broken-internet") for line in rows)
     network = "disabled" if disabled else ("partial" if partial else "enabled")
     return _records(lines, lines[2:boundary], exchanges, network)
+
+
+def parse_input_trace(raw: bytes, run_id: str, inputs_sha256: str) -> ApplicationTrace:
+    """Bind the supervisor's input readback to one Blackout launch."""
+    if (
+        type(raw) is not bytes or not 0 < len(raw) < SERIAL_LIMIT
+        or type(run_id) is not str or not re.fullmatch("[0-9a-f]{32}", run_id)
+    ):
+        raise ConfigurationError("Invalid guest input trace identity or size")
+    lines = raw.split(b"\n")
+    prefix = b"CHAMELEON READY 6 blackout " + run_id.encode("ascii") + b" "
+    if (
+        not 7 <= len(lines) <= 23 or not lines[0].startswith(prefix)
+        or lines[-5] != b"CHAMELEON NETWORK disabled" or lines[-2:] != [b"CHAMELEON END 6", b""]
+    ):
+        raise ConfigurationError("Invalid guest input trace framing")
+    verify_readback(lines[0][len(prefix):], inputs_sha256)
+    return _records(lines, lines[2:-5], network="disabled")
 
 
 def parse_packet_trace(raw: bytes, policy: ServicePolicy) -> ApplicationTrace:

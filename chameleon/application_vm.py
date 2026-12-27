@@ -11,7 +11,8 @@ import socket
 from uuid import UUID
 
 from .application_channel import ServiceChannel
-from .application_guest import MEMORY_MIB, SERIAL_LIMIT, GuestImage, plan_settings
+from .application_guest import MEMORY_MIB, SERIAL_LIMIT, GuestImage, input_plan_pin, plan_settings
+from .config import decode_json_object
 from .connected_qemu_runtime import _thread_ids
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .host_link_identity import _open_directory, _read_entry, _require_procfs, pin_network_namespace
@@ -53,6 +54,12 @@ def _argv(image: GuestImage, run_id: str, kernel: int, initrd: int, serial: int,
     machine = _native_qemu_machine(image.version)
     if (service_fd is None) != (image.service is None):
         raise ContainmentRejected("Guest plan and service descriptor disagree")
+    plan = decode_json_object(image.manifest)
+    pin = input_plan_pin(plan)
+    if pin is not None and plan.get("initramfs_sha256") != sha256(image.initramfs).hexdigest():
+        raise ContainmentRejected("Guest input image differs from the approved plan")
+    boot = plan_settings(image.world, image.service, image.scheduler, inputs_sha256=pin)
+    arguments = boot["kernel_arguments"].replace("{run_id}", UUID(hex=run_id).hex)
     channel = (
         "-chardev", f"socket,id=sharedsvc,fd={service_fd},server=off",
         "-device", "isa-serial,id=serial1,index=1,chardev=sharedsvc",
@@ -64,7 +71,7 @@ def _argv(image: GuestImage, run_id: str, kernel: int, initrd: int, serial: int,
         "-accel", "kvm", "-cpu", "host", "-m", f"{MEMORY_MIB}M", "-smp", "1",
         "-sandbox", _SANDBOX, "-L", image.firmware.directory, "-bios", NATIVE_QEMU_BIOS,
         "-kernel", f"/proc/self/fd/{kernel}", "-initrd", f"/proc/self/fd/{initrd}",
-        "-append", plan_settings(image.world, image.service, image.scheduler)["kernel_arguments"],
+        "-append", arguments,
         "-add-fd", f"set=0,fd={serial},opaque=serial0-source",
         "-chardev", "file,id=charserial0,path=/dev/fdset/0,append=on",
         "-device", "isa-serial,id=serial0,chardev=charserial0",

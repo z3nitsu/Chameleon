@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from . import boot_artifacts as boot
-from .application_guest import SERIAL_LIMIT, scheduler_from_plan
+from .application_guest import SERIAL_LIMIT, input_plan_pin, scheduler_from_plan
 from .application_integrity import JournalDamage, checked, journal_digest, protected
 from .application_leases import pool_path
 from .application_packets import SERVICE_COLLECTORS, journal_policy
@@ -181,6 +181,7 @@ def _read(directory: int, flags: int, name: str) -> bytes:
 def _validate_prefix(read: Callable[[str], bytes], names: set[str], run_id: str) -> dict[str, dict]:
     plan = decode_json_object(read("plan.json"))
     sealed = "integrity" in checked(read("start.json"))
+    input_plan_pin(plan)
     scheduler_from_plan(plan)
     shared = plan.get("collector") in SERVICE_COLLECTORS
     stages = {}

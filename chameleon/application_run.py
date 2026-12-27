@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from . import boot_artifacts as boot
 from .application_channel import ServiceChannel
-from .application_guest import SERIAL_LIMIT, GuestImage, parse_console, prepare_guest
+from .application_guest import SERIAL_LIMIT, GuestImage, input_plan_pin, parse_console, prepare_guest
 from .application_integrity import JournalDamage, StorageQuarantined, checked, journal_digest, protected
 from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
 from .application_quarantine import guard_storage
@@ -42,13 +42,19 @@ _RECEIPT_FIELDS = {
 }
 
 
-def _guest_outcome(raw: bytes, plan: bytes = b"{}", *, service_attempts: int = 0) -> tuple[str, dict[str, object] | None]:
+def _guest_outcome(raw: bytes, plan: bytes = b"{}", *, service_attempts: int = 0,
+                   run_id: str = "") -> tuple[str, dict[str, object] | None]:
     if raw in (b"CHAMELEON REFUSED 1\n", b"CHAMELEON REFUSED 1\r\n"):
         return "guest-refused", None
     try:
         settings = decode_json_object(plan)
         collector = settings.get("collector")
-        if collector == PACKET_COLLECTOR:
+        inputs_sha256 = input_plan_pin(settings)
+        if inputs_sha256 is not None:
+            from .application_console import parse_input_trace
+
+            result = parse_input_trace(raw, run_id, inputs_sha256).result
+        elif collector == PACKET_COLLECTOR:
             from .application_console import parse_packet_trace
 
             trace = parse_packet_trace(raw, ServicePolicy(**settings["service"]))
@@ -250,7 +256,7 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
             retired = "retired" in stages
             if tuple(stages) == _STAGES and outcome == "completed":
                 attempts = stages["retired"]["facts"].get("services", {}).get("attempts", [])
-                outcome, result = _guest_outcome(raw, image.manifest, service_attempts=len(attempts))
+                outcome, result = _guest_outcome(raw, image.manifest, service_attempts=len(attempts), run_id=run_id)
             elif outcome == "completed":
                 outcome = "incomplete"
             ok = result is not None and result["kind"] == "exit" and result["code"] == 0
@@ -323,7 +329,10 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
         or type(receipt["finished_ns"]) is not int or receipt["finished_ns"] <= 0
     ):
         raise ValueError
-    plan = sha256(read("plan.json")).hexdigest()
+    plan_bytes = read("plan.json")
+    if version == 1 and input_plan_pin(decode_json_object(plan_bytes)) is not None:
+        raise ConfigurationError("Guest input evidence requires a version two receipt")
+    plan = sha256(plan_bytes).hexdigest()
     start = {"run_id": run_id, "plan_sha256": plan, "time_ns": receipt["started_ns"]}
     if version == 2:
         lease = receipt["console_lease"]
@@ -405,7 +414,7 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
             if version != 2 or stages["retired"]["facts"]["services"]["complete"] is not True:
                 raise ValueError
             count = len(stages["retired"]["facts"]["services"]["attempts"])
-        outcome, result = _guest_outcome(raw, read("plan.json"), service_attempts=count)
+        outcome, result = _guest_outcome(raw, read("plan.json"), service_attempts=count, run_id=run_id)
         if (
             stages.keys() != set(_STAGES) or receipt["outcome"] != outcome
             or receipt["ok"] is not (outcome == "completed")

@@ -9,6 +9,7 @@ import stat
 import sys
 
 from .application_console import SERIAL_LIMIT, parse_console as parse_console
+from .application_inputs import INPUT_COLLECTOR, check_inputs, encode_inputs
 from .application_packets import PACKET_COLLECTOR, PacketScheduler, port_policy
 from .application_runtime import validate_runtime
 from .application_services import SHARED_COLLECTOR, ServicePolicy, check_certificate
@@ -46,7 +47,17 @@ def _static_executable(data: bytes) -> None:
         raise ConfigurationError("Guest execution requires a static x86-64 ET_EXEC without a dynamic segment")
 
 
-def plan_settings(world: str | None, service: ServicePolicy | None = None, scheduler: PacketScheduler | None = None) -> dict:
+def plan_settings(world: str | None, service: ServicePolicy | None = None, scheduler: PacketScheduler | None = None,
+                  *, inputs_sha256: str | None = None) -> dict:
+    if inputs_sha256 is not None:
+        if world != "blackout" or service is not None or scheduler is not None:
+            raise ConfigurationError("Guest inputs require a standalone run with --world blackout")
+        if type(inputs_sha256) is not str or not _PIN.fullmatch(inputs_sha256):
+            raise ConfigurationError("Invalid guest input digest")
+        return {
+            **plan_settings(world), "collector": INPUT_COLLECTOR, "inputs_sha256": inputs_sha256,
+            "kernel_arguments": BOOT_ARGS + " -- blackout inputs-v1 {run_id}",
+        }
     if scheduler and not service:
         raise ConfigurationError("Packet shaping requires a shared application service")
     if service is not None:
@@ -74,6 +85,8 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
 def with_world(plan: dict, world: str | None, service: ServicePolicy | None = None,
                scheduler: PacketScheduler | None = None) -> dict:
     """Change the policy of a validated world-aware plan, keeping the same guest inputs."""
+    if "inputs_sha256" in plan or plan.get("collector") == INPUT_COLLECTOR:
+        raise ConfigurationError("Guest inputs are restricted to a single Blackout run")
     return {**plan, **plan_settings(world, service, scheduler), "schema_version": plan["schema_version"]}
 
 
@@ -91,6 +104,21 @@ def runtime_schema(plan: dict) -> int:
     ):
         raise ConfigurationError("Invalid guest runtime identity")
     return schema
+
+
+def input_plan_pin(plan: dict) -> str | None:
+    """Reject missing acknowledgements and downgrades of the input collector."""
+    if ("inputs_sha256" not in plan and plan.get("collector") != INPUT_COLLECTOR
+            and not str(plan.get("kernel_arguments", "")).startswith(BOOT_ARGS + " -- blackout inputs-v1")):
+        return None
+    pin = plan.get("inputs_sha256")
+    if pin is None or "service" in plan or "scheduler" in plan:
+        raise ConfigurationError("Invalid guest input plan")
+    settings = plan_settings("blackout", inputs_sha256=pin)
+    settings["schema_version"] = runtime_schema(plan)
+    if canonical_json({k: plan.get(k) for k in settings}) != canonical_json(settings):
+        raise ConfigurationError("Guest inputs disagree with boot settings")
+    return pin
 
 
 def scheduler_from_plan(plan: dict) -> PacketScheduler | None:
@@ -123,9 +151,13 @@ def _read_runtime(spec: dict, schema: int) -> RuntimeFiles:
 
 
 def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, certificate: bytes = b"",
-                    module: bytes = b"", runtime: RuntimeFiles | None = None) -> bytes:
+                    module: bytes = b"", runtime: RuntimeFiles | None = None, inputs: bytes | None = None) -> bytes:
     """Create a deterministic newc image. No archive names come from input files."""
     _static_executable(init)
+    if inputs is not None:
+        check_inputs(inputs)
+        if certificate or module:
+            raise ConfigurationError("Guest inputs cannot be combined with a shared service")
     runtime_files = ()
     if runtime is None:
         _static_executable(application)
@@ -159,6 +191,7 @@ def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, 
         ("dev/null", stat.S_IFCHR | 0o666, b"", 1, 3),
         *resolver_files,
         *runtime_files,
+        *([("inputs.bin", stat.S_IFREG | 0o400, inputs, 0, 0)] if inputs is not None else []),
         *shared_files,
         *([("sch_netem.ko", stat.S_IFREG | 0o400, module, 0, 0)] if module else []),
         ("init", stat.S_IFREG | 0o700, init, 0, 0),
@@ -203,7 +236,6 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
     """Snapshot verified file contents once for a deterministic, reviewable boot plan."""
     if sys.platform != "linux":
         raise ConfigurationError("Guest provisioning requires Linux")
-    settings = plan_settings(world, service, scheduler)
     if scheduler:
         scheduler.verify(module)
     elif module:
@@ -218,7 +250,7 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
         schema = cfg.get("schema_version")
         if (
             type(schema) is not int or (schema != 1 and schema not in _RUNTIME_ROLES)
-            or cfg.keys() != (_FIELDS if schema == 1 else _FIELDS | {"runtime"})
+            or cfg.keys() - {"inputs"} != (_FIELDS if schema == 1 else _FIELDS | {"runtime"})
             or any(type(cfg[k]) is not str or not _PIN.fullmatch(cfg[k]) for k in _FIELDS if k.endswith("_sha256"))
             or cfg["application_sha256"] != pin or type(cfg["qemu_version"]) is not list
             or cfg["application_sha256"] == cfg["init_sha256"]
@@ -231,6 +263,9 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
         machine = _native_qemu_machine(version)
     except (PreflightError, TypeError, ValueError) as exc:
         raise ConfigurationError("Guest profile or authorized application identity is invalid") from exc
+    inputs = encode_inputs(cfg["inputs"]) if "inputs" in cfg else None
+    inputs_sha256 = sha256(inputs).hexdigest() if inputs is not None else None
+    settings = plan_settings(world, service, scheduler, inputs_sha256=inputs_sha256)
     application, _ = _read_application(store, pin)
     init = read_operator_file(Path(cfg["init"]), limit=4 * 1024 * 1024, label="guest supervisor")
     kernel = read_operator_file(Path(cfg["kernel"]), limit=64 * 1024 * 1024, label="guest kernel")
@@ -241,7 +276,7 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
         runtime = _read_runtime(cfg["runtime"], schema)
         settings.update(schema_version=schema, runtime={key: cfg["runtime"][key] for key in _RUNTIME_PINS[schema]})
     image = build_initramfs(init, application, resolver=world is not None or service is not None,
-                            certificate=certificate, module=module, runtime=runtime)
+                            certificate=certificate, module=module, runtime=runtime, inputs=inputs)
     manifest = canonical_json({
         **settings, "profile_sha256": sha256(raw).hexdigest(),
         "application_sha256": pin, "init_sha256": cfg["init_sha256"], "kernel_sha256": cfg["kernel_sha256"],

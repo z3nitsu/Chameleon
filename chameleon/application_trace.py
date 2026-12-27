@@ -11,10 +11,11 @@ from uuid import NAMESPACE_URL, uuid5
 
 from . import boot_artifacts as boot
 from .application_console import (
-    ApplicationTrace, SERIAL_LIMIT, parse_packet_trace, parse_shared_trace, parse_trace, parse_world_trace,
+    ApplicationTrace, SERIAL_LIMIT, parse_input_trace, parse_packet_trace, parse_shared_trace, parse_trace, parse_world_trace,
 )
 from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
-from .application_guest import _PIN, plan_settings, runtime_schema, scheduler_from_plan, with_world
+from .application_guest import _PIN, input_plan_pin, plan_settings, runtime_schema, scheduler_from_plan, with_world
+from .application_inputs import INPUT_COLLECTOR
 from .application_recovery import STAGES, lock_root
 from .application_run import _validate_receipt, read_verified_run
 from .application_services import ServicePolicy
@@ -43,7 +44,10 @@ _DIGESTS = {"application_sha256", "init_sha256", "kernel_sha256", "initramfs_sha
 def _validate_plan(raw: bytes) -> dict:
     plan = decode_json_object(raw)
     firmware = plan["firmware_sha256"]
-    if plan["collector"] in SERVICE_COLLECTORS:
+    inputs_sha256 = input_plan_pin(plan)
+    if inputs_sha256 is not None:
+        settings = plan_settings("blackout", inputs_sha256=inputs_sha256)
+    elif plan["collector"] in SERVICE_COLLECTORS:
         scheduler = scheduler_from_plan(plan)
         settings = plan_settings(None, ServicePolicy(**plan["service"]), scheduler)
     else:
@@ -203,7 +207,9 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     service = ServicePolicy(**plan["service"]) if plan["collector"] in SERVICE_COLLECTORS else None
     packets = plan["collector"] == PACKET_COLLECTOR
     collector = {"id": _SOURCE, "version": plan["collector"][-1]}
-    if packets:
+    if plan["collector"] == INPUT_COLLECTOR:
+        trace = parse_input_trace(raw, run_id, plan["inputs_sha256"])
+    elif packets:
         trace = parse_packet_trace(raw, service)
     elif service:
         trace = parse_shared_trace(raw)
@@ -264,7 +270,7 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
         )
     if trace.coverage == "partial":
         limitations.append("File collection stopped early. Missing file events cannot establish absence.")
-    if explicit:
+    if explicit or plan["collector"] == INPUT_COLLECTOR:
         limitations.append({
             "disabled": "Blackout leaves guest loopback down. DNS and HTTP collection is unsupported.",
             "enabled": "Guest service records cover supported replies sent on loopback. Delivery is unverified.",

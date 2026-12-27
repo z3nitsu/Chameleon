@@ -158,6 +158,26 @@ The command constructs a fresh in-memory boot image and starts one paused KVM gu
 
 Exit status zero requires a successful guest exit, complete console protocol and confirmed QEMU retirement. A timeout, nonzero exit, signal, cancellation or uncertain result returns a nonzero CLI status. A lost resume acknowledgement never triggers automatic redispatch. A new invocation is a new run.
 
+### Pass reviewed arguments and environment values
+
+For one explicit Blackout run, add an `inputs` object to the private guest profile. Rebuild the [guest supervisor](../fixtures/application_init.c) and review its new digest. Use `--world blackout` for both `application plan` and `application run`. The example below is for a reviewed `mawk` program with the [pinned math library](#pinned-math-library). It should print `9` followed by a newline.
+
+```json
+{
+  "inputs": {
+    "version": 1,
+    "arguments": ["BEGIN { print sqrt(81) }"],
+    "environment": {"LC_ALL": "C", "TZ": "UTC0"}
+  }
+}
+```
+
+Each argument is one literal string passed to the guest program after `/application`. There is no shell expansion by the supervisor. Programs can interpret arguments as code. Review them as carefully as the program. Use only non-sensitive values. Both the private profile and the retained raw console expose the values.
+
+Supply up to eight arguments of 0 to 128 printable ASCII bytes each. The environment always includes `LANG=C` and accepts any subset of `LC_ALL=C`, `TMPDIR=/tmp` and `TZ=UTC0`. Supply at least one argument or environment entry or omit `inputs`. The maximum encoded length is 768 bytes. Standard input still reads from `/dev/null`. Shared services, other worlds and campaign schedules reject this profile.
+
+Check `inputs_sha256` in the plan along with the profile, supervisor and boot image hashes. It covers the ASCII prefix `CHI1`, one byte each for argument and variable counts, the ordered arguments and then sorted `NAME=value` entries. Each string ends in a zero byte. The controller fills the plan's `{run_id}` placeholder with the run's 32 hexadecimal digits at launch. The version six supervisor acknowledges that identity and the exact input bytes before starting the child. Verification checks the acknowledgement against the selected plan. Confirm the program's effect separately in the trace. An earlier supervisor will refuse the new mode.
+
 ## Isolated application worlds
 
 Build the current supervisor with its adjacent [service implementation](../fixtures/application_services.h). To exercise DNS and HTTP, substitute the [world example](../fixtures/application_world_example.c) for `application_example.c` in the build steps. Review the resulting hashes, update the private profile and import the new example. The example checks its guest privileges, requests an A record for `fixture.test` and then requests `/` directly from loopback even if DNS failed. It creates, truncates and unlinks an empty file named for the outcome.
@@ -1204,7 +1224,7 @@ python -m chameleon application export-trace "$private/runs/$RUN" "$private/evid
 
 Keep the returned `manifest_sha256` separately. The experiment ID equals the run ID. Each bundle includes the plan, start and lifecycle records, receipt and console. These contain sensitive host identifiers, filenames and application output. Keep them on private storage outside the repository. Export refuses to replace an existing bundle. After a storage failure preserve any incomplete directory and retry in a separate evidence root.
 
-Export requires a retired run with a version two receipt, a console trace from version two through five, a consistent controller timeline and an observed exit or signal. Versions four and five additionally require clean closure of the simulator channel. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
+Export requires a retired run with a version two receipt, a console trace from version two through six, a consistent controller timeline and an observed exit or signal. Versions four and five additionally require clean closure of the simulator channel. Version six requires a matching Blackout input acknowledgement. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
 
 After exporting two baselines and a candidate with the same profile, application, supervisor, boot image and host boot, set `BASE1`, `BASE2` and `CANDIDATE` to the corresponding run IDs. Use a new path for the report.
 
