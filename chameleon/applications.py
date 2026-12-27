@@ -2,17 +2,15 @@
 """Identify and retain bounded ELF inputs without loading or executing them."""
 
 from hashlib import sha256
-import os
 from pathlib import Path
 import re
-import stat
 from struct import Struct
 import sys
 
-from .boot_artifacts import _state
 from .config import ConfigurationError
-from .evidence import EvidenceError, _read_regular
+from .evidence import EvidenceError
 from .linux_file_publication import private_receipt_output
+from .local_input import read_local_input
 from .operator_files import read_operator_file
 
 MAX_APPLICATION_BYTES = 16 * 1024 * 1024
@@ -70,52 +68,8 @@ def _identify(raw: bytes, *, entryless_library: bool = False) -> dict[str, objec
     }
 
 
-def _check_windows_path(path: Path) -> None:
-    from ctypes import windll
-
-    if (
-        not re.fullmatch("[A-Za-z]:", path.drive)
-        or windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 6)  # Removable, fixed or RAM disk.
-        or any(
-            ":" in part or part.rstrip(" .") != part
-            or (os.path.isreserved(part) if hasattr(os.path, "isreserved") else Path(part).is_reserved())
-            for part in path.parts[1:]
-        )
-    ):
-        raise ConfigurationError("Choose a local application file")
-
-
-def _source(path: Path) -> bytes:
-    if sys.platform == "linux":
-        return read_operator_file(path, limit=MAX_APPLICATION_BYTES, label="application")
-    try:
-        absolute = path.absolute()
-        if os.name == "nt":
-            _check_windows_path(absolute)
-        for component in (*reversed(absolute.parents), absolute):
-            info = component.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ConfigurationError("Application paths cannot contain links")
-        with _read_regular(absolute, MAX_APPLICATION_BYTES) as stream:
-            opened = os.fstat(stream.fileno())
-            if not os.path.samestat(info, opened):
-                raise ConfigurationError("Application changed before inspection")
-            before = _state(opened, exact=True)
-            raw = stream.read(MAX_APPLICATION_BYTES + 1)
-            if (
-                len(raw) != info.st_size or _state(os.fstat(stream.fileno()), exact=True) != before
-                or _state(absolute.lstat(), exact=True) != _state(info, exact=True)
-            ):
-                raise ConfigurationError("Application changed during inspection")
-            return raw
-    except ConfigurationError:
-        raise
-    except (EvidenceError, OSError, ValueError) as exc:
-        raise ConfigurationError("Could not safely read a bounded local application file") from exc
-
-
 def inspect_application(source: Path) -> dict[str, object]:
-    return _identify(_source(source))
+    return _identify(read_local_input(source, limit=MAX_APPLICATION_BYTES, label="application"))
 
 
 def _entry(store: Path, pin: str) -> Path:
@@ -135,7 +89,7 @@ def _pinned(raw: bytes, pin: str) -> dict[str, object]:
 def import_application(source: Path, store: Path, pin: str) -> dict[str, object]:
     """Publish the checked bytes once, with a versioned non-ELF prefix."""
     destination = _entry(store, pin)
-    raw = _source(source)
+    raw = read_local_input(source, limit=MAX_APPLICATION_BYTES, label="application")
     result = _pinned(raw, pin)
     try:
         with private_receipt_output(destination) as publish:

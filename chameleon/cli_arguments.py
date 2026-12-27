@@ -667,6 +667,13 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
 
     evidence = commands.add_parser("evidence", help="Verify and inspect local evidence bundles")
     operations = evidence.add_subparsers(dest="action", required=True)
+    windows = operations.add_parser(
+        "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",
+    )
+    windows.add_argument("trace", type=Path, help="Single Windows trace file in private storage")
+    windows.add_argument("experiment_id", help="Expected experiment UUID as 32 lowercase hex characters")
+    windows.add_argument("--trace-sha256", action=_Once, required=True, help="Independently retained SHA-256 of the entire trace")
+    windows.add_argument("--sequence", action=_Once, type=int, help="Return one observation and its exact source line in base64")
     verify = operations.add_parser("verify", help="Verify integrity and print the experiment manifest")
     verify.add_argument("root", type=Path, help="Private evidence root directory")
     verify.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")

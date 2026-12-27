@@ -788,6 +788,16 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
+            elif args.action == "inspect-windows-trace":
+                from .evidence_manifest import EvidenceError
+                from .windows_trace import inspect_windows_trace
+
+                try:
+                    output = {"ok": True, **inspect_windows_trace(
+                        args.trace, experiment_id=args.experiment_id, sha256_pin=args.trace_sha256, sequence=args.sequence,
+                    )}
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action in ("process-tree", "file-activity"):
                 from .research_api import ResearchAPI, ResearchAPIError
 

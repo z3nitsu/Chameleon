@@ -21,6 +21,29 @@ The controller records protocol, attempt number, request and response digests, o
 
 Version five uses the same channel records with response impairment disabled. The protected plan pins the guest packet configuration through its scheduler and supervisor arguments. The terminal `CHAMELEON NETEM` line records the loopback handle, queue limit, delay, loss percentage, seed and final packet counters. Verification checks these fields against the plan, parses the bounded counters and reproduces the receipt's `packet_queue`. A completed service exchange with zero transmitted packets conflicts with the guest report. Interrupted runs can retain earlier simulator observations without a final queue readback. Packet counts do not identify individual flows, establish delivery or describe a wire capture.
 
+## Inspect an offline Windows trace
+
+Use a private local file and the experiment ID and SHA-256 retained independently at collection. The command reads the entire file before returning a summary or a selected record.
+
+```sh
+chameleon evidence inspect-windows-trace observations.jsonl "$RUN_ID" --trace-sha256 "$TRACE_SHA256"
+chameleon evidence inspect-windows-trace observations.jsonl "$RUN_ID" --trace-sha256 "$TRACE_SHA256" --sequence 7
+```
+
+The input is Chameleon's Windows trace version 1 interchange format. A synthetic record looks like this.
+
+```json
+{"schema_version":1,"experiment_id":"abababababababababababababababab","source_sequence":7,"timestamp":"2026-01-02T03:04:05.123Z","event_type":"registry-value-set","payload":{"key_path":"HKEY_USERS\\Example","value_name":"","view":"64-bit","pid":7}}
+```
+
+Use one UTF-8 JSON object per line with exactly these six fields. End each line with LF or CRLF. The file must contain 1 to 4,096 records and fit within 4 MiB. Each line including its terminator must fit within 32 KiB. The run ID is 32 lowercase hexadecimal characters. Sequences are positive, strictly increasing integers. The reader counts gaps starting at 1 and preserves source order even if the guest UTC clock moves backwards. Timestamps require UTC with `Z` or `+00:00` and at most six fractional digits.
+
+Use the [event payloads](../chameleon/events.py) for process starts and exits, file creation, modification and deletion, [registry observations](#registry-observations) and connection attempts and outcomes. Omit unknown optional fields. The reader rejects process signals, PIDs outside 1 through 2,147,483,647 and exit codes outside 0 through 2,147,483,647. A parent PID of zero is allowed. Never truncate an ID or a status to fit. A connection outcome can reference a single earlier attempt as `windows-<source_sequence>`. The link must stay within the same observed process lifetime and cannot cross a sequence gap.
+
+The summary lists counts by operation. Observed operations have partial coverage. Unseen operations are unavailable. A selected sequence also returns the event and its original line in `raw_base64`, including the terminator. The event's byte range refers to the pinned file. An invalid later record prevents inspection of an earlier one. Keep the file and digest together with the independently retained run identity.
+
+This command inspects a standalone trace. It creates no experiment bundle, grants no launch authority and supplies no proof of guest identity, containment, cleanup or complete observation. Windows Event Log files require a separate conversion before inspection.
+
 ## Registry observations
 
 The version 1 event envelope supports four additional operation names. Use `registry-key-create` and `registry-key-delete` for keys. Use `registry-value-set` and `registry-value-delete` for values. A set operation records a write and cannot establish whether the previous data differed. The payload excludes registry value data.

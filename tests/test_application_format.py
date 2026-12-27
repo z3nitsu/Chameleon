@@ -29,7 +29,7 @@ class ApplicationFormatTests(unittest.TestCase):
         original, replacement = directory / "original", directory / "replacement"
         original.write_bytes(synthetic_elf())
         replacement.write_bytes(synthetic_elf(file_type=3))
-        with replacement.open("rb") as stream, patch("chameleon.applications._read_regular", return_value=stream):
+        with replacement.open("rb") as stream, patch("chameleon.local_input._read_regular", return_value=stream):
             with self.assertRaisesRegex(ConfigurationError, "changed before"):
                 inspect_application(original)
 
