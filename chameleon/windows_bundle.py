@@ -58,7 +58,9 @@ def _coverage(events: tuple[Event, ...]) -> tuple[CoverageRecord, ...]:
     return tuple(rows)
 
 
-def _context(context: bytes, context_sha256: str) -> tuple[dict, RunMetadata, str]:
+def _context(
+    context: bytes, context_sha256: str, *, archive: bool = False,
+) -> tuple[dict, RunMetadata, str]:
     if type(context) is not bytes or not 0 < len(context) <= MAX_CONFIG_BYTES:
         raise EvidenceError("Invalid Windows context size")
     if type(context_sha256) is not str or sha256(context).hexdigest() != context_sha256:
@@ -67,8 +69,9 @@ def _context(context: bytes, context_sha256: str) -> tuple[dict, RunMetadata, st
         data = decode_json_object(context)
         version = data.get("schema_version")
         if type(version) is not int or not (
-            version == 1 and data.keys() == _CONTEXT_FIELDS
-            or version == 2 and data.keys() == _SYSMON_FIELDS and data["source_format"] == "sysmon-xml"
+            not archive and version == 1 and data.keys() == _CONTEXT_FIELDS
+            or version == 2 and data.keys() == _SYSMON_FIELDS
+            and data["source_format"] == ("sysmon-evtx" if archive else "sysmon-xml")
         ):
             raise EvidenceError("Invalid Windows context fields or version")
         world = validate_world(data["world"])
@@ -96,34 +99,54 @@ class ProcessSelection:
     source_records: int
     source_context_sha256: str
     source_trace_sha256: str
+    rendered_xml_sha256: str | None = None
 
     def receipt(self, sequence: int | None) -> dict[str, object]:
-        result: dict[str, object] = {
-            "selection": {
-                "schema_version": 1, "policy": "sysmon-process-guid",
-                "source_context_sha256": self.source_context_sha256, "source_trace_sha256": self.source_trace_sha256,
-                "source_records": self.source_records, "selected_records": len(self.source_ranges),
-                "excluded_records": self.source_records - len(self.source_ranges),
-            },
+        rendered = self.rendered_xml_sha256 is not None
+        selection = {
+            "schema_version": 1, "policy": "sysmon-saved-evtx" if rendered else "sysmon-process-guid",
+            "source_context_sha256": self.source_context_sha256, "source_trace_sha256": self.source_trace_sha256,
+            "source_records": self.source_records, "selected_records": len(self.source_ranges),
+            "excluded_records": self.source_records - len(self.source_ranges),
         }
+        if rendered:
+            selection["rendered_xml_sha256"] = self.rendered_xml_sha256
+        result: dict[str, object] = {"selection": selection}
         if sequence is not None:
             if type(sequence) is not int or sequence not in self.source_ranges:
                 raise EvidenceError("Requested record is outside the selected process")
             offset, length = self.source_ranges[sequence]
-            result["source_ref"] = {"offset": offset, "length": length}
+            result["rendered_xml_ref" if rendered else "source_ref"] = {"offset": offset, "length": length}
         return result
 
 
 def select_windows_process(context: bytes, trace: bytes, *, context_sha256: str) -> ProcessSelection:
     """Derive a single-process document without persisting the mixed source."""
-    from .windows_sysmon import select_process
-
     data, _, _ = _context(context, context_sha256)
     if data["schema_version"] != 2:
         raise EvidenceError("Process selection requires a Sysmon XML context")
-    selected, ranges, total = select_process(trace, data)
-    derived = canonical_json(data | {"trace_sha256": sha256(selected).hexdigest()})
-    return ProcessSelection(derived, selected, ranges, total, context_sha256, data["trace_sha256"])
+    return _selection(data, trace, context_sha256)
+
+
+def select_saved_archive(context: bytes, archive: Path, *, context_sha256: str) -> ProcessSelection:
+    """Keep binary input pins separate from rendered XML and retained artifact pins."""
+    from .windows_evtx import render_archive
+    from .windows_sysmon import validate_selection_context
+
+    data, _, _ = _context(context, context_sha256, archive=True)
+    validate_selection_context(data)
+    xml = render_archive(archive, sha256_pin=data["trace_sha256"])
+    return _selection(data, xml, context_sha256)
+
+
+def _selection(data: dict, trace: bytes, context_sha256: str) -> ProcessSelection:
+    from .windows_sysmon import select_process
+
+    rendered = sha256(trace).hexdigest() if data["source_format"] == "sysmon-evtx" else None
+    xml_context = data | {"source_format": "sysmon-xml", "trace_sha256": rendered or data["trace_sha256"]}
+    selected, ranges, total = select_process(trace, xml_context)
+    derived = canonical_json(xml_context | {"trace_sha256": sha256(selected).hexdigest()})
+    return ProcessSelection(derived, selected, ranges, total, context_sha256, data["trace_sha256"], rendered)
 
 
 def _project(

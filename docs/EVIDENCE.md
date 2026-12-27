@@ -135,6 +135,25 @@ The bundle retains a new `<Events>` wrapper around the exact selected elements a
 
 For a requested record, `source_ref` addresses the original input and `event.raw_ref` addresses the retained XML. Both refer to the same element bytes. A sequence belonging to another process is rejected. Bundle verification checks the retained selection only. It cannot recover excluded events or prove that the original export was complete.
 
+### Read a saved Sysmon EVTX archive on Windows
+
+This development feature needs qualification with an authorized Windows guest archive. Use an isolated Windows analysis environment and a private copy of a saved Sysmon log. Never point the command at an active log. The input must be a single-link regular file with an `.evtx` extension on local storage, up to 64 MiB. Keep the path and its parent directories under exclusive control.
+
+Use the [version 2 context](#import-selected-sysmon-xml-records) with `source_format` set to `sysmon-evtx`. Set `trace_sha256` to the independently recorded digest of the binary archive. Supply the reviewed process GUID, computer, application digest and registry views for that process. Retain the digest of the context independently. `--saved-evtx` already selects one process and cannot be combined with `--select-process`.
+
+```powershell
+python -B -m chameleon evidence preview-windows-import context.json saved.evtx `
+  --context-sha256 $ContextDigest --saved-evtx --sequence 257
+python -B -m chameleon evidence import-windows-trace $EvidenceRoot context.json saved.evtx `
+  --context-sha256 $ContextDigest --saved-evtx
+```
+
+The reader checks the binary digest before and after a [file-only Windows query](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtquery). It requests Sysmon IDs 1, 3, 5, 11, 12, 23 and 26 in forward order. It uses [Windows event XML rendering](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtrender) and wraps the rendered UTF-8 records in `<Events>`. The XML size and record limits apply to that entire result before process selection. `source_records` counts queried records. Events outside the query are excluded from all counts.
+
+Keep the archive, the input context and the selection receipt together. `selection.source_trace_sha256` identifies the archive. `selection.rendered_xml_sha256` identifies the wrapped query result. The top-level digests identify the selected XML and derived context in the portable bundle. With `--sequence`, `rendered_xml_ref` locates the event within the rendered XML and `event.raw_ref` locates it in the selected XML. Neither offset addresses the binary archive. The preview returns the rendered element in `raw_base64`.
+
+The sealed bundle can be verified on another platform without Windows APIs. Reproducing the conversion requires the original archive and a compatible Windows renderer. No retained XML can prove which events the guest recorded or omitted.
+
 ## Registry observations
 
 The version 1 event envelope supports four additional operation names. Use `registry-key-create` and `registry-key-delete` for keys. Use `registry-value-set` and `registry-value-delete` for values. A set operation records a write and cannot establish whether the previous data differed. The payload excludes registry value data.

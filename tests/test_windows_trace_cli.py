@@ -173,6 +173,84 @@ class WindowsImportPreviewTests(unittest.TestCase):
                 self.assertNotIn(unrelated, data)
                 self.assertNotIn(b"private-excluded", data)
 
+    def test_saved_evtx_distinguishes_archive_rendering_and_retained_process_bytes(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        archive = b"ElfFile\x00\xffprivate-binary-archive"
+        context = line(sysmon_context(archive, source_format="sysmon-evtx"), b"\r\n")
+        selected = (sysmon_event(1, 14), sysmon_event(11, 22, TargetFilename=FILE), sysmon_event(5, 31))
+        excluded = sysmon_event(11, 19, ProcessGuid=GUID.replace("0123", "2345"),
+                                TargetFilename="private-excluded")
+        rendered = sysmon_trace(selected[0], excluded, *selected[1:])
+
+        def run(*args, **kwargs):
+            with patch("chameleon.windows_evtx.render_archive", return_value=rendered) as render:
+                result = self.preview(context, archive, "--saved-evtx", *args, **kwargs)
+                render.assert_called_once_with(self.trace, sha256_pin=digest(archive))
+                return result
+
+        xml_preview = self.preview(line(sysmon_context(rendered)), rendered, "--select-process", "--sequence", "22")
+        run("--sequence", "19", expected=1)
+        summary = run()
+        preview = run("--sequence", "22")
+        receipt = run(seal=True)
+        for key in ("context_sha256", "trace_sha256", "event", "raw_base64", "coverage"):
+            self.assertEqual(xml_preview[key], preview[key])
+        self.assertNotEqual(xml_preview["selection"]["source_trace_sha256"], preview["selection"]["source_trace_sha256"])
+        self.assertTrue({"rendered_xml_ref", "event", "raw_base64"}.isdisjoint(summary))
+        raw = selected[1]
+        self.assertEqual(preview["rendered_xml_ref"], {"offset": rendered.index(raw), "length": len(raw)})
+        self.assertEqual(b64decode(preview["raw_base64"], validate=True), raw)
+        bundle = EvidenceBundle.open(self.root, RUN)
+        self.assertEqual(bundle.manifest.sha256, receipt["manifest_sha256"])
+        self.assertEqual({a.artifact_id for a in bundle.manifest.artifacts}, {"windows-trace", "windows-context"})
+        self.assertEqual(bundle.manifest.run.collectors, (("windows-trace", "2"),))
+        events = bundle.verify()
+        self.assertEqual(tuple(bundle.inspect(event.raw_ref) for event in events), selected)
+        self.assertEqual(events[1].to_dict(), preview["event"])
+        with bundle.open_artifact("windows-trace") as stream:
+            retained = stream.read()
+        with bundle.open_artifact("windows-context") as stream:
+            retained_context = stream.read()
+        self.assertEqual(json.loads(retained_context), sysmon_context(retained))
+        self.assertNotIn(b"private-excluded", retained)
+        self.assertNotIn(archive, retained)
+        self.assertEqual(events[1].raw_ref.offset, retained.index(raw))
+        self.assertNotEqual(events[1].raw_ref.offset, preview["rendered_xml_ref"]["offset"])
+        for result in (summary, preview, receipt):
+            self.assertNotIn("source_ref", result)
+            self.assertEqual(result["context_sha256"], digest(retained_context))
+            self.assertEqual(result["trace_sha256"], digest(retained))
+            self.assertEqual(result["selection"], {
+                "schema_version": 1, "policy": "sysmon-saved-evtx",
+                "source_context_sha256": digest(context), "source_trace_sha256": digest(archive),
+                "rendered_xml_sha256": digest(rendered),
+                "source_records": 4, "selected_records": 3, "excluded_records": 1,
+            })
+
+    def test_saved_evtx_requires_explicit_exclusive_flag_and_pinned_context_before_render(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        archive = b"ElfFile\x00\xffprivate-archive"
+        context = line(sysmon_context(archive, source_format="sysmon-evtx"))
+        flag = "--saved-evtx"
+        for seal in (False, True):
+            with self.subTest(seal=seal), patch("chameleon.windows_evtx.render_archive") as render:
+                self.preview(context, archive, seal=seal, expected=1)
+                self.preview(context, archive, "--select-process", seal=seal, expected=1)
+                self.preview(context, archive, flag, pin="0" * 64, seal=seal, expected=1)
+                self.preview(line(sysmon_context(archive)), archive, flag, seal=seal, expected=1)
+                for invalid in (
+                    {"computer": " "}, {"root_process_guid": "{00000000-0000-0000-0000-000000000000}"},
+                    {"registry_views": {"01": "64-bit"}}, {"registry_views": {"1": "unspecified"}},
+                ):
+                    bad_context = line(sysmon_context(archive, source_format="sysmon-evtx", **invalid))
+                    self.preview(bad_context, archive, flag, seal=seal, expected=1)
+                self.preview(context, archive, flag, flag, seal=seal, expected=2)
+                self.preview(context, archive, flag, "--select-process", seal=seal, expected=2)
+                render.assert_not_called()
+                render.return_value = sysmon_trace(sysmon_event(1, 10), sysmon_event(5, 12, ProcessId="999"))
+                self.preview(context, archive, flag, seal=seal, expected=1)
+                render.assert_called_once_with(self.trace, sha256_pin=digest(archive))
+
     def test_selection_requires_pinned_v2_and_rejects_ambiguous_sources_before_writes(self):
         start = sysmon_event(1, 10)
         other = GUID.replace("0123", "2345")

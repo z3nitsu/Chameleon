@@ -1198,20 +1198,25 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
     from .config import MAX_CONFIG_BYTES
     from .evidence_manifest import EvidenceError
     from .local_input import read_local_input
-    from .windows_bundle import import_windows_trace, preview_windows_import, select_windows_process
+    from .windows_bundle import import_windows_trace, preview_windows_import, select_saved_archive, select_windows_process
     from .windows_trace import MAX_TRACE_BYTES
 
     context = read_local_input(args.context, limit=MAX_CONFIG_BYTES, label="Windows context")
-    trace = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
     pin = args.context_sha256
     selection = {}
     try:
-        if args.select_process:
-            selected = select_windows_process(context, trace, context_sha256=pin)
+        if args.saved_evtx or args.select_process:
+            if args.saved_evtx:
+                selected = select_saved_archive(context, args.trace, context_sha256=pin)
+            else:
+                source = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
+                selected = select_windows_process(context, source, context_sha256=pin)
             selection = selected.receipt(getattr(args, "sequence", None))
             context, trace = selected.context, selected.trace
             pin = sha256(context).hexdigest()
             selection["trace_sha256"] = sha256(trace).hexdigest()
+        else:
+            trace = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
         if args.action == "preview-windows-import":
             preview = preview_windows_import(context, trace, context_sha256=pin, sequence=args.sequence)
             return {"ok": True, **preview, **selection}

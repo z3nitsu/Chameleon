@@ -112,19 +112,31 @@ def select_process(raw: bytes, context: dict) -> tuple[bytes, dict[int, tuple[in
     return b"<Events>" + b"".join(records) + b"</Events>", ranges, total
 
 
+def validate_selection_context(context: dict) -> tuple[str, str]:
+    """Reject invalid identity and registry metadata before rendering or parsing."""
+    computer, guid = context["computer"], context["root_process_guid"]
+    if (
+        not isinstance(computer, str) or not 1 <= len(computer) <= 255 or any(c.isspace() for c in computer)
+        or not isinstance(guid, str) or not _GUID.fullmatch(guid) or not guid.strip("{}0-")
+        or not isinstance(context["registry_views"], dict)
+        or len(context["registry_views"]) > MAX_WINDOWS_TRACE_EVENTS
+        or any(
+            not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", key)
+            or int(key) >= 2**53 or value not in ("32-bit", "64-bit", "shared")
+            for key, value in context["registry_views"].items()
+        )
+    ):
+        raise EvidenceError("Invalid Sysmon selection context")
+    return computer, guid
+
+
 def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...], int]:
     """Track record order and input limits across every process in the file."""
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_WINDOWS_TRACE_BYTES:
         raise EvidenceError("Invalid Sysmon selection size")
     if sha256(raw).hexdigest() != context["trace_sha256"]:
         raise EvidenceError("Windows trace does not match the expected SHA-256")
-    computer, guid = context["computer"], context["root_process_guid"]
-    if (
-        not isinstance(computer, str) or not 1 <= len(computer) <= 255 or any(c.isspace() for c in computer)
-        or not isinstance(guid, str) or not _GUID.fullmatch(guid) or not guid.strip("{}0-")
-        or not isinstance(context["registry_views"], dict)
-    ):
-        raise EvidenceError("Invalid Sysmon selection context")
+    computer, guid = validate_selection_context(context)
     views = context["registry_views"].copy()
     # No declarations, entity definitions, processing instructions or alternate encodings.
     if any(token in raw for token in (b"\0", b"<!", b"<?")):

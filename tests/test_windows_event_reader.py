@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Synthetic Win32 Event Log results only. No source file or native DLL is opened."""
+
+import ctypes
+from pathlib import PureWindowsPath
+import unittest
+from unittest.mock import patch
+
+from chameleon import windows_event_reader as reader
+from chameleon.evidence_manifest import MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS, EvidenceError
+from test_windows_sysmon import sysmon_event
+
+
+_PATH = PureWindowsPath(r"C:\approved\input.evtx")
+_QUERY = (
+    "*[System[Provider[@Name='Microsoft-Windows-Sysmon'] and (EventID=1 or EventID=3 or EventID=5 or "
+    "EventID=11 or EventID=12 or EventID=23 or EventID=26)]]"
+)
+_QUERY_HANDLE = 10000
+
+
+def rendered(xml):
+    return xml.decode("utf-8").encode("utf-16-le") + b"\0\0"
+
+
+class SyntheticEvents:
+    def __init__(self, rows, *, fault=None):
+        self.rows = rows
+        self.fault = fault
+        self.now = 1.0
+        self.error = 5  # ERROR_ACCESS_DENIED
+        self.queries = []
+        self.issued = []
+        self.rendered = []
+        self.closed = []
+
+    def EvtQuery(self, session, path, expression, flags):
+        self.queries.append((session, path, expression, flags))
+        return None if self.fault == "query" else _QUERY_HANDLE
+
+    def EvtNext(self, query, size, handles, timeout, flags, returned):
+        assert (query, size, len(handles), flags) == (_QUERY_HANDLE, 1, 1, 0)
+        assert 0 < timeout <= 1000
+        assert len(self.closed) == len(self.issued)
+        if len(self.issued) == len(self.rows):
+            self.error = {"next": 5, "timeout": 1460}.get(self.fault, 259)
+            return False
+        handle = len(self.issued) + 1
+        handles[0] = handle
+        self.issued.append(handle)
+        returned._obj.value = 2 if self.fault == "count" else 1
+        if self.fault == "failed-with-handle":
+            self.error = 259
+            return False
+        if self.fault == "deadline":
+            self.now += reader._TIMEOUT_SECONDS + 1
+        return True
+
+    def EvtRender(self, context, event, flags, capacity, buffer, used, properties):
+        assert (context, flags) == (None, 1)
+        assert capacity == ctypes.sizeof(buffer) == 2 * (MAX_EVENT_BYTES + 1)
+        assert event == self.issued[-1] == len(self.rendered) + 1
+        self.rendered.append(event)
+        raw = self.rows[event - 1]
+        used._obj.value = len(raw)
+        properties._obj.value = 0
+        if self.fault == "render" or len(raw) > capacity:
+            self.error = 122  # ERROR_INSUFFICIENT_BUFFER
+            return False
+        buffer[:len(raw)] = raw
+        return True
+
+    def EvtClose(self, handle):
+        self.closed.append(handle)
+        return self.fault != ("close-query" if handle == _QUERY_HANDLE else "close-event")
+
+
+class WindowsEventReaderTests(unittest.TestCase):
+    def read(self, api, path=_PATH, *, platform="win32"):
+        with (
+            patch.object(reader.sys, "platform", platform),
+            patch.object(reader, "_wevtapi", return_value=api),
+            patch.object(reader, "_last_error", new=lambda: api.error),
+            patch.object(reader.time, "monotonic", new=lambda: api.now),
+        ):
+            try:
+                return reader.read_sysmon_xml(path)
+            finally:
+                query = [_QUERY_HANDLE] if api.queries and api.fault != "query" else []
+                self.assertEqual(api.closed, api.issued + query)
+
+    def test_file_query_preserves_rendered_utf8_and_record_order(self):
+        path = PureWindowsPath(r"D:\approved files\試験.EVTX")
+        records = [sysmon_event(1, 10, Image="Démo & \U0001f4c1.exe") + b"\r\n", sysmon_event(5, 20)]
+        api = SyntheticEvents([rendered(row) for row in records])
+        self.assertEqual(self.read(api, path), b"<Events>" + b"".join(records) + b"</Events>")
+        self.assertEqual(api.queries, [(None, str(path), _QUERY, 0x102)])
+        self.assertEqual(api.rendered, [1, 2])
+
+    def test_refuses_nonlocal_or_ambiguous_sources_before_querying(self):
+        for name in (
+            "input.evtx", r"C:input.evtx", r"\approved\input.evtx", r"C:\approved\..\input.evtx",
+            r"\\host\share\input.evtx", r"\\?\C:\approved\input.evtx", r"\\.\C:\approved\input.evtx",
+            r"C:\approved\source:stream.evtx", "C:\\approved\\bad\0name.evtx", r"C:\approved\input.xml",
+        ):
+            api = SyntheticEvents([])
+            with self.subTest(name=name):
+                with self.assertRaises(EvidenceError):
+                    self.read(api, PureWindowsPath(name))
+                self.assertEqual(api.queries, [])
+        api = SyntheticEvents([])
+        with self.assertRaises(EvidenceError):
+            self.read(api, platform="linux")
+        self.assertEqual(api.queries, [])
+
+    def test_native_failures_or_deadline_never_publish_partial_output(self):
+        for fault in ("query", "next", "timeout", "deadline", "render", "close-event", "close-query",
+                      "count", "failed-with-handle"):
+            api = SyntheticEvents([rendered(sysmon_event(1, 1))], fault=fault)
+            with self.subTest(fault=fault):
+                with self.assertRaises(EvidenceError):
+                    self.read(api)
+                self.assertEqual(len(api.queries), 1)
+                if fault in ("next", "timeout", "close-query"):
+                    self.assertEqual(api.rendered, [1])
+                if fault in ("deadline", "count", "failed-with-handle"):
+                    self.assertEqual(api.issued, [1])
+                    self.assertEqual(api.rendered, [])
+
+    def test_empty_query_and_invalid_utf16_are_refused(self):
+        with self.assertRaises(EvidenceError):
+            self.read(SyntheticEvents([]))
+        valid = rendered(sysmon_event(1, 1))
+        for invalid in (b"", b"\0\0", valid[:-1], valid[:-2], valid + valid, b"\0\xd8" + valid):
+            with self.subTest(size=len(invalid)), self.assertRaises(EvidenceError):
+                self.read(SyntheticEvents([valid, invalid]))
+
+    def test_each_handle_must_render_a_single_event(self):
+        for raw in (b"<Events/>", b"<Event>", b"<Event/><Event/>", b"<Event><!--note--></Event>",
+                    b'<?xml version="1.0"?><Event/>'):
+            with self.subTest(raw=raw), self.assertRaises(EvidenceError):
+                self.read(SyntheticEvents([rendered(raw)]))
+
+    def test_limits_apply_to_utf8_and_include_the_events_wrapper(self):
+        template = sysmon_event(1, 1, Extra="")
+        full = sysmon_event(1, 1, Extra="x" * (MAX_EVENT_BYTES - len(template)))
+        self.assertEqual(len(full), MAX_EVENT_BYTES)
+        self.assertEqual(self.read(SyntheticEvents([rendered(full)])), b"<Events>" + full + b"</Events>")
+        # Same number of UTF-16 units, one additional UTF-8 byte.
+        expanded = full.replace(b"xxxx", "xxxé".encode(), 1)
+        with self.assertRaises(EvidenceError):
+            self.read(SyntheticEvents([rendered(expanded)]))
+        count, remainder = divmod(MAX_WINDOWS_TRACE_BYTES - len(b"<Events></Events>"), MAX_EVENT_BYTES)
+        last = sysmon_event(1, 1, Extra="x" * (remainder - len(template)))
+        rows = [rendered(full)] * count
+        self.assertEqual(len(self.read(SyntheticEvents(rows + [rendered(last)]))), MAX_WINDOWS_TRACE_BYTES)
+        with self.assertRaises(EvidenceError):
+            self.read(SyntheticEvents(rows + [rendered(full)]))
+
+    def test_record_count_is_bounded_independently_of_bytes(self):
+        row = rendered(sysmon_event(5, 1))
+        raw = self.read(SyntheticEvents([row] * MAX_WINDOWS_TRACE_EVENTS))
+        self.assertEqual(raw.count(b"</Event>"), MAX_WINDOWS_TRACE_EVENTS)
+        with self.assertRaises(EvidenceError):
+            self.read(SyntheticEvents([row] * (MAX_WINDOWS_TRACE_EVENTS + 1)))

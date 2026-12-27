@@ -55,6 +55,7 @@ jobs:
           test_windows_trace test_windows_trace_cli test_windows_bundle test_windows_comparison test_evidence
           test_windows_inputs test_windows_deployment test_windows_installer test_windows_installer_files test_windows_installer_monitor
           test_windows_restored_monitor test_windows_prepare test_windows_snapshot test_windows_sysmon
+          test_windows_event_reader test_windows_evtx
           test_normalization test_comparison test_research_api
 
   packages:

@@ -17,7 +17,7 @@ _WINDOWS_INPUTS = {
 }
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid", "--run-id",
-    "--context-sha256", "--trace-sha256", "--select-process",
+    "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
 }
 
 
@@ -742,10 +742,13 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     )
     for operation in (ingest, preview):
         operation.add_argument("context", type=Path, help="Windows observation context including the trace digest")
-        operation.add_argument("trace", type=Path, help="Windows JSON Lines trace or selected Sysmon XML records")
+        operation.add_argument("trace", type=Path, help="Windows JSON Lines trace, Sysmon XML or saved EVTX archive")
         operation.add_argument("--context-sha256", action=_Once, required=True, help="Independent SHA-256 of the context file")
-        operation.add_argument("--select-process", action=_Once, nargs=0,
-                               help="Keep only the context process GUID from a mixed Sysmon XML file")
+        source = operation.add_mutually_exclusive_group()
+        source.add_argument("--select-process", action=_Once, nargs=0,
+                            help="Keep only the context process GUID from a mixed Sysmon XML file")
+        source.add_argument("--saved-evtx", action=_Once, nargs=0,
+                            help="On Windows, select the context process from a pinned local Sysmon archive")
     preview.add_argument("--sequence", action=_Once, type=int, help="Include one observation and its source bytes in base64")
     windows = operations.add_parser(
         "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",
