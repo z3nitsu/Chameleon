@@ -35,6 +35,8 @@ wheel=$(python -m tools.build_package --wheel-dir lab/wheels --workspace)
 
 The packaging tool copies tracked working files into an isolated staging directory and runs the Python wheel build offline. It prints one absolute wheel path to stdout and sends build progress and errors to stderr. For a core CLI wheel, skip the npm commands and omit `--workspace`. Build each variant into its own output directory because they use the same wheel filename. On Windows, use a short destination path if the build tools reach a path-length limit. Keep the matching source, including the browser source and lockfile, with any distributed wheel. The wheel includes the first-party GPL license. The browser JavaScript retains its runtime dependency notices.
 
+The workspace build checks the [runtime inventory and license notices](DEPENDENCIES.md#browser-runtime-notices). If the notice check fails, compare the reviewed lockfile and installed package licenses before rebuilding the browser assets. A missing copyright line or a truncated notice also stops wheel verification.
+
 The wheel uses 1980-01-01 UTC as its default archive timestamp. Set `SOURCE_DATE_EPOCH` to the UTC timestamp chosen for a release when needed. For a byte-for-byte check, build twice with the same Python, pip, setuptools, platform, tracked file contents, and built workspace assets if selected. Compare the two wheel SHA-256 digests.
 
 ## Install and verify

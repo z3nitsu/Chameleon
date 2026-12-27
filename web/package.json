@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc --noEmit && node build.mjs",
     "test:findings": "node --test test/comparison-findings.test.mjs",
-    "test:browser": "npm run test:findings && node test/browser.mjs"
+    "test:browser": "npm run test:findings && node --test test/runtime-notices.test.mjs && node test/browser.mjs"
   },
   "dependencies": {
     "react": "19.3.1",

@@ -26,6 +26,7 @@ _DIST = f"chameleon_research-{_VERSION}.dist-info"
 _WHEEL = f"chameleon_research-{_VERSION}-py3-none-any.whl"
 _RECORD = f"{_DIST}/RECORD"
 _LICENSE = (verify._ROOT / "LICENSE").read_bytes()
+_NOTICE = (verify._ROOT / "web/licenses/react-MIT.txt").read_bytes()
 
 
 def _members(*, workspace=False):
@@ -44,7 +45,7 @@ def _members(*, workspace=False):
         result.update({
             "chameleon/_workspace/workspace.html": b"<!doctype html>",
             "chameleon/_workspace/workspace.css": b"body {}",
-            "chameleon/_workspace/workspace.js": b"/*\n" + b"\n".join(verify._MIT_NOTICE) + b"\n*/",
+            "chameleon/_workspace/workspace.js": b"void 0;\n/*\n" + _NOTICE + b"*/\n",
         })
     return result
 
@@ -147,6 +148,22 @@ class VerifyPackageInstallTests(unittest.TestCase):
         assets["chameleon/_workspace/workspace.js"] = b"console.log(1)"
         with self.assertRaisesRegex(verify.PackageVerificationError, "MIT license"):
             self.check_archive(_wheel(assets), workspace=True, built_assets=assets)
+
+    def test_notice_must_be_complete_even_when_the_wheel_matches_the_built_files(self):
+        members = _members(workspace=True)
+        path = "chameleon/_workspace/workspace.js"
+        original = members[path]
+        for script in (
+            original.replace(b"Copyright (c) Meta Platforms, Inc. and affiliates.", b""),
+            original.replace(b"OTHER DEALINGS", b"DEALINGS"),
+            original.replace(b"/*", b"//"),
+            original + b"void 0;\n",
+            b"/*\n" + _NOTICE + b"*/\n",
+        ):
+            self.assertNotEqual(script, original)
+            changed = members | {path: script}
+            with self.subTest(length=len(script)), self.assertRaisesRegex(verify.PackageVerificationError, "MIT license"):
+                self.check_archive(_wheel(changed), workspace=True, built_assets=changed)
 
     def test_rejects_resealed_workspace_assets_before_install(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()

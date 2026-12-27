@@ -17,4 +17,10 @@
 | Node.js 22+, TypeScript 7.0.2, and esbuild 0.28.2 | Browser workspace build tooling | Toolchain and transitive dependency versions are recorded in `web/package-lock.json`. TypeScript is Apache-2.0. esbuild and the React type definitions are MIT. [TypeScript license](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) · [esbuild license](https://github.com/evanw/esbuild/blob/master/LICENSE.md) |
 | Playwright Core 1.65.2 | Browser integration tests against an installed Chromium executable | Apache-2.0. Test dependency only. [Playwright license](https://github.com/microsoft/playwright/blob/main/LICENSE) |
 
-Capture, API, and UI dependencies remain candidates. Record adopted versions, source, license, and distribution obligations before shipping a dependency or VM image.
+## Browser runtime notices
+
+React, React DOM and Scheduler share the [reviewed MIT license and copyright notice](../web/licenses/react-MIT.txt). The browser build checks the production entries in the lockfile and compares the full license of each installed runtime package with that reference. The JavaScript footer includes one copy of their shared notice. Both the wheel builder and the installation verifier check its complete digest.
+
+The build also checks the input paths reported by esbuild before writing assets. It accepts the workspace source, the versioned JSON examples and the three reviewed packages. Bundling a development tool or a nested dependency requires review.
+
+When changing a runtime dependency, review the package inventory, full license texts and copyright holders before updating the build checks. Retain each distinct notice. Verify the final wheel with the [installation checks](INSTALL.md#install-and-verify).

@@ -8,6 +8,7 @@ SOURCE_DATE_EPOCH controls wheel timestamps and defaults to 315532800
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import os
 import re
 import stat
@@ -21,6 +22,8 @@ from zipfile import is_zipfile
 _ROOT = Path(__file__).resolve().parents[1]
 _METADATA = ("pyproject.toml", "README.md", "LICENSE")
 _WORKSPACE = ("workspace.html", "workspace.css", "workspace.js")
+# Exact LF-terminated web/licenses/react-MIT.txt shared by React, React DOM and Scheduler.
+_RUNTIME_NOTICE_SHA256 = "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93"
 _MODULE = re.compile(r"chameleon/[a-zA-Z_][a-zA-Z0-9_]*\.py")
 _REQUIRED = {*_METADATA, "chameleon/__init__.py", "chameleon/__main__.py"}
 _MAX_INDEX_BYTES = 1024 * 1024
@@ -104,7 +107,15 @@ def _read_input(source: Path, *, nonempty: bool = False) -> bytes:
         raise PackageBuildError(f"Could not read package input {source.name}") from exc
 
 
-def _copy_file(source: Path, destination: Path, *, nonempty: bool = False) -> None:
+def _has_runtime_notice(script: bytes) -> bool:
+    """Check the whole final license comment, independently of the built asset digest."""
+    program, marker, footer = script.rpartition(b"\n/*\n")
+    if not marker or not program.strip() or not footer.endswith(b"\n*/\n"):
+        return False
+    return sha256(footer.removesuffix(b"*/\n")).hexdigest() == _RUNTIME_NOTICE_SHA256
+
+
+def _copy_file(source: Path, destination: Path, *, nonempty: bool = False) -> bytes:
     data = _read_input(source, nonempty=nonempty)
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -113,6 +124,7 @@ def _copy_file(source: Path, destination: Path, *, nonempty: bool = False) -> No
             destination.chmod(0o644)
     except (OSError, RuntimeError) as exc:
         raise PackageBuildError(f"Could not stage package input {source.name}") from exc
+    return data
 
 
 def _stage_project(source: Path, project: Path, *, workspace: bool) -> None:
@@ -122,9 +134,11 @@ def _stage_project(source: Path, project: Path, *, workspace: bool) -> None:
         for asset in _WORKSPACE:
             original = source / "web" / "dist" / asset
             try:
-                _copy_file(original, project / "chameleon" / "_workspace" / asset, nonempty=True)
+                data = _copy_file(original, project / "chameleon" / "_workspace" / asset, nonempty=True)
             except PackageBuildError as exc:
                 raise PackageBuildError("Build all three regular browser workspace assets before packaging with --workspace") from exc
+            if asset == "workspace.js" and not _has_runtime_notice(data):
+                raise PackageBuildError("Rebuild the workspace with the complete reviewed runtime MIT license notice")
 
 
 def _output_identity(output: Path) -> tuple[int, int]:

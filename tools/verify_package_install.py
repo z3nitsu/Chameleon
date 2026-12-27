@@ -29,7 +29,7 @@ from chameleon.worlds import load_world
 
 from .build_package import (
     PackageBuildError, _MODULE, _ROOT, _WORKSPACE, _file_identity, _file_snapshot, _output_identity, _read_input,
-    _tracked_files, _unlinked,
+    _has_runtime_notice, _tracked_files, _unlinked,
 )
 
 
@@ -46,11 +46,6 @@ _STATIC_ELF = (
 )
 _REQUIRED_DIST_FILES = {"METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE", "RECORD"}
 _WINDOWS_DEVICE_NAMES = {"con", "prn", "aux", "nul"} | {f"{prefix}{n}" for prefix in ("com", "lpt") for n in range(10)}
-_MIT_NOTICE = (
-    b"MIT License", b"Permission is hereby granted, free of charge",
-    b"The above copyright notice and this permission notice shall be included",
-    b'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND',
-)
 
 
 class PackageVerificationError(ValueError):
@@ -162,8 +157,8 @@ def _verify_archive(
             if any(actual[name][0] != _record_digest(digest) for name, digest in workspace_assets.items()):
                 raise PackageVerificationError("Wheel workspace assets differ from the built checkout files")
             script = archive.read("chameleon/_workspace/workspace.js")
-            if not all(notice in script for notice in _MIT_NOTICE):
-                raise PackageVerificationError("The workspace JavaScript lacks the runtime MIT license notice")
+            if not _has_runtime_notice(script):
+                raise PackageVerificationError("The workspace JavaScript lacks the complete reviewed runtime MIT license notice")
 
 
 def _subprocess_env(directory: Path) -> dict[str, str]:

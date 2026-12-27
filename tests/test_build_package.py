@@ -21,6 +21,8 @@ _TRACKED = (
     "LICENSE", "README.md", "pyproject.toml", "chameleon/__init__.py", "chameleon/__main__.py", "chameleon/core.py",
 )
 _WHEEL = "chameleon_research-0.8.0.dev0-py3-none-any.whl"
+_NOTICE = (package._ROOT / "web/licenses/react-MIT.txt").read_bytes()
+_SCRIPT = b"void 0;\n/*\n" + _NOTICE + b"*/\n"
 
 
 def _git_rows(names: tuple[str, ...], *, mode: str = "100644", stage: str = "0") -> bytes:
@@ -43,6 +45,7 @@ class PackageBuildTests(unittest.TestCase):
             package, "_index", return_value=_git_rows((*_TRACKED, "chameleon/dev.json")),
         ))
         self.enterContext(patch.object(package, "_ROOT", self.source))
+        (self.source / "web/dist/workspace.js").write_bytes(_SCRIPT)
 
     def test_stages_only_selected_tracked_working_files_and_optional_workspace(self) -> None:
         for workspace in (False, True):
@@ -53,7 +56,7 @@ class PackageBuildTests(unittest.TestCase):
                 expected = set(_TRACKED)
                 if workspace:
                     expected.update(f"chameleon/_workspace/{asset}" for asset in package._WORKSPACE)
-                    self.assertEqual((stage / "chameleon/_workspace/workspace.js").read_bytes(), b"web/dist/workspace.js")
+                    self.assertEqual((stage / "chameleon/_workspace/workspace.js").read_bytes(), _SCRIPT)
                 self.assertEqual(found, expected)
                 self.assertEqual((stage / "chameleon/core.py").read_bytes(), b"chameleon/core.py")
                 if os.name == "posix":
@@ -66,6 +69,15 @@ class PackageBuildTests(unittest.TestCase):
                 with self.assertRaises(package.PackageBuildError):
                     package._stage_project(self.source, self.output, workspace=False)
                 self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_partial_notice_is_refused_before_wheel_build(self) -> None:
+        script = self.source / "web/dist/workspace.js"
+        script.write_bytes(_SCRIPT.replace(b"Meta Platforms, Inc. and affiliates.", b""))
+        with patch.object(package, "_run_pip") as build:
+            with self.assertRaisesRegex(package.PackageBuildError, "MIT license"):
+                package.build_package(self.output, workspace=True)
+            build.assert_not_called()
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_missing_workspace_asset_leaves_output_empty(self) -> None:
         (self.source / "web" / "dist" / "workspace.js").unlink()
