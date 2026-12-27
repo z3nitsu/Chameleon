@@ -2,11 +2,11 @@
 
 **How does the same application behave when the network changes?** Chameleon compares repeated runs in isolated virtual environments. Follow a difference in process, file or network activity back to the bytes that support it.
 
-[Download v0.2.0](https://github.com/z3nitsu/Chameleon/releases/tag/v0.2.0) · [Offline demo](#start-without-a-vm) · [Live experiments](#live-experiments) · [Threat model](docs/THREAT_MODEL.md)
+[Download the latest stable release](https://github.com/z3nitsu/Chameleon/releases/latest) · [Offline demo](#start-without-a-vm) · [Live experiments](#live-experiments) · [Threat model](docs/THREAT_MODEL.md)
 
 ![Synthetic Broken Internet run with a DNS error, HTTP 503 and a retry process in the evidence timeline](docs/media/runs.png)
 
-The timeline above uses synthetic evidence. Live v0.2.0 experiments run reviewed, harmless Linux fixtures on a separately qualified deployment.
+The timeline above uses synthetic evidence. Live experiments run reviewed, harmless Linux applications on a separately qualified deployment.
 
 **[Why did HTTP succeed when DNS timed out?](docs/CASE_STUDY.md)** Follow a five-world KVM study from application receipts to packet records and server logs. Compare two sets of Slow Internet runs while keeping seven control runs fixed.
 
@@ -97,15 +97,15 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 [Chameleon v0.4.0](docs/RELEASE-0.4.md) adds two Linux runtime profiles and explicit inputs for standalone Blackout guests. Try [summing two numbers with mawk](docs/APPLICATIONS.md#supply-standard-input) or [tracing a single fork](docs/APPLICATIONS.md#observe-one-forked-child). A fork trace identifies both processes and links to the original file events. The file events do not identify the writer.
 
-[Chameleon v0.2.0](docs/RELEASE-0.2.md) adds disposable application guests, shared simulated services and recovery for interrupted runs.
-
 [Chameleon v0.3.0](docs/RELEASE-0.3.md) can [repeat standalone worlds](docs/APPLICATIONS.md#run-a-comparison-campaign) or [compare shared HTTPS sessions](docs/APPLICATIONS.md#run-a-shared-service-campaign) under different delays, loss rates and service responses. Use [Campaigns](docs/RESEARCH.md#campaigns) to design a schedule, monitor recorded sessions and compare each machine against its own baseline. The operator reviews and launches the plan through the CLI. Guest profiles support static inputs and a [pinned glibc runtime](docs/APPLICATIONS.md#pinned-glibc-runtime) for a limited set of dynamically linked Linux programs.
 
 If a campaign stops early, [inspect its checkpoints, storage and active journals](docs/APPLICATIONS.md#diagnose-an-interrupted-campaign) before recovery. When all exports finished, you can [rebuild missing reports offline](docs/APPLICATIONS.md#rebuild-missing-campaign-reports) using an independently saved export or campaign digest.
 
 Run `python -m chameleon application check-host` as the intended Linux operator to [check application guest prerequisites](docs/APPLICATIONS.md#check-the-application-host). The diagnostic skips QEMU by default. It never starts a guest or authorizes a launch.
 
-The v0.2 CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. Use [guest-only DNS and HTTP](docs/APPLICATIONS.md#isolated-application-worlds) to [compare behavior across Blackout, Ghost Internet and Broken Internet](docs/APPLICATIONS.md#compare-behavior-across-worlds). The next authorized launch [checks interrupted runs](docs/APPLICATIONS.md#recover-after-interruption) before provisioning. [Compare application traces](docs/APPLICATIONS.md#compare-application-traces) to review process exits, scratch file activity, CPU time and peak memory against the retained console.
+[Chameleon v0.2.0](docs/RELEASE-0.2.md) adds disposable application guests, shared simulated services and recovery for interrupted runs.
+
+The CLI can [inspect and import a Linux application](docs/APPLICATIONS.md) and [run a reviewed static example in a disposable KVM guest](docs/APPLICATIONS.md#run-one-reviewed-application). Each authorized run starts from fresh memory with no disk, NIC or shared folder. Use [guest-only DNS and HTTP](docs/APPLICATIONS.md#isolated-application-worlds) to [compare behavior across Blackout, Ghost Internet and Broken Internet](docs/APPLICATIONS.md#compare-behavior-across-worlds). The next authorized launch [checks interrupted runs](docs/APPLICATIONS.md#recover-after-interruption) before provisioning. [Compare application traces](docs/APPLICATIONS.md#compare-application-traces) to review process exits, scratch file activity, CPU time and peak memory against the retained console.
 
 For concurrent experiments, [share a simulated origin across isolated guests](docs/APPLICATIONS.md#shared-services-for-isolated-guests). Each machine has a private channel and independent delay, loss and failure settings. Choose response shaping or [guest packet shaping](docs/APPLICATIONS.md#shape-packets-inside-each-guest). Compare DNS, HTTP and TLS 1.3 HTTPS observations with the application's file and exit behavior.
 
@@ -115,7 +115,7 @@ Before launching independent groups, [check capacity](docs/APPLICATIONS.md#estim
 
 On Linux, use [HTML export](docs/COMPARISON.md#export-a-verified-html-comparison) to save a verified strict comparison as a standalone offline report.
 
-Version 0.1.0 supports reviewed harmless fixtures on qualified Linux deployments. See [supported environments](docs/ENVIRONMENT.md) and [release gates](docs/ROADMAP.md#release-gates) for coverage and limitations. If you downloaded a source archive, [prepare the source directory](docs/INSTALL.md#prepare-a-source-archive) before building or verifying a wheel.
+See [supported environments](docs/ENVIRONMENT.md) and [release gates](docs/ROADMAP.md#release-gates) for coverage and limitations. If you downloaded a source archive, [prepare the source directory](docs/INSTALL.md#prepare-a-source-archive) before building or verifying a wheel.
 
 - [Vision](docs/VISION.md), [prior art](docs/PRIOR_ART.md), and [architecture](docs/ARCHITECTURE.md)
 - [Threat model](docs/THREAT_MODEL.md), [security policy](SECURITY.md), and [release gates](docs/ROADMAP.md#release-gates)
