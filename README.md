@@ -89,6 +89,8 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 ## Project status
 
+[Chameleon v0.4.0rc1](docs/RELEASE-0.4.md) adds two Linux runtime profiles and explicit inputs for standalone Blackout guests. Try [summing two numbers with mawk](docs/APPLICATIONS.md#supply-standard-input) or [tracing a single fork](docs/APPLICATIONS.md#observe-one-forked-child). A fork trace identifies both processes and links to the original file events. The file events do not identify the writer.
+
 [Chameleon v0.2.0](docs/RELEASE-0.2.md) adds disposable application guests, shared simulated services and recovery for interrupted runs.
 
 [Chameleon v0.3.0](docs/RELEASE-0.3.md) can [repeat standalone worlds](docs/APPLICATIONS.md#run-a-comparison-campaign) or [compare shared HTTPS sessions](docs/APPLICATIONS.md#run-a-shared-service-campaign) under different delays, loss rates and service responses. Use [Campaigns](docs/RESEARCH.md#campaigns) to design a schedule, monitor recorded sessions and compare each machine against its own baseline. The operator reviews and launches the plan through the CLI. Guest profiles support static inputs and a [pinned glibc runtime](docs/APPLICATIONS.md#pinned-glibc-runtime) for a limited set of dynamically linked Linux programs.

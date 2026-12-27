@@ -2,6 +2,12 @@
 
 Use the [release gates](#release-gates) to qualify each deployment. The [five-world case study](CASE_STUDY.md) shows how to reproduce and interpret the measurements.
 
+## v0.4 Linux applications
+
+On the [reference deployments](ENVIRONMENT.md#live-linux-deployments), use a clean installation and separately packaged, reviewed programs with the [math](APPLICATIONS.md#pinned-math-library) and [compression](APPLICATIONS.md#pinned-bzip2-library) profiles. Check their output against independent expected values. Reject missing or changed dependencies before dispatch. Recheck the original campaign path without any added inputs.
+
+For [standalone Blackout](RELEASE-0.4.md), verify literal arguments, the restricted environment, exact pipe bytes and EOF, bounded writes and both deadlines. Require a new plan after any input change. Verify a fork, both exit statuses, top-level file activity and the underlying byte ranges. Compare repeated unchanged runs. Require explicit zero-fork reporting and refuse complete exports for a second fork or a surviving child. Confirm retirement after each run.
+
 ## v0.3 application campaigns
 
 Qualify [campaigns](APPLICATIONS.md#run-a-comparison-campaign) with the same reviewed world fixture built as a static executable and as a [PIE with a pinned glibc runtime](APPLICATIONS.md#pinned-glibc-runtime). Check the expected file, DNS and HTTP observations across repeated worlds. Verify every receipt, both report formats, and the final campaign digest. A changed runtime, plan or schedule must fail admission. Test refusal of duplicate attempts, modified evidence and mixed reports using private copies. Demonstrate that cancellation and failed publication preserve earlier evidence and prevent subsequent dispatch. Record scripted failures separately from live KVM trials.
