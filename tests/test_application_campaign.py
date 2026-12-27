@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from chameleon.application_campaign import _write, plan_campaign, run_campaign, verify_campaign
 from chameleon.application_guest import plan_settings
+from chameleon.application_leases import GuestReservations
 from chameleon.application_recovery import lock_root
 from chameleon.application_run import verify_run
 from chameleon.campaign_rebuild import rebuild_campaign
@@ -44,10 +45,15 @@ class CampaignTests(unittest.TestCase):
         self.profile_sha256 = "3" * 64
         self.runtime = None
         self.started = []
-        self.enterContext(patch("chameleon.application_capacity.shared_capacity",
-                                return_value={"estimated_max_guests": 16}))
+        pool = Path(self.enterContext(TemporaryDirectory(dir="/tmp")))
+        self.enterContext(patch("chameleon.application_leases.pool_path", return_value=pool))
+        self.capacity = {"estimated_max_guests": 16}
+        self.enterContext(patch("chameleon.application_capacity.shared_capacity", return_value=self.capacity))
         self.enterContext(patch("chameleon.application_campaign.prepare_guest", self.prepare))
         self.provider = self.enterContext(patch("chameleon.application_run.provision", side_effect=self.provision))
+
+    def tearDown(self):
+        self.assertEqual(GuestReservations().other_guests(), 0)
 
     def prepare(self, profile, store, pin, *, world):
         settings = plan_settings(world)
@@ -102,6 +108,52 @@ class CampaignTests(unittest.TestCase):
         for repeat in (True, 1, 2.0, MAX_RUNS_PER_COHORT + 1):
             with self.subTest(repeat=repeat), self.assertRaises(ConfigurationError):
                 self.preview(repeat=repeat)
+        self.provider.assert_not_called()
+
+    def test_reserve_before_preparing_and_recheck_peer_cost_before_each_guest(self):
+        observer = GuestReservations()
+        prepared = []
+
+        def prepare(*args, **kwargs):
+            prepared.append(observer.other_guests())
+            return self.prepare(*args, **kwargs)
+
+        def provision(*args):
+            self.assertEqual(observer.other_guests(), 2)
+            self.provision(*args)
+            self.capacity["estimated_max_guests"] = 1
+
+        self.provider.side_effect = provision
+        with ExitStack() as peer, patch("chameleon.application_campaign.prepare_guest", side_effect=prepare):
+            GuestReservations().claim(peer, 1)
+            with patch.object(GuestReservations, "claim") as claim:
+                pin = self.preview()["plan_sha256"]
+                claim.assert_not_called()
+            self.assertEqual(prepared, [1])
+            self.capacity["estimated_max_guests"] = 1
+            with self.assertRaises(ConfigurationError):
+                self.start(plan_sha256=pin)
+            self.assertEqual(prepared, [1])
+            self.capacity["estimated_max_guests"] = 2
+            result = self.start(plan_sha256=pin)
+            self.assertEqual(prepared, [1, 2])
+            self.assertEqual(observer.other_guests(), 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["admission_check"], "guest-capacity")
+        self.assertEqual(self.provider.call_count, 1)
+        self.assertIn("manifest_sha256", result["runs"][0])
+        self.assertFalse((self.output / "campaign.json").exists())
+
+    def test_image_preparation_error_releases_slot(self):
+        pin = self.preview()["plan_sha256"]
+
+        def prepare(*args, **kwargs):
+            self.assertEqual(GuestReservations().other_guests(), 1)
+            raise ConfigurationError("bad image")
+
+        with patch("chameleon.application_campaign.prepare_guest", side_effect=prepare):
+            with self.assertRaisesRegex(ConfigurationError, "bad image"):
+                self.start(plan_sha256=pin)
         self.provider.assert_not_called()
 
     def test_reject_overlapping_or_used_destinations_before_dispatch(self):

@@ -49,7 +49,8 @@ def _check_storage(guests: dict[str, GuestImage], reserved: int) -> None:
 
 
 def _prepare(path: Path, store: Path, reservations: GuestReservations,
-             owner: ExitStack | None) -> tuple[dict, dict[str, GuestImage], bytes]:
+             owner: ExitStack | None, *,
+             expected_count: int | None = None) -> tuple[dict, dict[str, GuestImage], bytes]:
     if sys.platform != "linux" or not os.geteuid():
         raise ConfigurationError("Shared application guests require an unprivileged Linux operator")
     raw = _read(path, MAX_CONFIG_BYTES, "shared service enrollment")
@@ -60,6 +61,8 @@ def _prepare(path: Path, store: Path, reservations: GuestReservations,
             or type(cfg["certificate"]) is not str or not cfg["certificate"].startswith("/")):
         raise ValueError
     count = len(cfg["machines"])
+    if expected_count is not None and count != expected_count:
+        raise ConfigurationError("Keep the same machine count across shared campaign groups")
     if owner is None:
         _check_capacity(count + reservations.other_guests())
     else:

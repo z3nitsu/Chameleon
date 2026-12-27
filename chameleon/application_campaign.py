@@ -257,13 +257,11 @@ def _index(output: Path, evidence: Path, reports: int | Path, bundles: int | Pat
 
 
 def _execute(image: GuestImage, plan: dict, store: Path, output: Path, evidence: Path, stopped: dict,
-             records_receipt: Path | None) -> dict:
+             records_receipt: Path | None, reservations: GuestReservations) -> dict:
     runs, recovered = stopped["runs"], stopped["recovered"]
     with cancellation_signals() as cancel, ExitStack() as stack:
         chains = _destinations(stack, output, evidence, image.runs, store)
         publish = _prepare_receipt(stack, chains, records_receipt)
-        reservations = GuestReservations()
-        reservations.claim(stack, 1)
         _write(output / "plan.json", canonical_json(plan))
         for guest in plan["guests"]:
             current = replace(image, world=guest["world"], manifest=canonical_json(guest))
@@ -314,13 +312,16 @@ def run_campaign(profile: Path, store: Path, pin: str, *, worlds: tuple[str, ...
                  evidence: Path, plan_sha256: str, authorized: bool, records_receipt: Path | None = None) -> dict:
     if authorized is not True or sys.platform != "linux" or not os.geteuid():
         raise ConfigurationError("Explicit authorization and an unprivileged Linux operator are required")
-    image, plan = _prepare(profile, store, pin, worlds, repeat)
-    if plan_sha256 != _digest(canonical_json(plan)):
-        raise ConfigurationError("The reviewed campaign plan does not match")
     stopped = {"ok": False, "runs": [], "recovered": [], "comparisons": [], "plan_sha256": plan_sha256}
     try:
-        return _execute(image, plan, private_path(store, "store"), private_path(output, "reports"),
-                        private_path(evidence, "evidence"), stopped, records_receipt)
+        with ExitStack() as owner:
+            reservations = GuestReservations()
+            reservations.claim(owner, 1)
+            image, plan = _prepare(profile, store, pin, worlds, repeat)
+            if plan_sha256 != _digest(canonical_json(plan)):
+                raise ConfigurationError("The reviewed campaign plan does not match")
+            return _execute(image, plan, private_path(store, "store"), private_path(output, "reports"),
+                            private_path(evidence, "evidence"), stopped, records_receipt, reservations)
     except _ERRORS as exc:
         if stopped["runs"]:
             return {**stopped, "reason": "campaign-error"}

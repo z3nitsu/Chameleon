@@ -273,6 +273,8 @@ Run each group with its own enrollment, test key, certificate and run roots. Use
 
 `application capacity` reports the number of slots already held as `reserved_guests`. Planning and capacity inspection never retain slots. A launch claims the whole group before preparing images, checks capacity again before dispatch and holds its slots until all its workers finish. Under a four-CPU limit, two groups of two can use the full CPU budget. Another pair must wait until at least two slots are available. A refused launch exits without queueing or retrying.
 
+Campaigns reserve one slot for a standalone run or the entire machine roster for a shared run before loading guest images. The same claim covers every repeat and condition. Separate shared enrollments must have the same size. The controller releases each set of images before loading the next and verifies that only network policies changed before dispatch. A rejected plan releases the claim.
+
 Each controller charges every other reserved guest against its local estimate and every selected journal filesystem. This deliberately leaves extra headroom when groups use separate devices or cgroups, or when a running guest is already reflected in memory and task counters. Shared group runs and both campaign runners use this reservation pool. Use external resource limits for different accounts, separate temporary namespaces, individual `application run` launches and other workloads.
 
 If a controller dies, Linux releases its locks. Empty directories can remain and carry no guest identity or run data. Released slots alone cannot prove that a guest has exited. [Recover interrupted journals](#recover-after-interruption) and check retirement before reusing the affected roots.

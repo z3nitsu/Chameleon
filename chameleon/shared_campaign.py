@@ -47,7 +47,8 @@ def _variant(base: dict, group: dict) -> dict:
 
 
 def _inputs(groups: tuple[Path, ...], store: Path, repeat: int,
-            schedule: dict | None = None) -> tuple[dict, dict[str, GuestImage], bytes]:
+            schedule: dict | None, reservations: GuestReservations,
+            owner: ExitStack | None = None) -> tuple[dict, dict[str, GuestImage], bytes]:
     if type(groups) is not tuple:
         raise ConfigurationError("Expected ordered shared group enrollments")
     if schedule is None:
@@ -57,18 +58,20 @@ def _inputs(groups: tuple[Path, ...], store: Path, repeat: int,
         if (schedule["kind"] != "shared" or len(groups) != 1 or type(repeat) is not int
                 or repeat != schedule["repeat"]):
             raise ConfigurationError("Provide one shared enrollment and the scheduled repeat count")
-    reservations = GuestReservations()
     try:
-        first, images, certificate = _prepare(groups[0], store, reservations, None)
+        first, images, certificate = _prepare(groups[0], store, reservations, owner)
         if schedule is not None:
             validate_group_plan(first)
             plans = [_variant(first, group) for group in schedule["groups"]]
             return campaign_plan(plans, repeat), images, certificate
-        # Keep one image per machine. Policy variants must all reduce to the
-        # same validated template, including the exact profile and initramfs.
+        # Retain only one roster of images. campaign_plan verifies that all
+        # variants use the same templates, including profile and initramfs.
         plans = [first]
+        count = len(images)
         for group in groups[1:]:
-            plans.append(_prepare(group, store, reservations, None)[0])
+            del images
+            variant, images, certificate = _prepare(group, store, reservations, None, expected_count=count)
+            plans.append(variant)
         return campaign_plan(plans, repeat), images, certificate
     except ConfigurationError:
         raise
@@ -77,7 +80,7 @@ def _inputs(groups: tuple[Path, ...], store: Path, repeat: int,
 
 
 def plan_shared_campaign(groups: tuple[Path, ...], store: Path, *, repeat: int, schedule: dict | None = None) -> dict:
-    plan, _, _ = _inputs(groups, store, repeat, schedule)
+    plan, _, _ = _inputs(groups, store, repeat, schedule, GuestReservations())
     return {"ok": True, "execution_allowed": False, "plan": plan, "plan_sha256": _digest(canonical_json(plan))}
 
 
@@ -109,15 +112,14 @@ def _export_session(group: dict, guests: dict[str, GuestImage], attempt: dict, e
 
 
 def _execute(plan: dict, images: dict[str, GuestImage], certificate: bytes, key: Path, store: Path,
-             output: Path, evidence: Path, stopped: dict, cancel: Event, records_receipt: Path | None) -> dict:
+             output: Path, evidence: Path, stopped: dict, cancel: Event, records_receipt: Path | None,
+             reservations: GuestReservations) -> dict:
     sessions = stopped["sessions"]
     seen, runs = set(), set()
     with ExitStack() as stack:
         roots = [image.runs for image in images.values()]
         chains = _destinations(stack, output, evidence, store, *roots)
         publish = _prepare_receipt(stack, chains, records_receipt)
-        reservations = GuestReservations()
-        reservations.claim(stack, len(images))
         secret = _read(key, 16384, "private simulator key")
         for group in plan["groups"]:
             guests = _guests(images, group)
@@ -197,14 +199,17 @@ def run_shared_campaign(groups: tuple[Path, ...], store: Path, *, repeat: int, k
     _operator()
     if authorized is not True or not isinstance(key, Path):
         raise ConfigurationError("Explicit shared campaign authorization and a private simulator key are required")
-    plan, images, certificate = _inputs(groups, store, repeat, schedule)
-    if _digest(canonical_json(plan)) != plan_sha256:
-        raise ConfigurationError("The reviewed shared campaign plan does not match")
     stopped = {"ok": False, "sessions": [], "recovered": [], "comparisons": [], "plan_sha256": plan_sha256}
     try:
-        with cancellation_signals() as cancel:
-            return _execute(plan, images, certificate, key, private_path(store, "store"), private_path(output, "reports"),
-                            private_path(evidence, "evidence"), stopped, cancel, records_receipt)
+        with ExitStack() as owner:
+            reservations = GuestReservations()
+            plan, images, certificate = _inputs(groups, store, repeat, schedule, reservations, owner)
+            if _digest(canonical_json(plan)) != plan_sha256:
+                raise ConfigurationError("The reviewed shared campaign plan does not match")
+            with cancellation_signals() as cancel:
+                return _execute(plan, images, certificate, key, private_path(store, "store"),
+                                private_path(output, "reports"), private_path(evidence, "evidence"),
+                                stopped, cancel, records_receipt, reservations)
     except RunCancelled:
         return {**stopped, "reason": "cancelled"}
     except _ERRORS as exc:

@@ -17,6 +17,7 @@ from unittest.mock import patch
 from chameleon.application_campaign import _comparison, _write
 from chameleon.application_group import _dispatch
 from chameleon.application_guest import plan_settings
+from chameleon.application_leases import GuestReservations
 from chameleon.application_recovery import lock_root
 from chameleon.application_roster import verify_shared
 from chameleon.application_run import verify_run
@@ -59,12 +60,17 @@ class SharedCampaignTests(unittest.TestCase):
             save(path, canonical_json(dict(version=1, environment="team", certificate=str(root / "cert"),
                                            certificate_sha256="a" * 64, machines=machines)))
         self.changes = {}
-        self.enterContext(patch("chameleon.application_capacity.shared_capacity",
-                                return_value={"estimated_max_guests": 16}))
+        pool = Path(self.enterContext(TemporaryDirectory(dir="/tmp")))
+        self.enterContext(patch("chameleon.application_leases.pool_path", return_value=pool))
+        self.capacity = {"estimated_max_guests": 16}
+        self.enterContext(patch("chameleon.application_capacity.shared_capacity", return_value=self.capacity))
         self.enterContext(patch("chameleon.application_group.prepare_guest", self.prepare))
         self.enterContext(patch("chameleon.application_services.server_context"))
         self.provider = self.enterContext(patch("chameleon.application_run.provision", side_effect=self.provision))
         self.dispatch = self.enterContext(patch("chameleon.shared_campaign._dispatch", wraps=_dispatch))
+
+    def tearDown(self):
+        self.assertEqual(GuestReservations().other_guests(), 0)
 
     def prepare(self, profile, store, pin, *, service, certificate, scheduler, module):
         settings = plan_settings(None, service, scheduler)
@@ -129,6 +135,69 @@ class SharedCampaignTests(unittest.TestCase):
             self.start(plan_sha256=pin)
         self.dispatch.assert_not_called()
         self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_one_roster_reserved_through_both_enrollments_and_session_dispatch(self):
+        observer = GuestReservations()
+        prepared = []
+
+        def prepare(*args, **kwargs):
+            prepared.append(observer.other_guests())
+            return self.prepare(*args, **kwargs)
+
+        def dispatch(*args, **kwargs):
+            self.assertEqual(observer.other_guests(), 3)
+            result = _dispatch(*args, **kwargs)
+            self.assertEqual(observer.other_guests(), 3)
+            self.capacity["estimated_max_guests"] = 2
+            return result
+
+        self.dispatch.side_effect = dispatch
+        with ExitStack() as peer, patch("chameleon.application_group.prepare_guest", side_effect=prepare):
+            GuestReservations().claim(peer, 1)
+            with patch.object(GuestReservations, "claim") as claim:
+                pin = self.preview()["plan_sha256"]
+                claim.assert_not_called()
+            self.assertEqual(prepared, [1] * 4)
+            self.capacity["estimated_max_guests"] = 2
+            with self.assertRaises(ConfigurationError):
+                self.start(plan_sha256=pin)
+            self.assertEqual(prepared, [1] * 4)
+            self.capacity["estimated_max_guests"] = 3
+            result = self.start(plan_sha256=pin)
+            self.assertEqual(prepared, [1] * 4 + [3] * 4)
+            self.assertEqual(observer.other_guests(), 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["admission_check"], "guest-capacity")
+        self.assertEqual(self.dispatch.call_count, 1)
+        self.assertEqual(len(list(self.evidence.iterdir())), 2)
+        self.assertFalse((self.output / "campaign.json").exists())
+
+    def test_variant_preparation_error_releases_whole_roster(self):
+        pin = self.preview()["plan_sha256"]
+
+        def prepare(*args, **kwargs):
+            if kwargs["service"].delay_ms:
+                self.assertEqual(GuestReservations().other_guests(), 2)
+                raise ConfigurationError("bad variant")
+            return self.prepare(*args, **kwargs)
+
+        with patch("chameleon.application_group.prepare_guest", side_effect=prepare):
+            with self.assertRaisesRegex(ConfigurationError, "bad variant"):
+                self.start(plan_sha256=pin)
+        self.dispatch.assert_not_called()
+
+    def test_larger_variant_rejected_before_loading_its_first_image(self):
+        pin = self.preview()["plan_sha256"]
+        candidate = self.groups[1]
+        group = json.loads(candidate.read_bytes())
+        group["machines"].append(dict(group["machines"][0], id="gamma", profile=str(candidate.parent / "gamma.json")))
+        save(candidate, canonical_json(group))
+        with patch("chameleon.application_group.prepare_guest", wraps=self.prepare) as prepare:
+            with self.assertRaises(ConfigurationError):
+                self.start(plan_sha256=pin)
+        prepared = [call.kwargs["service"] for call in prepare.call_args_list]
+        self.assertEqual([(p.machine, p.delay_ms) for p in prepared], [("alpha", 0), ("beta", 0)])
+        self.dispatch.assert_not_called()
 
     def test_bounds_and_incompatible_plans(self):
         for groups in ((), self.groups[:1], self.groups[:1] * 2, self.groups * 5):
