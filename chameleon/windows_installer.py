@@ -95,6 +95,15 @@ class InstallerProfile:
     ) -> "InstallerProfile":
         """Bind a reviewed post-install plan to temporary installer descriptors."""
         plan = read_deployment(path, deployment_sha256)["deployment"]
+        return cls._from_plan(
+            plan, code_fd=code_fd, vars_fd=vars_fd, disk_fd=disk_fd, media_fd=media_fd,
+            monitor_fd=monitor_fd, tpm_fd=tpm_fd,
+        )
+
+    @classmethod
+    def _from_plan(
+        cls, plan: dict, *, code_fd: int, vars_fd: int, disk_fd: int, media_fd: int, monitor_fd: int, tpm_fd: int,
+    ) -> "InstallerProfile":
         files = plan["inputs"]
         return cls(
             plan["vm_uuid"], plan["machine"], plan["vcpus"], plan["memory_mib"], plan["disk_bytes"],
