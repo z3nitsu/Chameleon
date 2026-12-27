@@ -33,6 +33,7 @@ from .controller import Budget, RunCancelled
 from .evidence_manifest import canonical_json
 from .linux_file_publication import rename_noreplace
 from .operator_files import private_path, read_operator_file
+from .qemu_native_firmware import QemuNativeFirmwareError
 from .run_cancellation import cancellation_signals
 
 _RECEIPT_FIELDS = {
@@ -215,6 +216,7 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                 ticket.record_run(run_id)
             budget = Budget(run_id, monotonic() + 45, cancel)
             outcome = "completed"
+            provider_hint = None
             try:
                 if channel:
                     channel.checkpoint = lambda item: save(
@@ -231,8 +233,13 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                 outcome = "cancelled"
             except TimeoutError:
                 outcome = "deadline"
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, RuntimeError, ValueError) as exc:
                 outcome = "provider-error"
+                if isinstance(exc, QemuNativeFirmwareError):
+                    provider_hint = (
+                        "Check the x86-64 Linux boot image. Verify that each of the three firmware ROMs "
+                        "has the enrolled name, SHA-256 digest and owner, one hard link and mode 0444."
+                    )
             raw = _capture(directory, serial, flags)
             if journal_failed.is_set():
                 raise JournalDamage("Journal publication failed during guest execution")
@@ -269,6 +276,7 @@ def _run_prepared(image: GuestImage, store: Path, cancel, channel: ServiceChanne
                     ticket.finalized = True
             return {
                 **{k: v for k, v in receipt.items() if k != "console_lease"},
+                **({"provider_hint": provider_hint} if provider_hint else {}),
                 "recovered": recovered, "stages": list(stages), "receipt_sha256": sha256(data).hexdigest(),
                 "result": None if result is None else {k: v for k, v in result.items() if k != "output_hex"},
             }

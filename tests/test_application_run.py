@@ -21,7 +21,7 @@ from chameleon.application_vm import _argv, _sealed
 from chameleon.config import ConfigurationError
 from chameleon.controller import RunCancelled
 from chameleon.qemu_guard_identity import QemuGuardIdentity
-from chameleon.qemu_native_firmware import NativeQemuFirmware, NATIVE_QEMU_FIRMWARE_FILES
+from chameleon.qemu_native_firmware import NativeQemuFirmware, NATIVE_QEMU_FIRMWARE_FILES, QemuNativeFirmwareError
 
 
 def stage_facts(boot_id="6840b104-2af1-4c25-8f53-bfea46f7876f"):
@@ -172,9 +172,29 @@ class GuestRunTests(unittest.TestCase):
     def test_failed_preflight_with_empty_console_has_verifiable_failure_receipt(self):
         self.launch.side_effect = ConfigurationError("preflight failed")
         result = self.start()
+        self.assertNotIn("provider_hint", result)
         verification = verify_run(self.runs / result["run_id"], result["receipt_sha256"])
         self.assertFalse(verification["run_ok"])
         self.assertEqual(verification["cleanup"], "not-started")
+
+    def test_firmware_failure_hint_is_sanitized_and_excluded_from_receipt(self):
+        self.launch.side_effect = QemuNativeFirmwareError("cannot read /private-roms/secret.bin")
+        result = self.start()
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["outcome"], result["cleanup"]), ("provider-error", "not-started"))
+        self.assertRegex(result["provider_hint"], "(?i)firmware")
+        self.assertIn("0444", result["provider_hint"])
+        self.assertNotIn("private-roms", json.dumps(result))
+        self.assertNotIn("secret.bin", json.dumps(result))
+        directory = self.runs / result["run_id"]
+        receipt = json.loads((directory / "receipt.json").read_bytes())
+        self.assertEqual(set(receipt), {
+            "schema_version", "run_id", "plan_sha256", "console_lease", "ok", "outcome", "cleanup", "result",
+            "console_bytes", "console_sha256", "stages", "started_ns", "finished_ns", "integrity",
+        })
+        verified = verify_run(directory, result["receipt_sha256"])
+        self.assertFalse(verified["run_ok"])
+        self.assertEqual((verified["outcome"], verified["cleanup"]), ("provider-error", "not-started"))
 
     def test_pinned_failure_receipt_cannot_hide_installed_lifecycle_entries(self):
         self.launch.side_effect = ConfigurationError("preflight failed")

@@ -146,6 +146,8 @@ def _execute(plan: dict, images: dict[str, GuestImage], certificate: bytes, key:
                 attempt = checkpoint(result)
                 sessions.append(attempt)
                 for name, member in result["machines"].items():
+                    if "provider_hint" in member:
+                        stopped.setdefault("provider_hints", {})[name] = member["provider_hint"]
                     if member.get("recovered"):
                         stopped["recovered"].append({"machine": name, **member["recovered"]})
                 stopped["reason"] = "checkpoint-failed"

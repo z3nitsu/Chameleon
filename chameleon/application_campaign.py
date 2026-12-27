@@ -280,6 +280,8 @@ def _execute(image: GuestImage, plan: dict, store: Path, output: Path, evidence:
                 if cancel.is_set():
                     return {**stopped, "reason": "cancelled"}
                 result = _run_prepared(current, store, cancel)
+                if "provider_hint" in result:
+                    stopped["provider_hint"] = result["provider_hint"]
                 if result["recovered"]:
                     recovered.append(result["recovered"])
                 attempt = _attempt(result, current.world, result["receipt_sha256"])

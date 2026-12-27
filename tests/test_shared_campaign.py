@@ -26,6 +26,7 @@ from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
 from chameleon.html_report import _verified_html
 from chameleon.linux_file_publication import rename_noreplace
+from chameleon.qemu_native_firmware import QemuNativeFirmwareError
 from chameleon.shared_campaign import plan_shared_campaign, run_shared_campaign, verify_shared_campaign
 from test_application_group import observation
 from test_application_roster import save
@@ -474,6 +475,45 @@ class SharedCampaignTests(unittest.TestCase):
             self.assertEqual(len(receipts), 2)
             for path in receipts:
                 self.assertTrue(verify_run(path.parent, sha256(path.read_bytes()).hexdigest())["ok"])
+
+    def test_firmware_failure_reports_only_a_safe_machine_hint_outside_the_checkpoint(self):
+        private = "/private/secret-firmware/rom.bin"
+
+        def fail(guest, *args):
+            if guest.service.machine == "beta":
+                raise QemuNativeFirmwareError(f"Cannot read {private}")
+            self.provision(guest, *args)
+
+        self.provider.side_effect = fail
+        result = self.start()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "incomplete-session")
+        self.assertEqual(self.dispatch.call_count, 1)
+        self.assertNotIn("secret-firmware", json.dumps(result))
+        self.assertEqual(set(result["provider_hints"]), {"beta"})
+        hint = result["provider_hints"]["beta"]
+        self.assertIsInstance(hint, str)
+        self.assertIn("firmware", hint.lower())
+        self.assertIn("0444", hint)
+        saved = json.loads((self.output / "session-01.json").read_bytes())
+        self.assertEqual(result["sessions"], [saved])
+        self.assertEqual(set(saved), {"plan_sha256", "session", "machines"})
+        self.assertEqual(set(saved["machines"]), {"alpha", "beta"})
+        for member in saved["machines"].values():
+            self.assertEqual(set(member), {
+                "run_id", "receipt_sha256", "run_ok", "outcome", "cleanup", "service_complete",
+            })
+        failed = saved["machines"]["beta"]
+        self.assertEqual((failed["outcome"], failed["cleanup"]), ("provider-error", "not-started"))
+        raw = (self.runs["beta"] / failed["run_id"] / "receipt.json").read_bytes()
+        self.assertEqual(sha256(raw).hexdigest(), failed["receipt_sha256"])
+        self.assertNotIn(b"secret-firmware", raw)
+        self.assertEqual(set(json.loads(raw)), {
+            "schema_version", "run_id", "plan_sha256", "console_lease", "ok", "outcome", "cleanup", "result",
+            "console_bytes", "console_sha256", "stages", "started_ns", "finished_ns", "service_session", "integrity",
+        })
+        self.assertEqual(list(self.evidence.iterdir()), [])
+        self.assertFalse((self.output / "campaign.json").exists())
 
     def test_unconfirmed_member_blocks_the_whole_session_before_export(self):
         def unresolved(*args, **kwargs):

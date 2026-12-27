@@ -22,6 +22,7 @@ from chameleon.comparison_verification import verify_comparison_report
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
 from chameleon.html_report import _verified_html
+from chameleon.qemu_native_firmware import QemuNativeFirmwareError
 from test_application_run import image, stage_facts
 from test_application_trace import journal
 from test_application_worlds import world_console
@@ -283,10 +284,31 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual([run["exit_code"] for run in report["candidate"]["runs"]], [7, 7])
         self.assertEqual([run["outcome"] for run in report["candidate"]["runs"]], ["failed", "failed"])
 
+    def test_firmware_failure_hint_is_sanitized_and_excluded_from_checkpoint(self):
+        self.provider.side_effect = QemuNativeFirmwareError("cannot read /private-roms/secret.bin")
+        result = self.start()
+        self.provider.assert_called_once()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "incomplete-run")
+        self.assertRegex(result["provider_hint"], "(?i)firmware")
+        self.assertIn("0444", result["provider_hint"])
+        self.assertNotIn("private-roms", json.dumps(result))
+        self.assertNotIn("secret.bin", json.dumps(result))
+        attempt = json.loads((self.output / "attempt-01.json").read_bytes())
+        self.assertEqual(result["runs"], [attempt])
+        self.assertEqual(set(attempt), {
+            "run_id", "plan_sha256", "outcome", "cleanup", "world", "run_ok", "receipt_sha256",
+        })
+        self.assertFalse(attempt["run_ok"])
+        self.assertEqual((attempt["outcome"], attempt["cleanup"]), ("provider-error", "not-started"))
+        verified = verify_run(self.runs / attempt["run_id"], attempt["receipt_sha256"])
+        self.assertEqual((verified["outcome"], verified["cleanup"]), ("provider-error", "not-started"))
+
     def test_invalid_console_stops_campaign_and_preserves_the_failed_journal(self):
         with patch.object(self, "console", side_effect=[world_console(), b"incomplete"]):
             result = self.start()
         self.assertFalse(result["ok"])
+        self.assertNotIn("provider_hint", result)
         self.assertEqual(len(result["runs"]), 2)
         self.assertEqual(self.provider.call_count, 2)
         self.assertFalse((self.output / "campaign.json").exists())

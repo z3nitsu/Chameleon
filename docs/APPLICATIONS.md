@@ -64,6 +64,10 @@ For nested KVM qualification the outer VM needs working KVM access for the unpri
 
 Use a trusted x86-64 Linux bzImage supporting direct boot, uncompressed initramfs, serial console, procfs, sysfs, tmpfs, inotify, IPv6, routing netlink and ACPI poweroff. Prepare a separate protected firmware directory containing only `bios-256k.bin`, `kvmvapic.bin` and `linuxboot_dma.bin`. Each must be a single-link regular file with mode 0444 owned by the enrolled directory owner. Review their package provenance and SHA-256 values.
 
+If boot image or firmware verification fails, the live run and standalone campaign responses include a `provider_hint`. Shared runs show the hint on the affected machine, and shared campaigns list them by machine in `provider_hints`. Check the three ROMs even if `application check-host` passed. A private copy made with mode 0600 will fail the firmware check. Verify the source and digest before preparing a replacement copy with mode 0444.
+
+The hint is diagnostic only. Read each receipt's outcome and cleanup state before retrying. Preserve the interrupted output and use a fresh campaign output directory. Hints are excluded from receipts and campaign checkpoints.
+
 From the repository root, build the [guest supervisor](../fixtures/application_init.c) and [harmless example](../fixtures/application_example.c) into a new private directory. A static C toolchain is required. The example checks the guest credentials and writes `guest-only-ok` followed by a newline.
 
 ```sh
