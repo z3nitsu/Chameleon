@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Bind one private, writable Windows restore before handing it to a provider."""
+
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import stat
+
+from . import boot_artifacts as boot
+from . import windows_snapshot as cold
+from .config import ConfigurationError
+from .controller import Budget
+from .evidence_manifest import canonical_json
+from .windows_deployment import read_deployment
+from .windows_gpt import inspect_gpt
+from .windows_installer import RestoredProfile
+from .windows_installer_files import _channel, _check_budget, _file_states, _verify_bytes
+
+
+_MARKER = ".chameleon-restore.json"
+_EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+_BASIC_DATA = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+_ERROR = "Windows restore is unsafe, already claimed or inconsistent with the pinned state"
+
+
+def _require(condition: bool) -> None:
+    if not condition:
+        raise ConfigurationError(_ERROR)
+
+
+def _channels(profile: RestoredProfile) -> tuple[tuple[int, int], tuple[int, int]]:
+    channels = (_channel(profile.monitor_fd), _channel(profile.tpm_fd))
+    _require(channels[0] != channels[1])
+    return channels
+
+
+@dataclass(frozen=True, slots=True)
+class RestoredFiles:
+    """Keep the context open through confirmed retirement of QEMU and the TPM."""
+
+    profile: RestoredProfile
+    _chain: list[boot._Directory]
+    _files: dict[str, cold._File]
+    _states: tuple[tuple[int, ...], ...]
+    _peers: tuple[tuple[int, int], tuple[int, int]]
+
+    @property
+    def state_fd(self) -> int:
+        """Directory descriptor for the TPM child's inherited state directory."""
+        return self._chain[-1].fd
+
+    def _check(self, *, handoff: bool) -> None:
+        import fcntl
+
+        directory = self.state_fd
+        boot._check_chain(self._chain, exact_private=False)
+        names = cold._inventory(directory, extra=_MARKER)
+        if handoff and ".lock" in names:
+            lock = boot._entry_stat(".lock", directory)
+            _require(stat.S_ISREG(lock.st_mode) and stat.S_IMODE(lock.st_mode) == 0o600
+                     and lock.st_uid == os.geteuid() and lock.st_dev == os.fstat(directory).st_dev
+                     and lock.st_nlink == 1 and lock.st_size == 0)
+            names.remove(".lock")
+        _require(names == self._files.keys())
+        for name, item in self._files.items():
+            item.check(directory, name)
+        _require(_file_states(self.profile) == self._states)
+        # A fresh open of the same inode would pass metadata checks. Reassert
+        # each lease while a separate duplicate still owns the original lock.
+        for fd in (directory, self.profile.disk_fd, self.profile.vars_fd):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not handoff:
+            _require(_channels(self.profile) == self._peers)
+
+    def recheck(self) -> None:
+        """Verify paths, files and unused channels before child handoff."""
+        try:
+            self._check(handoff=False)
+        except (boot.BootArtifactError, OSError):
+            raise ConfigurationError(_ERROR) from None
+
+    def recheck_files(self) -> None:
+        """Revalidate prelaunch storage. The controller verifies live channel peers."""
+        try:
+            self._check(handoff=True)
+        except (boot.BootArtifactError, OSError):
+            raise ConfigurationError(_ERROR) from None
+
+
+def _claim(
+    stack: ExitStack, state: str, plan: dict, deployment_sha256: str, snapshot_sha256: str,
+    code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget,
+) -> RestoredFiles:
+    import fcntl
+
+    dirs, flags = boot._linux_flags()
+    chain = boot._directory_chain(str(cold._path(state)), os.geteuid(), dirs, stack)
+    root = chain[-1]
+    _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
+    files = cold._open_state(stack, root.fd, flags, 0o600, capture=False, exclusive=True)
+    profile = RestoredProfile._from_plan(
+        plan, code_fd=code_fd, vars_fd=files["uefi-vars.fd"].fd, disk_fd=files["disk.raw"].fd,
+        monitor_fd=monitor_fd, tpm_fd=tpm_fd,
+    )
+    for fd in (root.fd, profile.disk_fd, profile.vars_fd):
+        stack.callback(os.close, os.dup(fd))
+    pinned = RestoredFiles(profile, chain, files, _file_states(profile), _channels(profile))
+    _verify_bytes(code_fd, profile.code_bytes, plan["inputs"]["uefi_code"]["sha256"], budget)
+    _, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
+    _require(actual == snapshot_sha256)
+    layout = inspect_gpt(profile.disk_fd, profile.disk_bytes)
+    _require({_EFI, _BASIC_DATA} <= {part["type_guid"] for part in layout})
+    pinned.recheck()
+    boot._check_chain(chain)
+    budget.check()
+
+    # Consume the restore before exposing any descriptors. Even a partial marker
+    # prevents a retry after a crash or an unconfirmed directory sync.
+    record = canonical_json({
+        "schema_version": 1, "kind": "windows-restore-claim", "run_id": budget.run_id,
+        "vm_uuid": profile.vm_uuid, "deployment_sha256": deployment_sha256, "snapshot_sha256": snapshot_sha256,
+        "device": root.initial.st_dev, "inode": root.initial.st_ino,
+    })
+    fd = cold._open(stack, root.fd, _MARKER, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL)
+    cold._write_bytes(fd, record, budget)
+    os.fchmod(fd, 0o400)
+    os.fsync(fd)
+    os.fsync(root.fd)
+    info = os.fstat(fd)
+    _require(info.st_nlink == 1 and os.pread(fd, len(record) + 1, 0) == record)
+    files[_MARKER] = cold._File(fd, info)
+
+    # QEMU acquires its own byte-range locks. Retain the exclusive flock on
+    # the restore directory and every original file until both children exit.
+    for file in (profile.disk_fd, profile.vars_fd):
+        os.lseek(file, 0, os.SEEK_SET)
+        fcntl.lockf(file, fcntl.LOCK_UN)
+    pinned.recheck()
+    budget.check()
+    return pinned
+
+
+@contextmanager
+def claim_restored_files(
+    state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, *,
+    code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget,
+) -> Iterator[RestoredFiles]:
+    """Consume one fresh v2 restore. The caller owns the firmware and channel FDs."""
+    _check_budget(budget)
+    _require(type(budget.run_id) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", budget.run_id) is not None)
+    _require(type(snapshot_sha256) is str and boot._SHA256.fullmatch(snapshot_sha256) is not None)
+    plan = read_deployment(deployment, deployment_sha256)["deployment"]
+    with ExitStack() as stack:
+        try:
+            pinned = _claim(stack, state, plan, deployment_sha256, snapshot_sha256, code_fd, monitor_fd, tpm_fd, budget)
+        except TimeoutError:
+            raise
+        except (boot.BootArtifactError, OSError, OverflowError, ValueError):
+            raise ConfigurationError(_ERROR) from None
+        yield pinned

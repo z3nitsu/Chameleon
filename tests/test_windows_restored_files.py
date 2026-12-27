@@ -1,0 +1,251 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Claim synthetic, CLI-restored Windows state without starting a guest or TPM."""
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
+import unittest
+from unittest.mock import patch
+
+from chameleon.config import ConfigurationError
+from chameleon.controller import Budget, RunCancelled
+from chameleon.evidence_manifest import canonical_json
+from chameleon.windows_installer import RestoredProfile
+from test_windows_deployment import MACHINE, VM_UUID, invoke
+from test_windows_gpt import disk, entries
+from test_windows_installer_files import CODE, MEDIA, VARS
+
+
+STATE = {"disk.raw": bytes(disk()), "uefi-vars.fd": b"v" * len(VARS), "tpm2-00.permall": b"private-tpm"}
+MARKER = ".chameleon-restore.json"
+
+
+def write(path, data, mode=0o600):
+    path.write_bytes(data)
+    path.chmod(mode)
+    return path
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
+class WindowsRestoredFileTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-restored-"))).resolve()
+        args = ["plan-deployment", "--vm-uuid", VM_UUID, "--machine", MACHINE, "--vcpus", "2",
+                "--memory-mib", "4096", "--disk-bytes", str(len(STATE["disk.raw"]))]
+        for role, raw in (("media", MEDIA), ("uefi-code", CODE), ("uefi-vars", VARS)):
+            args.extend(("--" + role, write(self.root / role, raw, 0o400), sha256(raw).hexdigest()))
+        plan = invoke(*args)
+        self.plan = write(self.root / "deployment.json", canonical_json(plan))
+        self.pin = plan["deployment_sha256"]
+        self.binding = ["--deployment", self.plan, "--deployment-sha256", self.pin]
+        source, self.cold = self.root / "source", self.root / "cold"
+        source.mkdir(mode=0o700)
+        for name, raw in STATE.items():
+            write(source / name, raw)
+        self.snapshot = invoke("capture-snapshot", source, self.cold, *self.binding)["snapshot_sha256"]
+        self.state = self.restore("copy")
+        self.fds = {
+            "code_fd": self.enterContext((self.root / "uefi-code").open("rb")).fileno(),
+            "monitor_fd": self.channel(), "tpm_fd": self.channel(),
+        }
+
+    def restore(self, name):
+        target = self.root / name
+        invoke("restore-snapshot", self.cold, target, *self.binding, "--snapshot-sha256", self.snapshot)
+        return target
+
+    def channel(self):
+        endpoint, peer = socket.socketpair(socket.AF_UNIX)
+        self.enterContext(peer)
+        return self.enterContext(endpoint).fileno()
+
+    def claim(self, **overrides):
+        from chameleon.windows_restored_files import claim_restored_files
+
+        options = dict(self.fds, deployment_sha256=self.pin, snapshot_sha256=self.snapshot,
+                       budget=Budget("restore-test", monotonic() + 30))
+        return claim_restored_files(str(self.state), self.plan, **(options | overrides))
+
+    def reject_unclaimed(self, **overrides):
+        with self.assertRaises(ConfigurationError), self.claim(**overrides):
+            self.fail("invalid state claimed")
+        self.assertEqual({path.name for path in self.state.iterdir()}, STATE.keys())
+
+    def test_pinned_descriptors_exclusive_claim_and_durable_single_use(self):
+        original = {role: os.fstat(fd) for role, fd in self.fds.items()}
+        os.lseek(self.fds["code_fd"], 17, os.SEEK_SET)
+        with self.claim() as claimed:
+            p = claimed.profile
+            self.assertEqual(p, RestoredProfile(
+                VM_UUID, MACHINE, 2, 4096, len(STATE["disk.raw"]), len(CODE), len(VARS),
+                vars_fd=p.vars_fd, disk_fd=p.disk_fd, **self.fds,
+            ))
+            self.assertTrue(os.path.samestat(os.fstat(claimed.state_fd), self.state.stat()))
+            for name, fd in (("disk.raw", p.disk_fd), ("uefi-vars.fd", p.vars_fd)):
+                self.assertTrue(os.path.samestat(os.fstat(fd), (self.state / name).stat()))
+                self.assertEqual(os.pread(fd, len(STATE[name]), 0), STATE[name])
+            marker = (self.state / MARKER).read_bytes()
+            record = json.loads(marker)
+            self.assertEqual(record["run_id"], "restore-test")
+            self.assertEqual(record["vm_uuid"], VM_UUID)
+            self.assertEqual(record["snapshot_sha256"], self.snapshot)
+            self.assertEqual(record["deployment_sha256"], self.pin)
+            self.assertEqual((record["device"], record["inode"]), (self.state.stat().st_dev, self.state.stat().st_ino))
+            claimed.recheck()
+            with self.assertRaises(ConfigurationError), self.claim():
+                self.fail("concurrent claim admitted")
+        for fd in (claimed.state_fd, p.disk_fd, p.vars_fd):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        for role, fd in self.fds.items():
+            self.assertTrue(os.path.samestat(original[role], os.fstat(fd)))
+        self.assertEqual(os.lseek(self.fds["code_fd"], 0, os.SEEK_CUR), 17)
+        with self.assertRaises(ConfigurationError), self.claim():
+            self.fail("retired copy reused")
+        self.assertEqual((self.state / MARKER).read_bytes(), marker)
+        self.state = self.restore("fresh")
+        with self.claim() as fresh:
+            fresh.recheck()
+
+    def test_failed_pins_and_invalid_channels_do_not_consume_the_copy(self):
+        self.reject_unclaimed(deployment_sha256="0" * 64)
+        self.reject_unclaimed(snapshot_sha256="0" * 64)
+        self.reject_unclaimed(tpm_fd=self.fds["monitor_fd"])
+        other = write(self.root / "wrong-code", b"x" * len(CODE), 0o400)
+        with other.open("rb") as firmware:
+            self.reject_unclaimed(code_fd=firmware.fileno())
+        with self.claim() as current:
+            current.recheck()
+
+    def test_each_snapshot_file_must_match_before_publication(self):
+        for name, raw in STATE.items():
+            with self.subTest(name=name):
+                path = self.state / name
+                changed = bytearray(raw)
+                changed[len(raw) // 2] ^= 1  # Leave GPT metadata intact.
+                path.write_bytes(changed)
+                self.reject_unclaimed()
+                path.write_bytes(raw)
+
+    def test_extra_files_and_stale_tpm_lock_are_rejected_before_claim(self):
+        for name in ("extra", ".lock"):
+            with self.subTest(name=name):
+                path = write(self.state / name, b"")
+                with self.assertRaises(ConfigurationError), self.claim():
+                    self.fail("unexpected file admitted")
+                self.assertFalse((self.state / MARKER).exists())
+                self.assertEqual(path.read_bytes(), b"")
+                path.unlink()
+
+    def test_channel_handoff_and_private_empty_tpm_lock_before_resume(self):
+        endpoint, peer = socket.socketpair(socket.AF_UNIX)
+        with endpoint, peer, self.claim(tpm_fd=endpoint.fileno()) as claimed:
+            claimed.recheck()
+            endpoint.close()
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck()
+            lock = write(self.state / ".lock", b"")
+            claimed.recheck_files()
+            lock.write_bytes(b"x")
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck_files()
+
+    def test_substituted_channel_and_equal_content_code_descriptor_are_detected(self):
+        other = write(self.root / "other-code", CODE, 0o400)
+        with other.open("rb") as firmware, self.claim() as claimed:
+            os.dup2(self.channel(), self.fds["monitor_fd"], inheritable=False)
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck()
+            claimed.recheck_files()
+            os.dup2(firmware.fileno(), self.fds["code_fd"], inheritable=False)
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck_files()
+
+    def test_same_size_drift_or_extra_file_after_claim_blocks_resume(self):
+        for i, name in enumerate((*STATE, "extra")):
+            with self.subTest(name=name):
+                self.state = self.restore(f"copy-{i}")
+                with self.claim() as claimed:
+                    claimed.recheck_files()
+                    path = self.state / name
+                    write(path, b"x" * len(STATE.get(name, b"x")))
+                    with self.assertRaises(ConfigurationError):
+                        claimed.recheck_files()
+
+    def test_cancelled_or_expired_verification_leaves_no_marker(self):
+        cancel = Event()
+        cancel.set()
+        for error, budget in ((TimeoutError, Budget("early", monotonic() - 1)),
+                              (RunCancelled, Budget("cancelled", monotonic() + 30, cancel))):
+            with self.subTest(error=error), self.assertRaises(error), self.claim(budget=budget):
+                self.fail("invalid budget admitted")
+        self.assertFalse((self.state / MARKER).exists())
+
+    def test_failed_directory_sync_preserves_claim_without_yielding(self):
+        with patch("os.fsync", side_effect=[None, OSError("writeback failed")]) as sync:
+            with self.assertRaises(ConfigurationError), self.claim():
+                self.fail("unconfirmed claim admitted")
+            self.assertEqual(sync.call_count, 2)
+        self.assertTrue((self.state / MARKER).exists())
+        with self.assertRaises(ConfigurationError), self.claim():
+            self.fail("uncertain claim reused")
+
+    def test_parent_rename_or_removed_claim_invalidates_handoff(self):
+        with self.claim() as claimed:
+            moved = self.root / "moved"
+            self.state.rename(moved)
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck_files()
+            moved.rename(self.state)
+            (self.state / MARKER).unlink()
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck_files()
+
+    def test_caller_failure_propagates_and_does_not_free_the_copy_for_reuse(self):
+        with self.assertRaisesRegex(OSError, "child failed"), self.claim():
+            raise OSError("child failed")
+        self.assertTrue((self.state / MARKER).exists())
+        with self.assertRaises(ConfigurationError), self.claim():
+            self.fail("aborted claim reused")
+
+    def test_reopening_the_same_inode_cannot_displace_the_original_lease(self):
+        import fcntl
+
+        for name, role in (("disk.raw", "disk_fd"), ("uefi-vars.fd", "vars_fd"), (".", "state_fd")):
+            with self.subTest(role=role):
+                self.state = self.restore(role)
+                with self.claim() as claimed:
+                    fd = claimed.state_fd if role == "state_fd" else getattr(claimed.profile, role)
+                    other = os.open(self.state / name, os.O_RDONLY if role == "state_fd" else os.O_RDWR)
+                    try:
+                        os.dup2(other, fd, inheritable=False)
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        with self.assertRaises(ConfigurationError):
+                            claimed.recheck_files()
+                    finally:
+                        os.close(other)
+
+    def test_invalid_or_unbounded_deadlines_and_invalid_run_id_leave_no_marker(self):
+        for value in (float("nan"), float("inf"), 10**400, monotonic() + 8000):
+            with self.subTest(deadline=value):
+                self.reject_unclaimed(budget=Budget("restore", value))
+        self.reject_unclaimed(budget=Budget("../invalid", monotonic() + 30))
+
+    def test_matching_pin_with_missing_boot_or_data_partition_is_insufficient(self):
+        for index in (0, 127):
+            with self.subTest(index=index):
+                table = entries()
+                table[index * 128:(index + 1) * 128] = bytes(128)
+                source = self.root / "source"
+                write(source / "disk.raw", disk(table))
+                self.cold = self.root / f"cold-{index}"
+                self.snapshot = invoke("capture-snapshot", source, self.cold, *self.binding)["snapshot_sha256"]
+                self.state = self.restore(f"nonbootable-{index}")
+                self.reject_unclaimed()

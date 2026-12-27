@@ -92,6 +92,11 @@ class WindowsInstallerFileTests(unittest.TestCase):
                 if role in self.paths:
                     self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), 17)
 
+    def test_rejects_unbounded_deadlines_without_converting_large_integers(self):
+        for value in (float("inf"), float("nan"), 10**400, monotonic() + 8000):
+            with self.subTest(deadline=value), self.assertRaises(ConfigurationError):
+                self.pin(budget=Budget("installer", value))
+
     def test_wrong_deployment_pin_and_expired_budget(self):
         with self.assertRaises(ConfigurationError):
             self.pin(deployment_sha256="0" * 64)

@@ -47,11 +47,11 @@ def _open(stack: ExitStack, parent: int, name: str, flags: int) -> int:
     return fd
 
 
-def _inventory(directory: int) -> set[str]:
+def _inventory(directory: int, *, extra: str | None = None) -> set[str]:
     found = set()
     with os.scandir(directory) as entries:
         for entry in entries:
-            _require(entry.name in _LIMITS or entry.name == ".lock")
+            _require(entry.name in _LIMITS or entry.name in (".lock", extra))
             _require(entry.name not in found)
             found.add(entry.name)
     return found
@@ -78,10 +78,13 @@ def _check_set(directory: int, files: dict[str, _File]) -> None:
         item.check(directory, name)
 
 
-def _open_state(stack: ExitStack, directory: int, flags: int, mode: int, *, capture: bool) -> dict[str, _File]:
+def _open_state(
+    stack: ExitStack, directory: int, flags: int, mode: int, *, capture: bool, exclusive: bool = False,
+) -> dict[str, _File]:
     import fcntl
 
-    fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    lock = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    fcntl.flock(directory, lock | fcntl.LOCK_NB)
     names = _inventory(directory)
     _require(names == _LIMITS.keys() or (capture and names == {*_LIMITS, ".lock"}))
     files = {}
@@ -94,11 +97,12 @@ def _open_state(stack: ExitStack, directory: int, flags: int, mode: int, *, capt
             _require(info.st_size == 0)
         else:
             _require(0 < info.st_size <= _LIMITS[name] and (name != "disk.raw" or info.st_size % 512 == 0))
-        fd = _open(stack, directory, name, flags)
+        writable = exclusive and name in ("disk.raw", "uefi-vars.fd")
+        fd = _open(stack, directory, name, (flags & ~os.O_ACCMODE) | os.O_RDWR if writable else flags)
         files[name] = _File(fd, info)
         files[name].check(directory, name)
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, lock | fcntl.LOCK_NB)
+        fcntl.lockf(fd, (fcntl.LOCK_EX if writable else fcntl.LOCK_SH) | fcntl.LOCK_NB)
     return files
 
 
@@ -269,6 +273,23 @@ def prepare_install(
     }
 
 
+def _snapshot_manifest(
+    files: dict[str, _File], plan: dict | None, deployment_sha256: str, budget: Budget,
+) -> tuple[dict, str]:
+    if plan is not None and (
+        files["disk.raw"].info.st_size != plan["disk_bytes"]
+        or files["uefi-vars.fd"].info.st_size != plan["inputs"]["uefi_vars"]["bytes"]
+    ):
+        raise ConfigurationError("Windows disk or variable store size differs from the pinned deployment")
+    hashes = {name: files[name].digest(budget) for name in _LIMITS}
+    inventory = {name: {"bytes": files[name].info.st_size, "sha256": hashes[name]} for name in _LIMITS}
+    # Include the binding mode in the digest so a restore cannot drop the plan check.
+    manifest = {"schema_version": 2 if plan is not None else 1, "kind": "windows-cold-snapshot",
+                "deployment_sha256": deployment_sha256, "files": inventory}
+    digest = sha256(canonical_json(manifest)).hexdigest()
+    return manifest, digest
+
+
 def windows_snapshot(
     action: Literal["capture-snapshot", "restore-snapshot", "verify-snapshot"], source: str, *,
     deployment_sha256: str, deployment: Path | None = None, destination: str | None = None,
@@ -303,17 +324,7 @@ def windows_snapshot(
             root = chain[-1]
             _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
             files = _open_state(stack, root.fd, flags, 0o600 if capture or restored else 0o400, capture=capture)
-            if plan is not None and (
-                files["disk.raw"].info.st_size != plan["disk_bytes"]
-                or files["uefi-vars.fd"].info.st_size != plan["inputs"]["uefi_vars"]["bytes"]
-            ):
-                raise ConfigurationError("Windows disk or variable store size differs from the pinned deployment")
-            hashes = {name: files[name].digest(budget) for name in _LIMITS}
-            inventory = {name: {"bytes": files[name].info.st_size, "sha256": hashes[name]} for name in _LIMITS}
-            # Include the binding mode in the digest so a restore cannot drop the plan check.
-            manifest = {"schema_version": 2 if plan is not None else 1, "kind": "windows-cold-snapshot",
-                        "deployment_sha256": deployment_sha256, "files": inventory}
-            digest = sha256(canonical_json(manifest)).hexdigest()
+            manifest, digest = _snapshot_manifest(files, plan, deployment_sha256, budget)
             _check_set(root.fd, files)
             boot._check_chain(chain)
             budget.check()
@@ -322,7 +333,7 @@ def windows_snapshot(
             if inspect_gpt:
                 disk = files["disk.raw"]
                 inspection["gpt"] = {
-                    "sector_bytes": windows_gpt.SECTOR_BYTES, "disk_sha256": hashes["disk.raw"],
+                    "sector_bytes": windows_gpt.SECTOR_BYTES, "disk_sha256": manifest["files"]["disk.raw"]["sha256"],
                     "partitions": windows_gpt.inspect_gpt(disk.fd, disk.info.st_size),
                 }
                 _check_set(root.fd, files)
@@ -330,7 +341,8 @@ def windows_snapshot(
                 budget.check()
             if target is not None:
                 outputs = {
-                    name: _Output(files[name].info.st_size, partial(_copy, files[name], budget=budget), hashes[name])
+                    name: _Output(files[name].info.st_size, partial(_copy, files[name], budget=budget),
+                                  manifest["files"][name]["sha256"])
                     for name in _LIMITS
                 }
                 _publish(stack, target, 0o400 if capture else 0o600, outputs, budget, source=(chain, files))

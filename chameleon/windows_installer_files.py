@@ -3,18 +3,20 @@
 
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from math import isfinite
+from math import inf
 import os
 from pathlib import Path
 import socket
 import stat
 import struct
+from threading import Event
+from time import monotonic
 
 from .boot_artifacts import _state
 from .config import ConfigurationError
 from .controller import Budget
 from .windows_deployment import read_deployment
-from .windows_installer import InstallerProfile, SetupDisc
+from .windows_installer import InstallerProfile, RestoredProfile, SetupDisc
 
 
 _ERROR = "Windows installer descriptors are unsafe, changed or inconsistent with the deployment"
@@ -23,6 +25,13 @@ _ERROR = "Windows installer descriptors are unsafe, changed or inconsistent with
 def _require(condition: bool) -> None:
     if not condition:
         raise ConfigurationError(_ERROR)
+
+
+def _check_budget(budget: Budget) -> None:
+    _require(type(budget) is Budget and type(budget.deadline) in (int, float)
+             and -inf < budget.deadline <= monotonic() + 7200
+             and (budget.cancellation is None or type(budget.cancellation) is Event))
+    budget.check()
 
 
 def _channel(fd: int) -> tuple[int, int]:
@@ -42,16 +51,15 @@ def _channel(fd: int) -> tuple[int, int]:
         raise ConfigurationError(_ERROR)
 
 
-def _file_states(profile: InstallerProfile) -> tuple[tuple[int, ...], ...]:
+def _file_states(profile: InstallerProfile | RestoredProfile) -> tuple[tuple[int, ...], ...]:
     import fcntl
 
     states = []
     expected = [
         (profile.code_fd, profile.code_bytes, False), (profile.vars_fd, profile.vars_bytes, True),
-        (profile.disk_fd, profile.disk_bytes, True), (profile.media_fd, profile.media_bytes, False),
+        (profile.disk_fd, profile.disk_bytes, True),
     ]
-    if profile.answer is not None:
-        expected.append((profile.answer.fd, profile.answer.size, False))
+    expected.extend((fd, size, False) for _, _, fd, size in profile._optical())
     for fd, size, writable in expected:
         info = os.fstat(fd)
         flags = fcntl.fcntl(fd, fcntl.F_GETFL)
@@ -110,8 +118,7 @@ def pin_installer_files(
     monitor_fd: int, tpm_fd: int, budget: Budget, answer: SetupDisc | None = None,
 ) -> InstallerFiles:
     """Verify pre-opened Setup inputs without taking ownership or changing file offsets."""
-    _require(type(budget) is Budget and type(budget.deadline) in (int, float) and isfinite(budget.deadline))
-    budget.check()
+    _check_budget(budget)
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     try:
         profile = InstallerProfile._from_plan(
