@@ -14,10 +14,10 @@ from .evidence import EvidenceWriter
 from .evidence_manifest import (
     MAX_EVENT_BYTES, MAX_EVENT_LOG_BYTES, WINDOWS_CONTEXT, WINDOWS_FIXTURE, WINDOWS_KINDS, WINDOWS_NOTICE, WINDOWS_TRACE,
     CoverageRecord, CoverageStatus,
-    EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _utc, canonical_json,
+    EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _SHA256, _utc, canonical_json,
 )
-from .local_input import local_evidence_root
-from .windows_trace import parse_windows_trace, selected_record
+from .local_input import local_evidence_root, read_local_input
+from .windows_trace import MAX_TRACE_BYTES, parse_windows_trace, selected_record
 from .worlds import validate_world
 
 
@@ -158,6 +158,14 @@ def select_saved_archive(context: bytes, archive: Path, *, context_sha256: str) 
     return _selection(data, xml, context_sha256)
 
 
+def select_source(context: bytes, source: Path, *, context_sha256: str, archive: bool) -> ProcessSelection:
+    """Use the same local input checks and projection for import and later reproduction."""
+    if archive:
+        return select_saved_archive(context, source, context_sha256=context_sha256)
+    raw = read_local_input(source, limit=MAX_TRACE_BYTES, label="Windows trace")
+    return select_windows_process(context, raw, context_sha256=context_sha256)
+
+
 def _selection(data: dict, trace: bytes, context_sha256: str) -> ProcessSelection:
     from .windows_sysmon import select_process
 
@@ -166,6 +174,36 @@ def _selection(data: dict, trace: bytes, context_sha256: str) -> ProcessSelectio
     selected, ranges, total = select_process(trace, xml_context)
     derived = canonical_json(xml_context | {"trace_sha256": sha256(selected).hexdigest()})
     return ProcessSelection(derived, selected, ranges, total, context_sha256, data["trace_sha256"], rendered)
+
+
+def check_sysmon_source(
+    manifest: EvidenceManifest, events: tuple[Event, ...], context_path: Path, context_sha256: str, source: Path,
+    *, rendered_xml_sha256: str | None, sequence: int | None,
+) -> dict[str, object]:
+    """Reproduce the two artifacts of an already verified Sysmon timeline from an independent source."""
+    if manifest.run.fixture_id != WINDOWS_FIXTURE or manifest.run.collectors != ((WINDOWS_TRACE, "2"),):
+        raise EvidenceError("Source verification requires a Sysmon version 2 trace")
+    if rendered_xml_sha256 is not None and (
+        type(rendered_xml_sha256) is not str or not _SHA256.fullmatch(rendered_xml_sha256)
+    ):
+        raise EvidenceError("Invalid rendered Windows XML SHA-256")
+    context = read_local_input(context_path, limit=MAX_CONFIG_BYTES, label="Windows context")
+    selected = select_source(context, source, context_sha256=context_sha256, archive=rendered_xml_sha256 is not None)
+    if selected.rendered_xml_sha256 != rendered_xml_sha256:
+        raise EvidenceError("Rendered Windows XML differs from the original query result")
+    # The original context and mixed source are intentionally external. Both derived
+    # artifacts must match, even if an alternate projection yields identical events.
+    if {a.artifact_id: a.sha256 for a in manifest.artifacts} != {
+        WINDOWS_CONTEXT: sha256(selected.context).hexdigest(), WINDOWS_TRACE: sha256(selected.trace).hexdigest(),
+    }:
+        raise EvidenceError("Windows source does not reproduce the sealed context and trace")
+    result = selected.receipt(sequence)
+    if sequence is not None:
+        event = next((e for e in events if e.source_sequence == sequence), None)
+        if event is None:
+            raise EvidenceError("Selected record is missing from the verified timeline")
+        result["selected_ref"] = event.raw_ref.to_dict()
+    return result
 
 
 def _project(

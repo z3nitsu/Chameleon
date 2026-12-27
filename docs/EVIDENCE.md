@@ -164,9 +164,9 @@ chameleon evidence import-windows-trace "$ROOT" context.json source.xml \
 
 Both commands check the source digest, framing, provider, computer, record order and process identifiers across the entire input. The same size and record limits apply before filtering. The selector ignores other process GUIDs even if their PIDs or image names match. Only the selected records undergo operation-specific validation. A missing process start, a changed identity, a selected event after exit or an invalid selected record fails the whole operation. Without the flag the reader still rejects a mixed export.
 
-The bundle retains a new `<Events>` wrapper around the exact selected elements and a canonical context with the new trace digest. The top-level `context_sha256` and `trace_sha256` identify those retained artifacts. The `selection` receipt records the input digests and counts before and after filtering. Save that receipt independently with the mixed source. To reproduce the selection, repeat the preview with the original pins and compare both output digests against the sealed manifest.
+The bundle retains a new `<Events>` wrapper around the exact selected elements and a canonical context with the new trace digest. The top-level `context_sha256` and `trace_sha256` identify those retained artifacts. The `selection` receipt records the input digests and counts before and after filtering. Save the receipt independently for [source verification](#reproduce-a-windows-selection).
 
-For a requested record, `source_ref` addresses the original input and `event.raw_ref` addresses the retained XML. Both refer to the same element bytes. A sequence belonging to another process is rejected. Bundle verification checks the retained selection only. It cannot recover excluded events or prove that the original export was complete.
+For a requested preview record, `source_ref` addresses the original input and `event.raw_ref` addresses the retained XML. Both refer to the same element bytes. A sequence belonging to another process is rejected. Ordinary bundle verification checks the retained selection only. It cannot recover excluded events or prove that the original export was complete.
 
 ### Read a saved Sysmon EVTX archive on Windows
 
@@ -186,6 +186,26 @@ The reader checks the binary digest before and after a [file-only Windows query]
 Keep the archive, the input context and the selection receipt together. `selection.source_trace_sha256` identifies the archive. `selection.rendered_xml_sha256` identifies the wrapped query result. The top-level digests identify the selected XML and derived context in the portable bundle. With `--sequence`, `rendered_xml_ref` locates the event within the rendered XML and `event.raw_ref` locates it in the selected XML. Neither offset addresses the binary archive. The preview returns the rendered element in `raw_base64`.
 
 The sealed bundle can be verified on another platform without Windows APIs. Reproducing the conversion requires the original archive and a compatible Windows renderer. No retained XML can prove which events the guest recorded or omitted.
+
+### Reproduce a Windows selection
+
+To check which original bytes support a finding, use the sealed manifest digest and the **original** context digest from `selection.source_context_sha256` in the independently saved import receipt. The context pins the full source file. With a mixed XML export, use the record number from the finding's `source_sequence`.
+
+```sh
+chameleon evidence verify "$ROOT" "$RUN" --manifest-sha256 "$MANIFEST_SHA256" \
+  --windows-xml context.json "$ORIGINAL_CONTEXT_SHA256" source.xml --sequence 257
+```
+
+For a saved archive, run the following on Windows with the additional `selection.rendered_xml_sha256` from the original receipt. This checks the complete rendered query result, including records excluded by process selection.
+
+```powershell
+python -B -m chameleon evidence verify $EvidenceRoot $RunId --manifest-sha256 $ManifestDigest `
+  --windows-evtx context.json $OriginalContextDigest saved.evtx $RenderedDigest --sequence 257
+```
+
+Both commands verify the sealed timeline, repeat the original selection, and compare the exact derived context and trace digests with the manifest. The result includes the reproduced `selection` receipt. With `--sequence`, `selected_ref` locates the retained element. The corresponding `source_ref` or `rendered_xml_ref` locates it in the mixed or rendered XML. The verifier returns offsets without printing record contents. Omit `--sequence` to check the entire selection without requesting a locator. Add `--windows-application PATH SHA256` to check the reviewed executable in the same operation.
+
+Several different exports can produce the same selection. Use the original pins from a trusted record. Reproducing a selection cannot establish source authenticity, coverage of omitted events or guest execution.
 
 ## Registry observations
 

@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Reproduce a sealed process selection from privately retained Windows inputs."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from chameleon.__main__ import main
+from chameleon.evidence import EvidenceBundle
+from test_windows_application import pe_image
+from test_windows_bundle import context_for, digest
+from test_windows_sysmon import GUID, sysmon_context, sysmon_event, sysmon_trace
+from test_windows_trace import RUN, line, record
+
+
+class WindowsSourceLinkTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-link-"))).resolve()
+        self.context = self.root / "private-context"
+        self.source = self.root / "private-source"
+        self.verify = ("verify", str(self.root), RUN)
+        self.start = sysmon_event(1, 7, Hashes="SHA256=" + digest(pe_image()))
+        self.other = sysmon_event(3, 9, ProcessGuid=GUID.replace("0123", "2345"), ProcessId="61")
+        self.xml = sysmon_trace(self.start, self.other, sysmon_event(3, 22))
+
+    def invoke(self, *args, expected=0):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = main(["evidence", *args])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, expected, err.getvalue())
+        self.assertNotIn("private-", out.getvalue() + err.getvalue())
+        self.assertEqual((out if expected else err).getvalue(), "")
+        if expected == 2:
+            self.assertTrue(err.getvalue())
+            return
+        result = json.loads((err if expected else out).getvalue())
+        self.assertIs(result["ok"], expected == 0)
+        if expected:
+            self.assertNotIn("selection", result)
+        return result
+
+    def prepare(self, source, *, archive=False, **changes):
+        context = sysmon_context(source, application_sha256=digest(pe_image()), **changes)
+        if archive:
+            context["source_format"] = "sysmon-evtx"
+        raw = line(context)
+        self.context.write_bytes(raw)
+        self.source.write_bytes(source)
+        inputs = (str(self.context), digest(raw), str(self.source))
+        if archive:
+            return ("--windows-evtx", *inputs, digest(self.xml))
+        return ("--windows-xml", *inputs)
+
+    def seal(self, *options):
+        self.inputs = (str(self.context), str(self.source), "--context-sha256", digest(self.context.read_bytes()),
+                       *options)
+        receipt = self.invoke("import-windows-trace", str(self.root), *self.inputs)
+        self.pinned = (*self.verify, "--manifest-sha256", receipt["manifest_sha256"])
+        return receipt
+
+    def check_link(self, receipt, link, ref, *extra):
+        base = self.invoke(*self.pinned, *extra)
+        summary = self.invoke(*self.pinned, *link, *extra)
+        self.assertEqual(summary, base | {"selection": receipt["selection"]})
+        sequence = ("--sequence", "22")
+        preview = self.invoke("preview-windows-import", *self.inputs, *sequence)
+        event = EvidenceBundle.open(self.root, RUN).verify()[1]
+        selected = self.invoke(*self.pinned, *link, *sequence, *extra)
+        self.assertEqual(selected, summary | {ref: preview[ref], "selected_ref": event.raw_ref.to_dict()})
+        self.assertNotEqual(selected[ref]["offset"], selected["selected_ref"]["offset"])
+        offset, length = selected[ref]["offset"], selected[ref]["length"]
+        self.assertEqual(self.xml[offset:offset + length], EvidenceBundle.open(self.root, RUN).inspect(event.raw_ref))
+        self.invoke(*self.pinned, *link, "--sequence", "9", expected=1)
+
+    def test_xml_and_application_can_be_checked_together(self):
+        link = self.prepare(self.xml)
+        exe = self.root / "private-input.exe"
+        exe.write_bytes(pe_image())
+        self.check_link(self.seal("--select-process"), link, "source_ref",
+                        "--windows-application", str(exe), digest(pe_image()))
+
+    def test_archive_pin_covers_even_excluded_rendered_records(self):
+        link = self.prepare(b"synthetic archive", archive=True)
+        with patch("chameleon.windows_evtx.render_archive", return_value=self.xml) as render:
+            self.check_link(self.seal("--saved-evtx"), link, "rendered_xml_ref")
+            self.invoke(*self.pinned, *link[:-1], "private-pin", expected=1)
+            self.invoke(*self.pinned, *link[:-1], "0" * 64, expected=1)
+            render.return_value = self.xml.replace(self.other, self.other.replace(b"443", b"444"))
+            self.invoke(*self.pinned, *link, expected=1)
+
+    def test_rejects_unpinned_inputs_and_valid_but_different_selections(self):
+        link = self.prepare(self.xml)
+        self.seal("--select-process")
+        self.invoke(*self.verify, *link, expected=1)
+        self.invoke(*self.verify, "--manifest-sha256", "0" * 64, *link, expected=1)
+        self.invoke(*self.pinned, *link[:2], "0" * 64, link[3], expected=1)
+        self.invoke(*self.pinned, *link[:2], "private-pin", link[3], expected=1)
+        self.invoke(*self.pinned, "--sequence", "22", expected=1)
+        self.source.write_bytes(self.xml + b"\n")
+        self.invoke(*self.pinned, *link, expected=1)
+        unrelated = sysmon_trace(sysmon_event(1, 33, Hashes="SHA256=" + digest(pe_image())))
+        for candidate in (unrelated, self.xml.replace(b"443", b"444")):
+            self.invoke(*self.pinned, *self.prepare(candidate), expected=1)
+        changed = self.prepare(self.xml, ended_at="2026-12-09T12:00:04Z")
+        self.invoke(*self.pinned, *changed, expected=1)
+
+    def test_same_observations_do_not_excuse_changed_element_bytes(self):
+        self.prepare(self.xml)
+        self.seal("--select-process")
+        alternate = self.xml.replace(b'<Data Name="Protocol">', b'<Data  Name="Protocol">')
+        self.invoke(*self.pinned, *self.prepare(alternate), expected=1)
+
+    def test_corrupt_retained_evidence_fails_before_opening_the_archive(self):
+        link = self.prepare(b"synthetic archive", archive=True)
+        with patch("chameleon.windows_evtx.render_archive", return_value=self.xml) as render:
+            self.seal("--saved-evtx")
+            render.reset_mock()
+            (self.root / RUN / "artifact-windows-trace.raw").write_bytes(self.xml)
+            self.invoke(*self.pinned, *link, expected=1)
+            render.assert_not_called()
+
+    def test_v1_bundle_cannot_be_linked_to_sysmon(self):
+        trace = line(record())
+        self.context.write_bytes(line(context_for(trace)))
+        self.source.write_bytes(trace)
+        self.seal()
+        self.invoke(*self.pinned, *self.prepare(self.xml), expected=1)
+
+    def test_incomplete_conflicting_and_duplicate_arguments_stay_private(self):
+        xml = self.prepare(self.xml)
+        archive = ("--windows-evtx", *xml[1:], digest(self.xml))
+        for args in (xml[:-1], archive[:-1], xml + archive, xml + xml, archive + archive,
+                     (*xml, "--sequence", "private-value"), (*xml, "--sequence", "7", "--sequence", "7"),
+                     ("--windows-x", *xml[1:])):
+            with self.subTest(args=args):
+                self.invoke(*self.verify, *args, expected=2)

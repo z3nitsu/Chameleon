@@ -18,7 +18,7 @@ _WINDOWS_INPUTS = {
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid", "--run-id",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
-    "--windows-application", "--application-sha256",
+    "--windows-application", "--application-sha256", "--windows-xml", "--windows-evtx",
 }
 
 
@@ -775,6 +775,18 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     verify.add_argument("root", type=Path, help="Private evidence root directory")
     verify.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     verify.add_argument("--manifest-sha256", action=_Once, help="Previously recorded digest of the sealed manifest")
+    original = verify.add_mutually_exclusive_group()
+    original.add_argument(
+        "--windows-xml", dest="windows_source", action=_Once, nargs=3, metavar=("CONTEXT", "CONTEXT_SHA256", "XML"),
+        help="Reproduce a mixed Sysmon XML selection against the pinned manifest",
+    )
+    original.add_argument(
+        "--windows-evtx", dest="windows_source", action=_Once, nargs=4,
+        metavar=("CONTEXT", "CONTEXT_SHA256", "EVTX", "RENDERED_SHA256"),
+        help="On Windows, reproduce a saved Sysmon archive selection and check the original rendered XML digest",
+    )
+    verify.add_argument("--sequence", action=_Once, type=int,
+                        help="Locate a Sysmon record in the supplied Windows source and the verified selection")
     for operation in (preview, ingest, verify, lookup):
         operation.add_argument(
             "--windows-application", action=_Once, nargs=2, required=operation is lookup, metavar=("PATH", "SHA256"),

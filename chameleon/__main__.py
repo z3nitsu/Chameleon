@@ -1047,6 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.root, args.experiment_id, args.action, getattr(args, "event_id", None),
                     manifest_sha256=getattr(args, "manifest_sha256", None),
                     windows_application=getattr(args, "windows_application", None),
+                    windows_source=getattr(args, "windows_source", None), sequence=getattr(args, "sequence", None),
                 )
         elif args.command == "compare":
             output = _compare(
@@ -1214,7 +1215,7 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
     from .config import MAX_CONFIG_BYTES
     from .evidence_manifest import EvidenceError
     from .local_input import read_local_input
-    from .windows_bundle import import_windows_trace, preview_windows_import, select_saved_archive, select_windows_process
+    from .windows_bundle import import_windows_trace, preview_windows_import, select_source
     from .windows_trace import MAX_TRACE_BYTES
 
     context = read_local_input(args.context, limit=MAX_CONFIG_BYTES, label="Windows context")
@@ -1229,11 +1230,7 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
                 context, pin, Path(source_path), expected, archive=args.saved_evtx,
             )
         if args.saved_evtx or args.select_process:
-            if args.saved_evtx:
-                selected = select_saved_archive(context, args.trace, context_sha256=pin)
-            else:
-                source = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
-                selected = select_windows_process(context, source, context_sha256=pin)
+            selected = select_source(context, args.trace, context_sha256=pin, archive=args.saved_evtx is True)
             selection.update(selected.receipt(getattr(args, "sequence", None)))
             context, trace = selected.context, selected.trace
             pin = sha256(context).hexdigest()
@@ -1257,15 +1254,17 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
 
 def _check_evidence(
     root: Path, experiment_id: str, action: str, event_id: str | None, *, manifest_sha256: str | None = None,
-    windows_application: list[str] | None = None,
+    windows_application: list[str] | None = None, windows_source: list[str] | None = None, sequence: int | None = None,
 ) -> dict[str, object]:
     from .evidence import EvidenceBundle, EvidenceError, inspect_pending
     from .evidence_manifest import _SHA256
     from .observation_verification import read_verified_timeline
 
     try:
-        if windows_application is not None and (action != "verify" or manifest_sha256 is None):
-            raise EvidenceError("Verifying a Windows application requires a pinned experiment manifest")
+        if sequence is not None and windows_source is None:
+            raise EvidenceError("Verifying a sequence requires an original Windows source")
+        if (windows_application or windows_source) and (action != "verify" or manifest_sha256 is None):
+            raise EvidenceError("Verifying Windows inputs requires a pinned experiment manifest")
         if action == "pending":
             return {"ok": True, "pending": inspect_pending(root, experiment_id).to_dict()}
         if manifest_sha256 is not None and not _SHA256.fullmatch(manifest_sha256):
@@ -1285,6 +1284,14 @@ def _check_evidence(
 
                 source_path, expected = windows_application
                 result["application_check"] = check_sysmon_application(bundle.manifest.run, Path(source_path), expected)
+            if windows_source is not None:
+                from .windows_bundle import check_sysmon_source
+
+                context, pin, source, *rendered = windows_source
+                result.update(check_sysmon_source(
+                    bundle.manifest, events, Path(context), pin, Path(source),
+                    rendered_xml_sha256=rendered[0] if rendered else None, sequence=sequence,
+                ))
             return result
         for event in events:
             if event.event_id == event_id:
