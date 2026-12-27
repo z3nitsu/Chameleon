@@ -21,6 +21,7 @@ from .windows_installer_files import _channel, _check_budget, _file_states, _ver
 
 
 _MARKER = ".chameleon-restore.json"
+_TPM = "tpm2-00.permall"
 _EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 _BASIC_DATA = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
 _ERROR = "Windows restore is unsafe, already claimed or inconsistent with the pinned state"
@@ -46,6 +47,8 @@ class RestoredFiles:
     _files: dict[str, cold._File]
     _states: tuple[tuple[int, ...], ...]
     _peers: tuple[tuple[int, int], tuple[int, int]]
+    _tpm_sha256: str
+    _budget: Budget
 
     @property
     def state_fd(self) -> int:
@@ -55,10 +58,12 @@ class RestoredFiles:
     def _check(self, *, handoff: bool) -> None:
         import fcntl
 
+        self._budget.check()
         directory = self.state_fd
         boot._check_chain(self._chain, exact_private=False)
         names = cold._inventory(directory, extra=_MARKER)
-        if handoff and ".lock" in names:
+        tpm_locked = handoff and ".lock" in names
+        if tpm_locked:
             lock = boot._entry_stat(".lock", directory)
             _require(stat.S_ISREG(lock.st_mode) and stat.S_IMODE(lock.st_mode) == 0o600
                      and lock.st_uid == os.geteuid() and lock.st_dev == os.fstat(directory).st_dev
@@ -66,6 +71,16 @@ class RestoredFiles:
             names.remove(".lock")
         _require(names == self._files.keys())
         for name, item in self._files.items():
+            if name == _TPM and tpm_locked:
+                # swtpm reapplies the private mode on startup, changing ctime.
+                # Revalidate all other metadata and the bytes between two
+                # exact checks of the held descriptor and directory entry.
+                old, now = item.info, os.fstat(item.fd)
+                _require(boot._identity(now) == boot._identity(old) and now.st_nlink == old.st_nlink
+                         and now.st_size == old.st_size and now.st_mtime_ns == old.st_mtime_ns)
+                item = cold._File(item.fd, now)
+                item.check(directory, name)
+                _verify_bytes(item.fd, now.st_size, self._tpm_sha256, self._budget)
             item.check(directory, name)
         _require(_file_states(self.profile) == self._states)
         # A fresh open of the same inode would pass metadata checks. Reassert
@@ -74,11 +89,14 @@ class RestoredFiles:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not handoff:
             _require(_channels(self.profile) == self._peers)
+        self._budget.check()
 
     def recheck(self) -> None:
         """Verify paths, files and unused channels before child handoff."""
         try:
             self._check(handoff=False)
+        except TimeoutError:
+            raise
         except (boot.BootArtifactError, OSError):
             raise ConfigurationError(_ERROR) from None
 
@@ -86,6 +104,8 @@ class RestoredFiles:
         """Revalidate prelaunch storage. The controller verifies live channel peers."""
         try:
             self._check(handoff=True)
+        except TimeoutError:
+            raise
         except (boot.BootArtifactError, OSError):
             raise ConfigurationError(_ERROR) from None
 
@@ -107,10 +127,11 @@ def _claim(
     )
     for fd in (root.fd, profile.disk_fd, profile.vars_fd):
         stack.callback(os.close, os.dup(fd))
-    pinned = RestoredFiles(profile, chain, files, _file_states(profile), _channels(profile))
+    states, peers = _file_states(profile), _channels(profile)
     _verify_bytes(code_fd, profile.code_bytes, plan["inputs"]["uefi_code"]["sha256"], budget)
-    _, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
+    manifest, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
     _require(actual == snapshot_sha256)
+    pinned = RestoredFiles(profile, chain, files, states, peers, manifest["files"][_TPM]["sha256"], budget)
     layout = inspect_gpt(profile.disk_fd, profile.disk_bytes)
     _require({_EFI, _BASIC_DATA} <= {part["type_guid"] for part in layout})
     pinned.recheck()

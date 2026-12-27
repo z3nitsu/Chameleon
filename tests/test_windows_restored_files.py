@@ -6,10 +6,11 @@ import json
 import os
 from pathlib import Path
 import socket
+from stat import S_IMODE
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
@@ -155,6 +156,90 @@ class WindowsRestoredFileTests(unittest.TestCase):
             lock.write_bytes(b"x")
             with self.assertRaises(ConfigurationError):
                 claimed.recheck_files()
+
+    def refresh_ctime(self, path):
+        # A same-mode chmod can land in the same filesystem clock tick as the restore.
+        before = path.stat()
+        deadline = monotonic() + 2
+        while True:
+            path.chmod(S_IMODE(before.st_mode))
+            after = path.stat()
+            if after.st_ctime_ns != before.st_ctime_ns:
+                break
+            self.assertLess(monotonic(), deadline, "chmod did not change ctime")
+            sleep(0.005)
+        self.assertTrue(os.path.samestat(before, after))
+        self.assertEqual((after.st_mode, after.st_size, after.st_mtime_ns),
+                         (before.st_mode, before.st_size, before.st_mtime_ns))
+
+    def test_tpm_same_mode_chmod_requires_handoff_and_private_lock(self):
+        tpm = self.state / "tpm2-00.permall"
+        with self.claim() as claimed:
+            claimed.recheck()
+            self.refresh_ctime(tpm)
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck()
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck_files()
+            lock = write(self.state / ".lock", b"")
+            claimed.recheck_files()
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck()
+            lock.chmod(0o640)
+            with self.assertRaises(ConfigurationError):
+                claimed.recheck_files()
+
+    def test_tpm_rehash_honors_claim_cancellation(self):
+        cancellation = Event()
+        with self.claim(budget=Budget("restore-test", monotonic() + 30, cancellation)) as claimed:
+            write(self.state / ".lock", b"")
+            cancellation.set()
+            with self.assertRaises(RunCancelled):
+                claimed.recheck_files()
+
+    def test_expired_preflight_keeps_the_one_use_claim(self):
+        deadline = monotonic() + 30
+        with self.claim(budget=Budget("restore-test", deadline)) as claimed:
+            write(self.state / ".lock", b"")
+            with patch("chameleon.controller.monotonic", return_value=deadline):
+                for check in (claimed.recheck, claimed.recheck_files):
+                    with self.assertRaises(TimeoutError):
+                        check()
+        self.assertTrue((self.state / MARKER).is_file())
+
+    def test_private_lock_never_permits_changed_tpm_bytes_or_permissions(self):
+        for change in ("bytes", "mtime", "permissions"):
+            with self.subTest(change=change):
+                self.state = self.restore(change)
+                with self.claim() as claimed:
+                    tpm = self.state / "tpm2-00.permall"
+                    write(self.state / ".lock", b"")
+                    self.refresh_ctime(tpm)
+                    claimed.recheck_files()
+                    if change == "bytes":
+                        before = tpm.stat()
+                        tpm.write_bytes(b"x" * before.st_size)
+                        os.utime(tpm, ns=(before.st_atime_ns, before.st_mtime_ns))
+                        self.assertEqual(tpm.stat().st_mtime_ns, before.st_mtime_ns)
+                        self.refresh_ctime(tpm)
+                    elif change == "mtime":
+                        before = tpm.stat()
+                        os.utime(tpm, ns=(before.st_atime_ns, before.st_mtime_ns - 10_000_000_000))
+                    else:
+                        tpm.chmod(0o640)
+                    with self.assertRaises(ConfigurationError):
+                        claimed.recheck_files()
+
+    def test_private_lock_does_not_relax_ctime_checks_on_other_files(self):
+        for index, name in enumerate(("disk.raw", "uefi-vars.fd", MARKER, "uefi-code")):
+            with self.subTest(name=name):
+                self.state = self.restore(f"ctime-{index}")
+                with self.claim() as claimed:
+                    write(self.state / ".lock", b"")
+                    claimed.recheck_files()
+                    self.refresh_ctime((self.root if name == "uefi-code" else self.state) / name)
+                    with self.assertRaises(ConfigurationError):
+                        claimed.recheck_files()
 
     def test_substituted_channel_and_equal_content_code_descriptor_are_detected(self):
         other = write(self.root / "other-code", CODE, 0o400)
