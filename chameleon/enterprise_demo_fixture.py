@@ -15,9 +15,9 @@ from .network_frames import (
     encode_tcp_reply, encode_udp_reply,
 )
 from .network_policy import DnsService, HttpService, NetworkImpairment, NetworkPolicy
-from .network_service_wire import dns_reply, http_reply
+from .network_service_wire import PROXY_REQUEST, dns_reply, http_reply, proxy_response_bytes
 from .paired_dns_measurement_protocol import build_query
-from .simulation import DNS_PORT, FIXTURE_ZONE, HTTP_PORT, HTTP_TARGET
+from .simulation import DNS_PORT, FIXTURE_ZONE, HTTP_PORT, HTTP_PROXY_PORT, HTTP_TARGET
 
 
 ENTERPRISE_SCOPE = "local-enterprise-network-demo"
@@ -55,6 +55,15 @@ class EnterpriseDemoClient:
     peer_source_port: int
     peer_isn: int
     _server_address: str
+    proxy: bool = False
+
+    @property
+    def http_port(self) -> int:
+        return HTTP_PROXY_PORT if self.proxy else HTTP_PORT
+
+    @property
+    def _request(self) -> bytes:
+        return PROXY_REQUEST if self.proxy else _REQUEST
 
     def _dns_datagram(self) -> UdpFrame:
         return UdpFrame(
@@ -89,27 +98,27 @@ class EnterpriseDemoClient:
 
     def http_syn(self) -> bytes:
         return self._tcp_segment(
-            self.http_frontend, self.http_source_port, HTTP_PORT, sequence=self.http_isn, acknowledgment=0, flags=TCP_SYN,
+            self.http_frontend, self.http_source_port, self.http_port, sequence=self.http_isn, acknowledgment=0, flags=TCP_SYN,
         )
 
     def http_request(self, server_isn: int) -> bytes:
         return self._tcp_segment(
-            self.http_frontend, self.http_source_port, HTTP_PORT, sequence=self.http_isn + 1,
-            acknowledgment=_server_next(server_isn), flags=TCP_ACK | TCP_PSH | TCP_FIN, payload=_REQUEST,
+            self.http_frontend, self.http_source_port, self.http_port, sequence=self.http_isn + 1,
+            acknowledgment=_server_next(server_isn), flags=TCP_ACK | TCP_PSH | TCP_FIN, payload=self._request,
         )
 
     def http_final_ack(self, server_isn: int, response_length: int) -> bytes:
         if type(response_length) is not int or not 0 < response_length <= MAX_ETHERNET_FRAME_BYTES:
             raise ValueError("The enterprise HTTP fixture requires a bounded response length")
         return self._tcp_segment(
-            self.http_frontend, self.http_source_port, HTTP_PORT, sequence=self.http_isn + 1 + len(_REQUEST) + 1,
+            self.http_frontend, self.http_source_port, self.http_port, sequence=self.http_isn + 1 + len(self._request) + 1,
             acknowledgment=(_server_next(server_isn) + response_length + 1) & _SEQUENCE_MASK, flags=TCP_ACK,
         )
 
     def _http_reply(self, *, sequence: int, acknowledgment: int, flags: int, payload: bytes = b"") -> bytes:
         request = TcpFrame(
             self.port.guest_mac, self.port.frontend_mac, self.address, self.http_frontend,
-            self.http_source_port, HTTP_PORT, self.http_isn, 0, TCP_SYN, b"",
+            self.http_source_port, self.http_port, self.http_isn, 0, TCP_SYN, b"",
         )
         return encode_tcp_reply(
             request, frontend_mac=self.port.frontend_mac, sequence=sequence, acknowledgment=acknowledgment,
@@ -120,11 +129,14 @@ class EnterpriseDemoClient:
         return self._http_reply(sequence=server_isn, acknowledgment=self.http_isn + 1, flags=TCP_SYN | TCP_ACK)
 
     def expected_http_response(self, server_isn: int) -> bytes:
-        payload = http_reply(_REQUEST, status_code=self.http_status, frontend_address=self.http_frontend)
+        if self.proxy:
+            payload = proxy_response_bytes(self.http_status)
+        else:
+            payload = http_reply(self._request, status_code=self.http_status, frontend_address=self.http_frontend)
         if payload is None:
             raise ValueError("The enterprise HTTP fixture could not encode its reviewed response")
         return self._http_reply(
-            sequence=_server_next(server_isn), acknowledgment=self.http_isn + 1 + len(_REQUEST) + 1,
+            sequence=_server_next(server_isn), acknowledgment=self.http_isn + 1 + len(self._request) + 1,
             flags=TCP_ACK | TCP_PSH | TCP_FIN, payload=payload,
         )
 
@@ -144,6 +156,10 @@ class EnterpriseDemoGroup:
     clients: tuple[EnterpriseDemoClient, EnterpriseDemoClient]
     server: EthernetPort
     server_address: str
+
+    @property
+    def packet_version(self) -> int:
+        return 2 if any(client.proxy for client in self.clients) else 1
 
     @property
     def ports(self) -> tuple[EthernetPort, EthernetPort, EthernetPort]:
@@ -169,6 +185,8 @@ def compile_enterprise_demo(plan: NetworkEnvironmentPlan, *, instances: int) -> 
         raise ConfigurationError("The enterprise demo requires a shared workstation segment and a separate server segment")
     server_address = planned[_SERVER][1]
 
+    if machines[_SERVER].get("http_proxy"):
+        raise ConfigurationError("Only workstations issue HTTP requests in the enterprise demo")
     first, second = (machines[role] for role in _CLIENTS)
     dns_id, http_id = first["dns"], first["http"]
     if type(dns_id) is not str or type(http_id) is not str or (dns_id, http_id) != (second["dns"], second["http"]):
@@ -192,8 +210,9 @@ def compile_enterprise_demo(plan: NetworkEnvironmentPlan, *, instances: int) -> 
         first_marker = 2 * index - 1
         clients = (
             _client(first_port, planned[_CLIENTS[0]][1], dns_frontend, http_frontend,
-                    http_frontend, 200, first_marker, server_address),
-            _client(second_port, planned[_CLIENTS[1]][1], dns_frontend, http_frontend, None, 503, first_marker + 1, server_address),
+                    http_frontend, 200, first_marker, server_address, proxy=first.get("http_proxy") is True),
+            _client(second_port, planned[_CLIENTS[1]][1], dns_frontend, http_frontend,
+                    None, 503, first_marker + 1, server_address, proxy=second.get("http_proxy") is True),
         )
         groups.append(EnterpriseDemoGroup(binding, clients, server_port, server_address))
     policy = NetworkPolicy(tuple(group.environment for group in groups))
@@ -204,23 +223,25 @@ def compile_enterprise_demo(plan: NetworkEnvironmentPlan, *, instances: int) -> 
 
 def _client(
     port: EthernetPort, address: str, dns: str, http: str, answer: str | None,
-    status: Literal[200, 503], marker: int, server_address: str,
+    status: Literal[200, 503], marker: int, server_address: str, *, proxy: bool,
 ) -> EnterpriseDemoClient:
     return EnterpriseDemoClient(
         port, address, dns, http, answer, status,
         dns_source_port=41000 + marker, dns_transaction_id=0xD100 + marker,
         http_source_port=42000 + marker, http_isn=0x12340000 + marker,
-        peer_source_port=43000 + marker, peer_isn=0x25670000 + marker, _server_address=server_address,
+        peer_source_port=43000 + marker, peer_isn=0x25670000 + marker, _server_address=server_address, proxy=proxy,
     )
 
 
 def _require_policy(group: EnterpriseDemoGroup, policy: NetworkPolicy, dns_id: str, http_id: str) -> None:
     for client in group.clients:
         dns = policy.decide(client.port.ingress(client.address, client.dns_frontend, protocol="udp", destination_port=DNS_PORT))
-        http = policy.decide(client.port.ingress(client.address, client.http_frontend, protocol="tcp", destination_port=HTTP_PORT))
+        http = policy.decide(client.port.ingress(
+            client.address, client.http_frontend, protocol="tcp", destination_port=client.http_port,
+        ))
         mode = "address" if client.dns_answer is not None else "nxdomain"
         expected_dns = DnsService(dns_id, client.dns_frontend, mode, client.dns_answer)
-        expected_http = HttpService(http_id, client.http_frontend, client.http_status)
+        expected_http = HttpService(http_id, client.http_frontend, client.http_status, proxy=client.proxy)
         if (
             dns is None or dns.service != expected_dns or dns.shaping != _UNSHAPED
             or http is None or http.service != expected_http or http.shaping != _UNSHAPED

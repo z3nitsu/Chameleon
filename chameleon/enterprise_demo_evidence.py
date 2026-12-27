@@ -84,19 +84,26 @@ def _verify_client(
             raise ConfigurationError("Enterprise demo exchange differs from its fixture, source port, or authorized output")
     if received != [frame.hex() for frame in (dns, syn_ack, http)]:
         raise ConfigurationError("Enterprise demo workstation received missing, extra, or misattributed output")
-    return {"machine_id": machine_id, "dns_response": "nxdomain" if client.dns_answer is None else "address",
-            "http_status": client.http_status}
+    summary: dict[str, object] = {
+        "machine_id": machine_id, "dns_response": "nxdomain" if client.dns_answer is None else "address",
+        "http_status": client.http_status,
+    }
+    if group.packet_version == 2:
+        summary.update(http_proxy=client.proxy, http_port=client.http_port)
+    return summary
 
 
 def verify_enterprise_demo(packet: dict[str, object], *, include_frames: bool = False) -> dict[str, object]:
     """Replay the fixed service transactions and directed peer controls from raw bytes."""
     data = _fields(packet, "enterprise demo packet", _PACKET_FIELDS)
-    if type(data["version"]) is not int or data["version"] != 1 or data["scope"] != ENTERPRISE_SCOPE:
+    if type(data["version"]) is not int or data["version"] not in (1, 2) or data["scope"] != ENTERPRISE_SCOPE:
         raise ConfigurationError("Unsupported enterprise demo packet version or scope")
     topology = validate_network_environment(data["topology"])
     if topology.settings() != data["topology"]:
         raise ConfigurationError("Enterprise demo topology must use its canonical effective settings")
     groups = compile_enterprise_demo(topology, instances=data["instance_count"])
+    if data["version"] != groups[0].packet_version:
+        raise ConfigurationError("Enterprise demo packet version differs from its workstation HTTP settings")
     start, end = _stamp(data["window_start_ns"]), _stamp(data["window_end_ns"])
     records = data["instances"]
     if start >= end or type(records) is not list or len(records) != len(groups):
@@ -131,7 +138,7 @@ def verify_enterprise_demo(packet: dict[str, object], *, include_frames: bool = 
                 for port in ports
             ]
         summaries.append(summary)
-    return {"version": 1, "scope": ENTERPRISE_SCOPE, "instance_count": len(groups), "window_start_ns": start,
+    return {"version": data["version"], "scope": ENTERPRISE_SCOPE, "instance_count": len(groups), "window_start_ns": start,
             "window_end_ns": end, "instances": summaries}
 
 

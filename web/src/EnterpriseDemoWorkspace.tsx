@@ -102,6 +102,7 @@ export function EnterpriseDemoWorkspace({ client }: { client: ResearchClient }) 
             <table className="data-table" aria-label={`Verified outcomes for ${instance.instance_id}`}>
               <thead><tr>
                 <th scope="col">Machine</th><th scope="col">DNS response</th><th scope="col">HTTP status</th>
+                {report.version === 2 && <th scope="col">HTTP mode and port</th>}
                 <th scope="col">Application server</th><th scope="col">Frames</th>
               </tr></thead>
               <tbody>{instance.ports.map(entry => {
@@ -111,7 +112,11 @@ export function EnterpriseDemoWorkspace({ client }: { client: ResearchClient }) 
                 return <tr key={entry.machine_id}>
                   <th scope="row" className="mono">{entry.machine_id}</th>
                   <td>{workstation ? workstation.dns_response === 'address' ? 'Address' : 'NXDOMAIN' : '—'}</td>
-                  <td>{workstation?.http_status ?? '—'}</td><td>{outcome}</td>
+                  <td>{workstation?.http_status ?? '—'}</td>
+                  {report.version === 2 && <td>{workstation
+                    ? `${workstation.http_proxy ? 'Simulated proxy' : 'Direct'} · TCP ${workstation.http_port}`
+                    : '—'}</td>}
+                  <td>{outcome}</td>
                   <td><button type="button" className="button" aria-pressed={machineId === entry.machine_id}
                     aria-label={`Inspect ${entry.machine_id}`} onClick={() => {
                       setMachineId(entry.machine_id);

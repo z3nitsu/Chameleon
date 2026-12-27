@@ -862,6 +862,8 @@ export interface EnterpriseDemoInstance {
     machine_id: Exclude<EnterpriseDemoMachineId, 'application-server'>;
     dns_response: 'address' | 'nxdomain';
     http_status: 200 | 503;
+    http_proxy?: boolean;
+    http_port?: 3128 | 8080;
   }[];
   peer_deliveries: 1;
   peer_denials: 1;
@@ -870,7 +872,7 @@ export interface EnterpriseDemoInstance {
 
 export interface EnterpriseDemoReport {
   ok: true;
-  version: 1;
+  version: 1 | 2;
   scope: 'local-enterprise-network-demo';
   packet_sha256: string;
   instance_count: number;
@@ -880,6 +882,7 @@ export interface EnterpriseDemoReport {
 }
 
 interface EnterpriseDemoCapture extends Pick<EnterpriseDemoReport, 'version' | 'scope' | 'instance_count' | 'window_start_ns' | 'window_end_ns'> {
+  topology: NetworkTopology;
   instances: Pick<EnterpriseDemoInstance, 'instance_id' | 'ports'>[];
 }
 
@@ -1654,7 +1657,7 @@ function matchesEnterprisePort(
 function matchesEnterpriseReport(
   report: EnterpriseDemoReport | null, original: EnterpriseDemoCapture | null, sha256: string,
 ): report is EnterpriseDemoReport {
-  if (report?.ok !== true || report.version !== 1 || report.scope !== 'local-enterprise-network-demo'
+  if (report?.ok !== true || (report.version !== 1 && report.version !== 2) || report.scope !== 'local-enterprise-network-demo'
     || Object.keys(report).length !== 8 || report.packet_sha256 !== sha256
     || !Number.isSafeInteger(report.instance_count) || report.instance_count < 2 || report.instance_count > 32
     || !isDnsClock(report.window_start_ns) || !isDnsClock(report.window_end_ns)
@@ -1662,6 +1665,12 @@ function matchesEnterpriseReport(
     || original.window_start_ns !== report.window_start_ns || original.window_end_ns !== report.window_end_ns
     || !Array.isArray(report.instances) || report.instances.length !== report.instance_count
     || !Array.isArray(original.instances) || original.instances.length !== report.instance_count) return false;
+  const { topology } = original;
+  if (!Array.isArray(topology?.machines) || !validTopologyOptions(topology)
+    || (report.version === 2) !== (topology.version === 3)
+    || topology.machines.some(machine => machine.http_proxy && machine.id !== 'workstation-a' && machine.id !== 'workstation-b')) return false;
+  const machines = new Map(topology.machines.map(machine => [machine.id, machine]));
+  if (machines.size !== topology.machines.length) return false;
   const start = BigInt(report.window_start_ns);
   const end = BigInt(report.window_end_ns);
   if (start >= end) return false;
@@ -1670,9 +1679,18 @@ function matchesEnterpriseReport(
     const retained = original.instances[index];
     return instance?.instance_id === instanceId && retained?.instance_id === instanceId && Object.keys(instance).length === 5
       && instance.peer_deliveries === 1 && instance.peer_denials === 1 && Array.isArray(instance.clients) && instance.clients.length === 2
-      && instance.clients.every((client, clientIndex) => client?.machine_id === ENTERPRISE_MACHINES[clientIndex]
-        && Object.keys(client).length === 3 && client.dns_response === (clientIndex === 0 ? 'address' : 'nxdomain')
-        && client.http_status === (clientIndex === 0 ? 200 : 503))
+      && instance.clients.every((client, clientIndex) => {
+        if (client?.machine_id !== ENTERPRISE_MACHINES[clientIndex]
+          || client.dns_response !== (clientIndex === 0 ? 'address' : 'nxdomain')
+          || client.http_status !== (clientIndex === 0 ? 200 : 503)) return false;
+        const machine = machines.get(client.machine_id);
+        const network = machine?.world?.network;
+        if (!network?.http?.enabled || network.http.status_code !== client.http_status
+          || network.dns?.mode !== 'simulated' || network.dns.response !== client.dns_response) return false;
+        if (report.version === 1) return Object.keys(client).length === 3;
+        return Object.keys(client).length === 5 && client.http_proxy === machine?.http_proxy
+          && client.http_port === (machine?.http_proxy ? 3128 : 8080);
+      })
       && Array.isArray(instance.ports) && instance.ports.length === ENTERPRISE_MACHINES.length
       && Array.isArray(retained.ports) && retained.ports.length === ENTERPRISE_MACHINES.length
       && ENTERPRISE_MACHINES.every((machine, port) => matchesEnterprisePort(instance.ports[port], retained.ports[port], machine, start, end))

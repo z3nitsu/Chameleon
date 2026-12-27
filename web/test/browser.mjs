@@ -544,6 +544,7 @@ print(json.dumps({
     'udp_workload_peak': str(workload_peak),
     'isolation_packet': (canonical_json(isolation_packet()) + b'\\n').decode('ascii'),
     'enterprise_packet': (canonical_json(enterprise_packet()) + b'\\n').decode('ascii'),
+    'proxy_packet': (canonical_json(enterprise_packet(proxy=True)) + b'\\n').decode('ascii'),
     'dns_study': dns_report,
     'isolation_studies': isolation_studies,
     'dns_clock': {'start': str(dns_clock), 'end': str(dns_clock + 60), 'first_resume': str(dns_clock + 1),
@@ -801,7 +802,7 @@ try {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
     corroboration: corroborationInputs, quiet_runs: quietRuns, tree_id: treeId,
     udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: syntheticIsolationPacket,
-    enterprise_packet: syntheticEnterprisePacket,
+    enterprise_packet: syntheticEnterprisePacket, proxy_packet: syntheticProxyPacket,
     dns_study: dnsStudy, dns_clock: dnsClock,
   } = JSON.parse(seeded.stdout);
   const { isolation_studies: isolationStudies } = readExactStudyJson(seeded.stdout);
@@ -868,15 +869,17 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   assert.equal(isolationCliReport.ok, true);
   assert.equal(isolationCliReport.packet_sha256, isolationDigest);
 
-  let enterpriseBytes = Buffer.from(syntheticEnterprisePacket, 'ascii');
-  if (process.platform === 'linux') {
+  function enterpriseCapture(example, offlinePacket) {
+    if (process.platform !== 'linux') return Buffer.from(offlinePacket, 'ascii');
     const generated = spawnSync(cliProgram, [...cliPrefix, 'network', 'demo-enterprise',
-      join(repository, 'examples', 'enterprise-network.v1.json'), '--instances', '3'], {
+      join(repository, 'examples', example), '--instances', '3'], {
       ...serverOptions, timeout: 15000,
     });
     assert.equal(generated.status, 0, generated.error?.message ?? generated.stderr?.toString('utf8'));
-    enterpriseBytes = generated.stdout;
+    return generated.stdout;
   }
+  const enterpriseBytes = enterpriseCapture('enterprise-network.v1.json', syntheticEnterprisePacket);
+  const proxyPacketBytes = enterpriseCapture('networks/enterprise-proxy.v3.json', syntheticProxyPacket);
   const enterpriseDigest = createHash('sha256').update(enterpriseBytes).digest('hex');
   const enterpriseDocument = readExactStudyJson(enterpriseBytes.toString('ascii'));
   const enterpriseFile = join(temporary, 'enterprise.json');
@@ -1229,6 +1232,7 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   assert.equal(enterpriseResponse.status(), 200, await enterpriseResponse.text());
   assert.deepEqual(enterpriseResponse.request().postDataBuffer(), enterpriseBytes);
   const enterpriseReport = await enterpriseResponse.json();
+  assert.equal(enterpriseReport.version, 1);
   assert.equal(enterpriseReport.scope, 'local-enterprise-network-demo');
   assert.equal(enterpriseReport.packet_sha256, enterpriseDigest);
   assert.equal(enterpriseReport.instance_count, process.platform === 'linux' ? 3 : 2);
@@ -1346,6 +1350,33 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   assert.equal(await enterpriseInstance.count(), 0);
   assert.equal(await enterpriseIngress.count(), 0);
   assert.deepEqual(await readFile(enterpriseFile), enterpriseBytes);
+
+  await enterpriseInput.setInputFiles({
+    name: 'enterprise-proxy.json', mimeType: 'application/json', buffer: proxyPacketBytes,
+  });
+  const proxyResponse = await verifyEnterprise();
+  assert.equal(proxyResponse.status(), 200, await proxyResponse.text());
+  assert.deepEqual(proxyResponse.request().postDataBuffer(), proxyPacketBytes);
+  const proxyReport = await proxyResponse.json();
+  assert.equal(proxyReport.version, 2);
+  assert.equal(proxyReport.packet_sha256, createHash('sha256').update(proxyPacketBytes).digest('hex'));
+  for (const instance of proxyReport.instances) {
+    assert.deepEqual(instance.clients, [
+      { machine_id: 'workstation-a', dns_response: 'address', http_status: 200, http_proxy: true, http_port: 3128 },
+      { machine_id: 'workstation-b', dns_response: 'nxdomain', http_status: 503, http_proxy: false, http_port: 8080 },
+    ]);
+  }
+  await firstWorkstation.getByRole('cell', { name: 'Simulated proxy · TCP 3128', exact: true }).waitFor();
+  await secondWorkstation.getByRole('cell', { name: 'Direct · TCP 8080', exact: true }).waitFor();
+  for (const mutation of [{ http_port: 8080 }, { http_proxy: false, http_port: 8080 }]) {
+    const changed = structuredClone(proxyReport);
+    Object.assign(changed.instances.at(-1).clients[0], mutation);
+    await page.route(url => url.pathname === enterprisePath, route => route.fulfill({ json: changed }), { times: 1 });
+    assert.equal((await verifyEnterprise()).status(), 200);
+    await page.getByRole('alert').filter({ hasText: 'The verification response does not match the selected enterprise packet.' }).waitFor();
+    assert.equal(await enterpriseInstance.count(), 0);
+    assert.equal(await enterpriseOutcomes.count(), 0);
+  }
 
   await page.getByRole('button', { name: 'DNS studies', exact: true }).click();
   await page.getByRole('heading', { name: 'DNS study packets', exact: true }).waitFor();

@@ -849,6 +849,22 @@ class ResearchHTTPTests(unittest.TestCase):
             self.assertEqual(verified["ports"], expected_ports)
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_enterprise_routes_are_bound_to_the_retained_workstation_requests(self) -> None:
+        packet = enterprise_fixture._offline_packet(proxy=True)
+
+        status, _, report = self.exchange("POST", ENTERPRISE_DEMO_VERIFY, body=packet)
+        self.assertEqual(status, 200)
+        self.assertEqual(report["version"], 2)
+        for instance in report["instances"]:
+            self.assertEqual([(client["machine_id"], client["http_proxy"], client["http_port"])
+                              for client in instance["clients"]], [
+                ("workstation-a", True, 3128), ("workstation-b", False, 8080),
+            ])
+        for machine in packet["topology"]["machines"]:
+            machine["http_proxy"] = machine["id"] == "workstation-b"
+        self.assert_error(self.exchange("POST", ENTERPRISE_DEMO_VERIFY, body=packet), 400, "invalid_request")
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_enterprise_demo_verification_requires_authentication_and_closed_bounded_input(self) -> None:
         route = ENTERPRISE_DEMO_VERIFY
         self.assert_error(self.exchange("POST", route, body={}, authorize=False), 401, "unauthorized")

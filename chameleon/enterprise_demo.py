@@ -106,7 +106,7 @@ def _packet(
                           "received": received[capture.port]})
         instances.append({"instance_id": result.instance_id, "ports": ports})
     return {
-        "version": 1, "scope": ENTERPRISE_SCOPE, "topology": plan.settings(), "instance_count": len(fixtures),
+        "version": fixtures[0].packet_version, "scope": ENTERPRISE_SCOPE, "topology": plan.settings(), "instance_count": len(fixtures),
         "window_start_ns": start, "window_end_ns": end, "instances": instances,
     }
 
