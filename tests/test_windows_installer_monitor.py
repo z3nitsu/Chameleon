@@ -98,7 +98,10 @@ class InstallerMonitorTests(unittest.TestCase):
             peer.negotiate()
             inspect(peer)
             identifier = peer.command("quit")
-            peer.send(qmp.wire({"event": "SHUTDOWN", "timestamp": {"seconds": 0, "microseconds": 1}}))
+            peer.send(qmp.wire({
+                "event": "SHUTDOWN", "timestamp": {"seconds": 0, "microseconds": 1},
+                "data": {"guest": False, "reason": "host-qmp-quit"},
+            }))
             peer.reply(identifier)
             peer.expect_closed()
 

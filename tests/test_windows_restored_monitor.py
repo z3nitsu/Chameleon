@@ -106,6 +106,85 @@ class RestoredMonitorTests(unittest.TestCase):
             with self.assertRaises(QmpMonitorError):
                 monitor.resume_paused(self.budget(), before_continue=approve)
 
+    def test_paused_quit_rejects_conflicting_events_even_after_a_host_shutdown(self):
+        def event(name, **data):
+            return qmp.wire({"event": name, "timestamp": {"seconds": 2, "microseconds": 3}, "data": data})
+
+        shutdown = event("SHUTDOWN", guest=False, reason="host-qmp-quit")
+        for events in (
+            event("RESUME"), event("STOP"), event("RESET"), event("DEVICE_DELETED"),
+            event("SHUTDOWN", guest=True, reason="guest-shutdown"),
+            event("SHUTDOWN", guest=False, reason="host-signal"),
+            event("SHUTDOWN", guest=0, reason="host-qmp-quit"), event("SHUTDOWN"),
+            shutdown + event("RESUME"), shutdown + shutdown,
+        ):
+            def scenario(peer):
+                peer.negotiate()
+                inspect(peer)
+                identifier = peer.command("quit")
+                peer.send(events + qmp.wire({"return": {}, "id": identifier}))
+                peer.expect_closed()
+
+            with self.subTest(events=events), self.script(scenario, fragment_reads=True) as channel:
+                with self.open(channel) as monitor:
+                    with self.assertRaises(QmpMonitorError):
+                        monitor.request_quit(self.budget())
+                    with self.assertRaises(QmpMonitorError):
+                        monitor.query_status(self.budget())
+
+    def test_quiet_paused_quit_accepts_ack_and_rejects_pending_partial_event(self):
+        for pending in (False, True):
+            sent = Event()
+
+            def scenario(peer):
+                peer.negotiate()
+                inspect(peer)
+                request = peer.command("query-status")
+                peer.send(qmp.wire({"return": {"running": False, "status": "prelaunch"}, "id": request})
+                          + (b'{"event":"RES' if pending else b""))
+                sent.set()
+                if not pending:
+                    peer.reply(peer.command("quit"))
+                peer.expect_closed()
+
+            with self.subTest(pending=pending), self.script(scenario) as channel, self.open(channel) as monitor:
+                self.assertEqual(monitor.query_status(self.budget()).status, "prelaunch")
+                self.assertTrue(sent.wait(1))
+                if pending:
+                    with self.assertRaises(QmpMonitorError):
+                        monitor.request_quit(self.budget())
+                else:
+                    monitor.request_quit(self.budget())
+
+    def test_authorized_continue_accepts_resume_event_and_running_status(self):
+        def scenario(peer):
+            peer.negotiate()
+            inspect(peer)
+            inspect(peer)
+            identifier = peer.command("cont")
+            peer.send(qmp.wire({"event": "RESUME", "timestamp": {"seconds": 2, "microseconds": 3}}))
+            peer.reply(identifier)
+            peer.status("running", True)
+            peer.reply(peer.command("quit"))
+            peer.expect_closed()
+
+        with self.script(scenario) as channel, self.open(channel) as monitor:
+            monitor.resume_paused(self.budget(), before_continue=lambda: True)
+            self.assertTrue(monitor.query_status(self.budget()).running)
+            monitor.request_quit(self.budget())
+
+    def test_prelaunch_status_cannot_silently_transition_before_retirement(self):
+        for state in ("running", "paused", "shutdown"):
+            def scenario(peer):
+                peer.negotiate()
+                inspect(peer)
+                peer.status(state, state == "running")
+                peer.expect_closed()
+
+            with self.subTest(state=state), self.script(scenario) as channel, self.open(channel) as monitor:
+                with self.assertRaises(QmpMonitorError):
+                    monitor.query_status(self.budget())
+
     def test_changed_optical_or_network_inventory_prevents_host_gate_and_resume(self):
         for fault in ("optical", "nic"):
             called = Event()

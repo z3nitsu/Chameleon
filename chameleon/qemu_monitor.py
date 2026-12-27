@@ -240,13 +240,15 @@ class _QmpMonitor:
         if command is _Command.CONTINUE and self._guarded_start:
             self._require_quiet_prelaunch()
             self._start_invalidated = True
+        elif command is _Command.QUIT and self._windows is not None and not self._start_invalidated:
+            self._require_quiet_prelaunch()
         self._request_id += 1
         request = {"execute": command.value, "id": self._request_id}
         self._write(json.dumps(request, separators=(",", ":")).encode("ascii") + b"\r\n", budget)
         while True:
             reply = self._read(budget)
             if "event" in reply:
-                events = self._count_event(reply, events)
+                events = self._count_event(reply, events, quitting=command is _Command.QUIT)
                 continue
             if type(reply.get("id")) is not int or reply["id"] != self._request_id:
                 raise QmpMonitorError("QMP reply does not match the outstanding request")
@@ -257,12 +259,21 @@ class _QmpMonitor:
             # Keep a fully parsed matching ACK even if cancellation arrives now.
             return reply["return"]
 
-    def _count_event(self, message: dict[str, object], events: int) -> int:
+    def _count_event(self, message: dict[str, object], events: int, *, quitting: bool = False) -> int:
         if events == _MAX_EVENTS_PER_COMMAND:
             raise QmpMonitorError("QMP command exceeds its asynchronous event limit")
         _check_event(message)
         self._event_seen = True
         if self._windows is not None and not self._start_invalidated:
+            # A paused quit can generate a host shutdown before its reply. Keep
+            # guarding the stream until the ACK, even after that notification.
+            data = message.get("data")
+            if (
+                quitting and events == 0 and message["event"] == "SHUTDOWN"
+                and isinstance(data, dict) and data.keys() == {"guest", "reason"}
+                and data["guest"] is False and data["reason"] == "host-qmp-quit"
+            ):
+                return events + 1
             raise QmpMonitorError("Unexpected QMP event before Windows first start")
         if message["event"] in ("RESUME", "STOP", "RESET", "SHUTDOWN", "SUSPEND", "WAKEUP"):
             self._start_invalidated = True
@@ -285,6 +296,8 @@ class _QmpMonitor:
         running, name = status["running"], status["status"]
         if type(running) is not bool or type(name) is not str or name not in _RUN_STATES or running != (name == "running"):
             raise QmpMonitorError("QMP query-status contains an invalid run state")
+        if self._windows is not None and not self._start_invalidated and name != "prelaunch":
+            raise QmpMonitorError("Windows machine left prelaunch before first start")
         return QmpStatus(running, name)
 
     def query_status(self, budget: Budget) -> QmpStatus:
@@ -324,15 +337,15 @@ class _QmpMonitor:
     def _check_windows(self, profile: "InstallerProfile | RestoredProfile", budget: Budget) -> None:
         from .windows_installer import INSTALLER_QUERIES
 
-        if self._start_invalidated or self._event_seen or self._status(budget).status != "prelaunch":
+        if self._start_invalidated or self._event_seen:
             raise QmpMonitorError("Expected a quiet Windows guest in prelaunch")
+        self._status(budget)
         replies = {name: self._request(_Command(name), budget) for name in INSTALLER_QUERIES}
         try:
             profile.check_inventory(replies)
         except ValueError:
             raise QmpMonitorError("Unexpected Windows machine inventory") from None
-        if self._status(budget).status != "prelaunch":
-            raise QmpMonitorError("Windows machine left prelaunch during inspection")
+        self._status(budget)
         self._require_quiet_prelaunch()
 
     def _require_windows(
@@ -385,7 +398,6 @@ class _QmpMonitor:
     def request_quit(self, budget: Budget) -> None:
         """Request process termination and require an ACK separate from exit proof."""
         with self._operation(budget):
-            self._start_invalidated = True
             self._expect_empty_ack(_Command.QUIT, budget)
             self._close()
 
