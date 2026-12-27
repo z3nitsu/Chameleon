@@ -692,6 +692,18 @@ Use three isolated controller boots with private, file-backed test volumes. Reta
 2. Replay the journal only on a separate copy. Boot a new controller with the recovered filesystem read-only, move it to a different device slot and mount path, and change the mount order. Place a different volume in the old location. Require its rejection and verify both original digests on the recovered filesystem.
 3. Detach the original and replayed images. Restore files from the pre-failure backup onto a new filesystem with different inode numbers. Reject the old volume and inventory pins. Verify the original report set using the new volume pin. Check that a damaged report or changed staging inventory fails and compare staged bytes independently. Rebuild on another empty volume, verify the campaign and compare all files with the reference.
 
+#### Interrupt journal replay and verify an independent restore
+
+Use disposable, file-backed disks with no other writers. Before starting, save the volume identity, full inventory and report set digests, the ordered list of files and their lengths and hashes, and a verified backup on independent storage. Record the expected stopping point and which files may still be staged. Preserve every interrupted image. Run repairs and replay only on new copies.
+
+1. On ext4, arrange a pending journal transaction with two observable metadata updates outside the report directory. Delay their writes to the filesystem while allowing the journal commit to complete. After the sync, interrupt the controller VM. Confirm that recovery is required and both original blocks remain unchanged.
+2. Replay a copy during the next boot. Interrupt that controller while one block has changed and the other is still pending. Check the saved image offline. If both blocks have changed or neither has, the trial has not demonstrated a second interruption during replay.
+3. Recover independent copies, check the filesystem offline and inspect the reports read-only across two more boots. Confirm staged bytes independently. The report set digest covers a staged file's name and length only. Require the original volume, `inventory_sha256` and `report_set_sha256` each time. Refuse a different disk or a missing staged file. A pending index still prevents treating the directory as a finished campaign.
+4. On a separate XFS destination, interrupt backup restoration during a report write. Detach the backup and recover a copy. Compare the partial bytes against the backup prefix. Require full verification to fail. Preserve that directory and rebuild from verified campaign records into another empty filesystem.
+5. Restore the complete backup independently to fresh XFS storage. Enroll the replacement identity and record its new inventory. Require the original portable report set digest on both complete paths, then verify again after restart. Test rollback to a valid shorter prefix and a one-byte change to a published report on separate copies. Neither may satisfy the independently retained complete digest.
+
+These checks model loss of power to a virtual controller. Physical device caches and failure modes require separate qualification.
+
 ### Qualify interrupted report publication
 
 The [shared campaign regression](../tests/test_shared_campaign.py) exercises abrupt controller exit with scripted guests and real file publication. For a live trial, use an authorized disposable [isolated controller VM](#qualify-recovery-after-a-controller-vm-loses-power) and harmless fixtures. Test process termination and controller VM power loss separately.
@@ -764,6 +776,15 @@ An exit status of zero means recovery and verification succeeded. Inspect `group
 - Normal service returns 127.0.0.1 and status 200. Broken service returns NXDOMAIN and status 503. The example connects to loopback even after NXDOMAIN. Look for `secure.tmp`, `unavailable.tmp` or `dns-timeout.tmp` in the file findings.
 - Set `delay_ms` from 0 to 250 and `loss_percent` from 0 to 100. The seed ranges from 1 to 4294967295 and must equal 1 at zero loss. In group version 1, each supported request advances that machine's sequence, including dropped replies. Loss uses the seed, machine ID and attempt number. Delay is a lower bound on retained replies. Version 1 shapes application responses. TLS handshakes, bandwidth, IP packet loss and retransmission timing are outside the model. A dropped DNS reply is silent. A dropped HTTP or HTTPS reply closes the connection without a response.
 - To compare worlds, keep the certificate, profile, environment, machine ID and host boot fixed. Change only the intended policy, review a new plan and run again. Export from each machine's own run root using its receipt pin. A shaped normal policy maps to Slow Internet and a shaped broken policy maps to Custom. The comparison lists plain HTTP and HTTPS separately. A simulator write alone cannot prove delivery. Repeat baselines to measure variation from scheduling and concurrent workloads.
+
+For a response-layer control with the expanded HTTPS example, run the healthy baseline and each change three times. Keep `beta` healthy, use `alpha` as the changed machine and leave `broken` false. Set `delay_ms` to zero for loss trials. The following outcomes depend on the exact machine ID and request order.
+
+| Change on alpha | Expected service record | Expected application result |
+| --- | --- | --- |
+| 20% loss, seed 4 | First DNS reply dropped | DNS timeout |
+| 20% loss, seed 1 | DNS, HTTP and two HTTPS replies written, final HTTPS `/version` reply dropped | Exit code 10 |
+
+Verify every session against its roster and check the same requests on the unchanged peer. A missing response code is an unknown observation. The `broken` setting changes both DNS and web responses, so that comparison alone cannot isolate either effect. Packet shaping has a separate random sequence.
 
 ### Shape packets inside each guest
 
