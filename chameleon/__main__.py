@@ -839,6 +839,21 @@ def main(argv: list[str] | None = None) -> int:
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
             elif args.action in ("import-windows-trace", "preview-windows-import"):
                 output = _windows_import(args)
+            elif args.action == "review-windows-observation":
+                from .evidence_manifest import EvidenceError
+                from .windows_observation import review_observation
+
+                application, app_pin = args.windows_application
+                invocation, launch_pin = args.windows_invocation
+                try:
+                    output = {"ok": True, **review_observation(
+                        args.root, args.experiment_id, manifest_sha256=args.manifest_sha256,
+                        application=Path(application), application_sha256=app_pin,
+                        invocation=Path(invocation), invocation_sha256=launch_pin,
+                        condition=args.condition, user_sid_sha256=args.user_sid_sha256,
+                    )}
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "find-windows-processes":
                 from .evidence_manifest import EvidenceError
                 from .windows_trace import find_windows_processes

@@ -184,6 +184,34 @@ For a sealed bundle, `verify` first reproduces the complete timeline. It then ch
 
 On success `invocation_check` contains the record digest, `start_event_id` and `raw_ref` within the retained XML. Keep the launch record and digest separately for repeat verification. An existing version 2 bundle can be checked without changing its manifest. The check does not add arguments to comparison keys or establish how the application interpreted them. Coverage stays partial. Use [source verification](#select-one-process-from-a-mixed-sysmon-export) to check the original selection as well.
 
+### Review a Windows observation trial
+
+Use this offline review after importing the [Windows observation fixture](../fixtures/README.md#windows-observation-control) as a version 2 Sysmon bundle. Keep a separate manifest digest and [invocation record](#verify-a-windows-invocation) for each trial. Use the independently reviewed console executable. Obtain the disposable account's SID from the guest provisioning record. Set `USER_SID_SHA256` to the SHA-256 of the exact ASCII SID without whitespace, a byte order mark or a line ending. Do not take the expected SID from the trace being checked.
+
+```sh
+chameleon evidence review-windows-observation "$ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" --condition control \
+  --windows-application "$APPLICATION" "$APPLICATION_SHA256" \
+  --windows-invocation invocation.json "$INVOCATION_SHA256" \
+  --user-sid-sha256 "$USER_SID_SHA256"
+```
+
+For the other condition, select its run and pins and use `--condition changed`. The profile requires the exact directory `C:\ChameleonFixture\` with a trailing separator, allowing another drive letter. The image must be `windows_observation.exe` in that directory. The command line must contain its full path, optionally double quoted, one space and exactly `--control` or `--changed`. The check compares strings and never launches the image.
+
+The review expects one record for each of the following observations.
+
+| Operation | Required evidence |
+| --- | --- |
+| Process start and exit | A pinned start for the requested condition and a termination record for that process |
+| Control file | Creation or overwrite and deletion of `chameleon-control.tmp` in the working directory |
+| Registry key | Creation of `HKU\<SID>\Software\ChameleonFixtureProbe` under the expected user SID with an independently established 64-bit view |
+| UDP attempt | Outgoing UDP from `127.0.0.1` to `127.0.0.1:43172` with a distinct, nonzero source port. The reader checks the original sender fields. An optional inbound record must agree on both endpoints |
+| Changed file | For the changed condition only, creation or overwrite and deletion of `chameleon-changed.tmp` in the working directory |
+
+Exit code zero and `ok: true` mean the review completed. Check `profile_status` separately. A `matching` profile contains the requested operations and no unexpected records. An `incomplete` profile lacks an expected observation. An outgoing attempt without a source address or port is unresolved. A `divergent` profile includes an extra, duplicate or conflicting record and takes precedence over gaps. Invalid pins, a mismatched launch or a damaged bundle fail the review.
+
+`missing` lists the unresolved operations. `unexpected` identifies conflicting or extra event IDs. Each entry in `observations` gives the event ID and its exact byte range in the retained XML. Use [source verification](#select-one-process-from-a-mixed-sysmon-export) to locate a record in the original export. The review preserves record order and checks operation counts without inferring execution order. It cannot prove absence, file contents, successful datagram delivery, exit status, containment or cleanup. Coverage remains partial even on a match.
+
 ### Select one process from a mixed Sysmon export
 
 Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file, `root_process_guid` set to the reviewed process and registry views supplied only for its selected registry records. Keep the pinned context and the mixed source private.

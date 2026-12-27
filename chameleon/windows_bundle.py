@@ -155,6 +155,14 @@ def check_retained_invocation(
     bundle: EvidenceBundle, path: Path, expected_sha256: str, *, verified_start: Event | None = None,
 ) -> dict[str, object]:
     """Check the raw start located by the verified timeline, including fields omitted from comparison."""
+    start, _, _ = retained_invocation_inputs(bundle, path, expected_sha256, verified_start=verified_start)
+    return _invocation_receipt(start, expected_sha256)
+
+
+def retained_invocation_inputs(
+    bundle: EvidenceBundle, path: Path, expected_sha256: str, *, verified_start: Event | None = None,
+) -> tuple[Event, dict, dict[str, str]]:
+    """Return the checked event, context and private launch fields for local analysis only."""
     from .windows_sysmon import check_start_record
 
     if bundle.manifest.run.fixture_id != WINDOWS_FIXTURE or bundle.manifest.run.collectors != ((WINDOWS_TRACE, "2"),):
@@ -170,7 +178,7 @@ def check_retained_invocation(
         raise EvidenceError("Sysmon start does not belong to the selected experiment")
     required = _read_invocation(data, path, expected_sha256)
     check_start_record(bundle.inspect(start.raw_ref), start, data, required)
-    return _invocation_receipt(start, expected_sha256)
+    return start, data, required
 
 
 @dataclass(frozen=True)

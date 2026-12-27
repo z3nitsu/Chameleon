@@ -9,7 +9,7 @@ import re
 from xml.etree.ElementTree import Element, TreeBuilder
 from xml.parsers import expat
 
-from .events import MAX_PID, Event, EventType, ProcessStart
+from .events import MAX_PID, ConnectionAttempt, Event, EventType, ProcessStart
 from .evidence_manifest import (
     MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS, SYSMON_COLLECTOR, WINDOWS_TRACE, EvidenceError,
 )
@@ -128,29 +128,50 @@ def _check_invocation(fields: dict[str, str], invocation: dict[str, str]) -> Non
         raise EvidenceError("The selected Sysmon start does not match the reviewed Windows invocation")
 
 
-def check_start_record(raw: bytes, start: Event, context: dict, invocation: dict[str, str]) -> None:
-    """Read only the start element located by an already verified, single-process timeline."""
-    computer, guid = validate_selection_context(context)
+def _retained_fields(raw: bytes, event: Event, identity: tuple[str, str], kind: int) -> dict[str, str]:
+    """Recover fields omitted by normalization from one verified, bounded event range."""
+    computer, guid = identity
     if (
-        start.event_type != EventType.PROCESS_START or not isinstance(start.payload, ProcessStart)
-        or start.collector != SYSMON_COLLECTOR or start.event_id != f"windows-{start.source_sequence}"
-        or len(raw) != start.raw_ref.length or len(raw) > MAX_EVENT_BYTES
+        event.collector != SYSMON_COLLECTOR or event.event_id != f"windows-{event.source_sequence}"
+        or event.raw_ref.artifact_id != WINDOWS_TRACE or not 0 < len(raw) == event.raw_ref.length <= MAX_EVENT_BYTES
+        or not isinstance(event.payload, (ProcessStart, ConnectionAttempt))
     ):
+        raise EvidenceError("Invalid retained Sysmon record")
+
+    records: list[_Record] = []
+    if _walk_xml(b"<Events>" + raw + b"</Events>", computer, records.append) != 1:
+        raise EvidenceError("Expected one retained Sysmon record")
+    record = records[0]
+    if (
+        record.kind != kind or record.sequence != event.source_sequence or record.process != guid
+        or record.pid != event.payload.pid or record.length != len(raw)
+    ):
+        raise EvidenceError("Retained Sysmon record does not match the verified event")
+    return record.fields
+
+
+def check_start_record(raw: bytes, start: Event, context: dict, invocation: dict[str, str]) -> None:
+    """Check the start element located by an already verified, single-process timeline."""
+    if start.event_type != EventType.PROCESS_START or not isinstance(start.payload, ProcessStart):
         raise EvidenceError("Invalid retained Sysmon process start")
+    fields = _retained_fields(raw, start, validate_selection_context(context), 1)
+    try:
+        digest = _application_hash(fields["Hashes"])
+    except (KeyError, ValueError):
+        raise EvidenceError("Invalid retained Sysmon application hash") from None
+    if fields.get("Image") != start.payload.executable or digest != context["application_sha256"]:
+        raise EvidenceError("Retained Sysmon application does not match the selected process")
+    _check_invocation(fields, invocation)
 
-    def check(record: _Record) -> None:
-        if (
-            record.kind != 1 or record.sequence != start.source_sequence or record.process != guid
-            or record.pid != start.payload.pid or record.fields["Image"] != start.payload.executable
-            or record.length != len(raw) or _application_hash(record.fields["Hashes"]) != context["application_sha256"]
-        ):
-            raise ValueError
-        _check_invocation(record.fields, invocation)
 
-    # The bundle reader captured this element during digest verification.
-    # Restore the outer framing expected by the bounded XML parser.
-    if _walk_xml(b"<Events>" + raw + b"</Events>", computer, check) != 1:
-        raise EvidenceError("Expected one retained Sysmon process start")
+def retained_attempt_fields(raw: bytes, event: Event, identity: tuple[str, str]) -> dict[str, str]:
+    """Read the source endpoint and address-family flags of a verified outgoing connection."""
+    if event.event_type != EventType.CONNECTION_ATTEMPT or not isinstance(event.payload, ConnectionAttempt):
+        raise EvidenceError("Invalid retained Sysmon connection attempt")
+    fields = _retained_fields(raw, event, identity, 3)
+    if fields.get("Initiated") != "true":
+        raise EvidenceError("Expected an outgoing Sysmon connection")
+    return fields
 
 
 def select_process(raw: bytes, context: dict) -> tuple[bytes, dict[int, tuple[int, int]], int]:

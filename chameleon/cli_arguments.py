@@ -20,6 +20,7 @@ _PRIVATE_IDENTITIES = {
     "--vm-uuid", "--run-id",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
+    "--user-sid-sha256",
 }
 
 
@@ -128,7 +129,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     private = "windows" in argv or argv[:1] in (["application"], ["campaign"], ["export-html"]) or tuple(argv[:2]) in {
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
-        ("evidence", "find-windows-processes"),
+        ("evidence", "find-windows-processes"), ("evidence", "review-windows-observation"),
         ("evidence", "verify-device-refusals"), ("evidence", "preview-windows-import"),
         ("evidence", "import-windows-trace"), ("evidence", "inspect-windows-trace"), ("evidence", "verify"),
     }
@@ -794,14 +795,24 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     )
     verify.add_argument("--sequence", action=_Once, type=int,
                         help="Locate a Sysmon record in the supplied Windows source and the verified selection")
-    for operation in (preview, ingest, verify):
+    review = operations.add_parser(
+        "review-windows-observation", allow_abbrev=False,
+        help="Review recorded operations of the Windows observation fixture without running it",
+    )
+    review.add_argument("root", type=Path, help="Private evidence root directory")
+    review.add_argument("experiment_id", help="Sealed Sysmon experiment ID")
+    review.add_argument("--manifest-sha256", action=_Once, required=True, help="Independent digest of the sealed manifest")
+    review.add_argument("--condition", action=_Once, required=True, choices=("control", "changed"))
+    review.add_argument("--user-sid-sha256", action=_Once, required=True,
+                        help="SHA-256 of the guest account SID in ASCII without a line ending")
+    for operation in (preview, ingest, verify, review):
         operation.add_argument(
-            "--windows-invocation", action=_Once, nargs=2, metavar=("PATH", "SHA256"),
+            "--windows-invocation", action=_Once, nargs=2, required=operation is review, metavar=("PATH", "SHA256"),
             help="Check the exact Sysmon start against a private launch record (requires --windows-application)",
         )
-    for operation in (preview, ingest, verify, lookup):
+    for operation in (preview, ingest, verify, lookup, review):
         operation.add_argument(
-            "--windows-application", action=_Once, nargs=2, required=operation is lookup, metavar=("PATH", "SHA256"),
+            "--windows-application", action=_Once, nargs=2, required=operation in (lookup, review), metavar=("PATH", "SHA256"),
             help="Match Sysmon process creation to a pinned local x64 application (verify also needs --manifest-sha256)",
         )
     for command, label, description in (
