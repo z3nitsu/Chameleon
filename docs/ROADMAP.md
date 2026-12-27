@@ -6,7 +6,7 @@ Use the [release gates](#release-gates) to qualify each deployment. The [five-wo
 
 Keep [offline evidence inspection](EVIDENCE.md) separate from guest qualification. Test bounded Windows process, file, registry and network observations with original byte ranges, per-operation coverage and distinct clock domains. Recheck each normalized observation against its retained source. Reject inconsistent identities and mixed cohorts without a compatible comparison contract.
 
-Qualify each Windows deployment using authorized media, an independently pinned image and a reviewed harmless application. Check isolation outside the guest, verify the powered-off baseline and snapshot, then require collector readiness before execution. Compare a repeated control and one known change. Interrupt a separate run and confirm that partial evidence survives, cleanup finishes and the original snapshot is restored before reuse. Offline fixtures and Windows host installation alone cannot qualify guest execution.
+Qualify each Windows deployment using authorized media, an independently pinned image and a reviewed harmless application. Check isolation outside the guest, verify the [powered-off baseline and snapshot](INSTALL.md#capture-and-restore-a-powered-off-windows-guest), then require collector readiness before execution. Compare a repeated control and one known change. Interrupt a separate run and confirm that partial evidence survives, cleanup finishes and the original snapshot is restored before reuse. Offline fixtures and Windows host installation alone cannot qualify guest execution.
 
 ## v0.7 research workspace
 

@@ -126,6 +126,42 @@ Use absolute paths with letters, digits, dots, underscores and hyphens in each c
 
 The command streams the files, rechecks their identities and reports the sizes and matching digests. It checks a ten-minute deadline between reads. A blocked filesystem call can outlast that deadline. A successful check always reports `guest_started: false` and `execution_allowed: false`. This checks only the [staged bytes](THREAT_MODEL.md). Windows guest execution remains [unqualified](ROADMAP.md#v08-windows-guest-analysis).
 
+### Capture and restore a powered-off Windows guest
+
+Use the Linux CLI as an unprivileged operator. Confirm independently that the VM is powered off, its software TPM has shut down cleanly and no process can change its storage. A paused or suspended machine does not meet this requirement. Keep the original files, snapshot, restored state and receipts private. The commands never boot a machine.
+
+Use a dedicated mode `0700` directory with exactly these operator-owned, single-link files in mode `0600`. Supply a raw disk with no backing chain. The size checks do not identify the file format.
+
+| Name | Contents | Limit |
+| --- | --- | --- |
+| `disk.raw` | Complete disk, including the partition table | 256 GiB, positive multiple of 512 bytes |
+| `uefi-vars.fd` | Machine's current UEFI variables after power-off | 16 MiB |
+| `tpm2-00.permall` | Persistent state of the machine's software TPM | 16 MiB |
+
+Capture accepts an additional empty, unlocked `.lock` file in mode `0600` left by the TPM. It omits that file from the snapshot. Do not discard unexpected files to fit this layout. A deployment that needs volatile state, separate keys or other state files requires separate support.
+
+Set `DEPLOYMENT_SHA256` to the independently retained digest of the reviewed machine configuration. Bind the VM UUID, machine type, immutable firmware, disk format, TPM configuration and device topology. Keep the exact configuration bytes with the receipt. The CLI accepts the binding as an input and cannot confirm the actual VM configuration. Use canonical absolute paths and a new destination under an existing private `0700` parent for each copy.
+
+```sh
+chameleon windows capture-snapshot "$STOPPED_STATE" "$SNAPSHOT" \
+  --deployment-sha256 "$DEPLOYMENT_SHA256"
+```
+
+Review the file sizes and digests against the intended baseline. Retain the returned `snapshot_sha256` separately as `SNAPSHOT_SHA256`. The digest covers compact, key-sorted JSON containing only `schema_version`, `kind`, `deployment_sha256` and `files`, without a line terminator. The snapshot files have mode `0400`. A restore creates independent `0600` files for a single trial.
+
+```sh
+chameleon windows verify-snapshot "$SNAPSHOT" \
+  --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
+chameleon windows restore-snapshot "$SNAPSHOT" "$NEW_STATE" \
+  --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
+chameleon windows verify-snapshot "$NEW_STATE" --restored \
+  --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
+```
+
+The last command checks writable permissions and the original bytes before first use. It cannot establish how the files were created. Treat each restored copy as sensitive state with the same machine identity. Keep copies isolated and never reuse a modified copy as a clean baseline.
+
+The copy requires free capacity for the full logical contents even when the disk is sparse. Each command checks a two-hour deadline between operations. A blocked filesystem call can take longer. A failed or interrupted copy can leave private `.chameleon-cold-*` staging directories. Preserve them for inspection. If publication is unconfirmed, preserve the destination too. Verification checks current bytes only. Resolve storage failures before retrying from a verified source into a fresh destination. [Storage and identity limits](THREAT_MODEL.md)
+
 ### Blackout
 
 #### Stage the Blackout runtime

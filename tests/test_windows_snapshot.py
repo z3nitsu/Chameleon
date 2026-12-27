@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""CLI checks for offline copies of synthetic Windows disk, firmware and TPM state."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
+from io import StringIO
+import json
+import os
+from pathlib import Path
+from stat import S_IMODE
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from chameleon.__main__ import main
+
+
+DEPLOY = ("--deployment-sha256", "a" * 64)
+SNAP = "--snapshot-sha256"
+FILES = {"disk.raw": bytes(range(256)) * 2, "uefi-vars.fd": b"private-vars", "tpm2-00.permall": b"private-tpm"}
+
+
+class SnapshotCLI(unittest.TestCase):
+    def invoke(self, *args, expected=0):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = main(["windows", *map(str, args)])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, expected)
+        self.assertNotIn("private-", out.getvalue() + err.getvalue())
+        if expected:
+            self.assertEqual(out.getvalue(), "")
+            self.assertTrue(err.getvalue())
+            for arg in args:
+                if isinstance(arg, str) and len(arg) == 64:
+                    self.assertNotIn(arg, err.getvalue())
+            if expected == 1:
+                self.assertIs(json.loads(err.getvalue())["ok"], False)
+            return
+        self.assertEqual(err.getvalue(), "")
+        result = json.loads(out.getvalue())
+        self.assertIs(result["ok"], True)
+        self.assertIs(result["execution_allowed"], False)
+        self.assertIs(result["guest_started"], False)
+        self.assertEqual(result["files"], {
+            name: {"bytes": len(raw), "sha256": sha256(raw).hexdigest()} for name, raw in FILES.items()
+        })
+        self.assertRegex(result["snapshot_sha256"], r"^[0-9a-f]{64}\Z")
+        return result["snapshot_sha256"]
+
+    def reject(self, *args):
+        self.invoke(*args, expected=1)
+
+
+class SnapshotParserTests(SnapshotCLI):
+    def test_required_unique_unabbreviated_options_and_private_failures(self):
+        for action in ("capture-snapshot", "restore-snapshot", "verify-snapshot"):
+            base = [action, "/private-source"]
+            if action != "verify-snapshot":
+                base.append("/private-destination")
+            options = [*DEPLOY]
+            if action != "capture-snapshot":
+                options.extend((SNAP, "b" * 64))
+            with self.subTest(action=action):
+                for i in range(0, len(options), 2):
+                    self.invoke(*base, *options[:i], *options[i + 2:], expected=2)
+                    self.invoke(*base, *options, *options[i:i + 2], expected=2)
+                    self.invoke(*base, *options[:i], options[i][:-1], *options[i + 1:], expected=2)
+                self.invoke(*base, *options, "private-extra", expected=2)
+                flags = ["--restored"] * (2 if action == "verify-snapshot" else 1)
+                self.invoke(*base, *options, *flags, expected=2)
+                with patch.object(sys, "platform", "win32"):
+                    self.reject(*base, *options)
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
+class SnapshotFileTests(SnapshotCLI):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-snapshot-"))).resolve()
+        self.source = self.root / "source"
+        self.snapshot = self.root / "snapshot"
+        self.restore = self.root / "restore"
+        self.source.mkdir(mode=0o700)
+        for name, raw in FILES.items():
+            path = self.source / name
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        self.capture = ("capture-snapshot", self.source, self.snapshot, *DEPLOY)
+
+    def check_files(self, directory, mode):
+        self.assertEqual(S_IMODE(directory.stat().st_mode), 0o700)
+        self.assertEqual({p.name for p in directory.iterdir()}, FILES.keys())
+        for name, raw in FILES.items():
+            path = directory / name
+            self.assertFalse(path.is_symlink())
+            self.assertEqual((S_IMODE(path.stat().st_mode), path.stat().st_nlink, path.read_bytes()), (mode, 1, raw))
+
+    def test_round_trip_independent_copies_and_mode_specific_verification(self):
+        lock = self.source / ".lock"
+        lock.touch(mode=0o600)
+        digest = self.invoke(*self.capture)
+        pins = (*DEPLOY, SNAP, digest)
+        self.assertEqual(lock.read_bytes(), b"")
+        self.check_files(self.snapshot, 0o400)
+        self.assertEqual(self.invoke("verify-snapshot", self.snapshot, *pins), digest)
+        self.reject("verify-snapshot", self.snapshot, *pins, "--restored")
+        (self.source / "disk.raw").write_bytes(bytes(512))
+        for dest in (self.restore, self.root / "second"):
+            self.assertEqual(self.invoke("restore-snapshot", self.snapshot, dest, *pins), digest)
+            self.check_files(dest, 0o600)
+            self.assertEqual(self.invoke("verify-snapshot", dest, *pins, "--restored"), digest)
+            self.reject("verify-snapshot", dest, *pins)
+            (dest / "uefi-vars.fd").write_bytes(b"changed-vars")
+            self.reject("verify-snapshot", dest, *pins, "--restored")
+        self.check_files(self.snapshot, 0o400)
+
+    def test_capture_refuses_root_or_unsupported_platform_with_valid_source(self):
+        with patch.object(os, "geteuid", return_value=0):
+            self.reject(*self.capture)
+        with patch.object(sys, "platform", "win32"):
+            self.reject(*self.capture)
+        self.assertFalse(self.snapshot.exists())
+
+    def test_restore_and_verify_require_both_pins_and_intact_files(self):
+        digest = self.invoke(*self.capture)
+        restore = ("restore-snapshot", self.snapshot, self.restore)
+        verify = ("verify-snapshot", self.snapshot)
+        for deployment, pin in (("b" * 64, digest), (DEPLOY[1], "c" * 64), (DEPLOY[1], digest.upper())):
+            for command in (restore, verify):
+                self.reject(*command, DEPLOY[0], deployment, SNAP, pin)
+                self.assertFalse(self.restore.exists())
+        pins = (*DEPLOY, SNAP, digest)
+        lock = self.snapshot / ".lock"
+        lock.touch(mode=0o600)
+        self.reject(*verify, *pins)
+        lock.unlink()
+        tpm = self.snapshot / "tpm2-00.permall"
+        tpm.chmod(0o600)
+        tpm.write_bytes(b"changed-tpm")
+        tpm.chmod(0o400)
+        self.reject(*verify, *pins)
+        self.reject(*restore, *pins)
+        self.assertFalse(self.restore.exists())
+
+    def test_existing_destinations_are_never_replaced(self):
+        digest = self.invoke(*self.capture)
+        self.reject(*self.capture)
+        self.check_files(self.snapshot, 0o400)
+        self.restore.mkdir(mode=0o700)
+        self.reject("restore-snapshot", self.snapshot, self.restore, *DEPLOY, SNAP, digest)
+        self.assertEqual(list(self.restore.iterdir()), [])
+
+    def test_capture_requires_exact_names_sizes_modes_and_private_regular_files(self):
+        def refused():
+            self.reject(*self.capture)
+            self.assertFalse(self.snapshot.exists())
+
+        self.reject(*self.capture[:-1], "private-bad-pin")
+        self.reject("capture-snapshot", f"{self.source}/.", self.snapshot, *DEPLOY)
+        self.source.chmod(0o750)
+        refused()
+        self.source.chmod(0o700)
+        for name, raw in FILES.items():
+            with self.subTest(name=name):
+                path = self.source / name
+                path.write_bytes(b"x" if name == "disk.raw" else b"")
+                refused()
+                path.write_bytes(raw)
+                path.chmod(0o640)
+                refused()
+                path.chmod(0o600)
+        for name in ("private-extra", ".lock"):
+            path = self.source / name
+            path.write_bytes(b"private-content")
+            path.chmod(0o600)
+            refused()
+            if name == ".lock":
+                path.write_bytes(b"")
+                path.chmod(0o640)
+                refused()
+            path.unlink()
+        disk = self.source / "disk.raw"
+        outside = disk.rename(self.root / "original")
+        refused()
+        disk.symlink_to(outside)
+        refused()
+        disk.unlink()
+        disk.hardlink_to(outside)
+        refused()

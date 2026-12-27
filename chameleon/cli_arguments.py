@@ -53,7 +53,7 @@ class _Once(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         if getattr(namespace, self.dest, None) is not None:
             parser.error(f"Supply {option_string} only once")
-        setattr(namespace, self.dest, values)
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
 
 
 def _campaign_options(parser: argparse.ArgumentParser) -> None:
@@ -119,7 +119,7 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
 def parse_arguments(argv: list[str]) -> argparse.Namespace:
     # argparse can report unknown options at the root and invalid values in
     # subparsers. Use the same diagnostic policy throughout this invocation.
-    private = argv[:1] in (["application"], ["campaign"], ["export-html"], ["windows"]) or tuple(argv[:2]) in {
+    private = "windows" in argv or argv[:1] in (["application"], ["campaign"], ["export-html"]) or tuple(argv[:2]) in {
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
         ("evidence", "verify-device-refusals"),
@@ -131,12 +131,28 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command", required=True)
     _campaign_options(commands.add_parser("campaign", help="Compare standalone worlds or shared service groups", allow_abbrev=False))
 
-    windows = commands.add_parser("windows", help="Check staged Windows guest inputs", allow_abbrev=False)
-    inputs = windows.add_subparsers(dest="action", required=True).add_parser(
+    windows = commands.add_parser("windows", help="Verify Windows inputs and manage powered-off state", allow_abbrev=False)
+    operations = windows.add_subparsers(dest="action", required=True)
+    inputs = operations.add_parser(
         "verify-inputs", help="Verify three read-only files on Linux without launching a guest", allow_abbrev=False,
     )
     for option, description in _WINDOWS_INPUTS.items():
         inputs.add_argument(option, required=True, action=_Once, nargs=2, metavar=("PATH", "SHA256"), help=description)
+
+    for action, help_text in (
+        ("capture-snapshot", "Copy powered-off state into a new read-only snapshot"),
+        ("restore-snapshot", "Create an independent writable copy of a pinned snapshot"),
+        ("verify-snapshot", "Check the snapshot or a fresh restore against its pin"),
+    ):
+        snapshot = operations.add_parser(action, help=help_text, allow_abbrev=False)
+        snapshot.add_argument("source", help="Private directory containing disk, UEFI variables and TPM state")
+        if action != "verify-snapshot":
+            snapshot.add_argument("destination", help="New directory under a private parent")
+        else:
+            snapshot.add_argument("--restored", action=_Once, nargs=0, help="Expect a fresh writable restore")
+        snapshot.add_argument("--deployment-sha256", action=_Once, required=True, help="Reviewed machine binding")
+        if action != "capture-snapshot":
+            snapshot.add_argument("--snapshot-sha256", action=_Once, required=True, help="Independently retained snapshot digest")
 
     application = commands.add_parser("application", help="Inspect, retain and provision reviewed Linux applications")
     intake = application.add_subparsers(dest="action", required=True)
