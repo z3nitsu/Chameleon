@@ -727,9 +727,14 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         "import-windows-trace", allow_abbrev=False, help="Seal pinned Windows observations for offline comparison",
     )
     ingest.add_argument("root", type=Path, help="Existing private local evidence directory")
-    ingest.add_argument("context", type=Path, help="Windows observation context including the trace digest")
-    ingest.add_argument("trace", type=Path, help="Windows JSON Lines trace or selected Sysmon XML records")
-    ingest.add_argument("--context-sha256", action=_Once, required=True, help="Independent SHA-256 of the context file")
+    preview = operations.add_parser(
+        "preview-windows-import", allow_abbrev=False, help="Check Windows import inputs without writing evidence",
+    )
+    for operation in (ingest, preview):
+        operation.add_argument("context", type=Path, help="Windows observation context including the trace digest")
+        operation.add_argument("trace", type=Path, help="Windows JSON Lines trace or selected Sysmon XML records")
+        operation.add_argument("--context-sha256", action=_Once, required=True, help="Independent SHA-256 of the context file")
+    preview.add_argument("--sequence", action=_Once, type=int, help="Include one observation and its source bytes in base64")
     windows = operations.add_parser(
         "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",
     )

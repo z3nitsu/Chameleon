@@ -2,7 +2,7 @@
 """Offline Windows trace selection and whole-file validation."""
 
 from base64 import b64decode
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 import json
@@ -13,7 +13,100 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.__main__ import main
+from test_windows_bundle import context_for, digest
+from test_windows_sysmon import FILE, sysmon_context, sysmon_event, sysmon_trace
 from test_windows_trace import RUN, line, record
+
+
+class WindowsImportPreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-preview-"))).resolve()
+        self.context = self.root / "private-context.json"
+        self.trace = self.root / "private-trace"
+
+    def preview(self, context, trace, *args, pin=None, expected=0):
+        self.context.write_bytes(context)
+        self.trace.write_bytes(trace)
+        before = {path: path.stat().st_mtime_ns for path in (self.root, self.context, self.trace)}
+        out, err = StringIO(), StringIO()
+        with chdir(self.root), redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = main(["evidence", "preview-windows-import", str(self.context), str(self.trace),
+                             "--context-sha256", digest(context) if pin is None else pin, *args])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, expected, err.getvalue())
+        self.assertEqual(set(self.root.iterdir()), {self.context, self.trace})
+        self.assertEqual({path: path.stat().st_mtime_ns for path in before}, before)
+        self.assertEqual((self.context.read_bytes(), self.trace.read_bytes()), (context, trace))
+        self.assertNotIn("private-", out.getvalue() + err.getvalue())
+        self.assertEqual((out if expected else err).getvalue(), "")
+        if expected == 2:
+            self.assertTrue(err.getvalue())
+            return
+        result = json.loads((err if expected else out).getvalue())
+        self.assertIs(result["ok"], expected == 0)
+        if expected:
+            self.assertEqual(set(result), {"ok", "error"})
+            self.assertTrue(result["error"])
+        return result
+
+    def test_json_lines_and_sysmon_previews_select_by_record_number_without_writes(self):
+        first = line(record(7), b"\r\n")
+        lines = first + line(record(11))
+        xml = sysmon_event(11, 257, TargetFilename=FILE)
+        selection = sysmon_trace(sysmon_event(1, 244), xml, sysmon_event(5, 271))
+        for version, data, trace, start, end, count, sequence, raw, kind, occurrences in (
+            ("1", context_for(lines), lines, 7, 11, 2, 7, first, "file-create", 2),
+            ("2", sysmon_context(selection), selection, 244, 271, 3, 257, xml, "file-create-or-overwrite", 1),
+        ):
+            with self.subTest(version=version):
+                context = line(data, b"\r\n")
+                summary = self.preview(context, trace)
+                expected = {
+                    "mode": "offline-windows-preview", "schema_version": 1, "experiment_id": RUN,
+                    "collector_version": version, "context_sha256": digest(context), "trace_sha256": digest(trace),
+                    "event_count": count, "first_sequence": start, "last_sequence": end,
+                    "gaps_between_records": end - start + 1 - count,
+                }
+                self.assertEqual({key: summary[key] for key in expected}, expected)
+                self.assertIsInstance(summary["limitations"], list)
+                self.assertTrue(summary["limitations"])
+                self.assertEqual(summary["coverage"][kind], {"status": "partial", "count": occurrences})
+                self.assertEqual(summary["coverage"]["file-delete"], {"status": "unavailable", "count": 0})
+                self.assertNotIn("event", summary)
+                self.assertNotIn("raw_base64", summary)
+                selected = self.preview(context, trace, "--sequence", str(sequence))
+                event = selected.pop("event")
+                self.assertEqual(b64decode(selected.pop("raw_base64"), validate=True), raw)
+                self.assertEqual(selected, summary)
+                self.assertEqual(event["event_id"], f"windows-{sequence}")
+                self.assertEqual(event["source_sequence"], sequence)
+                self.assertEqual(event["event_type"], kind)
+                self.assertEqual(event["raw_ref"], {
+                    "artifact_id": "windows-trace", "offset": trace.index(raw), "length": len(raw),
+                })
+                self.preview(context, trace, "--sequence", str(start + 1), expected=1)
+
+    def test_no_preview_on_untrusted_context_trace_invalid_tail_or_missing_selection(self):
+        first = line(record(1, payload={"path": "private-first"}))
+        context = line(context_for(first))
+        self.preview(context, first, "--sequence", "1", pin="0" * 64, expected=1)
+        self.preview(context, first + line(record(2)), "--sequence", "1", expected=1)
+        self.preview(line(context_for(first) | {"extra": "private-field"}), first, expected=1)
+        for sequence in ("0", "2"):
+            self.preview(context, first, "--sequence", sequence, expected=1)
+        invalid = first + line(record(2) | {"extra": "private-tail"})
+        self.preview(line(context_for(invalid)), invalid, "--sequence", "1", expected=1)
+        xml = sysmon_trace(sysmon_event(1, 42), sysmon_event(11, 50, TargetFilename="private-selected"),
+                           sysmon_event(5, 66, ProcessId="999"))
+        self.preview(line(sysmon_context(xml)), xml, "--sequence", "50", expected=1)
+
+    def test_duplicate_pin_or_sequence_is_a_syntax_error(self):
+        trace = line(record())
+        context = line(context_for(trace))
+        self.preview(context, trace, "--context-sha256", digest(context), expected=2)
+        self.preview(context, trace, "--sequence", "1", "--sequence", "1", expected=2)
 
 
 class WindowsTraceCommandTests(unittest.TestCase):

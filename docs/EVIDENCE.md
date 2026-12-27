@@ -44,6 +44,18 @@ The summary lists counts by operation. Observed operations have partial coverage
 
 This command inspects a standalone trace. It creates no experiment bundle, grants no launch authority and supplies no proof of guest identity, containment, cleanup or complete observation. For selected Windows event records, use [Sysmon XML import](#import-selected-sysmon-xml-records).
 
+## Preview a Windows import
+
+Use `preview-windows-import` to validate the [context](#import-windows-observations-for-comparison) and all records together before creating a bundle. It accepts version 1 JSON Lines and version 2 [Sysmon XML selections](#import-selected-sysmon-xml-records). It needs no evidence directory and writes no run.
+
+```sh
+chameleon evidence preview-windows-import context.json selection.xml --context-sha256 "$CONTEXT_SHA256"
+```
+
+Check the experiment ID, collector version, both digests, sequence range and operation counts. With record IDs 244, 257 and 271, `gaps_between_records` is 25. It counts only the intervening numbers missing from this selection. The records could belong to other processes. The count cannot establish event loss or absence of activity.
+
+To review a single observation, append `--sequence 257`. The command returns the normalized event and its exact XML element or JSON line as `raw_base64` only after the complete input passes validation. Treat those bytes as sensitive. A missing record, invalid tail or mismatched digest fails the preview. Import checks the files again and can still fail if the destination is unavailable or the run already exists.
+
 ## Import Windows observations for comparison
 
 Use `evidence import-windows-trace` when the trace has a separate, independently pinned context record. Keep both inputs private. The command verifies the context digest, then checks the trace against the digest and identity fields in that context. Only the operator supplies filesystem paths.

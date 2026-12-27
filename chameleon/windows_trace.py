@@ -102,11 +102,20 @@ def inspect_windows_trace(
             "Missing observations cannot establish absence. Guest UTC is independent of controller time.",
         ],
     }
-    if sequence is not None:
-        selected = next((event for event in events if event.source_sequence == sequence), None)
-        if type(sequence) is not int or selected is None:
-            raise EvidenceError("Requested Windows trace sequence is absent or invalid")
-        ref = selected.raw_ref
-        result["event"] = selected.to_dict()
-        result["raw_base64"] = b64encode(raw[ref.offset:ref.offset + ref.length]).decode("ascii")
+    result.update(selected_record(raw, events, sequence))
     return result
+
+
+def selected_record(raw: bytes, events: tuple[Event, ...], sequence: int | None) -> dict[str, object]:
+    """Include source bytes only on explicit selection from a fully verified input."""
+    if sequence is None:
+        return {}
+    if type(sequence) is int:
+        for event in events:
+            if event.source_sequence == sequence:
+                ref = event.raw_ref
+                return {
+                    "event": event.to_dict(),
+                    "raw_base64": b64encode(raw[ref.offset:ref.offset + ref.length]).decode("ascii"),
+                }
+    raise EvidenceError("Requested Windows trace sequence is absent or invalid")

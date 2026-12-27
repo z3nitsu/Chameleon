@@ -826,26 +826,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
-            elif args.action == "import-windows-trace":
-                from .config import MAX_CONFIG_BYTES
-                from .evidence_manifest import EvidenceError
-                from .local_input import read_local_input
-                from .windows_bundle import import_windows_trace
-                from .windows_trace import MAX_TRACE_BYTES
-
-                context = read_local_input(args.context, limit=MAX_CONFIG_BYTES, label="Windows context")
-                trace = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
-                try:
-                    manifest = import_windows_trace(args.root, context, trace, context_sha256=args.context_sha256)
-                except EvidenceError as exc:
-                    raise ConfigurationError(str(exc)) from exc
-                output = {
-                    "ok": True, "mode": "offline-windows-trace", "experiment_id": manifest.run.experiment_id,
-                    "context_sha256": args.context_sha256, "manifest_sha256": manifest.sha256,
-                    "event_count": manifest.event_count, "evidence_status": manifest.evidence_status.value,
-                    "outcome": manifest.outcome.value, "cleanup": manifest.cleanup.value,
-                    "limitations": list(manifest.limitations),
-                }
+            elif args.action in ("import-windows-trace", "preview-windows-import"):
+                output = _windows_import(args)
             elif args.action == "inspect-windows-trace":
                 from .evidence_manifest import EvidenceError
                 from .windows_trace import inspect_windows_trace
@@ -1202,6 +1184,31 @@ def _check_lab(path: Path, *, paused: bool, storage_policy: Path | None) -> dict
     except PreflightError as exc:
         raise ConfigurationError(str(exc)) from exc
     return output
+
+
+def _windows_import(args: argparse.Namespace) -> dict[str, object]:
+    from .config import MAX_CONFIG_BYTES
+    from .evidence_manifest import EvidenceError
+    from .local_input import read_local_input
+    from .windows_bundle import import_windows_trace, preview_windows_import
+    from .windows_trace import MAX_TRACE_BYTES
+
+    context = read_local_input(args.context, limit=MAX_CONFIG_BYTES, label="Windows context")
+    trace = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
+    try:
+        if args.action == "preview-windows-import":
+            preview = preview_windows_import(context, trace, context_sha256=args.context_sha256, sequence=args.sequence)
+            return {"ok": True, **preview}
+        manifest = import_windows_trace(args.root, context, trace, context_sha256=args.context_sha256)
+    except EvidenceError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    return {
+        "ok": True, "mode": "offline-windows-trace", "experiment_id": manifest.run.experiment_id,
+        "context_sha256": args.context_sha256, "manifest_sha256": manifest.sha256,
+        "event_count": manifest.event_count, "evidence_status": manifest.evidence_status.value,
+        "outcome": manifest.outcome.value, "cleanup": manifest.cleanup.value,
+        "limitations": list(manifest.limitations),
+    }
 
 
 def _check_evidence(

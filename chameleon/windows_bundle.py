@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Seal offline Windows observations and reproduce their claims from the original bytes."""
 
+from collections import Counter
 from datetime import datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -15,7 +16,7 @@ from .evidence_manifest import (
     EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _utc,
 )
 from .local_input import local_evidence_root
-from .windows_trace import parse_windows_trace
+from .windows_trace import parse_windows_trace, selected_record
 from .worlds import validate_world
 
 
@@ -89,6 +90,9 @@ def _project(
         events = parse_sysmon(trace, data)
     else:
         events = parse_windows_trace(trace, sha256_pin=data["trace_sha256"], experiment_id=run.experiment_id)
+    sizes = [len(event.canonical_json()) + 1 for event in events]
+    if max(sizes) > MAX_EVENT_BYTES or sum(sizes) > MAX_EVENT_LOG_BYTES:
+        raise EvidenceError("Normalized Windows observations exceed the evidence size limits")
     return run, ended, events, _coverage(events)
 
 
@@ -105,14 +109,32 @@ def verify_windows_records(
         raise EvidenceError("Windows evidence disagrees with the retained context or trace")
 
 
+def preview_windows_import(
+    context: bytes, trace: bytes, *, context_sha256: str, sequence: int | None = None,
+) -> dict[str, object]:
+    """Validate a complete import without allocating evidence or inferring missing activity."""
+    run, _, events, coverage = _project(context, trace, context_sha256)
+    counts = Counter(event.event_type for event in events)
+    first, last = events[0].source_sequence, events[-1].source_sequence
+    return {
+        "schema_version": 1, "mode": "offline-windows-preview", "experiment_id": run.experiment_id,
+        "collector_version": run.collectors[0][1], "context_sha256": context_sha256,
+        "trace_sha256": sha256(trace).hexdigest(), "event_count": len(events),
+        "first_sequence": first, "last_sequence": last, "gaps_between_records": last - first + 1 - len(events),
+        "coverage": {
+            row.event_type.value: {"count": counts[row.event_type], "status": row.status.value}
+            for row in coverage
+        },
+        "limitations": [WINDOWS_NOTICE, "Gaps count intervening sequence numbers. They cannot establish event loss."],
+        **selected_record(trace, events, sequence),
+    }
+
+
 def import_windows_trace(
     root: Path, context: bytes, trace: bytes, *, context_sha256: str,
 ) -> EvidenceManifest:
     """Validate both sources before allocating a new evidence directory."""
     run, ended, events, coverage = _project(context, trace, context_sha256)
-    sizes = [len(event.canonical_json()) + 1 for event in events]
-    if max(sizes) > MAX_EVENT_BYTES or sum(sizes) > MAX_EVENT_LOG_BYTES:
-        raise EvidenceError("Normalized Windows observations exceed the evidence size limits")
     with local_evidence_root(root) as directory:
         writer = EvidenceWriter(directory, run.to_dict())
         writer.add_artifact(WINDOWS_CONTEXT, WINDOWS_TRACE, BytesIO(context))
