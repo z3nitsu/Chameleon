@@ -3,7 +3,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -56,6 +56,22 @@ class FindingVariabilityTests(unittest.TestCase):
             for field in ("collector_id", "event_type", "normalized"):
                 self.assertEqual(row[field], source[field])
         return {row["normalized"]["path"]: row for row in summary["findings"]}
+
+    def test_summary_preserves_legacy_pin_and_emits_one_lf_on_a_translating_stream(self):
+        baseline = self.bundle("ghost-internet", "/same")
+        candidate = self.bundle("broken-internet", "/same")
+        raw = canonical_json(compare_bundles([baseline], [candidate]).to_dict()) + b"\r\n"
+        self.saved.write_bytes(raw)
+        pin = sha256(raw).hexdigest()
+        with TextIOWrapper(BytesIO(), encoding="utf-8", newline="\r\n") as out, redirect_stdout(out):
+            code = main(["summarize-report", str(self.saved), str(self.root), "--report-sha256", pin])
+            out.flush()
+            output = out.buffer.getvalue()
+        self.assertEqual(code, 0)
+        result = json.loads(output)
+        self.assertEqual(result["report_sha256"], pin)
+        self.assertEqual(output, canonical_json(result) + b"\n")
+        self.assertEqual(self.saved.read_bytes(), raw)
 
     def test_unequal_cohorts_preserve_run_indexes_and_reproducible_presence_changes(self):
         baseline = [

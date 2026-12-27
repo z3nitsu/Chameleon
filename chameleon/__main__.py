@@ -1079,9 +1079,9 @@ def main(argv: list[str] | None = None) -> int:
                                publication="unconfirmed" if isinstance(exc, WriteTimeout) else "not_authorized")
         print(json.dumps(failure), file=sys.stderr)
         return 1
-    if args.command in ("compare", "summarize-report") or (
-        args.command == "network" and args.action in ("demo-broker", "demo-broker-isolation", "demo-enterprise")
-    ):
+    if args.command in ("compare", "summarize-report"):
+        _write_canonical_json(output)
+    elif args.command == "network" and args.action in ("demo-broker", "demo-broker-isolation", "demo-enterprise"):
         print(json.dumps(output, separators=(",", ":"), sort_keys=True))
     else:
         print(json.dumps(output, indent=2, sort_keys=True))

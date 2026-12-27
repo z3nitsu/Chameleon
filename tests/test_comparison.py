@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
+from chameleon.evidence_manifest import canonical_json
 from chameleon.events import RawReference
 from chameleon.worlds import load_world, validate_world
 
@@ -196,7 +197,7 @@ class ComparisonTests(unittest.TestCase):
             ],
             cwd=EXAMPLES.parent, capture_output=True, timeout=10, check=True,
         )
-        self.assertEqual(json.loads(response.stdout), {"ok": True, **report})
+        self.assertEqual(response.stdout, canonical_json({"ok": True, **report}) + b"\n")
 
     def test_missing_incomplete_unsupported_and_untrusted_coverage_block_absence(self) -> None:
         candidate = self.bundle("broken-internet", (self.file("/candidate"),))

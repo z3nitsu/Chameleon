@@ -6,6 +6,8 @@ Use sealed bundles from the same fixture identity and hash, lab binding and base
 python -m chameleon compare runs --baseline ID1 ID2 ID3 --candidate ID4 ID5
 ```
 
+`compare` and `summarize-report` write compact JSON with a single LF terminator on Windows and Linux. Capture standard output as bytes to preserve the digest. Earlier reports ending in CRLF remain verifiable. Keep those files unchanged because the digest covers the exact bytes, including the line ending.
+
 The command verifies stored evidence before comparing it. It groups normalized observations by collector, event class, and comparison key. The report shows per-run occurrence counts, cohort denominators, whether counts varied across comparable repeated runs, and raw evidence references. An observed absence requires a completed experiment and complete controller UTC observation windows with matching start offsets and durations. Missing coverage, incompatible clocks or windows, and ambiguous normalization make absence indeterminate. When another observation could match on its known fields, the report retains both observations and withholds the absence claim. Report classifications describe the supplied runs and support later interpretation by a researcher.
 
 Process keys use observed parent relationships and preceding lifetimes within the same source. Ambiguous or missing lineage remains visible in the scope report. Blackout fixture scratch paths have an explicit normalization rule. DNS names are matched across ordinary case and qualification differences. HTTP responses and connection outcomes require attributable request or attempt references for matching. The original normalized event and raw locator remain available through `chameleon evidence inspect`.
