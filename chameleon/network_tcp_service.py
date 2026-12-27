@@ -43,7 +43,7 @@ def _service_decision(
     decision = policy.decide(port.ingress(source, destination, protocol="tcp", destination_port=number))
     if (
         decision is None or not isinstance(decision.service, (DnsService, HttpService))
-        or (not apply_shaping and (decision.shaping.delay_ms or decision.shaping.packet_loss_percent))
+        or (not apply_shaping and decision.shaping.active)
     ):
         return None
     return decision

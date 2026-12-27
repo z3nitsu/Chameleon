@@ -71,10 +71,13 @@ def inspect_network_flow(plan: NetworkEnvironmentPlan, flow: object) -> dict[str
             address, destination, protocol, port,
         ))
 
+    shaping = asdict(actual.shaping) if actual is not None else None
+    if shaping is not None and shaping["rate_bps"] is None:
+        del shaping["rate_bps"]
     return {
         "scope": "configured-network-policy", "environment_sha256": plan.sha256,
         "flow": {"source": source, "destination_address": destination, "protocol": protocol, "port": port},
         "source": {"network_id": network, "address": address},
         "decision": {"kind": "denied", "reason": reason} if actual is None else _permitted_decision(actual),
-        "shaping": None if actual is None else asdict(actual.shaping),
+        "shaping": shaping,
     }

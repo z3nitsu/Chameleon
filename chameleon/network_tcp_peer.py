@@ -147,7 +147,7 @@ class TcpPeerRouter:
                 decision = self._policy.decide_tcp_peer_reply(packet, initiation) if reverse else self._policy.decide(packet)
             if (
                 decision is None or decision.destination is None
-                or (not self._apply_shaping and (decision.shaping.delay_ms or decision.shaping.packet_loss_percent))
+                or (not self._apply_shaping and decision.shaping.active)
                 or (egress := self._ports.get(decision.destination)) is None
             ):
                 return None

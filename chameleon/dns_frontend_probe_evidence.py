@@ -155,7 +155,7 @@ def verify_dns_frontend_probe_capture(
             port = result.port
             machine_id, mac = port.attachment.machine_id, port.guest_mac.hex(":")
             profile = policy.impairment_at_attachment(environment.instance_id, port.attachment)
-            if profile is None or profile.delay_ms or profile.packet_loss_percent:
+            if profile is None or profile.active:
                 raise DnsFrontendProbeEvidenceError("DNS frontend evidence requires an unshaped enrolled attachment")
             routes = compile_scoped_guest_routes(environment.plan, machine_id, mac)
             probe = compile_dns_frontend_probe(environment.plan, machine_id, mac, instance_id=environment.instance_id)

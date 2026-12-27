@@ -45,7 +45,7 @@ def respond_to_dns_frame(
         return None
     if (decision.source.machine_id, decision.source.network_id) != (attachment.machine_id, attachment.network_id):
         return None
-    if (decision.shaping.delay_ms or decision.shaping.packet_loss_percent) and apply_shaping is not True:
+    if decision.shaping.active and apply_shaping is not True:
         return None
     if isinstance(observed, ArpRequest):
         return DnsEthernetReply(decision, "arp", encode_arp_reply(observed, frontend_mac=port.frontend_mac))

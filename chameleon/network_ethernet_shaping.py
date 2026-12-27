@@ -10,6 +10,7 @@ from time import monotonic, monotonic_ns
 from typing import Literal
 
 from .network_attribution import _LOGICAL_ID, _identifier
+from .network_environment import MAX_RATE_BPS, MIN_RATE_BPS
 from .network_ethernet import EthernetPort
 from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES
 from .network_policy import NetworkImpairment
@@ -70,6 +71,7 @@ class EthernetEgressShaper:
     The caller selects egress and authorizes each frame before admission. The
     same sequence may affect several egress ports. A valid admitted attempt
     consumes its index even if later interrupted or the writer fails.
+    The broker holds a per-ingress lease for the full exchange, including the write.
     """
 
     def __init__(self, machine_id: str, profile: NetworkImpairment) -> None:
@@ -78,7 +80,10 @@ class EthernetEgressShaper:
             type(profile) is not NetworkImpairment
             or type(profile.delay_ms) is not int or not 0 <= profile.delay_ms <= MAX_LATENCY_MS
             or type(profile.packet_loss_percent) is not int or not 0 <= profile.packet_loss_percent <= MAX_LOSS_PERCENT
-            or not (profile.delay_ms or profile.packet_loss_percent)
+            or (profile.rate_bps is not None and (
+                type(profile.rate_bps) is not int or not MIN_RATE_BPS <= profile.rate_bps <= MAX_RATE_BPS
+            ))
+            or not profile.active
         ):
             raise ValueError("Ethernet egress requires a canonical nonzero impairment")
         seed = profile.loss_seed
@@ -90,7 +95,6 @@ class EthernetEgressShaper:
 
         self._profile = profile
         self._machine_id = machine_id
-        self._delay_ns = profile.delay_ms * 1_000_000
         self._attempt = 0
         self._counter_lock = Lock()
 
@@ -119,7 +123,7 @@ class EthernetEgressShaper:
             _remaining(deadline, revoked)
             raise SimulatedPacketLoss(ImpairmentObservation(self._profile, attempt, egress, frame, "loss", 0))
 
-        ready_at = admitted_at + self._delay_ns
+        ready_at = admitted_at + self._profile.minimum_wait_ns(len(frame))
         now = monotonic_ns()
         while now < ready_at:
             delay = (ready_at - now) / 1_000_000_000

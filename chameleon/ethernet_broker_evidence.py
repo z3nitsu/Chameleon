@@ -63,7 +63,7 @@ def _exchange_rows(
     )
     profile = policy.impairment_at_attachment(port.instance_id, attachment)
     assert profile is not None
-    shaped = bool(profile.delay_ms or profile.packet_loss_percent)
+    shaped = profile.active
     if (
         type(capture.exchanges) is not tuple or len(capture.exchanges) > MAX_FRAMES_PER_PORT
         or type(capture.completed_ns) is not tuple or len(capture.completed_ns) != len(capture.exchanges)
@@ -123,7 +123,7 @@ def _exchange_rows(
                 payload["disposition"] = "simulated-loss"
             elif (
                 observation.outcome != "written" or (observation.egress, observation.frame) != (target, frame)
-                or observation.wait_ns < profile.delay_ms * 1_000_000
+                or observation.wait_ns < profile.minimum_wait_ns(len(frame))
             ):
                 raise EvidenceError("Ethernet impairment does not match the completed broker write")
             if (observation.outcome == "loss") != _seeded_ethernet_drop(attachment.machine_id, profile, observation.attempt):

@@ -101,6 +101,49 @@ class EthernetEgressShapingTests(unittest.TestCase):
         self.write.assert_called_once_with(self.second, _FRAME, 15)
         self.assertEqual(receipt, ImpairmentObservation(profile, 1, self.second, _FRAME, "written", 150_000_000))
 
+    def test_rate_uses_exact_egress_frame_length_and_rounds_up_before_each_write(self):
+        profile = NetworkImpairment(2, 0, None, rate_bps=3_000_000)
+        shaper = EthernetEgressShaper("job-a", profile)
+        # At 3 Mbit/s the 1514-byte frame takes 4,037,333 and 1/3 ns before latency.
+        cases = ((self.first, _FRAME, 2_160_000), (self.second, _FRAME + bytes(1454), 6_037_334))
+        for attempt, (port, frame, expected) in enumerate(cases, 1):
+            self.assertEqual(profile.minimum_wait_ns(len(frame)), expected)
+            start = self.clock.nanoseconds
+            observation = shaper.transmit(port, frame, deadline=15, revoked=self.revoked, write=self.write)
+            self.assertEqual(self.clock.nanoseconds - start, expected)
+            self.assertEqual(observation, ImpairmentObservation(profile, attempt, port, frame, "written", expected))
+        self.assertEqual(self.write.call_args_list, [call(port, frame, 15) for port, frame, _ in cases])
+
+    def test_rate_only_bounds_and_legacy_delay(self):
+        self.assertEqual(NetworkImpairment(2, 0, None).minimum_wait_ns(len(_FRAME)), 2_000_000)
+        for rate, expected in ((8_000, 60_000_000), (1_000_000_000, 480)):
+            profile = NetworkImpairment(0, 0, None, rate_bps=rate)
+            self.assertEqual(self._transmit(EthernetEgressShaper("job-a", profile)).wait_ns, expected)
+        for rate in (True, False, -1, 0, 7_999, 1_000_000_001, 8_000.0, "8000"):
+            profile = NetworkImpairment(1, 0, None, rate_bps=rate)
+            with self.subTest(rate=rate), self.assertRaises(ValueError):
+                EthernetEgressShaper("job-a", profile)
+
+    def test_rate_does_not_charge_seeded_loss_or_change_the_next_draw(self):
+        profile = NetworkImpairment(0, 37, 16384, rate_bps=8_000)
+        shaper = EthernetEgressShaper("job-b", profile)
+        lost = self._transmission_observation(shaper, self.first)
+        self.assertEqual(lost, ImpairmentObservation(profile, 1, self.first, _FRAME, "loss", 0))
+        self.wait.assert_not_called()
+        self.write.assert_not_called()
+        written = self._transmit(shaper, self.second)
+        self.assertEqual(written, ImpairmentObservation(profile, 2, self.second, _FRAME, "written", 60_000_000))
+        self.wait.assert_called_once_with(0.06)
+        self.write.assert_called_once_with(self.second, _FRAME, 15)
+
+    def test_rate_wait_cannot_extend_the_original_deadline(self):
+        shaper = EthernetEgressShaper("job-a", NetworkImpairment(0, 0, None, rate_bps=8_000))
+        with self.assertRaises(TimeoutError):
+            self._transmit(shaper, deadline=10.03125)
+        self.wait.assert_called_once_with(0.03125)
+        self.write.assert_not_called()
+        self.assertEqual(self._transmit(shaper).attempt, 2)
+
     def test_deadline_and_revocation_refuse_or_interrupt_without_writing(self):
         shaper = EthernetEgressShaper("job-a", NetworkImpairment(200, 0, None))
         with self.assertRaises(TimeoutError):

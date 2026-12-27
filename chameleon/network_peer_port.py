@@ -73,7 +73,7 @@ class EthernetPeerRouter:
             decision = self._policy.decide(packet)
         if (
             decision is None or decision.destination is None
-            or ((decision.shaping.delay_ms or decision.shaping.packet_loss_percent) and not self._apply_shaping)
+            or (decision.shaping.active and not self._apply_shaping)
         ):
             return None
         if isinstance(observed, ArpRequest):

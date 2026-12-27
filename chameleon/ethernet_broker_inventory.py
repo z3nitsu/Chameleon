@@ -165,7 +165,7 @@ def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event
         profile = inventory.policy.impairment_at_attachment(port.instance_id, port.attachment)
         if profile is None:
             raise EvidenceError("Ethernet broker ingress lacks a retained impairment profile")
-        shaped = bool(profile.delay_ms or profile.packet_loss_percent)
+        shaped = profile.active
         attempt, wait_ns = payload.impairment_attempt, payload.wait_ns
         if payload.disposition == "written" and (
             shaped != (attempt is not None) or shaped != (wait_ns is not None)

@@ -69,7 +69,7 @@ class _EthernetEnvironment:
                 profile = self._policy.impairment_at_attachment(port.instance_id, port.attachment)
                 if profile is None:
                     raise ValueError("Ethernet shaping requires an enrolled source profile")
-                if profile.delay_ms or profile.packet_loss_percent:
+                if profile.active:
                     shaper = EthernetEgressShaper(port.attachment.machine_id, profile)
             endpoint = TcpServicePort(self._policy, port, apply_shaping=shaping) if tcp_services else None
             self._workers[port] = _PortWorker(session, endpoint, shaper)

@@ -57,6 +57,18 @@ class NetworkImpairment:
     delay_ms: int
     packet_loss_percent: int
     loss_seed: int | None
+    rate_bps: int | None = None
+
+    @property
+    def active(self) -> bool:
+        return bool(self.delay_ms or self.packet_loss_percent or self.rate_bps is not None)
+
+    def minimum_wait_ns(self, frame_bytes: int) -> int:
+        """Add the serialization time of one delivered Ethernet frame, rounded up."""
+        wait = self.delay_ms * 1_000_000
+        if self.rate_bps is None:
+            return wait
+        return wait + (frame_bytes * 8_000_000_000 + self.rate_bps - 1) // self.rate_bps
 
 
 @dataclass(frozen=True, slots=True)
