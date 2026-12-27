@@ -83,6 +83,8 @@ def _operation(
             "protocol": fields["Protocol"], "destination_ip": fields["DestinationIp"],
             "destination_port": _number(fields["DestinationPort"]),
         }
+    if kind == 11:
+        return EventType.FILE_CREATE_OR_OVERWRITE, {"path": fields["TargetFilename"]}
     if kind in (23, 26):
         return EventType.FILE_DELETE, {"path": fields["TargetFilename"]}
     if kind == 12:

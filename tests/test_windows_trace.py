@@ -128,6 +128,7 @@ class WindowsTraceTests(unittest.TestCase):
             ("lifecycle", {"phase": "execute"}), ("dns-query", {"name": "fixture.test", "query_type": 1}),
             ("http-request", {"method": "GET", "target": "/"}), ("resource-sample", {"scope": "guest", "memory_bytes": 1}),
             ("process-exit", {"pid": 1, "signal": 9}), ("process-start", {"parent_pid": 0}),
+            ("file-create-or-overwrite", FILE),
             ("file-create", dict(FILE, extra=True)), ("registry-value-set", {"key_path": r"HKEY_USERS\Test", "view": "shared"}),
         ):
             with self.subTest(kind=kind), self.assertRaises(EvidenceError):

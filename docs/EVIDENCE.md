@@ -98,10 +98,13 @@ The first record must be process creation (ID 1). Its `Hashes` must contain a si
 | Sysmon event | Observation |
 | --- | --- |
 | 3 | Outgoing TCP or UDP with `Initiated=true`. Records the destination and protocol as a connection attempt. No outcome is inferred. |
+| 11 | `file-create-or-overwrite` at the recorded `TargetFilename`. The record cannot distinguish a new file from replacement of an existing file. |
 | 12 | `CreateKey` or `DeleteKey` under `HKLM` or `HKU`, with a view supplied in the context. |
 | 23 or 26 | File deletion at the recorded `TargetFilename`. |
 
-The reader rejects unsupported records, including ID 11 because it can describe either creation or overwrite. It preserves each `Event` element's exact bytes and uses the guest's millisecond `UtcTime` as the event clock. The source sequence and `windows-<number>` ID use the positive event record number up to 9,007,199,254,740,991. Gaps are allowed. The selection must contain 1 to 4,096 events within 4 MiB, with at most 32 KiB and 256 elements per event and 16 attributes per element. [Compare selections](COMPARISON.md) only with other version 2 traces from compatible deployments.
+ID 11 has a separate partial coverage row only when selected. It contributes to neither `file-create` nor `file-modify` counts. Selections without ID 11 retain their existing manifest layout. A missing row cannot establish absence. Older readers may reject bundles containing the new operation.
+
+The reader rejects unsupported records. It preserves each `Event` element's exact bytes and uses the guest's millisecond `UtcTime` as the event clock. The source sequence and `windows-<number>` ID use the positive event record number up to 9,007,199,254,740,991. Gaps are allowed. The selection must contain 1 to 4,096 events within 4 MiB, with at most 32 KiB and 256 elements per event and 16 attributes per element. [Compare selections](COMPARISON.md) only with other version 2 traces from compatible deployments.
 
 ## Registry observations
 

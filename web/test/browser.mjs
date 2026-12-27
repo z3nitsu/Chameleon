@@ -3417,19 +3417,21 @@ sys.path.insert(0, 'tests')
 from chameleon.evidence_manifest import canonical_json
 from chameleon.research_api import ResearchAPI
 from chameleon.windows_bundle import import_windows_trace
-from test_windows_sysmon import digest, line, sysmon_context, sysmon_event, sysmon_trace
+from test_windows_sysmon import FILE, digest, line, sysmon_context, sysmon_event, sysmon_trace
 root = Path(sys.argv[1])
 before, after = "ae" * 16, "be" * 16
+write = sysmon_event(11, 240, TargetFilename=FILE)
 deletion = sysmon_event(26, 250)
 for run_id in (before, after):
     rows = [sysmon_event(1, 205), sysmon_event(12, 224)]
     if run_id == after:
-        rows.append(deletion)
+        rows.extend((write, deletion))
     trace = sysmon_trace(*rows, sysmon_event(5, 277))
     context = line(sysmon_context(trace, experiment_id=run_id, registry_views={"224": "64-bit"}))
     import_windows_trace(root, context, trace, context_sha256=digest(context))
 report = ResearchAPI(root).compare([before], [after]).to_dict()
 sys.stdout.buffer.write(canonical_json({"report": b64encode(canonical_json(report)).decode("ascii"),
+                                        "write": write.decode("utf-8"),
                                         "deletion": deletion.decode("utf-8")}))
 `, primaryRoot], { ...pythonOptions, timeout: 15000 });
   assert.equal(sysmon.status, 0, sysmon.error?.message ?? sysmon.stderr?.toString('utf8'));
@@ -3439,6 +3441,12 @@ sys.stdout.buffer.write(canonical_json({"report": b64encode(canonical_json(repor
     sysmonBytes, 'strict', 'primary');
   await comparison.locator('p').filter({ hasText: 'Sysmon XML' }).locator('strong')
     .filter({ hasText: /^Offline Windows evidence$/ }).waitFor();
+  const sysmonWrite = sysmonReport.findings.find(item => item.event_type === 'file-create-or-overwrite');
+  assert.equal(sysmonWrite.classification, 'indeterminate');
+  assert.equal(sysmonWrite.baseline.runs[0].comparison_limited_by, 'coverage-missing');
+  assert.equal(sysmonWrite.baseline.runs[0].observed_count, null);
+  assert.equal(sysmonWrite.candidate.runs[0].references[0].event_id, 'windows-240');
+  await findings.getByRole('button').filter({ hasText: /file create or overwrite/i }).waitFor();
   const deletionIndex = sysmonReport.findings.findIndex(item => item.event_type === 'file-delete');
   assert.ok(deletionIndex >= 0);
   assert.equal(sysmonReport.findings[deletionIndex].classification, 'indeterminate');
@@ -3464,6 +3472,16 @@ sys.stdout.buffer.write(canonical_json({"report": b64encode(canonical_json(repor
   const deletionPreview = sysmonInspector.locator('pre.run-preview-text:visible');
   await deletionPreview.filter({ hasText: '筆記 &amp; notes.txt' }).waitFor();
   assert.equal(await deletionPreview.textContent(), sysmonFixture.deletion);
+  await sysmonInspector.getByRole('button', { name: 'Open file history' }).click();
+  const sysmonFiles = sysmonPane.getByRole('region', { name: 'File activity', exact: true });
+  const writeEdge = sysmonFiles.getByRole('listitem').filter({ hasText: 'create or overwrite' });
+  await writeEdge.getByRole('button', { name: 'Inspect start PID 42 for windows-240' }).waitFor();
+  await sysmonPane.getByRole('combobox', { name: 'Kind', exact: true }).selectOption('file-create-or-overwrite');
+  await writeEdge.getByRole('button', { name: /筆記 & notes\.txt/ }).click();
+  await recordId.getByText('240', { exact: true }).waitFor();
+  await sysmonInspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
+  assert.equal(await sysmonInspector.locator('pre.run-preview-text:visible').textContent(), sysmonFixture.write);
+  assert.equal(await sysmonFiles.getByRole('listitem').count(), 1);
   await sysmonPane.getByRole('navigation', { name: 'Evidence views' })
     .getByRole('button', { name: 'Processes', exact: true }).click();
   await sysmonPane.getByRole('table', { name: 'Processes observations' })

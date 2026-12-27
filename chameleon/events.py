@@ -91,6 +91,7 @@ class EventType(StrEnum):
     PROCESS_START = "process-start"
     PROCESS_EXIT = "process-exit"
     FILE_CREATE = "file-create"
+    FILE_CREATE_OR_OVERWRITE = "file-create-or-overwrite"
     FILE_MODIFY = "file-modify"
     FILE_DELETE = "file-delete"
     REGISTRY_KEY_CREATE = "registry-key-create"
@@ -493,6 +494,7 @@ _PAYLOAD_PARSERS: dict[EventType, Callable[[object], Payload]] = {
     EventType.PROCESS_START: _process_start,
     EventType.PROCESS_EXIT: _process_exit,
     EventType.FILE_CREATE: _file_activity,
+    EventType.FILE_CREATE_OR_OVERWRITE: _file_activity,
     EventType.FILE_MODIFY: _file_activity,
     EventType.FILE_DELETE: _file_activity,
     EventType.REGISTRY_KEY_CREATE: _registry_activity,

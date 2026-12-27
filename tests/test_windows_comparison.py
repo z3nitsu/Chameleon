@@ -137,6 +137,37 @@ class WindowsComparisonTests(unittest.TestCase):
             self.api.compare([AFTER], [imported.run.experiment_id])
         self.assertEqual(mixed.exception.problem, ResearchProblem.INCOMPATIBLE)
 
+    def test_sysmon_11_retains_ambiguous_file_operation_and_source_link_across_gaps(self):
+        path = r"C:\Fixture\Résumé & notes.txt"
+        observation = sysmon_event(11, 266, TargetFilename=path)
+        for run_id in (BEFORE, AFTER):
+            rows = [sysmon_event(1, 244)]
+            if run_id == AFTER:
+                rows.append(observation)
+            trace = sysmon_trace(*rows, sysmon_event(5, 271))
+            context = line(sysmon_context(trace, experiment_id=run_id))
+            manifest = import_windows_trace(self.root, context, trace, context_sha256=digest(context))
+
+        report = self.api.compare([BEFORE], [AFTER]).to_dict()
+        finding, = [f for f in report["findings"] if f["event_type"].startswith("file-")]
+        self.assertEqual(finding["event_type"], "file-create-or-overwrite")
+        self.assertEqual(finding["classification"], "indeterminate")
+        self.assertIsNone(finding["baseline"]["runs"][0]["observed_count"])
+        self.assertEqual(finding["normalized"]["path"], path)
+        reference, = finding["candidate"]["runs"][0]["references"]
+        self.assertEqual(reference["event_id"], "windows-266")
+        pin = {"manifest_sha256": manifest.sha256}
+        activity, = self.api.file_activity(AFTER, **pin)["records"]
+        self.assertEqual(activity["attribution"], "linked")
+        self.assertEqual(activity["process_start"]["event_id"], "windows-244")
+        event = activity["event"]
+        self.assertEqual(event["event_type"], finding["event_type"])
+        self.assertEqual(event["payload"]["path"], path)
+        self.assertEqual(event["event_id"], reference["event_id"])
+        self.assertEqual(event["raw_ref"], reference["raw_ref"])
+        self.assertEqual(b64decode(self.api.inspect(AFTER, reference["event_id"], **pin).data), observation)
+        self.assertEqual(self.api.verify_saved_report(canonical_json(report))["report"], report)
+
     def test_rehashed_xml_and_context_cannot_change_the_sealed_observations(self):
         trace = sysmon_trace(sysmon_event(1, 20), sysmon_event(3, 21))
         context = line(sysmon_context(trace, experiment_id=BEFORE))

@@ -48,7 +48,7 @@ WINDOWS_KINDS = (
     EventType.CONNECTION_ATTEMPT, EventType.CONNECTION_OUTCOME,
 )
 SYSMON_KINDS = (
-    EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FILE_DELETE,
+    EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FILE_CREATE_OR_OVERWRITE, EventType.FILE_DELETE,
     EventType.REGISTRY_KEY_CREATE, EventType.REGISTRY_KEY_DELETE, EventType.CONNECTION_ATTEMPT,
 )
 _WINDOWS_LIMITS = {WINDOWS_CONTEXT: MAX_CONFIG_BYTES, WINDOWS_TRACE: MAX_WINDOWS_TRACE_BYTES}
@@ -419,18 +419,22 @@ class EvidenceManifest:
 
 def _validate_windows_manifest(manifest: EvidenceManifest) -> None:
     """Reject impossible claims before even a manifest-only inventory can show them."""
+    expected = set(WINDOWS_KINDS)
+    sysmon = manifest.run.collectors == ((WINDOWS_TRACE, "2"),)
+    present = {row.event_type for row in manifest.coverage if row.status is not CoverageStatus.UNAVAILABLE}
+    if sysmon and EventType.FILE_CREATE_OR_OVERWRITE in present:
+        expected.add(EventType.FILE_CREATE_OR_OVERWRITE)
     if (
         manifest.exit_code is not None or manifest.limitations != (WINDOWS_NOTICE,)
         or not 1 <= manifest.event_count <= MAX_WINDOWS_TRACE_EVENTS
+        or len(present) > manifest.event_count
         or {a.artifact_id for a in manifest.artifacts} != _WINDOWS_LIMITS.keys()
         or any(not 0 < a.size_bytes <= _WINDOWS_LIMITS[a.artifact_id] for a in manifest.artifacts)
-        or {row.event_type for row in manifest.coverage} != set(WINDOWS_KINDS)
+        or {row.event_type for row in manifest.coverage} != expected
     ):
         raise EvidenceError("Invalid offline Windows evidence inventory")
-    if manifest.run.collectors == ((WINDOWS_TRACE, "2"),):
-        present = {row.event_type for row in manifest.coverage if row.status is not CoverageStatus.UNAVAILABLE}
-        if EventType.PROCESS_START not in present or not present.issubset(SYSMON_KINDS):
-            raise EvidenceError("Invalid Sysmon observation coverage")
+    if sysmon and (EventType.PROCESS_START not in present or not present.issubset(SYSMON_KINDS)):
+        raise EvidenceError("Invalid Sysmon observation coverage")
     for row in manifest.coverage:
         if row.status is CoverageStatus.UNAVAILABLE:
             continue

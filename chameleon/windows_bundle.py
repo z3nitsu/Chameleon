@@ -38,7 +38,9 @@ def _coverage(events: tuple[Event, ...]) -> tuple[CoverageRecord, ...]:
         return {"basis": "utc", "clock_domain": "windows-guest", "timestamp": t.isoformat()}
 
     rows = []
-    for kind in sorted(WINDOWS_KINDS):
+    # Keep historical manifests byte-identical when the selection lacks ID 11.
+    # A missing scope does not support an absence claim.
+    for kind in sorted(set(WINDOWS_KINDS) | extents.keys()):
         if kind not in extents:
             rows.append(CoverageRecord(WINDOWS_TRACE, kind, CoverageStatus.UNAVAILABLE, None, None, None))
             continue

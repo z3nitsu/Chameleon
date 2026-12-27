@@ -58,6 +58,7 @@ Window = tuple[int, int]
 _PROCESS_FIELD = ((None, "process"),)
 _OPTIONAL_FIELDS = {
     EventType.FILE_CREATE: _PROCESS_FIELD,
+    EventType.FILE_CREATE_OR_OVERWRITE: _PROCESS_FIELD,
     EventType.FILE_MODIFY: _PROCESS_FIELD,
     EventType.FILE_DELETE: _PROCESS_FIELD,
     EventType.REGISTRY_KEY_CREATE: _PROCESS_FIELD,

@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from chameleon.evidence import EvidenceBundle, EvidenceError
+from chameleon.evidence_manifest import EvidenceManifest, WINDOWS_KINDS
 from chameleon.windows_bundle import import_windows_trace
 from test_windows_bundle import context_for, digest
 from test_windows_trace import RUN, line
@@ -66,7 +67,8 @@ class SysmonBundleTests(unittest.TestCase):
         rows = [
             sysmon_event(1, 7), sysmon_event(3, 9), sysmon_event(3, 10, Protocol="udp", DestinationPort="53"),
             sysmon_event(12, 12), sysmon_event(12, 13, EventType="DeleteKey", TargetObject=r"HKU\Fixture\Demo"),
-            sysmon_event(23, 15), sysmon_event(26, 19, TargetFilename=FILE + ".bak"), sysmon_event(5, 20),
+            sysmon_event(11, 14, TargetFilename=FILE), sysmon_event(23, 15),
+            sysmon_event(26, 19, TargetFilename=FILE + ".bak"), sysmon_event(5, 20),
         ]
         trace = sysmon_trace(*rows)
         context = line(sysmon_context(trace, registry_views={"12": "64-bit", "13": "32-bit"}))
@@ -81,6 +83,7 @@ class SysmonBundleTests(unittest.TestCase):
             (10, "connection-attempt", {"protocol": "udp", "destination_ip": "192.0.2.10", "destination_port": 53}),
             (12, "registry-key-create", {"key_path": r"HKEY_LOCAL_MACHINE\Software\Démo", "view": "64-bit"}),
             (13, "registry-key-delete", {"key_path": r"HKEY_USERS\Fixture\Demo", "view": "32-bit"}),
+            (14, "file-create-or-overwrite", {"path": FILE}),
             (15, "file-delete", {"path": FILE}), (19, "file-delete", {"path": FILE + ".bak"}),
             (20, "process-exit", {}),
         ]
@@ -100,6 +103,21 @@ class SysmonBundleTests(unittest.TestCase):
         for row in sealed.coverage:
             if row.event_type.value not in observed:
                 self.assertEqual(row.status.value, "unavailable")
+
+    def test_legacy_scope_inventory_omits_unobserved_file_create_or_overwrite(self):
+        trace = sysmon_trace()
+        context = line(sysmon_context(trace))
+        sealed = import_windows_trace(self.root, context, trace, context_sha256=digest(context))
+        self.assertEqual({row.event_type for row in sealed.coverage}, set(WINDOWS_KINDS))
+        manifest = sealed.to_dict()
+        unavailable = next(row for row in manifest["coverage"] if row["event_type"] == "file-create")
+        manifest["coverage"].append(dict(unavailable, event_type="file-create-or-overwrite"))
+        with self.assertRaises(EvidenceError):
+            EvidenceManifest.from_mapping(manifest)
+        start = next(row for row in manifest["coverage"] if row["event_type"] == "process-start")
+        manifest["coverage"][-1] = dict(start, event_type="file-create-or-overwrite")
+        with self.assertRaises(EvidenceError):
+            EvidenceManifest.from_mapping(manifest)
 
     def test_context_identity_pins_and_version_are_required_even_without_exit(self):
         trace = sysmon_trace()
@@ -158,7 +176,7 @@ class SysmonBundleTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.reject(sysmon_trace(sysmon_event(1, 1, **fields)))
         for kind, fields in (
-            (11, {"TargetFilename": FILE}), (13, {"TargetObject": KEY}), (999, {}),
+            (11, {"TargetFilename": None}), (11, {"TargetFilename": ""}), (13, {"TargetObject": KEY}), (999, {}),
             (3, {"Initiated": "false"}), (3, {"Protocol": "icmp"}), (3, {"DestinationIp": "fixture.test"}),
             (3, {"DestinationPort": "65536"}), (23, {"TargetFilename": None}), (26, {"TargetFilename": ""}),
         ):

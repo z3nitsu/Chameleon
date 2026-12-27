@@ -144,7 +144,7 @@ export function FileActivityView({ client, runId, manifest, source, kind, collec
                     onClick={() => filter({ kind: 'process', event: start })}>Follow process</button>}
                 </> : <span className="subtle">{unlinked(record)}</span>}
               </div>
-              <span className="file-operation" data-kind={event.event_type}>{event.event_type.slice(5)}</span>
+              <span className="file-operation" data-kind={event.event_type}>{event.event_type.slice(5).replaceAll('-', ' ')}</span>
               <div className="file-node" data-selected={selected}>
                 <button type="button" className="run-event-link mono" aria-expanded={selected}
                   aria-controls={selected ? 'run-selected-evidence' : undefined} onClick={e => onSelect(event, e.currentTarget)}>

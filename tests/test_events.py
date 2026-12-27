@@ -51,6 +51,7 @@ class NormalizedEventTests(unittest.TestCase):
             (EventType.PROCESS_START, {"pid": 3, "parent_pid": 1, "executable": "/usr/bin/python3"}, ProcessStart),
             (EventType.PROCESS_EXIT, {"pid": 3, "exit_code": 0}, ProcessExit),
             (EventType.FILE_CREATE, {"path": "activity.txt", "pid": 3}, FileActivity),
+            (EventType.FILE_CREATE_OR_OVERWRITE, {"path": "activity.txt", "pid": 3}, FileActivity),
             (EventType.FILE_MODIFY, {"path": "activity.txt"}, FileActivity),
             (EventType.FILE_DELETE, {"path": "activity.txt"}, FileActivity),
             (EventType.REGISTRY_KEY_CREATE, key, RegistryActivity),

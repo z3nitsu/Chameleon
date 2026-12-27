@@ -6,7 +6,7 @@ import { PairedStartup } from './PairedStartup';
 import { isSysmon, OfflineWindowsNotice } from './OfflineWindowsNotice';
 import { PacketWorkspace } from './PacketWorkspace';
 import { FileActivityView, type FileFocus } from './FileActivityView';
-import { matchesFileEvent, validFileEvent } from './fileActivity';
+import { matchesFileEvent, SYSMON_FILE_WRITE, validFileEvent } from './fileActivity';
 import { ProcessTreeView } from './ProcessTreeView';
 import { matchesProcessEvent } from './processTree';
 import type {
@@ -24,7 +24,8 @@ type EventKind = NonNullable<Filter['event_type']>;
 type Clock = Observation['observed_at'];
 
 const processKinds = ['process-start', 'process-exit'] as const;
-const fileKinds = ['file-create', 'file-modify', 'file-delete'] as const;
+const quietFileKinds = ['file-create', 'file-modify', 'file-delete'] as const;
+const fileKinds = [...quietFileKinds, SYSMON_FILE_WRITE] as const;
 const registryKinds = ['registry-key-create', 'registry-key-delete', 'registry-value-set', 'registry-value-delete'] as const;
 const networkKinds = ['dns-query', 'dns-response', 'http-request', 'http-response', 'connection-attempt', 'connection-outcome', 'ethernet-exchange'] as const;
 const views = {
@@ -87,7 +88,7 @@ function checkFileAbsence(page: Page, kind: string, collector: string) {
   const claims = page.observed_absence;
   if (claims === undefined || (Array.isArray(claims) && claims.length === 0)) return;
   const quiet = 'blackout-quiet-strace';
-  const expected = fileKinds.filter(key => !kind || key === kind);
+  const expected = quietFileKinds.filter(key => !kind || key === kind);
   const start = traceTime(claims?.[0]?.window_start);
   const end = traceTime(claims?.[0]?.window_end);
   function matches(rows: Page['coverage']) {
@@ -108,7 +109,7 @@ function checkFileAbsence(page: Page, kind: string, collector: string) {
 
 function FileAbsence({ page }: { page: Page }) {
   const scope = page.observed_absence[0];
-  const kinds = fileKinds.filter(key => page.observed_absence.some(item => item.event_type === key));
+  const kinds = quietFileKinds.filter(key => page.observed_absence.some(item => item.event_type === key));
   const actions = new Intl.ListFormat('en', { type: 'disjunction' }).format(kinds.map(key => fileOperations[key]));
   return <section className="run-absence" aria-label="Observed file absence">
     <h3>No {actions} observed</h3>
@@ -133,7 +134,7 @@ function describe(event: Observation): string {
   switch (event.event_type) {
     case 'process-start': return `${string('executable') || 'Executable unobserved'} · PID ${number('pid')}`;
     case 'process-exit': return `PID ${number('pid')}${number('exit_code') ? ` · Exit ${number('exit_code')}` : ''}${number('signal') ? ` · Signal ${number('signal')}` : ''}`;
-    case 'file-create': case 'file-modify': case 'file-delete': return string('path');
+    case 'file-create': case 'file-modify': case 'file-delete': case SYSMON_FILE_WRITE: return string('path');
     case 'registry-key-create': case 'registry-key-delete':
       return `${string('key_path')} · ${string('view')} view`;
     case 'registry-value-set': case 'registry-value-delete': {
@@ -463,7 +464,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const evidence = page?.evidence_status ?? run?.evidence_status;
   const canReplay = replaySource && outcome === 'completed' && cleanup === 'verified' && evidence === 'complete'
     && (!pin || ('campaignMember' in pin ? page !== undefined : selectedId === focusEventId && rawResult.phase === 'ready'));
-  const kinds: readonly EventKind[] = views[view];
+  const kinds = views[view].filter(kind => kind !== SYSMON_FILE_WRITE || page?.collectors.some(isSysmon)
+    || eventType === SYSMON_FILE_WRITE);
   const processRelations = view === 'Processes' && page ? observedProcesses(page.events, !eventType) : undefined;
   const term = fullTimeline ? '' : search.trim().toLowerCase();
   const rows = page?.events.filter(event => (view === 'Timeline' || kinds.includes(event.event_type as EventKind)) && (!term ||

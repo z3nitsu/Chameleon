@@ -90,7 +90,10 @@ function report(version) {
   };
 }
 
-function windowsReport(version = '1', operation = version === '2' ? 'registry-key-delete' : 'registry-value-set') {
+const sysmonWrite = 'file-create-or-overwrite';
+
+function windowsReport(version = '1', operation = version === '2' ? 'registry-key-delete' : 'registry-value-set',
+  observedIn = [0]) {
   const input = report('1');
   const collector_id = 'windows-trace';
   input.comparison_identity = {
@@ -107,15 +110,16 @@ function windowsReport(version = '1', operation = version === '2' ? 'registry-ke
     'connection-attempt', 'connection-outcome', 'file-create', 'file-delete', 'file-modify', 'process-exit',
     'process-start', 'registry-key-create', 'registry-key-delete', 'registry-value-delete', 'registry-value-set',
   ];
+  if (operation === sysmonWrite) types.push(operation);
   input.scopes = types.map(event_type => ({
     collector_id, event_type, matched_controller_window_us: null,
     runs: runs.map(({ experiment_id }, i) => {
-      const seen = event_type === 'process-start' || (event_type === operation && i === 0);
-      const status = seen ? 'partial' : 'unavailable';
+      const seen = event_type === 'process-start' || (event_type === operation && observedIn.includes(i));
+      const status = seen ? 'partial' : event_type === sysmonWrite ? 'missing' : 'unavailable';
       return {
         experiment_id, normalization_limitations: [], unmatchable_event_count: 0, unmatchable_examples: [],
         omitted_unmatchable_references: 0, distinct_keys_with_unknown_optional_fields: 0,
-        absence_blocked_by: 'coverage-' + status, coverage: {
+        absence_blocked_by: 'coverage-' + status, coverage: status === 'missing' ? null : {
           collector_id, event_type, status, artifact_id: seen ? collector_id : null,
           window_start: seen ? time('2024-02-09T00:00:00Z') : null,
           window_end: seen ? time('2024-02-09T00:00:00.000001Z') : null,
@@ -132,7 +136,7 @@ function windowsReport(version = '1', operation = version === '2' ? 'registry-ke
   for (const [sequence, kind] of [[1, 'process-start'], [2, operation]]) {
     const scope = input.scopes.find(row => row.event_type === kind);
     const [baseline, candidate] = scope.runs.map(({ experiment_id, absence_blocked_by, coverage }) => {
-      const seen = coverage.status === 'partial';
+      const seen = coverage?.status === 'partial';
       return {
         total_runs: 1, observed_runs: Number(seen), indeterminate_runs: Number(!seen), observed_absence_runs: 0,
         complete_count_runs: 0, complete_observed_runs: 0, observed_count_variability: null,
@@ -148,7 +152,7 @@ function windowsReport(version = '1', operation = version === '2' ? 'registry-ke
     });
     input.findings.push({
       collector_id, event_type: scope.event_type, baseline, candidate, matched_controller_window_us: null,
-      classification: sequence === 1 ? 'observed-in-both' : 'indeterminate',
+      classification: baseline.observed_runs && candidate.observed_runs ? 'observed-in-both' : 'indeterminate',
       normalized: sequence === 1 ? { process } : { process, ...detail },
     });
   }
@@ -213,6 +217,56 @@ test('Windows trace v2 accepts only Sysmon observations, including when scopes a
   assert.equal(validComparisonFindings(absent), false);
   input.scopes.find(scope => scope.event_type === 'file-modify').runs[0].distinct_keys_with_unknown_optional_fields = 1;
   assert.equal(validComparisonFindings(input), false);
+});
+
+test('Sysmon ID 11 is an optional twelfth scope with no absence claim on either side', () => {
+  for (const observed of [[0], [1], [0, 1]]) {
+    const input = windowsReport('2', sysmonWrite, observed);
+    assert.equal(input.scopes.length, 12);
+    assert.ok(validComparisonFindings(input));
+    input.scopes = [];
+    input.omitted_scopes = 12;
+    assert.ok(validComparisonFindings(input));
+    input.omitted_scopes = 11;
+    assert.equal(validComparisonFindings(input), false);
+  }
+  const truncated = windowsReport('2', sysmonWrite);
+  truncated.findings.pop();
+  truncated.omitted_findings++;
+  assert.ok(validComparisonFindings(truncated));
+  truncated.omitted_findings = 0;
+  assert.equal(validComparisonFindings(truncated), false);
+});
+
+test('Sysmon ID 11 rejects spoofed scope, collector and observation claims', () => {
+  assert.equal(validComparisonFindings(windowsReport('1', sysmonWrite)), false);
+  for (const change of [
+    input => { input.scopes.shift(); },
+    input => { input.omitted_scopes++; },
+    (_, rows) => { rows[0].coverage = null; },
+    (_, rows) => { rows[0].coverage.status = 'complete'; },
+    (_, rows) => { rows[1].normalization_limitations.push('unexpected'); },
+    (_, rows) => { rows[1].distinct_keys_with_unknown_optional_fields = 1; },
+    (_, rows) => { rows[1].coverage = structuredClone(rows[0].coverage); },
+    (_, rows) => { rows[0].coverage.event_type = 'file-create'; },
+    (_, rows, finding) => {
+      rows[1].coverage = { ...rows[0].coverage, status: 'unavailable', artifact_id: null,
+        window_start: null, window_end: null };
+      finding.candidate.runs[0].comparison_limited_by = rows[1].absence_blocked_by = 'coverage-unavailable';
+    },
+    (_, rows, finding) => {
+      rows.reverse();
+      [rows[0].experiment_id, rows[1].experiment_id] = [rows[1].experiment_id, rows[0].experiment_id];
+      finding.baseline.runs[0].comparison_limited_by = 'coverage-missing';
+      finding.candidate.runs[0].comparison_limited_by = 'coverage-partial';
+    },
+    (_, rows, finding) => { finding.classification = 'baseline-only'; },
+    (_, rows, finding) => { finding.normalized.path = ''; },
+  ]) {
+    const input = windowsReport('2', sysmonWrite);
+    change(input, input.scopes.at(-1).runs, input.findings.at(-1));
+    assert.equal(validComparisonFindings(input), false, change.toString());
+  }
 });
 
 test('Sysmon EventRecordIDs must be positive safe integers in findings and unmatchable examples', () => {

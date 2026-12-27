@@ -27,13 +27,20 @@ export interface FileActivityPage extends FileActivity {
 }
 
 export const FILE_PAGE_SIZE = 64;
+export const SYSMON_FILE_WRITE = 'file-create-or-overwrite';
 
 export function validFileEvent(event: ResearchEvent, runId: string): boolean {
   if (!validEventEnvelope(event, runId)) return false;
   const { event_type: kind, payload } = event;
-  return (kind === 'file-create' || kind === 'file-modify' || kind === 'file-delete')
-    && validPath(payload.path) && Object.keys(payload).every(key => key === 'path' || key === 'pid')
-    && (!Object.hasOwn(payload, 'pid') || integer(payload.pid, 1, MAX_PID));
+  if (!validPath(payload.path) || Object.keys(payload).some(key => key !== 'path' && key !== 'pid')
+    || (Object.hasOwn(payload, 'pid') && !integer(payload.pid, 1, MAX_PID))) return false;
+  if (event.collector.id === 'windows-trace' && event.collector.version === '2') {
+    return (kind === SYSMON_FILE_WRITE || kind === 'file-delete') && payload.pid !== undefined
+      && Number.isSafeInteger(event.source_sequence) && event.event_id === `windows-${event.source_sequence}`
+      && event.raw_ref.artifact_id === 'windows-trace' && event.raw_ref.offset + event.raw_ref.length <= 4 * 1024 * 1024
+      && event.observed_at.basis === 'utc' && event.observed_at.clock_domain === 'windows-guest';
+  }
+  return kind === 'file-create' || kind === 'file-modify' || kind === 'file-delete';
 }
 
 export function matchesFileEvent(expected: ResearchEvent, actual: ResearchEvent): boolean {
