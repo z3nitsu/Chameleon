@@ -5,7 +5,7 @@ import unittest
 
 from chameleon.application_guest import build_initramfs, parse_console
 from chameleon.config import ConfigurationError
-from test_application_runtime import runtime_images
+from test_application_runtime import runtime_images, runtime_math_images
 from test_blackout_probe_build import archive_entries, synthetic_elf
 
 
@@ -54,6 +54,32 @@ class ApplicationGuestTests(unittest.TestCase):
             build_initramfs(init, application)
         with self.assertRaises(ConfigurationError):
             build_initramfs(init, init, runtime=runtime)
+
+    def test_math_runtime_adds_only_read_only_libm_at_the_fixed_guest_path(self):
+        application, loader, libc, libm = runtime_math_images()
+        init = synthetic_elf()
+        runtime = loader, libc, libm
+        image = build_initramfs(init, application, runtime=runtime)
+        self.assertEqual(image, build_initramfs(init, application, runtime=runtime))
+        entries = archive_entries(image)
+        baseline = build_initramfs(init, runtime_images()[0], runtime=(loader, libc))
+        path = "lib/x86_64-linux-gnu/libm.so.6"
+        self.assertEqual(set(entries), set(archive_entries(baseline)) | {path})
+        fields, content = entries[path]
+        self.assertEqual(fields[1:4], (stat.S_IFREG | 0o444, 0, 0))
+        self.assertEqual(content, libm)
+        with self.assertRaises(ConfigurationError):
+            build_initramfs(init, application, runtime=(loader, libc))
+        with self.assertRaises(ConfigurationError):
+            build_initramfs(init, runtime_images()[0], runtime=runtime)
+
+    def test_direct_image_builder_enforces_each_runtime_size_limit(self):
+        application, *files = runtime_math_images()
+        for index, mib in enumerate((2, 8, 4)):
+            oversized = files.copy()
+            oversized[index] = files[index].ljust(mib * 1024 * 1024 + 1, b"\0")
+            with self.subTest(index=index), self.assertRaisesRegex(ConfigurationError, "runtime file limit"):
+                build_initramfs(synthetic_elf(), application, runtime=tuple(oversized))
 
     def test_both_programs_must_be_static_executables_without_runtime(self):
         valid = synthetic_elf()

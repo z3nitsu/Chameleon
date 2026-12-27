@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from chameleon.application_console import parse_packet_trace, parse_shared_trace
-from chameleon.application_guest import build_initramfs, plan_settings, scheduler_from_plan
+from chameleon.application_guest import build_initramfs, plan_settings, scheduler_from_plan, with_world
 from chameleon.application_packets import PacketScheduler, journal_policy, read_scheduler
 from chameleon.application_run import _guest_outcome
 from chameleon.application_vm import _argv
@@ -25,6 +25,30 @@ from test_netem_module import module
 
 
 class PacketTests(unittest.TestCase):
+    def test_non_packet_journals_also_require_matching_runtime_pins(self):
+        pins = {"loader_sha256": "a" * 64, "libc_sha256": "b" * 64, "libm_sha256": "c" * 64}
+        for settings in (plan_settings(None), plan_settings("ghost-internet"), plan_settings(None, BASE)):
+            plan = dict(settings, schema_version=3, runtime=pins)
+            self.assertIsNone(scheduler_from_plan(plan))
+            for invalid in (dict(settings, schema_version=3), dict(plan, schema_version=2),
+                            dict(plan, schema_version=3.0), dict(plan, runtime=dict(pins, libm_sha256="c"))):
+                with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                    scheduler_from_plan(invalid)
+
+    def test_packet_policy_changes_preserve_the_entire_runtime_identity(self):
+        scheduler = PacketScheduler(None)
+        settings = plan_settings(None, BASE, scheduler)
+        libc = {"loader_sha256": "a" * 64, "libc_sha256": "b" * 64}
+        math = {**libc, "libm_sha256": "c" * 64}
+        for version, runtime in ((2, libc), (3, math)):
+            plan = dict(settings, schema_version=version, runtime=runtime)
+            changed = with_world(plan, None, replace(BASE, delay_ms=10), scheduler_from_plan(plan))
+            self.assertEqual(changed["runtime"], runtime)
+            self.assertEqual(changed["schema_version"], version)
+            self.assertEqual(scheduler_from_plan(changed), scheduler)
+            with self.assertRaises(ConfigurationError):
+                scheduler_from_plan(dict(changed, runtime=math if version == 2 else libc))
+
     def test_mode_is_explicit_and_pinned_to_lo(self):
         scheduler = PacketScheduler(None)
         policy = replace(BASE, delay_ms=250, loss_percent=45, seed=4294967295)

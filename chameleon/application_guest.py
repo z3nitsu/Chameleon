@@ -26,8 +26,10 @@ BOOT_ARGS = "console=ttyS0 quiet loglevel=0 rdinit=/init panic=-1"
 _PIN = re.compile("[0-9a-f]{64}")
 _FIELDS = {"schema_version", "application_sha256", "kernel", "kernel_sha256", "init", "init_sha256",
            "qemu_sha256", "qemu_version", "firmware", "runs"}
-_RUNTIME_LIMITS = {"loader": 2 * 1024 * 1024, "libc": 8 * 1024 * 1024}
-RUNTIME_PINS = {f"{name}_sha256" for name in _RUNTIME_LIMITS}
+_RUNTIME_LIMITS = {"loader": 2 * 1024 * 1024, "libc": 8 * 1024 * 1024, "libm": 4 * 1024 * 1024}
+_RUNTIME_ROLES = {2: ("loader", "libc"), 3: ("loader", "libc", "libm")}
+_RUNTIME_PINS = {schema: {name + "_sha256" for name in roles} for schema, roles in _RUNTIME_ROLES.items()}
+RuntimeFiles = tuple[bytes, bytes] | tuple[bytes, bytes, bytes]
 PLAN_SETTINGS = {
     "schema_version": 1, "world": "blackout", "vcpus": 1, "memory_mib": MEMORY_MIB,
     "nics": 0, "disks": 0, "kernel_arguments": BOOT_ARGS,
@@ -75,47 +77,73 @@ def with_world(plan: dict, world: str | None, service: ServicePolicy | None = No
     return {**plan, **plan_settings(world, service, scheduler), "schema_version": plan["schema_version"]}
 
 
+def runtime_schema(plan: dict) -> int:
+    """Check the runtime identity before interpreting any collector's journal."""
+    schema = plan.get("schema_version", 1)
+    if type(schema) is not int:
+        raise ConfigurationError("Invalid guest plan version")
+    if schema == 1 and "runtime" not in plan:
+        return schema
+    pins = plan.get("runtime")
+    if (
+        schema not in _RUNTIME_PINS or type(pins) is not dict or pins.keys() != _RUNTIME_PINS[schema]
+        or any(type(pin) is not str or not _PIN.fullmatch(pin) for pin in pins.values())
+    ):
+        raise ConfigurationError("Invalid guest runtime identity")
+    return schema
+
+
 def scheduler_from_plan(plan: dict) -> PacketScheduler | None:
+    schema = runtime_schema(plan)
     if plan.get("collector") != PACKET_COLLECTOR:
         return None
     scheduler = PacketScheduler(plan["scheduler"]["module_sha256"])
     settings = plan_settings(None, ServicePolicy(**plan["service"]), scheduler)
-    if "runtime" in plan:
-        settings["schema_version"] = 2
+    settings["schema_version"] = schema
     if canonical_json({k: plan[k] for k in settings}) != canonical_json(settings):
         raise ConfigurationError("Packet scheduler enrollment disagrees with guest boot settings")
     return scheduler
 
 
-def _read_runtime(spec: dict) -> tuple[bytes, bytes]:
-    if type(spec) is not dict or spec.keys() != _RUNTIME_LIMITS.keys() | RUNTIME_PINS:
-        raise ConfigurationError("Expected a pinned guest loader and libc")
+def _read_runtime(spec: dict, schema: int) -> RuntimeFiles:
+    roles = _RUNTIME_ROLES[schema]
+    if type(spec) is not dict or spec.keys() != set(roles) | _RUNTIME_PINS[schema]:
+        raise ConfigurationError("Guest runtime files differ from the selected profile version")
     parts = {}
-    for name, limit in _RUNTIME_LIMITS.items():
+    for name in roles:
         path, pin = spec[name], spec[name + "_sha256"]
         if type(path) is not str or not path.startswith("/") or type(pin) is not str or not _PIN.fullmatch(pin):
             raise ConfigurationError("Invalid guest runtime path or digest")
-        parts[name] = read_operator_file(Path(path), limit=limit, label="guest runtime")
+        parts[name] = read_operator_file(Path(path), limit=_RUNTIME_LIMITS[name], label="guest runtime")
         if sha256(parts[name]).hexdigest() != pin:
             raise ConfigurationError("Guest runtime digest mismatch")
+    if schema == 3:
+        return parts["loader"], parts["libc"], parts["libm"]
     return parts["loader"], parts["libc"]
 
 
 def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, certificate: bytes = b"",
-                    module: bytes = b"", runtime: tuple[bytes, bytes] | None = None) -> bytes:
+                    module: bytes = b"", runtime: RuntimeFiles | None = None) -> bytes:
     """Create a deterministic newc image. No archive names come from input files."""
     _static_executable(init)
     runtime_files = ()
     if runtime is None:
         _static_executable(application)
     else:
-        loader, libc = runtime
-        validate_runtime(application, loader, libc)
+        if type(runtime) is not tuple or len(runtime) not in (2, 3) or any(type(part) is not bytes for part in runtime):
+            raise ConfigurationError("Expected immutable guest runtime files")
+        roles = _RUNTIME_ROLES[3] if len(runtime) == 3 else _RUNTIME_ROLES[2]
+        for role, part in zip(roles, runtime, strict=True):
+            if len(part) > _RUNTIME_LIMITS[role]:
+                raise ConfigurationError(f"Guest {role} exceeds the runtime file limit")
+        validate_runtime(application, *runtime)
         runtime_files = (
             *((name, stat.S_IFDIR | 0o755, b"", 0, 0) for name in ("lib64", "lib", "lib/x86_64-linux-gnu")),
-            ("lib64/ld-linux-x86-64.so.2", stat.S_IFREG | 0o555, loader, 0, 0),
-            ("lib/x86_64-linux-gnu/libc.so.6", stat.S_IFREG | 0o444, libc, 0, 0),
+            ("lib64/ld-linux-x86-64.so.2", stat.S_IFREG | 0o555, runtime[0], 0, 0),
+            ("lib/x86_64-linux-gnu/libc.so.6", stat.S_IFREG | 0o444, runtime[1], 0, 0),
         )
+        if len(runtime) == 3:
+            runtime_files += (("lib/x86_64-linux-gnu/libm.so.6", stat.S_IFREG | 0o444, runtime[2], 0, 0),)
     image = bytearray()
     resolver_files = (
         ("etc", stat.S_IFDIR | 0o755, b"", 0, 0),
@@ -189,8 +217,8 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
         cfg = decode_json_object(raw)
         schema = cfg.get("schema_version")
         if (
-            type(schema) is not int or schema not in (1, 2)
-            or cfg.keys() != (_FIELDS | {"runtime"} if schema == 2 else _FIELDS)
+            type(schema) is not int or (schema != 1 and schema not in _RUNTIME_ROLES)
+            or cfg.keys() != (_FIELDS if schema == 1 else _FIELDS | {"runtime"})
             or any(type(cfg[k]) is not str or not _PIN.fullmatch(cfg[k]) for k in _FIELDS if k.endswith("_sha256"))
             or cfg["application_sha256"] != pin or type(cfg["qemu_version"]) is not list
             or cfg["application_sha256"] == cfg["init_sha256"]
@@ -209,9 +237,9 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
     if sha256(init).hexdigest() != cfg["init_sha256"] or sha256(kernel).hexdigest() != cfg["kernel_sha256"]:
         raise ConfigurationError("Guest boot input digest mismatch")
     runtime = None
-    if schema == 2:
-        runtime = _read_runtime(cfg["runtime"])
-        settings.update(schema_version=2, runtime={key: cfg["runtime"][key] for key in RUNTIME_PINS})
+    if schema in _RUNTIME_ROLES:
+        runtime = _read_runtime(cfg["runtime"], schema)
+        settings.update(schema_version=schema, runtime={key: cfg["runtime"][key] for key in _RUNTIME_PINS[schema]})
     image = build_initramfs(init, application, resolver=world is not None or service is not None,
                             certificate=certificate, module=module, runtime=runtime)
     manifest = canonical_json({

@@ -132,6 +132,12 @@ Import `example-pie` in place of `example` below. Check both runtime digests in 
 
 This checks declarations only. Symbol versions, runtime loading and ABI compatibility still require guest testing. A loader failure can appear as a nonzero guest exit. Inspect the retained output and confirm expected activity before interpreting a difference. The release contains no third-party runtime binaries.
 
+### Pinned math library
+
+For a reviewed program that declares exactly `libc.so.6` and `libm.so.6`, use guest profile version 3. Start with the [version 2 runtime](#pinned-glibc-runtime), set the outer `schema_version` to 3 and add `libm` and `libm_sha256` to the same `runtime` object. Supply an absolute path to a protected copy of the matching math library and its independently reviewed SHA-256. Keep all three runtime files from one trusted distribution build.
+
+The math library must be a shared object named `libm.so.6` with a zero entry point, an executable code segment and no interpreter. It must declare exactly two dependencies, `libc.so.6` and `ld-linux-x86-64.so.2`. The private boot image installs at most 4 MiB at `/lib/x86_64-linux-gnu/libm.so.6`, owned by root with mode 0444. Applications still need an executable entry point. Review the three runtime hashes and the boot image hash before authorization. A new digest requires a new plan. Keep version 2 for libc-only applications.
+
 ## Run one reviewed application
 
 Set `PIN` to the trusted example digest. Import once, then inspect the plan.

@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+from struct import pack_into
 import sys
 import unittest
 
@@ -12,6 +13,7 @@ from chameleon.config import ConfigurationError
 from test_runtime_elf_dependencies import _BASE, _DYNAMIC, _program, _record, dependency_elf
 
 _LIBC = b"libc.so.6"
+_LIBM = b"libm.so.6"
 _LOADER = b"ld-linux-x86-64.so.2"
 
 
@@ -33,6 +35,26 @@ def runtime_images() -> tuple[bytes, bytes, bytes]:
     return dependency_elf((_LIBC,)), _loader(), _libc()
 
 
+def _zero_entry(raw):
+    return raw[:24] + bytes(8) + raw[32:]
+
+
+def _libm(names=(_LIBC, _LOADER), *, interpreter=False, tags=()):
+    table = b"\0" + _LIBM + b"\0"
+    offsets = []
+    for name in names:
+        offsets.append(len(table))
+        table += name + b"\0"
+    return _zero_entry(dependency_elf(
+        interpreter=interpreter, string_table=table, tags=((14, 1), *tags), needed=tuple(offsets),
+    ))
+
+
+def runtime_math_images() -> tuple[bytes, bytes, bytes, bytes]:
+    """Return inert application, loader, libc and libm images in validation order."""
+    return dependency_elf((_LIBM, _LIBC)), _loader(), _libc(), _libm()
+
+
 def _executable(raw):
     return raw[:16] + b"\x02\x00" + raw[18:]
 
@@ -45,6 +67,51 @@ class ApplicationRuntimeTests(unittest.TestCase):
         pie = dependency_elf((_LIBC,), tags=((30, 8), (0x6FFFFFFB, 0x08000001), (0x6FFFFEF5, 0)))
         validate_runtime(pie, self.loader, _libc(tags=((30, 0x10), (35, 24), (36, 128), (37, 8))))
         validate_runtime(_executable(self.app), self.loader, _libc(interpreter=False))
+
+    def test_math_runtime_accepts_both_dependency_orders_only_with_libm(self):
+        _, loader, libc, libm = runtime_math_images()
+        for names in ((_LIBM, _LIBC), (_LIBC, _LIBM)):
+            app = dependency_elf(names)
+            validate_runtime(app, loader, libc, libm)
+            validate_runtime(_executable(app), loader, libc, libm)
+            with self.assertRaises(ConfigurationError):
+                validate_runtime(app, loader, libc)
+        for names in ((), (_LIBC,), (_LIBM,), (_LIBM, _LIBM), (_LIBC, _LIBM, _LIBC),
+                      (_LIBC, b"../libm.so.6"), (_LIBC, _LIBM, b"other.so")):
+            with self.subTest(names=names), self.assertRaises(ConfigurationError):
+                validate_runtime(dependency_elf(names), loader, libc, libm)
+
+    def test_libm_requires_exact_shared_object_role_and_dependencies(self):
+        app, loader, libc, libm = runtime_math_images()
+        for names in ((), (_LIBC,), (_LOADER,), (_LIBC, _LIBC), (_LIBC, _LIBM),
+                      (_LIBC, _LOADER, _LOADER), (_LIBC, _LOADER, b"other.so")):
+            with self.subTest(names=names), self.assertRaises(ConfigurationError):
+                validate_runtime(app, loader, libc, _libm(names))
+        for reason, invalid in (
+            ("missing", b""), ("mutable", bytearray(libm)), ("ET_EXEC", _executable(libm)),
+            ("entry", libm[:24] + app[24:32] + libm[32:]), ("interpreter", _libm(interpreter=True)),
+            ("wrong SONAME", libm.replace(_LIBM, _LIBC)), ("missing SONAME", _record(libm, 4, 7, 0)),
+            ("repeated SONAME", _libm(tags=((14, 1),))), ("runpath", _libm(tags=((29, 1),))),
+            ("invalid second offset", _record(libm, 1, 1, 2**64 - 1)),
+        ):
+            with self.subTest(reason=reason), self.assertRaises(ConfigurationError):
+                validate_runtime(app, loader, libc, invalid)
+
+    def test_math_runtime_keeps_entry_and_executable_segment_checks_role_specific(self):
+        images = runtime_math_images()
+        for index, raw in enumerate(images):
+            no_code = bytearray(raw)
+            pack_into("<I", no_code, 64 + 4, 4)  # Clear PF_X on the only PT_LOAD.
+            invalid = [bytes(no_code), *[other for other in images if other != raw]]
+            if index != 3:
+                invalid.append(_zero_entry(raw))
+            else:
+                # An executable segment backed entirely by zero-fill supplies no code.
+                pack_into("<IIQQQQQQ", no_code, 64 + 2 * 56, 1, 5, 0, _BASE + 4096, 0, 0, 1, 4096)
+                invalid.append(bytes(no_code))
+            for case, changed in enumerate(invalid):
+                with self.subTest(role=index, case=case), self.assertRaises(ConfigurationError):
+                    validate_runtime(*images[:index], changed, *images[index + 1:])
 
     def test_every_image_requires_the_reviewed_role_and_structure(self):
         for role, raw in enumerate(runtime_images()):

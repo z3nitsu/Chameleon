@@ -9,6 +9,7 @@ from .config import ConfigurationError
 
 _LOADER = b"ld-linux-x86-64.so.2"
 _LIBC = b"libc.so.6"
+_LIBM = b"libm.so.6"
 _INTERPRETER = b"/lib64/" + _LOADER + b"\0"
 _PAGE_SIZE = 4096
 _PT_DYNAMIC = 2
@@ -53,8 +54,9 @@ def _mapped_offset(loads: list[_Segment], address: int, size: int) -> int:
     return result
 
 
-def _declarations(raw: bytes, segment: _Segment) -> dict[int, int]:
+def _declarations(raw: bytes, segment: _Segment) -> tuple[dict[int, int], list[int]]:
     fields: dict[int, int] = {}
+    dependencies = []
     end = segment.offset + segment.size
     for offset in range(segment.offset, end, _DYNAMIC.size):
         tag, value = _DYNAMIC.unpack_from(raw, offset)
@@ -62,6 +64,11 @@ def _declarations(raw: bytes, segment: _Segment) -> dict[int, int]:
             if value or any(memoryview(raw)[offset + _DYNAMIC.size:end]):
                 raise ConfigurationError("Invalid ELF dynamic table padding")
             break
+        if tag == _DT_NEEDED:
+            if len(dependencies) >= 2:
+                raise ConfigurationError("Too many guest runtime dependencies")
+            dependencies.append(value)
+            continue
         if tag not in _TAGS or tag in fields:
             raise ConfigurationError("Unsupported or repeated ELF dynamic declaration")
         fields[tag] = value
@@ -71,13 +78,13 @@ def _declarations(raw: bytes, segment: _Segment) -> dict[int, int]:
         raise ConfigurationError("Unsupported ELF dynamic flags")
     if _DT_STRTAB not in fields or _DT_STRSZ not in fields:
         raise ConfigurationError("Missing ELF dynamic string table")
-    return fields
+    return fields, dependencies
 
 
-def _check_image(raw: bytes, *, soname: bytes | None, needed: bytes | None) -> None:
+def _check_image(raw: bytes, *, soname: bytes | None, needed: tuple[bytes, ...]) -> None:
     if type(raw) is not bytes:
         raise ConfigurationError("Expected immutable ELF runtime bytes")
-    info = _identify(raw)
+    info = _identify(raw, entryless_library=soname == _LIBM)
     if soname is not None and info["elf_type"] != "ET_DYN":
         raise ConfigurationError("Guest runtime libraries must be shared objects")
     header = _HEADER.unpack_from(raw)
@@ -111,24 +118,30 @@ def _check_image(raw: bytes, *, soname: bytes | None, needed: bytes | None) -> N
         or _mapped_offset(loads, dynamic.address, dynamic.size) != dynamic.offset
     ):
         raise ConfigurationError("Invalid ELF dynamic segment")
-    fields = _declarations(raw, dynamic)
+    fields, offsets = _declarations(raw, dynamic)
     start = _mapped_offset(loads, fields[_DT_STRTAB], fields[_DT_STRSZ])
     end = start + fields[_DT_STRSZ]
     if (start < dynamic.offset + dynamic.size and dynamic.offset < end) or raw[start] or raw[end - 1]:
         raise ConfigurationError("Invalid ELF dynamic string table")
-    for tag, name in ((_DT_SONAME, soname), (_DT_NEEDED, needed)):
-        if name is None:
-            if tag in fields:
-                raise ConfigurationError("Unexpected guest runtime dependency or object name")
-        elif (
-            tag not in fields or fields[tag] >= end - start
-            or not raw.startswith(name + b"\0", start + fields[tag], end)
-        ):
-            raise ConfigurationError("Missing or unsupported guest runtime dependency or object name")
+
+    def name_at(offset: int) -> bytes:
+        # Bound reads by the longest permitted name, even for oversized string tables.
+        if offset >= end - start:
+            raise ConfigurationError("Guest runtime name is outside the string table")
+        stop = raw.find(b"\0", start + offset, min(end, start + offset + len(_LOADER) + 1))
+        if stop < 0:
+            raise ConfigurationError("Invalid guest runtime name")
+        return raw[start + offset:stop]
+
+    declared = name_at(fields[_DT_SONAME]) if _DT_SONAME in fields else None
+    if declared != soname or sorted(name_at(offset) for offset in offsets) != sorted(needed):
+        raise ConfigurationError("Missing or unsupported guest runtime dependency or object name")
 
 
-def validate_runtime(application: bytes, loader: bytes, libc: bytes) -> None:
+def validate_runtime(application: bytes, loader: bytes, libc: bytes, libm: bytes | None = None) -> None:
     """Check declared dependencies only. Provenance and ABI compatibility require separate review."""
-    _check_image(application, soname=None, needed=_LIBC)
-    _check_image(loader, soname=_LOADER, needed=None)
-    _check_image(libc, soname=_LIBC, needed=_LOADER)
+    _check_image(application, soname=None, needed=(_LIBC,) if libm is None else (_LIBC, _LIBM))
+    _check_image(loader, soname=_LOADER, needed=())
+    _check_image(libc, soname=_LIBC, needed=(_LOADER,))
+    if libm is not None:
+        _check_image(libm, soname=_LIBM, needed=(_LIBC, _LOADER))

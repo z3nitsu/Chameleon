@@ -14,7 +14,7 @@ from .application_console import (
     ApplicationTrace, SERIAL_LIMIT, parse_packet_trace, parse_shared_trace, parse_trace, parse_world_trace,
 )
 from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
-from .application_guest import RUNTIME_PINS, _PIN, plan_settings, scheduler_from_plan, with_world
+from .application_guest import _PIN, plan_settings, runtime_schema, scheduler_from_plan, with_world
 from .application_recovery import STAGES, lock_root
 from .application_run import _validate_receipt, read_verified_run
 from .application_services import ServicePolicy
@@ -49,11 +49,7 @@ def _validate_plan(raw: bytes) -> dict:
     else:
         settings = plan_settings(plan["world"] if plan["collector"] == SERVICE_COLLECTOR else None)
     if "runtime" in plan:
-        runtime = plan["runtime"]
-        if (type(runtime) is not dict or runtime.keys() != RUNTIME_PINS
-                or any(type(pin) is not str or not _PIN.fullmatch(pin) for pin in runtime.values())):
-            raise ValueError
-        settings.update(schema_version=2, runtime=runtime)
+        settings.update(schema_version=runtime_schema(plan), runtime=plan["runtime"])
     if (
         plan.keys() != settings.keys() | _DIGESTS | {"machine", "qemu_version", "firmware_sha256"}
         or canonical_json(plan) != raw
