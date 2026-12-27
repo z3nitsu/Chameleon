@@ -9,7 +9,7 @@ import unittest
 
 from chameleon.evidence import EvidenceBundle, EvidenceError
 from chameleon.evidence_manifest import EvidenceManifest, WINDOWS_KINDS
-from chameleon.windows_bundle import import_windows_trace
+from chameleon.windows_bundle import import_windows_trace, select_windows_process
 from test_windows_bundle import context_for, digest
 from test_windows_trace import RUN, line
 
@@ -208,6 +208,33 @@ class SysmonBundleTests(unittest.TestCase):
         import_windows_trace(self.root, context, source, context_sha256=digest(context))
         event, = EvidenceBundle.open(self.root, RUN).verify()
         self.assertEqual((event.source_sequence, event.raw_ref.length), (2**53 - 1, 32768))
+
+    def test_mixed_input_limits_include_every_excluded_record(self):
+        start = sysmon_event(1, 1)
+        other = GUID.replace("0123", "2345")
+        rows = [sysmon_event(26, n, ProcessGuid=other) for n in range(2, 4097)]
+        source = sysmon_trace(start, *rows)
+        context = line(sysmon_context(source))
+        result = select_windows_process(context, source, context_sha256=digest(context))
+        self.assertEqual(result.source_records, 4096)
+        self.assertEqual(result.trace, b"<Events>" + start + b"</Events>")
+        for invalid in (sysmon_trace(start, *rows, sysmon_event(26, 4097, ProcessGuid=other)),
+                        sysmon_trace(start, sysmon_event(3, 2, ProcessGuid=other, RuleName="x" * 32768))):
+            context = line(sysmon_context(invalid))
+            with self.assertRaises(EvidenceError):
+                select_windows_process(context, invalid, context_sha256=digest(context))
+
+    def test_mixed_selection_has_distinct_reproducible_source_and_output_ranges(self):
+        start = sysmon_event(1, 13)
+        data = sysmon_event(11, 22, TargetFilename=FILE).replace(b'"', b"'")
+        other = sysmon_event(3, 14, ProcessGuid=GUID.replace("0123", "2345"))
+        for input_bytes in (sysmon_trace(start, data), sysmon_trace(start, other, data)):
+            context = line(sysmon_context(input_bytes))
+            result = select_windows_process(context, input_bytes, context_sha256=digest(context))
+            self.assertEqual(result.trace, b"<Events>" + start + data + b"</Events>")
+            self.assertEqual(result.source_ranges[22], (input_bytes.index(data), len(data)))
+            self.assertNotEqual(result.source_ranges[22][0], result.trace.index(data))
+            self.assertEqual(result.source_trace_sha256, digest(input_bytes))
 
     def test_overlong_selection_refused_before_allocation(self):
         trace = sysmon_trace(sysmon_event(1, 1), *(sysmon_event(26, n) for n in range(2, 4098)))

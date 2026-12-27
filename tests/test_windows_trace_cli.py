@@ -13,8 +13,9 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.__main__ import main
+from chameleon.evidence import EvidenceBundle
 from test_windows_bundle import context_for, digest
-from test_windows_sysmon import FILE, sysmon_context, sysmon_event, sysmon_trace
+from test_windows_sysmon import FILE, GUID, sysmon_context, sysmon_event, sysmon_trace
 from test_windows_trace import RUN, line, record
 
 
@@ -24,19 +25,24 @@ class WindowsImportPreviewTests(unittest.TestCase):
         self.context = self.root / "private-context.json"
         self.trace = self.root / "private-trace"
 
-    def preview(self, context, trace, *args, pin=None, expected=0):
+    def preview(self, context, trace, *args, pin=None, expected=0, seal=False):
         self.context.write_bytes(context)
         self.trace.write_bytes(trace)
         before = {path: path.stat().st_mtime_ns for path in (self.root, self.context, self.trace)}
+        command = ["import-windows-trace", str(self.root)] if seal else ["preview-windows-import"]
         out, err = StringIO(), StringIO()
         with chdir(self.root), redirect_stdout(out), redirect_stderr(err):
             try:
-                code = main(["evidence", "preview-windows-import", str(self.context), str(self.trace),
+                code = main(["evidence", *command, str(self.context), str(self.trace),
                              "--context-sha256", digest(context) if pin is None else pin, *args])
             except SystemExit as exc:
                 code = exc.code
         self.assertEqual(code, expected, err.getvalue())
-        self.assertEqual(set(self.root.iterdir()), {self.context, self.trace})
+        files = {self.context, self.trace}
+        if seal and not expected:
+            files.add(self.root / RUN)
+            del before[self.root]
+        self.assertEqual(set(self.root.iterdir()), files)
         self.assertEqual({path: path.stat().st_mtime_ns for path in before}, before)
         self.assertEqual((self.context.read_bytes(), self.trace.read_bytes()), (context, trace))
         self.assertNotIn("private-", out.getvalue() + err.getvalue())
@@ -107,6 +113,101 @@ class WindowsImportPreviewTests(unittest.TestCase):
         context = line(context_for(trace))
         self.preview(context, trace, "--context-sha256", digest(context), expected=2)
         self.preview(context, trace, "--sequence", "1", "--sequence", "1", expected=2)
+
+    def test_private_selection_syntax_and_misplaced_pins_are_redacted(self):
+        for args in (["--context-sha256", "private-pin"], ["--trace-sha256=private-pin"],
+                     ["evidence", "preview-windows-import", "private-file", "trace", "--sequence", "private-typo"]):
+            err = StringIO()
+            with self.subTest(args=args), redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                main(args)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertNotIn("private-", err.getvalue())
+
+    def test_process_selection_binds_source_and_retained_bytes_without_leaking_reused_pid(self):
+        # A previous lifetime has the same PID, image and hash. Only the GUID distinguishes it.
+        other = GUID.replace("0123", "2345")
+        excluded = (sysmon_event(1, 7, ProcessGuid=other),
+                    sysmon_event(11, 9, ProcessGuid=other, TargetFilename="private-excluded"),
+                    sysmon_event(5, 10, ProcessGuid=other))
+        selected = (sysmon_event(1, 14), sysmon_event(11, 22, TargetFilename=FILE),
+                    sysmon_event(12, 24), sysmon_event(5, 31))
+        unrelated = sysmon_event(3, 19, ProcessId="61", ProcessGuid=GUID.replace("0123", "3456"))
+        source = sysmon_trace(*excluded, selected[0], unrelated, *selected[1:])
+        views = {"24": "64-bit"}
+        context = line(sysmon_context(source, registry_views=views), b"\r\n")
+        flag = "--select-process"
+        for seal in (False, True):
+            self.preview(context, source, seal=seal, expected=1)
+        self.preview(context, source, flag, "--sequence", "9", expected=1)
+        summary = self.preview(context, source, flag)
+        self.assertTrue({"source_ref", "event", "raw_base64"}.isdisjoint(summary))
+        preview = self.preview(context, source, flag, "--sequence", "22")
+        raw = selected[1]
+        self.assertEqual(preview["source_ref"], {"offset": source.index(raw), "length": len(raw)})
+        self.assertEqual(b64decode(preview["raw_base64"], validate=True), raw)
+        receipt = self.preview(context, source, flag, seal=True)
+        bundle = EvidenceBundle.open(self.root, RUN)
+        self.assertEqual(bundle.manifest.sha256, receipt["manifest_sha256"])
+        events = bundle.verify()
+        self.assertEqual([event.source_sequence for event in events], [14, 22, 24, 31])
+        self.assertEqual(tuple(bundle.inspect(event.raw_ref) for event in events), selected)
+        self.assertEqual(events[1].to_dict(), preview["event"])
+        with bundle.open_artifact("windows-trace") as stream:
+            retained = stream.read()
+        with bundle.open_artifact("windows-context") as stream:
+            retained_context = stream.read()
+        self.assertEqual(json.loads(retained_context), sysmon_context(retained, registry_views=views))
+        self.assertEqual(events[1].raw_ref.offset, retained.index(raw))
+        for result in (summary, preview, receipt):
+            self.assertEqual(result["context_sha256"], digest(retained_context))
+            self.assertEqual(result["trace_sha256"], digest(retained))
+            self.assertEqual(result["selection"], {
+                "schema_version": 1, "policy": "sysmon-process-guid",
+                "source_context_sha256": digest(context), "source_trace_sha256": digest(source),
+                "source_records": 8, "selected_records": 4, "excluded_records": 4,
+            })
+        for path in (self.root / RUN).rglob("*"):
+            if path.is_file():
+                data = path.read_bytes()
+                self.assertNotIn(other.encode(), data)
+                self.assertNotIn(unrelated, data)
+                self.assertNotIn(b"private-excluded", data)
+
+    def test_selection_requires_pinned_v2_and_rejects_ambiguous_sources_before_writes(self):
+        start = sysmon_event(1, 10)
+        other = GUID.replace("0123", "2345")
+        source = sysmon_trace(start, sysmon_event(3, 12, ProcessGuid=other))
+        context = line(sysmon_context(source))
+        legacy = line(record())
+        for seal in (False, True):
+            def reject(data, trace, *args, **kwargs):
+                self.preview(data, trace, "--select-process", *args, seal=seal, **kwargs)
+
+            with self.subTest(seal=seal):
+                reject(context, source, "--select-process", expected=2)
+                reject(line(context_for(legacy)), legacy, expected=1)
+                reject(context, source, pin="0" * 64, expected=1)
+                reject(context, source + b"\n", expected=1)
+                missing = sysmon_context(source)
+                del missing["root_process_guid"]
+                reject(line(missing), source, expected=1)
+                reject(line(sysmon_context(source, root_process_guid=GUID.replace("0123", "3456"))),
+                       source, expected=1)
+                for tail in (
+                    sysmon_event(3, 12, ProcessGuid=None),
+                    sysmon_event(3, 12, ProcessGuid="bad"),
+                    sysmon_event(3, 12, ProcessGuid="{00000000-0000-0000-0000-000000000000}"),
+                    sysmon_event(3, 12, ProcessGuid=other, Image=None),
+                    sysmon_event(3, 12, ProcessGuid=other, Image="  "),
+                    sysmon_event(3, 12, ProcessGuid=other, UtcTime="2026-02-30 12:00:00.125"),
+                    sysmon_event(3, 12, ProcessGuid=other, ProcessId="0"),
+                    sysmon_event(3, 12, ProcessGuid=other).replace(b"LAB.example", b"OTHER.example"),
+                    sysmon_event(3, 10, ProcessGuid=other), sysmon_event(3, 9, ProcessGuid=other),
+                    sysmon_event(999, 12, ProcessGuid=other), sysmon_event(11, 12, TargetFilename=None),
+                ):
+                    invalid = sysmon_trace(start, tail)
+                    args = () if seal else ("--sequence", "10")
+                    reject(line(sysmon_context(invalid)), invalid, *args, expected=1)
 
 
 class WindowsTraceCommandTests(unittest.TestCase):

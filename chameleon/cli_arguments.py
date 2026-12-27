@@ -15,7 +15,10 @@ _WINDOWS_INPUTS = {
     "--uefi-code": "UEFI firmware code",
     "--uefi-vars": "UEFI variable template",
 }
-_PRIVATE_IDENTITIES = {*_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid", "--run-id"}
+_PRIVATE_IDENTITIES = {
+    *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid", "--run-id",
+    "--context-sha256", "--trace-sha256", "--select-process",
+}
 
 
 def _controller_option(operation: argparse.ArgumentParser) -> None:
@@ -123,7 +126,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     private = "windows" in argv or argv[:1] in (["application"], ["campaign"], ["export-html"]) or tuple(argv[:2]) in {
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
-        ("evidence", "verify-device-refusals"),
+        ("evidence", "verify-device-refusals"), ("evidence", "preview-windows-import"),
+        ("evidence", "import-windows-trace"), ("evidence", "inspect-windows-trace"),
     }
     # Misplaced input options can make argparse interpret a private path as the command.
     private = private or any(arg.partition("=")[0] in _PRIVATE_IDENTITIES for arg in argv)
@@ -740,6 +744,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         operation.add_argument("context", type=Path, help="Windows observation context including the trace digest")
         operation.add_argument("trace", type=Path, help="Windows JSON Lines trace or selected Sysmon XML records")
         operation.add_argument("--context-sha256", action=_Once, required=True, help="Independent SHA-256 of the context file")
+        operation.add_argument("--select-process", action=_Once, nargs=0,
+                               help="Keep only the context process GUID from a mixed Sysmon XML file")
     preview.add_argument("--sequence", action=_Once, type=int, help="Include one observation and its source bytes in base64")
     windows = operations.add_parser(
         "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",

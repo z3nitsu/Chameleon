@@ -118,6 +118,23 @@ ID 11 has a separate partial coverage row only when selected. It contributes to 
 
 The reader rejects unsupported records. It preserves each `Event` element's exact bytes and uses the guest's millisecond `UtcTime` as the event clock. The source sequence and `windows-<number>` ID use the positive event record number up to 9,007,199,254,740,991. Gaps are allowed. The selection must contain 1 to 4,096 events within 4 MiB, with at most 32 KiB and 256 elements per event and 16 attributes per element. [Compare selections](COMPARISON.md) only with other version 2 traces from compatible deployments.
 
+### Select one process from a mixed Sysmon export
+
+Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file, `root_process_guid` set to the reviewed process and registry views supplied only for its selected registry records. Keep the pinned context and the mixed source private.
+
+```sh
+chameleon evidence preview-windows-import context.json source.xml \
+  --context-sha256 "$CONTEXT_SHA256" --select-process --sequence 257
+chameleon evidence import-windows-trace "$ROOT" context.json source.xml \
+  --context-sha256 "$CONTEXT_SHA256" --select-process
+```
+
+Both commands check the source digest, framing, provider, computer, record order and process identifiers across the entire input. The same size and record limits apply before filtering. The selector ignores other process GUIDs even if their PIDs or image names match. Only the selected records undergo operation-specific validation. A missing process start, a changed identity, a selected event after exit or an invalid selected record fails the whole operation. Without the flag the reader still rejects a mixed export.
+
+The bundle retains a new `<Events>` wrapper around the exact selected elements and a canonical context with the new trace digest. The top-level `context_sha256` and `trace_sha256` identify those retained artifacts. The `selection` receipt records the input digests and counts before and after filtering. Save that receipt independently with the mixed source. To reproduce the selection, repeat the preview with the original pins and compare both output digests against the sealed manifest.
+
+For a requested record, `source_ref` addresses the original input and `event.raw_ref` addresses the retained XML. Both refer to the same element bytes. A sequence belonging to another process is rejected. Bundle verification checks the retained selection only. It cannot recover excluded events or prove that the original export was complete.
+
 ## Registry observations
 
 The version 1 event envelope supports four additional operation names. Use `registry-key-create` and `registry-key-delete` for keys. Use `registry-value-set` and `registry-value-delete` for values. A set operation records a write and cannot establish whether the previous data differed. The payload excludes registry value data.

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Project a pinned, single-process selection of Sysmon Event XML into offline evidence."""
 
+from datetime import datetime
 from hashlib import sha256
 import re
 from xml.etree.ElementTree import Element, TreeBuilder
 from xml.parsers import expat
 
-from .events import Event, EventType
+from .events import MAX_PID, Event, EventType
 from .evidence_manifest import (
     MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS, SYSMON_COLLECTOR, WINDOWS_TRACE, EvidenceError,
 )
@@ -98,7 +99,21 @@ def _operation(
 
 
 def parse_sysmon(raw: bytes, context: dict) -> tuple[Event, ...]:
-    """Use original byte indices, independent of XML escaping, newlines and character width."""
+    """Strict input for a single process. Do not filter during bundle verification."""
+    events, _ = _parse(raw, context, mixed=False)
+    return events
+
+
+def select_process(raw: bytes, context: dict) -> tuple[bytes, dict[int, tuple[int, int]], int]:
+    """Keep the exact selected elements and their coordinates in the pinned source."""
+    events, total = _parse(raw, context, mixed=True)
+    ranges = {event.source_sequence: (event.raw_ref.offset, event.raw_ref.length) for event in events}
+    records = (raw[offset:offset + length] for offset, length in ranges.values())
+    return b"<Events>" + b"".join(records) + b"</Events>", ranges, total
+
+
+def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...], int]:
+    """Track record order and input limits across every process in the file."""
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_WINDOWS_TRACE_BYTES:
         raise EvidenceError("Invalid Sysmon selection size")
     if sha256(raw).hexdigest() != context["trace_sha256"]:
@@ -120,6 +135,7 @@ def parse_sysmon(raw: bytes, context: dict) -> tuple[Event, ...]:
     parser = expat.ParserCreate(encoding="UTF-8")
     builder = TreeBuilder()
     depth = offset = elements = 0
+    previous = records = 0
     events: list[Event] = []
     identity = None
 
@@ -131,7 +147,7 @@ def parse_sysmon(raw: bytes, context: dict) -> tuple[Event, ...]:
                 raise ValueError
             return
         if depth == 2:
-            if tag != "Event" or attributes != {"xmlns": _NAMESPACE} or len(events) >= MAX_WINDOWS_TRACE_EVENTS:
+            if tag != "Event" or attributes != {"xmlns": _NAMESPACE} or records >= MAX_WINDOWS_TRACE_EVENTS:
                 raise ValueError
             offset = parser.CurrentByteIndex
             elements = 0
@@ -150,7 +166,7 @@ def parse_sysmon(raw: bytes, context: dict) -> tuple[Event, ...]:
             raise ValueError
 
     def end(tag: str) -> None:
-        nonlocal depth, identity
+        nonlocal depth, identity, previous, records
         depth -= 1
         if not depth:
             return
@@ -164,12 +180,24 @@ def parse_sysmon(raw: bytes, context: dict) -> tuple[Event, ...]:
         if length > MAX_EVENT_BYTES:
             raise ValueError
         kind, sequence, fields = _fields(builder.close(), computer)
-        previous = events[-1].source_sequence if events else 0
         if not previous < sequence < 2**53:
             raise ValueError
+        previous = sequence
         pid = _number(fields["ProcessId"])
-        if fields["ProcessGuid"].lower() != guid or not _TIME.fullmatch(fields["UtcTime"]):
+        process = fields["ProcessGuid"].lower()
+        if not _TIME.fullmatch(fields["UtcTime"]):
             raise ValueError
+        if process != guid:
+            # Only an explicit selection can discard a record. Never guess
+            # its owner from the PID or from the event provider's own PID.
+            if (
+                not mixed or kind not in (1, 3, 5, 11, 12, 23, 26) or not _GUID.fullmatch(process)
+                or not process.strip("{}0-") or not 1 <= pid <= MAX_PID or not fields["Image"].strip()
+            ):
+                raise ValueError
+            datetime.fromisoformat(fields["UtcTime"])
+            records += 1
+            return
         if not events:
             if kind != 1 or fields["ParentProcessId"] == fields["ProcessId"]:
                 raise ValueError
@@ -187,6 +215,7 @@ def parse_sysmon(raw: bytes, context: dict) -> tuple[Event, ...]:
             },
             "raw_ref": {"artifact_id": WINDOWS_TRACE, "offset": offset, "length": length},
         }))
+        records += 1
 
     parser.StartElementHandler = start
     parser.CharacterDataHandler = text
@@ -194,7 +223,7 @@ def parse_sysmon(raw: bytes, context: dict) -> tuple[Event, ...]:
     try:
         parser.Parse(raw, True)
     except (expat.ExpatError, KeyError, ValueError):
-        raise EvidenceError(f"Invalid Sysmon selection near record {len(events) + 1}") from None
+        raise EvidenceError(f"Invalid Sysmon selection near record {records + 1}") from None
     if not events or views:
         raise EvidenceError("Empty Sysmon selection or unused registry views")
-    return tuple(events)
+    return tuple(events), records

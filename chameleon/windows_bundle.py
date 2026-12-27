@@ -2,6 +2,7 @@
 """Seal offline Windows observations and reproduce their claims from the original bytes."""
 
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -13,7 +14,7 @@ from .evidence import EvidenceWriter
 from .evidence_manifest import (
     MAX_EVENT_BYTES, MAX_EVENT_LOG_BYTES, WINDOWS_CONTEXT, WINDOWS_FIXTURE, WINDOWS_KINDS, WINDOWS_NOTICE, WINDOWS_TRACE,
     CoverageRecord, CoverageStatus,
-    EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _utc,
+    EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _utc, canonical_json,
 )
 from .local_input import local_evidence_root
 from .windows_trace import parse_windows_trace, selected_record
@@ -57,9 +58,7 @@ def _coverage(events: tuple[Event, ...]) -> tuple[CoverageRecord, ...]:
     return tuple(rows)
 
 
-def _project(
-    context: bytes, trace: bytes, context_sha256: str,
-) -> tuple[RunMetadata, str, tuple[Event, ...], tuple[CoverageRecord, ...]]:
+def _context(context: bytes, context_sha256: str) -> tuple[dict, RunMetadata, str]:
     if type(context) is not bytes or not 0 < len(context) <= MAX_CONFIG_BYTES:
         raise EvidenceError("Invalid Windows context size")
     if type(context_sha256) is not str or sha256(context).hexdigest() != context_sha256:
@@ -84,7 +83,54 @@ def _project(
     ended = _utc(data["ended_at"])
     if datetime.fromisoformat(ended) < datetime.fromisoformat(run.started_at):
         raise EvidenceError("Windows context ends before its recorded start")
-    if version == 2:
+    return data, run, ended
+
+
+@dataclass(frozen=True)
+class ProcessSelection:
+    """Derived v2 input and the information needed to repeat the selection."""
+
+    context: bytes
+    trace: bytes
+    source_ranges: dict[int, tuple[int, int]]
+    source_records: int
+    source_context_sha256: str
+    source_trace_sha256: str
+
+    def receipt(self, sequence: int | None) -> dict[str, object]:
+        result: dict[str, object] = {
+            "selection": {
+                "schema_version": 1, "policy": "sysmon-process-guid",
+                "source_context_sha256": self.source_context_sha256, "source_trace_sha256": self.source_trace_sha256,
+                "source_records": self.source_records, "selected_records": len(self.source_ranges),
+                "excluded_records": self.source_records - len(self.source_ranges),
+            },
+        }
+        if sequence is not None:
+            if type(sequence) is not int or sequence not in self.source_ranges:
+                raise EvidenceError("Requested record is outside the selected process")
+            offset, length = self.source_ranges[sequence]
+            result["source_ref"] = {"offset": offset, "length": length}
+        return result
+
+
+def select_windows_process(context: bytes, trace: bytes, *, context_sha256: str) -> ProcessSelection:
+    """Derive a single-process document without persisting the mixed source."""
+    from .windows_sysmon import select_process
+
+    data, _, _ = _context(context, context_sha256)
+    if data["schema_version"] != 2:
+        raise EvidenceError("Process selection requires a Sysmon XML context")
+    selected, ranges, total = select_process(trace, data)
+    derived = canonical_json(data | {"trace_sha256": sha256(selected).hexdigest()})
+    return ProcessSelection(derived, selected, ranges, total, context_sha256, data["trace_sha256"])
+
+
+def _project(
+    context: bytes, trace: bytes, context_sha256: str,
+) -> tuple[RunMetadata, str, tuple[Event, ...], tuple[CoverageRecord, ...]]:
+    data, run, ended = _context(context, context_sha256)
+    if data["schema_version"] == 2:
         from .windows_sysmon import parse_sysmon
 
         events = parse_sysmon(trace, data)
