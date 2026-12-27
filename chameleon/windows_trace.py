@@ -9,14 +9,14 @@ from pathlib import Path
 
 from .config import decode_json_object
 from .events import ConnectionAttempt, ConnectionOutcome, Event, EventType, ProcessExit, ProcessStart
-from .evidence_manifest import MAX_EVENT_BYTES, EvidenceError, experiment_id as validate_experiment_id
+from .evidence_manifest import MAX_EVENT_BYTES, WINDOWS_TRACE, EvidenceError, experiment_id as validate_experiment_id
 from .local_input import read_local_input
 
 
 MAX_TRACE_BYTES = 4 * 1024 * 1024
 MAX_TRACE_EVENTS = 4096
 _FIELDS = {"schema_version", "experiment_id", "source_sequence", "timestamp", "event_type", "payload"}
-_KINDS = (
+WINDOWS_KINDS = (
     EventType.PROCESS_START, EventType.PROCESS_EXIT,
     EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE,
     EventType.REGISTRY_KEY_CREATE, EventType.REGISTRY_KEY_DELETE,
@@ -33,11 +33,11 @@ def _observation(line: bytes, offset: int, experiment_id: str) -> Event:
         "schema_version": data["schema_version"], "experiment_id": experiment_id,
         "event_id": f"windows-{data['source_sequence']}", "source_sequence": data["source_sequence"],
         "event_type": data["event_type"], "payload": data["payload"],
-        "collector": {"id": "windows-trace", "version": "1"},
+        "collector": {"id": WINDOWS_TRACE, "version": "1"},
         "observed_at": {"clock_domain": "windows-guest", "basis": "utc", "timestamp": data["timestamp"]},
-        "raw_ref": {"artifact_id": "windows-trace", "offset": offset, "length": len(line)},
+        "raw_ref": {"artifact_id": WINDOWS_TRACE, "offset": offset, "length": len(line)},
     })
-    if event.event_type not in _KINDS or isinstance(event.payload, ProcessExit) and event.payload.signal is not None:
+    if event.event_type not in WINDOWS_KINDS or isinstance(event.payload, ProcessExit) and event.payload.signal is not None:
         raise ValueError
     return event
 
@@ -101,7 +101,7 @@ def inspect_windows_trace(
         "missing_sequences": events[-1].source_sequence - len(events),
         "coverage": {
             kind.value: {"count": counts[kind], "status": "partial" if counts[kind] else "unavailable"}
-            for kind in _KINDS
+            for kind in WINDOWS_KINDS
         },
         "limitations": [
             "Offline observations cannot establish guest identity, containment, completion or cleanup.",

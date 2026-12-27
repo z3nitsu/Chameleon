@@ -44,6 +44,35 @@ The summary lists counts by operation. Observed operations have partial coverage
 
 This command inspects a standalone trace. It creates no experiment bundle, grants no launch authority and supplies no proof of guest identity, containment, cleanup or complete observation. Windows Event Log files require a separate conversion before inspection.
 
+## Import Windows observations for comparison
+
+Use `evidence import-windows-trace` when the trace has a separate, independently pinned context record. Keep both inputs private. The command verifies the context digest, then checks the trace against the digest and run ID in that context. Only the operator supplies filesystem paths.
+
+```sh
+chameleon evidence import-windows-trace "$ROOT" context.json observations.jsonl --context-sha256 "$CONTEXT_SHA256"
+chameleon evidence verify "$ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Use an existing private directory for `ROOT` (mode 0700 on Linux). Keep mounts and directories stable during import. The command creates one new directory for the recorded run ID and refuses to overwrite an existing run. Retain the returned manifest digest independently as `MANIFEST_SHA256`. An I/O failure after directory creation can leave an unsealed run. Preserve it for inspection with `evidence pending` and use a separate private root for recovery.
+
+The context is a UTF-8 JSON object of up to 64 KiB. Include exactly these fields.
+
+| Field | Required value |
+| --- | --- |
+| `schema_version` | Integer 1 |
+| `experiment_id` | The 32 lowercase hexadecimal characters present in every trace record |
+| `application_sha256` | SHA-256 of the reviewed application |
+| `trace_sha256` | SHA-256 of the complete trace including line endings |
+| `lab` | Object containing `binding_sha256`, `vm_uuid`, `snapshot_name` and `baseline_sha256` from the recorded deployment |
+| `world` | The recorded [version 1 world](WORLDS.md), including experiment settings |
+| `started_at`, `ended_at` | Controller UTC timestamps in recorded order |
+
+Supply lowercase hex SHA-256 digests. Keep the lab binding specific to the Windows deployment, runtime, capture configuration and application inputs. Use a canonical, nonzero VM UUID and a snapshot name of 1 to 64 ASCII letters, digits, periods, underscores or hyphens starting with a letter or digit. If the deployment or run context is missing, use [standalone inspection](#inspect-an-offline-windows-trace) instead of filling in assumed values.
+
+The `windows-observations` profile retains the original context and trace. It rebuilds every event, source range and operation's coverage from those bytes during verification. For each observed operation the partial extent starts at the earliest guest timestamp and ends one microsecond after the latest. Unseen operations have no window. The guest clock can differ from controller UTC. The extent cannot establish continuous monitoring.
+
+Open the run in the research workspace or [compare sealed runs](COMPARISON.md). Execution and cleanup remain `unverified`, even if the trace contains a process exit. The import cannot serve as a replay source or successor. Earlier readers may reject the profile.
+
 ## Registry observations
 
 The version 1 event envelope supports four additional operation names. Use `registry-key-create` and `registry-key-delete` for keys. Use `registry-value-set` and `registry-value-delete` for values. A set operation records a write and cannot establish whether the previous data differed. The payload excludes registry value data.

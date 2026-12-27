@@ -29,6 +29,14 @@ MAX_EVENT_LOG_BYTES = 32 * 1024 * 1024
 MAX_COVERAGE = 256
 MAX_MANIFEST_BYTES = 1024 * 1024
 
+WINDOWS_FIXTURE = "windows-observations"
+WINDOWS_TRACE = "windows-trace"
+WINDOWS_CONTEXT = "windows-context"
+WINDOWS_NOTICE = (
+    "Offline Windows observations. Guest identity, execution, containment and cleanup are unverified. "
+    "Missing observations cannot establish absence."
+)
+
 SYNTHETIC_COMPARISON_NOTICE = (
     "Synthetic teaching data. All observations, timestamps, identities and cleanup results are examples. "
     "No application or VM ran."
@@ -37,6 +45,12 @@ SYNTHETIC_COMPARISON_NOTICE = (
 
 class EvidenceError(ValueError):
     """An evidence operation failed validation or integrity checks."""
+
+
+class ImportStatus(StrEnum):
+    """An offline observation carries no controller result."""
+
+    UNVERIFIED = "unverified"
 
 
 class CoverageStatus(StrEnum):
@@ -244,6 +258,9 @@ class RunMetadata:
             if key in required or source not in sources:
                 raise EvidenceError("Duplicate required scope or unknown required collector")
             required.add(key)
+        if fixture_id == WINDOWS_FIXTURE or WINDOWS_TRACE in sources:
+            if fixture_id != WINDOWS_FIXTURE or sources != {WINDOWS_TRACE: "1"} or required or replay_of is not None:
+                raise EvidenceError("Invalid offline Windows observation identity")
         start = _utc(data["started_at"])
         ordered = tuple(sorted(sources.items()))
         scopes = tuple(sorted(required))
@@ -263,9 +280,9 @@ class RunMetadata:
 class EvidenceManifest:
     run: RunMetadata
     ended_at: str
-    outcome: Outcome
+    outcome: Outcome | ImportStatus
     exit_code: int | None
-    cleanup: CleanupStatus
+    cleanup: CleanupStatus | ImportStatus
     limitations: tuple[str, ...]
     artifacts: tuple[ArtifactRecord, ...]
     coverage: tuple[CoverageRecord, ...]
@@ -302,8 +319,12 @@ class EvidenceManifest:
         if datetime.fromisoformat(ended_at) < datetime.fromisoformat(run.started_at):
             raise EvidenceError("Run ended before its recorded start")
         try:
-            outcome = Outcome(data["outcome"])
-            cleanup = CleanupStatus(data["cleanup"])
+            if run.fixture_id == WINDOWS_FIXTURE:
+                outcome = ImportStatus(data["outcome"])
+                cleanup = ImportStatus(data["cleanup"])
+            else:
+                outcome = Outcome(data["outcome"])
+                cleanup = CleanupStatus(data["cleanup"])
         except ValueError as exc:
             raise EvidenceError("Invalid execution or cleanup status") from exc
         exit_code = data["exit_code"]
@@ -354,6 +375,12 @@ class EvidenceManifest:
             tuple(artifacts[key] for key in sorted(artifacts)),
             tuple(coverage[key] for key in sorted(coverage)), events, count
         )
+        if run.fixture_id == WINDOWS_FIXTURE:
+            from .windows_bundle import validate_windows_manifest
+
+            validate_windows_manifest(manifest)
+        elif {WINDOWS_CONTEXT, WINDOWS_TRACE}.intersection(artifacts):
+            raise EvidenceError("Windows trace artifacts require the offline Windows profile")
         if outcome is Outcome.COMPLETED and manifest.evidence_status is not EvidenceStatus.COMPLETE:
             raise EvidenceError("A completed experiment requires verified coverage for all required scopes")
         return manifest

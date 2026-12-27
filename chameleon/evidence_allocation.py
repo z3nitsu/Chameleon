@@ -20,7 +20,7 @@ from .evidence import (
     _decode_metadata, _read_regular, _verify_file_content,
 )
 from .evidence_manifest import (
-    MAX_ARTIFACTS, MAX_MANIFEST_BYTES, EvidenceError, EvidenceManifest, RunMetadata, _SHA256, canonical_json, experiment_id,
+    MAX_ARTIFACTS, MAX_MANIFEST_BYTES, WINDOWS_FIXTURE, EvidenceError, EvidenceManifest, RunMetadata, _SHA256, canonical_json, experiment_id,
 )
 from .managed_evidence import PUBLICATION_DIRECTORY, _local_owner
 from .spool_evidence import spool_profile, verify_spool
@@ -258,15 +258,23 @@ def _measure_bundle(
         _verify_file_content(stream, manifest.events)
         events = bundle._read_verified_events(stream)
     lifecycle = None
+    windows_records = {}
     for record, raw_name, index_name in zip(manifest.artifacts, raw_names, index_names, strict=True):
         with _observed_file(directory, raw_name, record.size_bytes, device, observed) as stream:
             _verify_file_content(stream, record)
+            if manifest.run.fixture_id == WINDOWS_FIXTURE:
+                windows_records[record.artifact_id] = stream.read(record.size_bytes + 1)
             if target.spool is not None and record.artifact_id == CONTROLLER_LIFECYCLE_COLLECTOR.id:
                 lifecycle = stream.read(MAX_CONTROLLER_LIFECYCLE_BYTES + 1)
         if index_name in names:
             with _observed_file(directory, index_name, _MAX_ARTIFACT_INDEX_BYTES, device, observed) as stream:
                 if stream.read(_MAX_ARTIFACT_INDEX_BYTES + 1) != canonical_json(record.to_dict()) + b"\n":
                     raise EvidenceAllocationError("A retained artifact index differs from its sealed manifest record")
+
+    if manifest.run.fixture_id == WINDOWS_FIXTURE:
+        from .windows_bundle import verify_windows_records
+
+        verify_windows_records(manifest, events, windows_records)
 
     def recheck() -> None:
         # Keep only directory descriptors across the study. Re-observe the

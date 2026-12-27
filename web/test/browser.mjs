@@ -3395,6 +3395,20 @@ print(registry_bundle(Path(sys.argv[1])).manifest.run.experiment_id)
   await page.getByRole('button', { name: 'Open recorded world', exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Prepare replay' }).count(), 0);
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  const windows = spawnSync(python, ['-B', '-c', `
+from pathlib import Path
+import sys
+sys.path.insert(0, 'tests')
+from chameleon.evidence_manifest import canonical_json
+from test_windows_comparison import windows_comparison
+sys.stdout.buffer.write(canonical_json(windows_comparison(Path(sys.argv[1]))))
+`, primaryRoot], { ...pythonOptions, timeout: 15000 });
+  assert.equal(windows.status, 0, windows.error?.message ?? windows.stderr?.toString('utf8'));
+  await verifiedSavedReport(await submitSavedReport('windows.json', windows.stdout),
+    windows.stdout, 'strict', 'primary');
+  await comparison.getByRole('heading', { name: 'Findings', exact: true }).waitFor();
+  await comparison.getByText(/Outcome unverified.*evidence partial.*cleanup unverified/i).first().waitFor();
+  await assertReportExport(windows.stdout, 'chameleon-comparison');
   const application = spawnSync(python, ['-B', '-c', `
 import sys
 from pathlib import Path

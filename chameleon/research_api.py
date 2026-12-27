@@ -28,7 +28,7 @@ from .dns_frontend_study_packet import _VerifiedStudy, _read_verified_study
 from .enterprise_demo_evidence import MAX_ENTERPRISE_DEMO_PACKET_BYTES, verify_enterprise_demo_bytes
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
-from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, _SHA256, artifact_id, experiment_id
+from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, ImportStatus, _SHA256, artifact_id, experiment_id
 from .fixture_network_corroboration import FixtureNetworkCorroborationError, corroborate_fixture_network
 from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_receipt, report_fixture_profiles
 from .isolation_study_packet import (
@@ -90,8 +90,8 @@ class RunSummary:
     world_sha256: str | None = None
     started_at: str | None = None
     ended_at: str | None = None
-    outcome: Outcome | None = None
-    cleanup: CleanupStatus | None = None
+    outcome: Outcome | ImportStatus | None = None
+    cleanup: CleanupStatus | ImportStatus | None = None
     evidence_status: EvidenceStatus | None = None
     event_count: int | None = None
     artifact_count: int | None = None
@@ -163,8 +163,8 @@ class EventPage:
     events: tuple[Event, ...]
     next_cursor: int | None
     matching_count: int
-    outcome: Outcome
-    cleanup: CleanupStatus
+    outcome: Outcome | ImportStatus
+    cleanup: CleanupStatus | ImportStatus
     evidence_status: EvidenceStatus
     coverage: tuple[CoverageRecord, ...]
     collectors: tuple[tuple[str, str], ...]

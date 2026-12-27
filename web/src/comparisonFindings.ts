@@ -42,10 +42,13 @@ export function validRegistryFinding(kind: string, fields: Record<string, unknow
 
 const MAX_EVENTS = 20_000;
 const outcomes = new Set(['completed', 'rejected', 'failed', 'cancelled', 'timed-out', 'interrupted']);
-const eventTypes = new Set([
-  'process-start', 'process-exit', 'file-create', 'file-modify', 'file-delete', 'dns-query', 'dns-response',
+const windowsEventTypes = new Set([
+  'process-start', 'process-exit', 'file-create', 'file-modify', 'file-delete',
   'registry-key-create', 'registry-key-delete', 'registry-value-set', 'registry-value-delete',
-  'http-request', 'http-response', 'connection-attempt', 'connection-outcome', 'ethernet-exchange',
+  'connection-attempt', 'connection-outcome',
+]);
+const eventTypes = new Set([
+  ...windowsEventTypes, 'dns-query', 'dns-response', 'http-request', 'http-response', 'ethernet-exchange',
   'fixture-exit', 'resource-sample', 'lifecycle',
 ]);
 const limitations = new Set([
@@ -78,13 +81,21 @@ function instant(time: ObservationTime | null): bigint | null {
   return time.basis === 'monotonic' && counter(time.timestamp) ? BigInt(time.timestamp) : null;
 }
 
-function validRunSummary(run: Run): boolean {
+function claimsReplay(value: object): boolean {
+  return ('replay_of' in value && value.replay_of !== null)
+    || ('replay_source_manifest_sha256' in value && value.replay_source_manifest_sha256 !== null);
+}
+
+function validRunSummary(run: Run, offline: boolean): boolean {
   const start = utc(run.started_at), end = utc(run.ended_at);
   if (start === null || end === null || !counter(run.recorded_wall_duration_us)
     || end - start !== BigInt(run.recorded_wall_duration_us)
-    || !outcomes.has(run.outcome) || !['partial', 'complete', 'unavailable'].includes(run.evidence_status)
-    || !['verified', 'not-required', 'failed'].includes(run.cleanup)
     || (run.exit_code !== null && !integer(run.exit_code, -(2 ** 31), 2 ** 31 - 1))) return false;
+  if (offline) {
+    if (run.outcome !== 'unverified' || run.cleanup !== 'unverified' || run.evidence_status !== 'partial'
+      || run.exit_code !== null || run.process_resource_samples_not_aggregated !== 0 || claimsReplay(run)) return false;
+  } else if (!outcomes.has(run.outcome) || !['partial', 'complete', 'unavailable'].includes(run.evidence_status)
+    || !['verified', 'not-required', 'failed'].includes(run.cleanup)) return false;
   if (run.outcome === 'completed'
     && (run.cleanup !== 'verified' || run.evidence_status !== 'complete' || run.exit_code === null)) return false;
   return Array.isArray(run.limitations) && run.limitations.length <= 4
@@ -100,6 +111,9 @@ function validReference(run: Run, ref: EventReference, coverage?: Coverage | nul
   const time = instant(ref.observed_at);
   if (time === null || !id(raw?.artifact_id) || Object.keys(raw).length !== 3
     || !integer(raw.length, 1, 32 * 1024) || !integer(raw.offset, 0, 64 * 1024 * 1024 - raw.length)) return false;
+  if (run.outcome === 'unverified' && (raw.artifact_id !== 'windows-trace' || raw.offset + raw.length > 4 * 1024 * 1024
+    || ref.observed_at.basis !== 'utc' || ref.observed_at.clock_domain !== 'windows-guest'
+    || !/^windows-[1-9][0-9]{0,18}$/.test(ref.event_id) || BigInt(ref.event_id.slice(8)) >= (1n << 63n))) return false;
   if (!coverage) return true;
   const start = coverage.window_start;
   const lower = instant(start);
@@ -140,6 +154,9 @@ function validScope(scope: Scope, runs: Run[], baselineSize: number, evidence: E
       || !row.normalization_limitations.every(text => typeof text === 'string')
       || !integer(row.distinct_keys_with_unknown_optional_fields, 0, MAX_EVENTS)) return false;
     const coverage = row.coverage;
+    if (scope.collector_id === 'windows-trace' && coverage?.status !== 'unavailable'
+      && (coverage?.status !== 'partial' || coverage.artifact_id !== 'windows-trace'
+        || coverage.window_start?.basis !== 'utc' || coverage.window_start.clock_domain !== 'windows-guest')) return false;
     let reason: string | null = 'coverage-missing';
     if (coverage !== null) {
       if (coverage?.collector_id !== scope.collector_id || coverage.event_type !== scope.event_type) return false;
@@ -184,6 +201,7 @@ function validCohort(cohort: Finding['baseline'], runs: Run[], scope: Scope | un
     const { observed_count: count, comparison_limited_by: reason, count_complete: full } = row;
     const entry = scope?.runs[index + offset];
     if (full !== (reason === null) || (reason !== null && !limitations.has(reason))
+      || (run.outcome === 'unverified' && reason !== 'coverage-partial' && reason !== 'coverage-unavailable')
       || (entry && entry.absence_blocked_by !== (reason === 'possible-match-with-unknown-fields' ? null : reason))
       || !validReferences(evidence, run, count === null ? 0 : count, row.references, row.omitted_references, entry?.coverage)) return false;
     if (full) {
@@ -419,6 +437,9 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
   if (!Array.isArray(report?.findings) || report.findings.length > 256 || !integer(report.omitted_findings, 0, MAX_EVENTS)
     || !Array.isArray(report.limitations) || !report.limitations.every(text => typeof text === 'string')
     || !Array.isArray(report.scopes) || report.scopes.length > 128 || !integer(report.omitted_scopes, 0, MAX_EVENTS)) return false;
+  const fixture = report.comparison_identity?.fixture;
+  if (!id(fixture?.id) || typeof fixture.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(fixture.sha256)) return false;
+  const offline = fixture.id === 'windows-observations';
   const ids = new Set<string>();
   for (const cohort of [report.baseline, report.candidate]) {
     if (typeof cohort?.world?.name !== 'string' || typeof cohort.world_sha256 !== 'string'
@@ -428,26 +449,34 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
     for (const [i, run] of runs.entries()) {
       if (typeof run?.experiment_id !== 'string' || !/^[0-9a-f]{32}$/.test(run.experiment_id)
         || ids.has(run.experiment_id) || (i > 0 && runs[i - 1].experiment_id >= run.experiment_id)
-        || !validRunSummary(run)
+        || !validRunSummary(run, offline)
         || typeof run.manifest_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(run.manifest_sha256)) return false;
       ids.add(run.experiment_id);
     }
   }
-  const fixture = report.comparison_identity?.fixture;
-  if (!id(fixture?.id) || typeof fixture.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(fixture.sha256)) return false;
   const roster = report.comparison_identity.collectors;
   if (!Array.isArray(roster) || roster.length > 128 || !roster.every(item => id(item?.id)
     && typeof item.version === 'string' && /^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/.test(item.version))) return false;
   const collectors = new Set(roster.map(item => item.id));
-  if (collectors.size !== roster.length) return false;
-  if (report.scopes.length + report.omitted_scopes > collectors.size * eventTypes.size) return false;
+  if (collectors.size !== roster.length || offline !== collectors.has('windows-trace')) return false;
+  const kinds = offline ? windowsEventTypes : eventTypes;
+  const scopeCount = report.scopes.length + report.omitted_scopes;
+  if (scopeCount > collectors.size * kinds.size) return false;
+  if (offline) {
+    const required = report.comparison_identity.required_coverage;
+    if (roster.length !== 1 || roster[0].version !== '1' || !Array.isArray(required) || required.length
+      || claimsReplay(report) || claimsReplay(report.comparison_identity) || scopeCount !== kinds.size
+      || report.resource_measurements?.length !== 0 || report.omitted_resource_measurements !== 0
+      || ('broker_measurements' in report && report.broker_measurements?.length !== 0)
+      || ('omitted_broker_measurements' in report && report.omitted_broker_measurements !== 0)) return false;
+  }
   const before = report.baseline.runs, after = report.candidate.runs;
   const runs = [...before, ...after];
   // Every omitted group represents at least one additional event.
   const evidence: Evidence = { seen: new Set(), count: report.omitted_findings };
   const scopes = new Map<string, Scope>();
   for (const scope of report.scopes) {
-    if (!collectors.has(scope?.collector_id) || !eventTypes.has(scope.event_type)) return false;
+    if (!collectors.has(scope?.collector_id) || !kinds.has(scope.event_type)) return false;
     const key = scope.collector_id + '/' + scope.event_type;
     if (scopes.has(key) || !validScope(scope, runs, before.length, evidence)) return false;
     scopes.set(key, scope);
@@ -455,7 +484,7 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
   // Findings are retained first, so the report byte limit may omit a finding's scope.
   const missing = new Set<string>();
   for (const finding of report.findings) {
-    if (!collectors.has(finding?.collector_id) || !eventTypes.has(finding.event_type) || finding.event_type === 'resource-sample'
+    if (!collectors.has(finding?.collector_id) || !kinds.has(finding.event_type) || finding.event_type === 'resource-sample'
       || !finding.normalized || typeof finding.normalized !== 'object' || Array.isArray(finding.normalized)) return false;
     if (finding.event_type.startsWith('registry-') && !validRegistryFinding(finding.event_type, finding.normalized)) return false;
     const key = finding.collector_id + '/' + finding.event_type;
@@ -463,7 +492,7 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
     if (!scope) missing.add(key);
     const window = windowKey(finding.matched_controller_window_us);
     const { baseline, candidate } = finding;
-    if (window === undefined || (scope && windowKey(scope.matched_controller_window_us) !== window)
+    if (window === undefined || (offline && window !== null) || (scope && windowKey(scope.matched_controller_window_us) !== window)
       || !validCohort(baseline, before, scope, 0, window !== null, evidence)
       || !validCohort(candidate, after, scope, before.length, window !== null, evidence)
       || !(baseline.observed_runs || candidate.observed_runs)) return false;

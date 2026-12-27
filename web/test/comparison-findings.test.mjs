@@ -90,6 +90,121 @@ function report(version) {
   };
 }
 
+function windowsReport() {
+  const input = report('1');
+  const collector_id = 'windows-trace';
+  input.comparison_identity = {
+    fixture: { id: 'windows-observations', sha256: digest }, collectors: [{ id: collector_id, version: '1' }],
+    required_coverage: [],
+  };
+  input.resource_measurements = [];
+  const runs = [...input.baseline.runs, ...input.candidate.runs];
+  for (const run of runs) Object.assign(run, {
+    outcome: 'unverified', cleanup: 'unverified', exit_code: null, evidence_status: 'partial',
+  });
+  const time = timestamp => ({ basis: 'utc', clock_domain: 'windows-guest', timestamp });
+  const types = [
+    'connection-attempt', 'connection-outcome', 'file-create', 'file-delete', 'file-modify', 'process-exit',
+    'process-start', 'registry-key-create', 'registry-key-delete', 'registry-value-delete', 'registry-value-set',
+  ];
+  input.scopes = types.map(event_type => ({
+    collector_id, event_type, matched_controller_window_us: null,
+    runs: runs.map(({ experiment_id }, i) => {
+      const seen = event_type === 'process-start' || (event_type === 'registry-value-set' && i === 0);
+      const status = seen ? 'partial' : 'unavailable';
+      return {
+        experiment_id, normalization_limitations: [], unmatchable_event_count: 0, unmatchable_examples: [],
+        omitted_unmatchable_references: 0, distinct_keys_with_unknown_optional_fields: 0,
+        absence_blocked_by: 'coverage-' + status, coverage: {
+          collector_id, event_type, status, artifact_id: seen ? collector_id : null,
+          window_start: seen ? time('2024-02-09T00:00:00Z') : null,
+          window_end: seen ? time('2024-02-09T00:00:00.000001Z') : null,
+        },
+      };
+    }),
+  }));
+  const process = { anchor: 'observed-parent-pid-zero', lineage: ['Example.exe'] };
+  for (const [sequence, scope] of [[1, input.scopes[6]], [2, input.scopes[10]]]) {
+    const [baseline, candidate] = scope.runs.map(({ experiment_id, absence_blocked_by, coverage }) => {
+      const seen = coverage.status === 'partial';
+      return {
+        total_runs: 1, observed_runs: Number(seen), indeterminate_runs: Number(!seen), observed_absence_runs: 0,
+        complete_count_runs: 0, complete_observed_runs: 0, observed_count_variability: null,
+        runs: [{
+          experiment_id, status: seen ? 'observed' : 'indeterminate', observed_count: seen ? 1 : null,
+          count_complete: false, coverage_artifact_id: null, comparison_limited_by: absence_blocked_by,
+          omitted_references: 0, references: seen ? [{
+            experiment_id, event_id: 'windows-' + sequence, observed_at: { ...coverage.window_start },
+            raw_ref: { artifact_id: collector_id, offset: (sequence - 1) * 240, length: 240 },
+          }] : [],
+        }],
+      };
+    });
+    input.findings.push({
+      collector_id, event_type: scope.event_type, baseline, candidate, matched_controller_window_us: null,
+      classification: sequence === 1 ? 'observed-in-both' : 'indeterminate',
+      normalized: sequence === 1 ? { process } : { process, key_path: 'HKEY_USERS\\Example', value_name: '', view: 'shared' },
+    });
+  }
+  return input;
+}
+
+test('offline Windows comparisons require the single trace profile and no execution or replay claims', () => {
+  assert.ok(validComparisonFindings(windowsReport()));
+  const v2 = { ...windowsReport(), schema_version: 2, broker_measurements: [], omitted_broker_measurements: 0 };
+  assert.ok(validComparisonFindings(v2));
+  v2.broker_measurements.push({});
+  assert.equal(validComparisonFindings(v2), false);
+  for (const change of [
+    (_, id) => { id.fixture.id = 'other'; }, (_, id) => { id.collectors[0].id = 'other'; },
+    (_, id) => { id.collectors[0].version = '2'; }, (_, id) => id.collectors.push({ id: 'other', version: '1' }),
+    (_, id) => { delete id.required_coverage; }, (_, id) => id.required_coverage.push({ collector_id: 'windows-trace' }),
+    input => { input.replay_of = '3'.repeat(32); }, (_, id) => { id.replay_of = '3'.repeat(32); },
+    (_, id, run) => { run.replay_of = '3'.repeat(32); }, (_, id, run) => { run.replay_source_manifest_sha256 = digest; },
+    (_, id, run) => { run.outcome = 'failed'; }, (_, id, run) => { run.cleanup = 'verified'; },
+    (_, id, run) => { run.exit_code = 0; }, (_, id, run) => { run.evidence_status = 'complete'; },
+    (_, id, run) => Object.assign(run, { outcome: 'completed', cleanup: 'verified', evidence_status: 'complete', exit_code: 0 }),
+    (_, id, run) => { run.process_resource_samples_not_aggregated++; },
+    input => { input.omitted_resource_measurements++; }, input => { input.omitted_broker_measurements = 1; },
+    input => { input.application_responses = []; }, input => { input.scopes[0].event_type = 'fixture-exit'; },
+  ]) {
+    const input = windowsReport();
+    change(input, input.comparison_identity, input.candidate.runs[0]);
+    assert.equal(validComparisonFindings(input), false, change.toString());
+  }
+  const legacy = report('2');
+  legacy.comparison_identity.collectors.push({ id: 'windows-trace', version: '1' });
+  assert.equal(validComparisonFindings(legacy), false);
+});
+
+test('Windows findings retain partial observations and never infer absence, even with truncated scopes', () => {
+  for (const change of [
+    row => { row.classification = 'baseline-only'; }, row => { row.matched_controller_window_us = { start_offset: 0, duration: 1 }; },
+    row => { row.candidate.observed_absence_runs++; }, row => { row.baseline.complete_observed_runs++; },
+    row => { row.baseline.complete_count_runs++; }, row => { row.baseline.runs[0].count_complete = true; },
+    row => { row.candidate.runs[0].observed_count = 0; }, row => { row.baseline.runs[0].comparison_limited_by = 'coverage-missing'; },
+    (_, ref) => { ref.event_id = 'windows-0'; }, (_, ref) => { ref.event_id = 'windows-9223372036854775808'; },
+    (_, ref) => { ref.observed_at.clock_domain = 'controller'; }, (_, ref) => { ref.raw_ref.artifact_id = 'other'; },
+    (_, ref) => { ref.raw_ref.offset = 4 * 1024 * 1024; },
+  ]) {
+    const input = windowsReport();
+    input.scopes.pop();
+    input.omitted_scopes++;
+    assert.ok(validComparisonFindings(input));
+    const row = input.findings[1];
+    change(row, row.baseline.runs[0].references[0]);
+    assert.equal(validComparisonFindings(input), false, change.toString());
+  }
+  for (const change of [
+    coverage => { coverage.status = 'complete'; }, coverage => { coverage.artifact_id = 'other'; },
+    coverage => { coverage.window_start.clock_domain = coverage.window_end.clock_domain = 'controller'; },
+  ]) {
+    const input = windowsReport();
+    change(input.scopes[6].runs[0].coverage);
+    assert.equal(validComparisonFindings(input), false, change.toString());
+  }
+});
+
 function networkReport(layer = 'packet') {
   const input = report(layer === 'packet' ? '5' : '4');
   input.baseline.world = { name: 'ghost-internet', network: {} };

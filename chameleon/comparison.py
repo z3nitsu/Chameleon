@@ -19,7 +19,7 @@ from .controller import SYNTHETIC_COMPARISON_FIXTURE, Outcome
 from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import (
-    SYNTHETIC_COMPARISON_NOTICE, CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json,
+    SYNTHETIC_COMPARISON_NOTICE, WINDOWS_FIXTURE, WINDOWS_NOTICE, CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json,
 )
 from .events import ClockBasis, Event, EventType, ResourceSample
 from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
@@ -627,6 +627,8 @@ def compare_bundles(
         else:
             limitations.append("Each process sample reports total CPU time and peak resident bytes for one supervised child.")
         limitations.append("Guest file observations cover only top-level /tmp notifications and can be coalesced.")
+    elif baseline[0].manifest.run.fixture_id == WINDOWS_FIXTURE:
+        limitations.insert(0, WINDOWS_NOTICE)
     else:
         limitations.append("Resource summaries contain measured sample extrema for guest and host scopes.")
     if baseline[0].manifest.run.fixture_id == SYNTHETIC_COMPARISON_FIXTURE:

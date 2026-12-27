@@ -23,6 +23,7 @@ from .evidence_manifest import (
     MAX_EVENTS,
     MAX_MANIFEST_BYTES,
     MAX_RAW_BYTES,
+    WINDOWS_FIXTURE,
     ArtifactRecord,
     CoverageRecord,
     EvidenceError,
@@ -404,7 +405,16 @@ class EvidenceBundle:
 
     def events(self) -> tuple[Event, ...]:
         with _checked_file(self._path / _EVENT_FILE, self.manifest.events) as stream:
-            return self._read_verified_events(stream)
+            events = self._read_verified_events(stream)
+        if self.manifest.run.fixture_id == WINDOWS_FIXTURE:
+            from .windows_bundle import verify_windows_records
+
+            records = {}
+            for name, record in self._artifacts.items():
+                with self.open_artifact(name) as source:
+                    records[name] = source.read(record.size_bytes + 1)
+            verify_windows_records(self.manifest, events, records)
+        return events
 
     def _read_verified_events(self, stream: BinaryIO) -> tuple[Event, ...]:
         """Parse the event stream after verifying its digest on this descriptor."""
@@ -434,6 +444,8 @@ class EvidenceBundle:
 
     def verify(self) -> tuple[Event, ...]:
         events = self.events()
+        if self.manifest.run.fixture_id == WINDOWS_FIXTURE:
+            return events
         if (
             self.manifest.run.fixture_id == "application-guest"
             or "application-trace" in dict(self.manifest.run.collectors)
