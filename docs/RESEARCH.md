@@ -275,7 +275,7 @@ Choose **Open packet sequence** to follow the selected run into **Evidence → P
 
 The process view links observed starts and exits within the loaded page and one collector. A source sequence gap clears the tracked process lifetimes. A reported parent PID can remain visible when the page cannot establish the corresponding parent observation.
 
-To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. To test an installed workspace wheel from a fresh directory, choose one entry point.
+Run `npm --prefix web run test:findings` to check comparison bounds and service policies without Chrome. After building, `npm --prefix web run test:browser` runs those checks and the full workflow in Chrome. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. To test an installed workspace wheel from a fresh directory, choose one entry point.
 
 - Set `CHAMELEON_CLI` to the absolute installed console executable for launcher checks.
 - Set `CHAMELEON_INSTALLED_PYTHON` to the absolute Python executable of a virtual environment containing the wheel for a separate module check. The suite checks the import location and invokes `-I -B -m chameleon` for the service and CLI commands. This leaves launcher qualification open.

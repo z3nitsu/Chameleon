@@ -3474,7 +3474,7 @@ sys.stdout.buffer.write(canonical_json(result.to_dict()))
   await page.getByRole('heading', { name: 'Connect a campaign' }).waitFor();
   await checkCampaign({ browser, temporary, python, pythonOptions, cliProgram, cliPrefix, serverOptions });
   const source = installedCli !== undefined ? 'installed console' : installedPython !== undefined ? 'installed module' : 'checkout';
-  console.log(`Browser checks passed through the ${source} for synthetic comparison inspection, authentication, scoped evidence, process lineage and file activity, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, five-world studies, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for application intake, campaign templates, verified campaign members, timeline search, synthetic comparison inspection, authentication, scoped evidence, process lineage and file activity, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, five-world studies, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {
