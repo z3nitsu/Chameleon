@@ -89,7 +89,7 @@ Open the run in the research workspace or [compare sealed runs](COMPARISON.md). 
 
 Use context version 2 with a selection from one saved guest log. Keep the original EVTX, its independently retained digest, the selection criteria and the collector configuration private. The bundle preserves the selected XML. It cannot reproduce a conversion from binary EVTX or establish what the selection omitted.
 
-1. Select one reviewed process from `Microsoft-Windows-Sysmon/Operational`. Use the [Sysmon event reference](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) to check that the saved configuration captured the needed operations and the application's SHA-256. Network collection is optional.
+1. Select one reviewed process from `Microsoft-Windows-Sysmon/Operational`. If needed, [find matching starts](#find-process-starts-for-a-reviewed-application) first. Use the [Sysmon event reference](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) to check that the saved configuration captured the needed operations and the application's SHA-256. Network collection is optional.
 2. Export the selected records in increasing `EventRecordID` order as [Windows Event XML](https://learn.microsoft.com/en-us/windows/win32/wes/eventschema-event-element), for example with [EventLogRecord.ToXml()](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.eventing.reader.eventlogrecord.toxml). Place the unmodified event elements inside one unqualified `<Events>` wrapper. Write UTF-8 without XML declarations, processing instructions, comments or DTDs. Use the default Windows event namespace on each `Event` and one `System` and `EventData` per record. Keep the provider name and GUID, computer, channel and unique named data fields intact.
 3. Use the [context fields above](#import-windows-observations-for-comparison) with `schema_version` set to integer 2. The experiment ID comes from the context. Compute `trace_sha256` over the entire wrapped XML file. Add exactly these four fields, then retain the digest of the context separately.
 
@@ -117,6 +117,22 @@ The first record must be process creation (ID 1). Its `Hashes` must contain a si
 ID 11 has a separate partial coverage row only when selected. It contributes to neither `file-create` nor `file-modify` counts. Selections without ID 11 retain their existing manifest layout. A missing row cannot establish absence. Older readers may reject bundles containing the new operation.
 
 The reader rejects unsupported records. It preserves each `Event` element's exact bytes and uses the guest's millisecond `UtcTime` as the event clock. The source sequence and `windows-<number>` ID use the positive event record number up to 9,007,199,254,740,991. Gaps are allowed. The selection must contain 1 to 4,096 events within 4 MiB, with at most 32 KiB and 256 elements per event and 16 attributes per element. [Compare selections](COMPARISON.md) only with other version 2 traces from compatible deployments.
+
+### Find process starts for a reviewed application
+
+When the process GUID is unknown, inspect a private mixed export before preparing the version 2 context. Use the exact guest computer name from the study records, the original trace digest and the reviewed executable with its independent digest.
+
+```sh
+chameleon evidence find-windows-processes source.xml \
+  --trace-sha256 "$SOURCE_SHA256" --computer "$GUEST_COMPUTER" \
+  --windows-application "$APPLICATION" "$APPLICATION_SHA256"
+```
+
+Use the same bounded XML and event IDs as [mixed export selection](#select-one-process-from-a-mixed-sysmon-export). On Windows, supply a [saved archive](#read-a-saved-sysmon-evtx-archive-on-windows) and add `--saved-evtx` to use the fixed file query instead. The source digest then covers the EVTX file. The response also reports the digest of the rendered XML.
+
+The read-only lookup returns `candidates` in start-record order. Each contains the matching `root_process_guid`, PID, guest UTC start time, start record number, any recorded exit number and a list of registry record numbers. Multiple launches of the same image remain separate, including reused PIDs. Compare the candidates with the independent run record. Choose the matching GUID explicitly and determine each registry view from the deployment. If attribution remains ambiguous, leave the export unassigned.
+
+`starts_without_sha256` counts starts without a usable SHA-256 field. Malformed or repeated SHA-256 entries fail lookup. An empty candidate list cannot establish that an application never ran. Lookup checks framing and identity. [Preview the selected process](#preview-a-windows-import) for operation-specific validation before import.
 
 ### Check the recorded process against a reviewed executable
 

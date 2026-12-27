@@ -838,6 +838,17 @@ def main(argv: list[str] | None = None) -> int:
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
             elif args.action in ("import-windows-trace", "preview-windows-import"):
                 output = _windows_import(args)
+            elif args.action == "find-windows-processes":
+                from .evidence_manifest import EvidenceError
+                from .windows_trace import find_windows_processes
+
+                path, pin = args.windows_application
+                try:
+                    output = {"ok": True, **find_windows_processes(
+                        args.trace, args.trace_sha256, args.computer, Path(path), pin, archive=args.saved_evtx is True,
+                    )}
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "inspect-windows-trace":
                 from .evidence_manifest import EvidenceError
                 from .windows_trace import inspect_windows_trace

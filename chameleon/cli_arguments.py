@@ -17,7 +17,8 @@ _WINDOWS_INPUTS = {
 }
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid", "--run-id",
-    "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx", "--windows-application", "--application-sha256",
+    "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
+    "--windows-application", "--application-sha256",
 }
 
 
@@ -126,6 +127,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     private = "windows" in argv or argv[:1] in (["application"], ["campaign"], ["export-html"]) or tuple(argv[:2]) in {
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
+        ("evidence", "find-windows-processes"),
         ("evidence", "verify-device-refusals"), ("evidence", "preview-windows-import"),
         ("evidence", "import-windows-trace"), ("evidence", "inspect-windows-trace"), ("evidence", "verify"),
     }
@@ -755,6 +757,13 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         source.add_argument("--saved-evtx", action=_Once, nargs=0,
                             help="On Windows, select the context process from a pinned local Sysmon archive")
     preview.add_argument("--sequence", action=_Once, type=int, help="Include one observation and its source bytes in base64")
+    lookup = operations.add_parser(
+        "find-windows-processes", allow_abbrev=False, help="Find Sysmon process starts for a pinned application",
+    )
+    lookup.add_argument("trace", type=Path, help="Saved Sysmon XML or EVTX file")
+    lookup.add_argument("--trace-sha256", action=_Once, required=True, help="Whole-file digest of the saved source")
+    lookup.add_argument("--computer", action=_Once, required=True, help="Expected guest computer name in every record")
+    lookup.add_argument("--saved-evtx", action=_Once, nargs=0, help="On Windows, query a saved Sysmon archive")
     windows = operations.add_parser(
         "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",
     )
@@ -766,9 +775,9 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     verify.add_argument("root", type=Path, help="Private evidence root directory")
     verify.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     verify.add_argument("--manifest-sha256", action=_Once, help="Previously recorded digest of the sealed manifest")
-    for operation in (preview, ingest, verify):
+    for operation in (preview, ingest, verify, lookup):
         operation.add_argument(
-            "--windows-application", action=_Once, nargs=2, metavar=("PATH", "SHA256"),
+            "--windows-application", action=_Once, nargs=2, required=operation is lookup, metavar=("PATH", "SHA256"),
             help="Match Sysmon process creation to a pinned local x64 application (verify also needs --manifest-sha256)",
         )
     for command, label, description in (

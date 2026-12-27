@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Project a pinned, single-process selection of Sysmon Event XML into offline evidence."""
+"""Discover reviewed processes and project pinned Sysmon XML into offline evidence."""
 
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from hashlib import sha256
 import re
@@ -61,15 +63,20 @@ def _fields(record: Element, computer: str) -> tuple[int, int, dict[str, str]]:
     return _number(header["EventID"].text or ""), _number(header["EventRecordID"].text or ""), values
 
 
-def _check_application(hashes: str, expected: str) -> None:
+def _application_hash(hashes: str) -> str | None:
+    if hashes in ("", "-"):
+        return None
     seen = {}
     for pair in hashes.split(","):
         name, separator, value = pair.partition("=")
         if not separator or not re.fullmatch(r"[A-Za-z0-9]+", name) or not value or name.upper() in seen:
             raise ValueError
         seen[name.upper()] = value
-    if not re.fullmatch(r"[A-Fa-f0-9]{64}", seen.get("SHA256", "")) or seen["SHA256"].lower() != expected:
+    if "SHA256" not in seen:
+        return None
+    if not re.fullmatch(r"[A-Fa-f0-9]{64}", seen["SHA256"]):
         raise ValueError
+    return seen["SHA256"].lower()
 
 
 def _operation(
@@ -112,12 +119,17 @@ def select_process(raw: bytes, context: dict) -> tuple[bytes, dict[int, tuple[in
     return b"<Events>" + b"".join(records) + b"</Events>", ranges, total
 
 
+def validate_computer(computer: str) -> None:
+    if not isinstance(computer, str) or not 1 <= len(computer) <= 255 or any(c.isspace() for c in computer):
+        raise EvidenceError("Invalid Sysmon selection context")
+
+
 def validate_selection_context(context: dict) -> tuple[str, str]:
     """Reject invalid identity and registry metadata before rendering or parsing."""
     computer, guid = context["computer"], context["root_process_guid"]
+    validate_computer(computer)
     if (
-        not isinstance(computer, str) or not 1 <= len(computer) <= 255 or any(c.isspace() for c in computer)
-        or not isinstance(guid, str) or not _GUID.fullmatch(guid) or not guid.strip("{}0-")
+        not isinstance(guid, str) or not _GUID.fullmatch(guid) or not guid.strip("{}0-")
         or not isinstance(context["registry_views"], dict)
         or len(context["registry_views"]) > MAX_WINDOWS_TRACE_EVENTS
         or any(
@@ -130,14 +142,31 @@ def validate_selection_context(context: dict) -> tuple[str, str]:
     return computer, guid
 
 
-def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...], int]:
-    """Track record order and input limits across every process in the file."""
+@dataclass(frozen=True, slots=True)
+class _Record:
+    kind: int
+    sequence: int
+    fields: dict[str, str]
+    pid: int
+    process: str
+    offset: int
+    length: int
+
+    def check_identity(self) -> None:
+        if (
+            self.kind not in (1, 3, 5, 11, 12, 23, 26) or not _GUID.fullmatch(self.process)
+            or not self.process.strip("{}0-") or not 1 <= self.pid <= MAX_PID or not self.fields["Image"].strip()
+        ):
+            raise ValueError
+        datetime.fromisoformat(self.fields["UtcTime"])
+
+
+def _walk(raw: bytes, computer: str, trace_sha256: str, visit: Callable[[_Record], None]) -> int:
+    """Apply bounds, provider and record ordering checks to every input record."""
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_WINDOWS_TRACE_BYTES:
         raise EvidenceError("Invalid Sysmon selection size")
-    if sha256(raw).hexdigest() != context["trace_sha256"]:
+    if sha256(raw).hexdigest() != trace_sha256:
         raise EvidenceError("Windows trace does not match the expected SHA-256")
-    computer, guid = validate_selection_context(context)
-    views = context["registry_views"].copy()
     # No declarations, entity definitions, processing instructions or alternate encodings.
     if any(token in raw for token in (b"\0", b"<!", b"<?")):
         raise EvidenceError("Unsupported Sysmon XML framing")
@@ -148,8 +177,6 @@ def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...]
     builder = TreeBuilder()
     depth = offset = elements = 0
     previous = records = 0
-    events: list[Event] = []
-    identity = None
 
     def start(tag: str, attributes: dict[str, str]) -> None:
         nonlocal depth, offset, elements, builder
@@ -178,7 +205,7 @@ def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...]
             raise ValueError
 
     def end(tag: str) -> None:
-        nonlocal depth, identity, previous, records
+        nonlocal depth, previous, records
         depth -= 1
         if not depth:
             return
@@ -199,21 +226,40 @@ def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...]
         process = fields["ProcessGuid"].lower()
         if not _TIME.fullmatch(fields["UtcTime"]):
             raise ValueError
-        if process != guid:
-            # Only an explicit selection can discard a record. Never guess
-            # its owner from the PID or from the event provider's own PID.
-            if (
-                not mixed or kind not in (1, 3, 5, 11, 12, 23, 26) or not _GUID.fullmatch(process)
-                or not process.strip("{}0-") or not 1 <= pid <= MAX_PID or not fields["Image"].strip()
-            ):
+        visit(_Record(kind, sequence, fields, pid, process, offset, length))
+        records += 1
+
+    parser.StartElementHandler = start
+    parser.CharacterDataHandler = text
+    parser.EndElementHandler = end
+    try:
+        parser.Parse(raw, True)
+    except (expat.ExpatError, KeyError, ValueError):
+        raise EvidenceError(f"Invalid Sysmon selection near record {records + 1}") from None
+    return records
+
+
+def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...], int]:
+    computer, guid = validate_selection_context(context)
+    views = context["registry_views"].copy()
+    events: list[Event] = []
+    identity = None
+
+    def collect(record: _Record) -> None:
+        nonlocal identity
+        kind, sequence, fields, pid = record.kind, record.sequence, record.fields, record.pid
+        if record.process != guid:
+            # Only explicit selection can discard records. PIDs may be reused.
+            if not mixed:
                 raise ValueError
-            datetime.fromisoformat(fields["UtcTime"])
-            records += 1
+            record.check_identity()
             return
         if not events:
             if kind != 1 or fields["ParentProcessId"] == fields["ProcessId"]:
                 raise ValueError
-            _check_application(fields["Hashes"], context["application_sha256"])
+            digest = _application_hash(fields["Hashes"])
+            if digest is None or digest != context["application_sha256"]:
+                raise ValueError
             identity = pid, fields["Image"]
         elif kind == 1 or identity != (pid, fields["Image"]) or events[-1].event_type == EventType.PROCESS_EXIT:
             raise ValueError
@@ -225,17 +271,65 @@ def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...]
             "observed_at": {
                 "clock_domain": "windows-guest", "basis": "utc", "timestamp": fields["UtcTime"].replace(" ", "T") + "Z",
             },
-            "raw_ref": {"artifact_id": WINDOWS_TRACE, "offset": offset, "length": length},
+            "raw_ref": {"artifact_id": WINDOWS_TRACE, "offset": record.offset, "length": record.length},
         }))
-        records += 1
 
-    parser.StartElementHandler = start
-    parser.CharacterDataHandler = text
-    parser.EndElementHandler = end
-    try:
-        parser.Parse(raw, True)
-    except (expat.ExpatError, KeyError, ValueError):
-        raise EvidenceError(f"Invalid Sysmon selection near record {records + 1}") from None
+    records = _walk(raw, computer, context["trace_sha256"], collect)
     if not events or views:
         raise EvidenceError("Empty Sysmon selection or unused registry views")
     return tuple(events), records
+
+
+@dataclass(slots=True)
+class _Candidate:
+    root_process_guid: str
+    pid: int
+    start_sequence: int
+    utc_time: str
+    exit_sequence: int | None = None
+    registry_sequences: list[int] = field(default_factory=list)
+
+
+def find_processes(raw: bytes, *, computer: str, trace_sha256: str, application_sha256: str) -> dict[str, object]:
+    """List matching starts without returning unrelated paths, arguments or record bodies."""
+    validate_computer(computer)
+    if type(application_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", application_sha256):
+        raise EvidenceError("Invalid Windows application digest")
+    seen: set[str] = set()
+    matches: dict[str, _Candidate] = {}
+    images: dict[str, str] = {}
+    missing = 0
+
+    def observe(record: _Record) -> None:
+        nonlocal missing
+        record.check_identity()
+        process, fields = record.process, record.fields
+        if record.kind == 1:
+            if process in seen:
+                raise ValueError
+            parent = _number(fields["ParentProcessId"])
+            if parent > MAX_PID or parent == record.pid:
+                raise ValueError
+            digest = _application_hash(fields.get("Hashes", ""))
+            if digest is None:
+                missing += 1
+            elif digest == application_sha256:
+                matches[process] = _Candidate(process, record.pid, record.sequence, fields["UtcTime"])
+                images[process] = fields["Image"]
+        elif process in matches:
+            match = matches[process]
+            if match.exit_sequence is not None or match.pid != record.pid or fields["Image"] != images[process]:
+                raise ValueError
+            if record.kind == 5:
+                match.exit_sequence = record.sequence
+            elif record.kind == 12:
+                match.registry_sequences.append(record.sequence)
+        seen.add(process)
+
+    count = _walk(raw, computer, trace_sha256, observe)
+    if not count:
+        raise EvidenceError("No Sysmon records to inspect")
+    return {
+        "source_records": count, "starts_without_sha256": missing,
+        "candidates": [asdict(row) for row in matches.values()],
+    }

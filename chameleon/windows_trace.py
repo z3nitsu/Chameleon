@@ -119,3 +119,33 @@ def selected_record(raw: bytes, events: tuple[Event, ...], sequence: int | None)
                     "raw_base64": b64encode(raw[ref.offset:ref.offset + ref.length]).decode("ascii"),
                 }
     raise EvidenceError("Requested Windows trace sequence is absent or invalid")
+
+
+def find_windows_processes(
+    trace: Path, trace_sha256: str, computer: str, application: Path, application_sha256: str, *, archive: bool,
+) -> dict[str, object]:
+    """Inspect a pinned acquisition before preparing the context for a specific process."""
+    from .windows_application import inspect_application
+    from .windows_sysmon import find_processes, validate_computer
+
+    validate_computer(computer)
+    check = inspect_application(application, sha256_pin=application_sha256)
+    result = {
+        "schema_version": 1, "mode": "offline-windows-process-lookup", "application_check": check,
+        "source_trace_sha256": trace_sha256, "source_format": "sysmon-evtx" if archive else "sysmon-xml",
+        "limitations": [
+            "Only process starts with a matching SHA-256 are listed. Missing records cannot establish absence.",
+            "Manually review the process, registry views and run context before import.",
+        ],
+    }
+    if archive:
+        from .windows_evtx import render_archive
+
+        raw = render_archive(trace, sha256_pin=trace_sha256)
+        trace_sha256 = sha256(raw).hexdigest()
+        result["rendered_xml_sha256"] = trace_sha256
+    else:
+        raw = read_local_input(trace, limit=MAX_TRACE_BYTES, label="Sysmon XML")
+    return result | find_processes(
+        raw, computer=computer, trace_sha256=trace_sha256, application_sha256=application_sha256,
+    )
