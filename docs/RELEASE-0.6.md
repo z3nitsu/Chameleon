@@ -1,10 +1,10 @@
-# Chameleon 0.6.0rc1
+# Chameleon 0.6.0
 
 This version adds [repetition summaries](COMPARISON.md#summarize-repeated-observations) and [ordered service observations](COMPARISON.md#inspect-application-service-order) to strict comparisons. The [browser workspace](RESEARCH.md#browser-workspace) shows how missing observations affect each finding. In verified campaigns, the list, evidence graph and default timeline anchors follow the scheduled repetitions.
 
 ## Reproduce a result
 
-1. [Install the workspace wheel](INSTALL.md#install-and-verify) in a fresh environment. For a [source archive](INSTALL.md#prepare-a-source-archive), set `CHAMELEON_VERSION=0.6.0rc1`. Keep the previous installation, original evidence, enrollment files and independently retained digests.
+1. [Install the workspace wheel](INSTALL.md#install-and-verify) in a fresh environment. For a [source archive](INSTALL.md#prepare-a-source-archive), set `CHAMELEON_VERSION=0.6.0`. Keep the previous installation, original evidence, enrollment files and independently retained digests.
 2. Run the [synthetic comparison](COMPARISON.md#try-a-comparison-without-a-vm). Keep the report digest printed by the generator. Open the comparison and select deletion of `/demo/request.tmp`. All three baseline runs observed the deletion. One candidate observed absence and the other has incomplete coverage. The candidate fraction ranges from 0/2 to 1/2.
 3. Run `summarize-report` with that digest and the evidence directory. The deletion change ranges from −6/6 to −3/6. Follow the finding's `source` pointer into the original report. Check the two candidate runs separately. The graph links recorded events to their original bytes and explains limitations where no event is available.
 4. On a qualified Linux deployment, [schedule a temporary HTTP outage](APPLICATIONS.md#schedule-a-temporary-http-outage). Compare three repetitions of each condition for each machine. Check the order of the HTTP codes, the guest's file markers and the process exit. Inspect the unaffected machine independently.
