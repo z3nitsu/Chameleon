@@ -19,10 +19,12 @@ from .network_frames import (
     UdpFrame, decode_network_frame, decode_tcp_frame, encode_arp_reply, encode_tcp_reply, route_tcp_frame, route_udp_frame,
 )
 from .network_peer_port import peer_neighbor_decision
-from .network_policy import HttpService, NetworkPolicy
-from .network_service_wire import proxy_response_bytes
+from .network_policy import HttpService, NetworkDecision, NetworkPolicy
+from .network_service_dispatch import classify_tcp_service_request, tcp_service_request_limit
 from .network_tcp_service import _service_decision, respond_to_tcp_service_neighbor
-from .network_tcp_service_state import MAX_TCP_SERVICE_REPLY_BYTES, start_service_tcp
+from .network_tcp_service_state import (
+    MAX_TCP_SERVICE_REPLY_BYTES, TcpServiceReply, TcpServiceSession, advance_service_tcp, start_service_tcp,
+)
 
 
 _COLLECTOR_ID = ETHERNET_BROKER_COLLECTOR.id
@@ -147,7 +149,58 @@ def _verify_arp_reply(ingress: EthernetPort, frame: bytes, reply: bytes, policy:
         raise EvidenceError("Ethernet broker ARP reply lacks an enrolled peer or service target")
 
 
-def _verify_tcp_service_reply(ingress: EthernetPort, frame: bytes, reply: bytes, policy: NetworkPolicy) -> None:
+class _ProxyReplay:
+    """Reproduce retained proxy transitions in per-port order, bounded by the capture size."""
+
+    def __init__(self) -> None:
+        self._flows: dict[tuple[EthernetPort, str, int, str, int], tuple[TcpServiceSession, NetworkDecision]] = {}
+
+    def silent(self, port: EthernetPort, frame: bytes) -> None:
+        # A partial ACK can advance the retransmission offset without generating a reply.
+        if self._flows:
+            request = decode_tcp_frame(frame)
+            if request and (request.source_mac, request.destination_mac) == (port.guest_mac, port.frontend_mac):
+                self.advance(port, request, None)
+
+    def advance(
+        self, port: EthernetPort, request: TcpFrame, response: TcpFrame | None, decision: NetworkDecision | None = None,
+    ) -> None:
+        key = (port, request.source_address, request.source_port, request.destination_address, request.destination_port)
+        if response is not None and response.flags == (TCP_SYN | TCP_ACK):
+            # The runtime may have expired an earlier connection using the same tuple.
+            transition = start_service_tcp(request, server_isn=response.sequence)
+        else:
+            active = self._flows.get(key)
+            if active is None:
+                if response is None:
+                    return
+                raise EvidenceError("Ethernet broker proxy response lacks its handshake")
+            session, enrolled = active
+            decision = enrolled
+            transition = advance_service_tcp(
+                session, request, classify_request=lambda wire: classify_tcp_service_request(enrolled, wire),
+                request_limit=tcp_service_request_limit(enrolled),
+            )
+
+        if response is None:
+            if transition is None or transition.reply is not None:
+                # No observed write or selected loss establishes a new response.
+                return
+        elif transition is None or transition.reply != TcpServiceReply(
+            response.sequence, response.acknowledgment, response.flags, response.payload,
+        ):
+            raise EvidenceError("Ethernet broker proxy response differs from its retained exchange")
+
+        if transition.session is None:
+            self._flows.pop(key, None)
+        else:
+            assert decision is not None
+            self._flows[key] = transition.session, decision
+
+
+def _verify_tcp_service_reply(
+    ingress: EthernetPort, frame: bytes, reply: bytes, policy: NetworkPolicy, proxies: _ProxyReplay,
+) -> None:
     request, response = decode_tcp_frame(frame), decode_tcp_frame(reply)
     if request is None or response is None:
         raise EvidenceError("Ethernet broker TCP service requires valid TCP ingress and egress")
@@ -158,11 +211,9 @@ def _verify_tcp_service_reply(ingress: EthernetPort, frame: bytes, reply: bytes,
     if decision is None:
         raise EvidenceError("Ethernet broker TCP service write lacks an enrolled source and frontend")
     service = decision.service
-    if isinstance(service, HttpService) and service.proxy and response.payload:
-        if response.payload != proxy_response_bytes(service.status_code):
-            raise EvidenceError("Ethernet broker proxy payload differs from its enrolled response")
-
-    if response.flags == (TCP_SYN | TCP_ACK):
+    if isinstance(service, HttpService) and service.proxy:
+        proxies.advance(ingress, request, response, decision)
+    elif response.flags == (TCP_SYN | TCP_ACK):
         started = start_service_tcp(request, server_isn=response.sequence)
         if (
             started is None or started.reply is None or response.acknowledgment != started.reply.acknowledgment
@@ -187,7 +238,7 @@ def _verify_tcp_service_reply(ingress: EthernetPort, frame: bytes, reply: bytes,
 
 def _verify_broker_write(
     ingress: EthernetPort, egress: EthernetPort, kind: str | None, ingress_frame: bytes, egress_frame: bytes,
-    policy: NetworkPolicy,
+    policy: NetworkPolicy, proxies: _ProxyReplay,
 ) -> None:
     if kind in ("udp", "tcp"):
         _verify_peer_delivery(ingress, egress, kind, ingress_frame, egress_frame, policy)
@@ -201,11 +252,12 @@ def _verify_broker_write(
         if reply is None or reply.kind != "dns" or reply.frame != egress_frame:
             raise EvidenceError("Ethernet broker DNS egress differs from the exact enrolled response")
     else:
-        _verify_tcp_service_reply(ingress, ingress_frame, egress_frame, policy)
+        _verify_tcp_service_reply(ingress, ingress_frame, egress_frame, policy, proxies)
 
 
 def _verify_broker_loss(
     ingress: EthernetPort, egress: EthernetPort, ingress_frame: bytes, selected_egress: bytes, policy: NetworkPolicy,
+    proxies: _ProxyReplay,
 ) -> None:
     """Verify the intended delivery that the shaper withheld before writing."""
     incoming = decode_network_frame(ingress_frame)
@@ -217,7 +269,7 @@ def _verify_broker_loss(
         kind = "tcp-service" if egress == ingress else "tcp"
     else:
         raise EvidenceError("Ethernet broker simulated loss lacks a supported original frame")
-    _verify_broker_write(ingress, egress, kind, ingress_frame, selected_egress, policy)
+    _verify_broker_write(ingress, egress, kind, ingress_frame, selected_egress, policy, proxies)
 
 
 def _row_port(
@@ -237,8 +289,8 @@ def verify_ethernet_broker_events(
 ) -> None:
     """Check raw row provenance and enrolled egress for writes and simulated losses.
 
-    Checks against retained enrollment establish static eligibility and exact rewrites. They do not
-    establish TCP state, collection completeness, or delivery beyond the broker's recorded write.
+    Proxy responses additionally require the corresponding TCP transitions. Neither check
+    establishes collection completeness or delivery beyond the broker's recorded write.
     """
     if (enrolled_ports is not None or policy is not None) and (
         type(enrolled_ports) is not dict or type(policy) is not NetworkPolicy
@@ -275,10 +327,14 @@ def verify_ethernet_broker_events(
             raise EvidenceError("Ethernet broker port changed identity or moved backward in time")
         sequence = previous.sequence + 1 if previous is not None else 1
         ports[key] = _PortRow(sequence, observed.timestamp, payload.ingress_network)
-        rows.setdefault(event.raw_ref.artifact_id, []).append((event, sequence))
+        name = event.raw_ref.artifact_id
+        if name in rows and name != next(reversed(rows)):
+            raise EvidenceError("Ethernet broker frame artifacts interleave the recorded exchanges")
+        rows.setdefault(name, []).append((event, sequence))
     if rows.keys() != artifacts.keys():
         raise EvidenceError("Ethernet broker events do not account for exactly the retained frame artifacts")
 
+    proxies = _ProxyReplay()
     for name, recorded in rows.items():
         offset = 0
         digest = sha256()
@@ -289,13 +345,16 @@ def verify_ethernet_broker_events(
                 offset += len(raw)
                 payload = event.payload
                 assert isinstance(payload, EthernetBrokerExchange)
-                if enrolled_ports is not None and policy is not None and payload.disposition != "no-output":
+                if enrolled_ports is not None and policy is not None:
                     ingress = _row_port(enrolled_ports, payload.environment_id, payload.ingress_machine, payload.ingress_network)
+                    if payload.disposition == "no-output":
+                        proxies.silent(ingress, ingress_frame)
+                        continue
                     egress = _row_port(enrolled_ports, payload.environment_id, payload.egress_machine, payload.egress_network)
                     if payload.disposition == "simulated-loss":
-                        _verify_broker_loss(ingress, egress, ingress_frame, egress_frame, policy)
+                        _verify_broker_loss(ingress, egress, ingress_frame, egress_frame, policy, proxies)
                     else:
-                        _verify_broker_write(ingress, egress, payload.delivery_kind, ingress_frame, egress_frame, policy)
+                        _verify_broker_write(ingress, egress, payload.delivery_kind, ingress_frame, egress_frame, policy, proxies)
                         profile = policy.impairment_at_attachment(ingress.instance_id, ingress.attachment)
                         if profile is None or (profile.rate_bps is not None and (
                             payload.wait_ns is None or payload.wait_ns < profile.minimum_wait_ns(len(egress_frame))

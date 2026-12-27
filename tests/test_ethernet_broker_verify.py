@@ -223,6 +223,14 @@ class EthernetBrokerVerificationTests(unittest.TestCase):
             self.assertEqual(stream.read(len(third)), third[_HEADER.size:])
         self.assertTrue(stream.closed)
 
+    def test_rejects_interleaved_artifacts_that_reorder_tcp_replay(self):
+        first, start = _row()
+        second, middle = _row(ordinal=2, port_sequence=2, artifact=_TWO)
+        third, end = _row(ordinal=3, port_sequence=3, offset=len(first))
+        bundle, _ = self._bundle({_ONE: first + third, _TWO: second}, [start, middle, end])
+        with self.assertRaisesRegex(EvidenceError, "interleave"):
+            verify_ethernet_broker_events(bundle, bundle.verify())
+
     def test_absence_allowed_but_missing_unknown_and_modified_artifacts_refused(self):
         absent, _ = self._bundle({"ethernet-inventory": b"{}"}, [])
         verify_ethernet_broker_events(absent, absent.verify())

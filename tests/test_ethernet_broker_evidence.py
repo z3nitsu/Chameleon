@@ -864,6 +864,75 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
                     self.assertEqual((code, output), (1, ""))
                     self.assertIn("proxy", json.loads(error)["error"])
 
+    def test_tcp_proxy_retry_uses_partial_ack_across_sequence_rollover(self):
+        topology = self.primary.plan.settings()
+        topology["version"] = 3
+        for machine in topology["machines"]:
+            machine.update(rate_bps=None, http_proxy=machine["id"] == GHOST)
+        environment = replace(self.primary, plan=validate_network_environment(topology))
+        settings = machine_settings(environment, GHOST)
+        world = validate_world(settings["world"])
+        ports = ports_for(environment)
+        port = ports[GHOST]
+        service = TcpServicePort(NetworkPolicy((environment,)), port)
+        fields = dict(source=settings["address"], target=HTTP_FRONTEND, source_mac=port.guest_mac,
+                      destination_mac=port.frontend_mac, source_port=CLIENT_PORT, destination_port=HTTP_PROXY_PORT)
+        observed = []
+
+        def exchange(frame):
+            write = Mock()
+            reply = service.forward(frame, deadline=monotonic() + 8, write=write)
+            if reply is None:
+                write.assert_not_called()
+                observed.append(EthernetExchange(port, frame, None))
+                return None
+            write.assert_called_once()
+            self.assertEqual(write.call_args.args[:2], (port, reply.frame))
+            delivery = EthernetDelivery(port, port, reply.decision, reply.kind, reply.frame)
+            observed.append(EthernetExchange(port, frame, delivery))
+            response = decode_tcp_frame(reply.frame)
+            self.assertIsNotNone(response)
+            return response
+
+        with patch("chameleon.network_tcp_service.randbits", return_value=0xFFFFFFF8):
+            syn_ack = exchange(tcp_peer_frame(**fields, sequence=CLIENT_ISN, acknowledgment=0, flags=SYN))
+        request = b"GET http://fixture.test/fixture HTTP/1.1\r\nHost: fixture.test\r\nConnection: close\r\n\r\n"
+        query = tcp_peer_frame(**fields, sequence=CLIENT_ISN + 1, acknowledgment=syn_ack.sequence + 1,
+                               flags=ACK | PSH, payload=request)
+        full = exchange(query)
+        expected = http_response_bytes(200).replace(b"\r\n", b"\r\nVia: 1.1 chameleon\r\n", 1)
+        self.assertEqual(full.payload, expected)
+        progress = 17
+        acknowledged = (full.sequence + progress) & 0xFFFFFFFF
+        self.assertLess(acknowledged, full.sequence)
+        self.assertIsNone(exchange(tcp_peer_frame(**fields, sequence=CLIENT_ISN + 1 + len(request),
+                                                 acknowledgment=acknowledged, flags=ACK)))
+        retry = exchange(query)  # The original request still acknowledges only the SYN.
+        self.assertEqual(retry, replace(full, sequence=acknowledged, payload=expected[progress:]))
+
+        owner = EthernetPortCapture(port, tuple(observed), False, tuple(_WINDOW_START + n for n in range(1, 5)))
+        capture = EthernetServiceResult(environment.instance_id, "deadline", None, (owner, *(
+            EthernetPortCapture(other, (), False) for other in ports.values() if other != port
+        )), False, _WINDOW_START, _WINDOW_END, environment.plan.sha256)
+        original = self._seal("b2" * 16, world, environment, capture)
+        code, _, error = self._cli_read(original)
+        self.assertEqual((code, error), (0, ""))
+        events = [event for event in original.verify() if event.event_type is EventType.ETHERNET_EXCHANGE]
+        self.assertEqual([event.payload.disposition for event in events], ["written", "written", "no-output", "written"])
+        event = events[-1]
+        metadata, ingress, egress = _read_row(original.inspect(event.raw_ref))
+        self.assertEqual((ingress, decode_tcp_frame(egress)), (query, retry))
+
+        # Retain a real suffix and the same FIN position, but skip one unacknowledged byte.
+        forged = encode_tcp_reply(decode_tcp_frame(ingress), frontend_mac=port.frontend_mac,
+                                  sequence=retry.sequence + 1, acknowledgment=retry.acknowledgment,
+                                  flags=retry.flags, payload=retry.payload[1:])
+        self.assertEqual(decode_tcp_frame(forged), replace(retry, sequence=retry.sequence + 1, payload=retry.payload[1:]))
+        invalid = self._reseal_exchange(original, world, "b3" * 16, event, metadata, ingress, forged)
+        code, output, error = self._cli_read(invalid, event_id=event.event_id)
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("proxy", json.loads(error)["error"])
+
     def test_tcp_service_write_requires_exact_enrolled_frontend_return(self):
         environment = self.primary
         world = validate_world(machine_settings(environment, GHOST)["world"])
