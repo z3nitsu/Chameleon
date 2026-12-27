@@ -3420,12 +3420,14 @@ from chameleon.windows_bundle import import_windows_trace
 from test_windows_sysmon import FILE, digest, line, sysmon_context, sysmon_event, sysmon_trace
 root = Path(sys.argv[1])
 before, after = "ae" * 16, "be" * 16
+inbound = sysmon_event(3, 230, Initiated="false", Protocol="udp", SourceIp="2001:db8::A",
+                       SourcePort="53000", DestinationIp="2001:db8::b", DestinationPort="53")
 write = sysmon_event(11, 240, TargetFilename=FILE)
 deletion = sysmon_event(26, 250)
 for run_id in (before, after):
     rows = [sysmon_event(1, 205), sysmon_event(12, 224)]
     if run_id == after:
-        rows.extend((write, deletion))
+        rows.extend((inbound, write, deletion))
     trace = sysmon_trace(*rows, sysmon_event(5, 277))
     context = line(sysmon_context(trace, experiment_id=run_id, registry_views={"224": "64-bit"}))
     import_windows_trace(root, context, trace, context_sha256=digest(context))
@@ -3447,6 +3449,12 @@ sys.stdout.buffer.write(canonical_json({"report": b64encode(canonical_json(repor
   assert.equal(sysmonWrite.baseline.runs[0].observed_count, null);
   assert.equal(sysmonWrite.candidate.runs[0].references[0].event_id, 'windows-240');
   await findings.getByRole('button').filter({ hasText: /file create or overwrite/i }).waitFor();
+  const inboundFinding = sysmonReport.findings.find(item => item.event_type === 'connection-inbound');
+  assert.equal(inboundFinding.classification, 'indeterminate');
+  assert.equal(inboundFinding.baseline.runs[0].comparison_limited_by, 'coverage-missing');
+  assert.equal(inboundFinding.candidate.runs[0].comparison_limited_by, 'coverage-partial');
+  await findings.getByRole('button').filter({ hasText: /connection inbound/i })
+    .filter({ hasText: '2001:db8::A' }).filter({ hasText: '2001:db8::b' }).waitFor();
   const deletionIndex = sysmonReport.findings.findIndex(item => item.event_type === 'file-delete');
   assert.ok(deletionIndex >= 0);
   assert.equal(sysmonReport.findings[deletionIndex].classification, 'indeterminate');
@@ -3482,6 +3490,12 @@ sys.stdout.buffer.write(canonical_json({"report": b64encode(canonical_json(repor
   await sysmonInspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
   assert.equal(await sysmonInspector.locator('pre.run-preview-text:visible').textContent(), sysmonFixture.write);
   assert.equal(await sysmonFiles.getByRole('listitem').count(), 1);
+  await sysmonPane.getByRole('navigation', { name: 'Evidence views' })
+    .getByRole('button', { name: 'Network', exact: true }).click();
+  await sysmonPane.getByRole('combobox', { name: 'Kind', exact: true }).selectOption('connection-inbound');
+  await sysmonPane.getByRole('table', { name: 'Network observations' })
+    .getByRole('button', { name: 'Inbound udp · Source 2001:db8::A port 53000 · Destination 2001:db8::b port 53 · PID 42',
+      exact: true }).waitFor();
   await sysmonPane.getByRole('navigation', { name: 'Evidence views' })
     .getByRole('button', { name: 'Processes', exact: true }).click();
   await sysmonPane.getByRole('table', { name: 'Processes observations' })

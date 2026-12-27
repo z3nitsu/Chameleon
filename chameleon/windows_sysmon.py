@@ -91,6 +91,16 @@ def _operation(
             "protocol": fields["Protocol"], "destination_ip": fields["DestinationIp"],
             "destination_port": _number(fields["DestinationPort"]),
         }
+    if kind == 3 and fields["Initiated"] == "false":
+        for side in ("Source", "Destination"):
+            flag = side + "IsIpv6"
+            if flag in fields and fields[flag] != ("true" if ":" in fields[side + "Ip"] else "false"):
+                raise ValueError
+        return EventType.CONNECTION_INBOUND, {
+            "protocol": fields["Protocol"], "source_ip": fields["SourceIp"],
+            "source_port": _number(fields["SourcePort"]), "destination_ip": fields["DestinationIp"],
+            "destination_port": _number(fields["DestinationPort"]),
+        }
     if kind == 11:
         return EventType.FILE_CREATE_OR_OVERWRITE, {"path": fields["TargetFilename"]}
     if kind in (23, 26):

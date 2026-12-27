@@ -48,11 +48,12 @@ const windowsEventTypes = new Set([
   'registry-key-create', 'registry-key-delete', 'registry-value-set', 'registry-value-delete',
   'connection-attempt', 'connection-outcome',
 ]);
-// Selections with ID 11 add a scope. Earlier selections keep their original eleven rows.
-const extendedSysmonScopes = new Set([...windowsEventTypes, SYSMON_FILE_WRITE]);
+// Each optional operation adds a scope only if observed in at least one selection.
+const optionalSysmonKinds = new Set([SYSMON_FILE_WRITE, 'connection-inbound']);
+const extendedSysmonScopes = new Set([...windowsEventTypes, ...optionalSysmonKinds]);
 const sysmonEventTypes = new Set([
   'process-start', 'process-exit', 'connection-attempt', 'registry-key-create', 'registry-key-delete', 'file-delete',
-  SYSMON_FILE_WRITE,
+  ...optionalSysmonKinds,
 ]);
 const eventTypes = new Set([
   ...windowsEventTypes, 'dns-query', 'dns-response', 'http-request', 'http-response', 'ethernet-exchange',
@@ -63,6 +64,24 @@ const limitations = new Set([
   'fixture-completion-unconfirmed', 'clock-domain-unqualified', 'observation-window-mismatch',
   'unmatchable-observations', 'possible-match-with-unknown-fields',
 ]);
+
+function literalIp(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[0-9a-fA-F:.]{2,45}$/.test(value)) return false;
+  if (value.includes(':')) return URL.canParse(`http://[${value}]/`);
+  const parts = value.split('.');
+  return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+}
+
+function validInboundFinding(fields: Record<string, unknown>): boolean {
+  const { process, protocol, source_ip, source_port, destination_ip, destination_port } = fields;
+  return Object.keys(fields).length === 6 && (protocol === 'tcp' || protocol === 'udp')
+    && literalIp(source_ip) && literalIp(destination_ip)
+    && source_ip.includes(':') === destination_ip.includes(':')
+    && integer(source_port, 0, 65535) && integer(destination_port, 0, 65535)
+    && !!process && typeof process === 'object' && Object.keys(process).length === 2
+    && 'anchor' in process && process.anchor === 'selected-sysmon-process'
+    && 'lineage' in process && Array.isArray(process.lineage) && process.lineage.length === 1 && validPath(process.lineage[0]);
+}
 
 function id(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(value);
@@ -156,8 +175,8 @@ function windowKey(window: Finding['matched_controller_window_us']) {
 function validScope(scope: Scope, runs: Run[], baselineSize: number, evidence: Evidence): boolean {
   const matched = windowKey(scope.matched_controller_window_us);
   if (matched === undefined || !Array.isArray(scope.runs) || scope.runs.length !== runs.length) return false;
-  const optionalWrite = scope.event_type === SYSMON_FILE_WRITE;
-  if (optionalWrite && !scope.runs.some(row => row?.coverage?.status === 'partial')) return false;
+  const optional = optionalSysmonKinds.has(scope.event_type);
+  if (optional && !scope.runs.some(row => row?.coverage?.status === 'partial')) return false;
   const windows = new Set<string>();
   let baseline = false, candidate = false;
   for (const [index, run] of runs.entries()) {
@@ -169,7 +188,7 @@ function validScope(scope: Scope, runs: Run[], baselineSize: number, evidence: E
     if (evidence.sysmon && scope.event_type === 'process-start' && coverage?.status !== 'partial') return false;
     if (scope.collector_id === 'windows-trace') {
       if (coverage === null || coverage?.status === 'unavailable') {
-        if (optionalWrite !== (coverage === null) || row.unmatchable_event_count !== 0
+        if (optional !== (coverage === null) || row.unmatchable_event_count !== 0
           || row.distinct_keys_with_unknown_optional_fields !== 0 || row.normalization_limitations.length) return false;
       } else if ((evidence.sysmon && !sysmonEventTypes.has(scope.event_type))
         || coverage?.status !== 'partial' || coverage.artifact_id !== 'windows-trace'
@@ -209,7 +228,7 @@ function validScope(scope: Scope, runs: Run[], baselineSize: number, evidence: E
 }
 
 function validCohort(cohort: Finding['baseline'], runs: Run[], scope: Scope | undefined, offset: number,
-  matched: boolean, evidence: Evidence, optionalWrite: boolean): boolean {
+  matched: boolean, evidence: Evidence, optional: boolean): boolean {
   if (cohort?.total_runs !== runs.length || !Array.isArray(cohort.runs) || cohort.runs.length !== runs.length) return false;
   let observed = 0, absent = 0, completeObserved = 0;
   const complete: number[] = [];
@@ -220,7 +239,7 @@ function validCohort(cohort: Finding['baseline'], runs: Run[], scope: Scope | un
     const entry = scope?.runs[index + offset];
     if (full !== (reason === null) || (reason !== null && !limitations.has(reason))
       || (run.outcome === 'unverified' && reason !== 'coverage-partial'
-        && (reason !== (optionalWrite ? 'coverage-missing' : 'coverage-unavailable') || count !== null))
+        && (reason !== (optional ? 'coverage-missing' : 'coverage-unavailable') || count !== null))
       || (entry && entry.absence_blocked_by !== (reason === 'possible-match-with-unknown-fields' ? null : reason))
       || !validReferences(evidence, run, count === null ? 0 : count, row.references, row.omitted_references, entry?.coverage)) return false;
     if (full) {
@@ -480,13 +499,12 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
   if (collectors.size !== roster.length || offline !== collectors.has('windows-trace')) return false;
   const scopeCount = report.scopes.length + report.omitted_scopes;
   const sysmon = offline && roster[0]?.version === '2';
-  const kinds = !offline ? eventTypes
-    : sysmon && scopeCount === extendedSysmonScopes.size ? extendedSysmonScopes : windowsEventTypes;
+  const kinds = !offline ? eventTypes : sysmon ? extendedSysmonScopes : windowsEventTypes;
   if (scopeCount > collectors.size * kinds.size) return false;
   if (offline) {
     const required = report.comparison_identity.required_coverage;
     if (roster.length !== 1 || !['1', '2'].includes(roster[0].version) || !Array.isArray(required) || required.length
-      || claimsReplay(report) || claimsReplay(report.comparison_identity) || scopeCount !== kinds.size
+      || claimsReplay(report) || claimsReplay(report.comparison_identity) || scopeCount < windowsEventTypes.size
       || report.resource_measurements?.length !== 0 || report.omitted_resource_measurements !== 0
       || ('broker_measurements' in report && report.broker_measurements?.length !== 0)
       || ('omitted_broker_measurements' in report && report.omitted_broker_measurements !== 0)) return false;
@@ -504,7 +522,7 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
   }
   // Findings are retained first, so the report byte limit may omit a finding's scope.
   const missing = new Set<string>();
-  const observedWrites = new Set<string>();
+  const observedOptional = new Set<string>();
   for (const finding of report.findings) {
     if (!collectors.has(finding?.collector_id) || !kinds.has(finding.event_type) || finding.event_type === 'resource-sample'
       || (sysmon && !sysmonEventTypes.has(finding.event_type))
@@ -515,26 +533,37 @@ export function validComparisonFindings(report: ComparisonReport): boolean {
     if (!scope) missing.add(key);
     const window = windowKey(finding.matched_controller_window_us);
     const { baseline, candidate } = finding;
-    const optionalWrite = finding.event_type === SYSMON_FILE_WRITE;
-    if (optionalWrite && !validPath(finding.normalized.path)) return false;
+    const optional = optionalSysmonKinds.has(finding.event_type);
+    if (finding.event_type === SYSMON_FILE_WRITE && !validPath(finding.normalized.path)) return false;
+    if (finding.event_type === 'connection-inbound' && !validInboundFinding(finding.normalized)) return false;
     if (window === undefined || (offline && window !== null) || (scope && windowKey(scope.matched_controller_window_us) !== window)
-      || !validCohort(baseline, before, scope, 0, window !== null, evidence, optionalWrite)
-      || !validCohort(candidate, after, scope, before.length, window !== null, evidence, optionalWrite)
+      || !validCohort(baseline, before, scope, 0, window !== null, evidence, optional)
+      || !validCohort(candidate, after, scope, before.length, window !== null, evidence, optional)
       || !(baseline.observed_runs || candidate.observed_runs)) return false;
     const classification = baseline.observed_runs && candidate.observed_runs ? 'observed-in-both'
       : baseline.observed_absence_runs === before.length && candidate.complete_observed_runs ? 'candidate-only'
       : candidate.observed_absence_runs === after.length && baseline.complete_observed_runs ? 'baseline-only'
       : 'indeterminate';
     if (finding.classification !== classification) return false;
-    if (optionalWrite) {
+    if (optional) {
       for (const row of [...baseline.runs, ...candidate.runs]) {
-        if (row.observed_count !== null) observedWrites.add(row.experiment_id);
+        if (row.observed_count !== null) observedOptional.add(key + '/' + row.experiment_id);
       }
     }
   }
-  const writes = scopes.get('windows-trace/' + SYSMON_FILE_WRITE);
-  if (!report.omitted_findings && writes?.runs.some(row => row.coverage !== null && !row.unmatchable_event_count
-    && !observedWrites.has(row.experiment_id))) return false;
+  if (sysmon) {
+    // Even omitted scopes must leave room for all eleven original operations.
+    for (const kind of windowsEventTypes) {
+      const key = 'windows-trace/' + kind;
+      if (!scopes.has(key)) missing.add(key);
+    }
+    if (!report.omitted_findings && missing.size !== report.omitted_scopes) return false;
+    for (const kind of optionalSysmonKinds) {
+      const key = 'windows-trace/' + kind;
+      if (!report.omitted_findings && scopes.get(key)?.runs.some(row => row.coverage !== null
+        && !row.unmatchable_event_count && !observedOptional.has(key + '/' + row.experiment_id))) return false;
+    }
+  }
   return missing.size <= report.omitted_scopes && validResources(report, runs, collectors, scopes)
     && validApplicationResponses(report, scopes);
 }

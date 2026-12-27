@@ -110,11 +110,14 @@ The first record must be process creation (ID 1). Its `Hashes` must contain a si
 | Sysmon event | Observation |
 | --- | --- |
 | 3 | Outgoing TCP or UDP with `Initiated=true`. Records the destination and protocol as a connection attempt. No outcome is inferred. |
+| 3 | Inbound TCP or UDP with `Initiated=false`. Records `connection-inbound` with the PID, protocol, both IP addresses and both ports. No delivery or acceptance is inferred. |
 | 11 | `file-create-or-overwrite` at the recorded `TargetFilename`. The record cannot distinguish a new file from replacement of an existing file. |
 | 12 | `CreateKey` or `DeleteKey` under `HKLM` or `HKU`, with a view supplied in the context. |
 | 23 or 26 | File deletion at the recorded `TargetFilename`. |
 
-ID 11 has a separate partial coverage row only when selected. It contributes to neither `file-create` nor `file-modify` counts. Selections without ID 11 retain their existing manifest layout. A missing row cannot establish absence. Older readers may reject bundles containing the new operation.
+Inbound events require `SourceIp`, `SourcePort`, `DestinationIp` and `DestinationPort` from the [Sysmon network event](https://github.com/microsoft/SysmonCommon/blob/main/manifest.xml). The two addresses must be unscoped literals of the same IP family. If supplied, the `SourceIsIpv6` and `DestinationIsIpv6` flags must agree with them. Each port must be a decimal integer from 0 through 65535. The reader never resolves hostnames.
+
+Inbound events and ID 11 each have a separate partial coverage row only when observed. ID 11 contributes to neither `file-create` nor `file-modify` counts. Existing selections without these operations retain their manifest layout. A missing row cannot establish absence. Older readers may reject bundles containing either operation.
 
 The reader rejects unsupported records. It preserves each `Event` element's exact bytes and uses the guest's millisecond `UtcTime` as the event clock. The source sequence and `windows-<number>` ID use the positive event record number up to 9,007,199,254,740,991. Gaps are allowed. The selection must contain 1 to 4,096 events within 4 MiB, with at most 32 KiB and 256 elements per event and 16 attributes per element. [Compare selections](COMPARISON.md) only with other version 2 traces from compatible deployments.
 

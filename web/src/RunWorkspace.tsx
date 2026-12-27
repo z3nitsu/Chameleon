@@ -27,7 +27,8 @@ const processKinds = ['process-start', 'process-exit'] as const;
 const quietFileKinds = ['file-create', 'file-modify', 'file-delete'] as const;
 const fileKinds = [...quietFileKinds, SYSMON_FILE_WRITE] as const;
 const registryKinds = ['registry-key-create', 'registry-key-delete', 'registry-value-set', 'registry-value-delete'] as const;
-const networkKinds = ['dns-query', 'dns-response', 'http-request', 'http-response', 'connection-attempt', 'connection-outcome', 'ethernet-exchange'] as const;
+const networkKinds = ['dns-query', 'dns-response', 'http-request', 'http-response',
+  'connection-attempt', 'connection-inbound', 'connection-outcome', 'ethernet-exchange'] as const;
 const views = {
   Timeline: [...processKinds, ...fileKinds, ...registryKinds, ...networkKinds, 'fixture-exit', 'resource-sample', 'lifecycle'],
   Processes: processKinds,
@@ -146,6 +147,8 @@ function describe(event: Observation): string {
     case 'http-request': return `${string('method')} ${string('target')}`;
     case 'http-response': return `HTTP ${number('status_code')}`;
     case 'connection-attempt': return `${string('protocol')} · ${string('destination_ip')} · Port ${number('destination_port')}`;
+    case 'connection-inbound': return `Inbound ${string('protocol')} · Source ${string('source_ip')} port ${number('source_port')}`
+      + ` · Destination ${string('destination_ip')} port ${number('destination_port')} · PID ${number('pid')}`;
     case 'connection-outcome': return string('outcome');
     case 'ethernet-exchange': {
       const disposition = data.disposition;
@@ -464,8 +467,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const evidence = page?.evidence_status ?? run?.evidence_status;
   const canReplay = replaySource && outcome === 'completed' && cleanup === 'verified' && evidence === 'complete'
     && (!pin || ('campaignMember' in pin ? page !== undefined : selectedId === focusEventId && rawResult.phase === 'ready'));
-  const kinds = views[view].filter(kind => kind !== SYSMON_FILE_WRITE || page?.collectors.some(isSysmon)
-    || eventType === SYSMON_FILE_WRITE);
+  const kinds = views[view].filter(kind => (kind !== SYSMON_FILE_WRITE && kind !== 'connection-inbound')
+    || page?.collectors.some(isSysmon) || eventType === kind);
   const processRelations = view === 'Processes' && page ? observedProcesses(page.events, !eventType) : undefined;
   const term = fullTimeline ? '' : search.trim().toLowerCase();
   const rows = page?.events.filter(event => (view === 'Timeline' || kinds.includes(event.event_type as EventKind)) && (!term ||

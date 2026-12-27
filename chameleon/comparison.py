@@ -69,6 +69,7 @@ _OPTIONAL_FIELDS = {
     EventType.HTTP_REQUEST: ((None, "host"),),
     EventType.HTTP_RESPONSE: (("request", "host"),),
     EventType.CONNECTION_ATTEMPT: _PROCESS_FIELD,
+    EventType.CONNECTION_INBOUND: _PROCESS_FIELD,
     EventType.CONNECTION_OUTCOME: ((None, "process"), (None, "error"), ("attempt", "process")),
     EventType.LIFECYCLE: ((None, "error"),),
 }
@@ -636,6 +637,11 @@ def compare_bundles(
                 "Sysmon selections match the recorded application image, without its parent lineage. "
                 "Record IDs can skip unselected activity. Registry views come from the pinned context."
             )
+            if any((WINDOWS_TRACE, EventType.CONNECTION_INBOUND) in run.coverage for run in runs):
+                limitations.append(
+                    "Inbound Sysmon events report Initiated=false. They cannot establish packet delivery, "
+                    "acceptance by the application or a link to an outbound attempt."
+                )
     else:
         limitations.append("Resource summaries contain measured sample extrema for guest and host scopes.")
     if baseline[0].manifest.run.fixture_id == SYNTHETIC_COMPARISON_FIXTURE:

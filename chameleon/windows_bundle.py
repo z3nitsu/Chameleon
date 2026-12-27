@@ -40,7 +40,7 @@ def _coverage(events: tuple[Event, ...]) -> tuple[CoverageRecord, ...]:
         return {"basis": "utc", "clock_domain": "windows-guest", "timestamp": t.isoformat()}
 
     rows = []
-    # Keep historical manifests byte-identical when the selection lacks ID 11.
+    # Add Sysmon-only scopes only when observed so older manifests stay byte-identical.
     # A missing scope does not support an absence claim.
     for kind in sorted(set(WINDOWS_KINDS) | extents.keys()):
         if kind not in extents:

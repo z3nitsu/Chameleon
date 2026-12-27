@@ -103,6 +103,7 @@ class EventType(StrEnum):
     HTTP_REQUEST = "http-request"
     HTTP_RESPONSE = "http-response"
     CONNECTION_ATTEMPT = "connection-attempt"
+    CONNECTION_INBOUND = "connection-inbound"
     CONNECTION_OUTCOME = "connection-outcome"
     ETHERNET_EXCHANGE = "ethernet-exchange"
     FIXTURE_EXIT = "fixture-exit"
@@ -253,6 +254,18 @@ class ConnectionAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class InboundConnection:
+    """The collector attributed a non-initiating network observation to this process."""
+
+    protocol: str
+    source_ip: str
+    source_port: int
+    destination_ip: str
+    destination_port: int
+    pid: int
+
+
+@dataclass(frozen=True, slots=True)
 class ConnectionOutcome:
     outcome: str
     attempt_event_id: str | None
@@ -299,7 +312,8 @@ class Lifecycle:
 
 Payload = (
     ProcessStart | ProcessExit | FileActivity | RegistryActivity | DnsQuery | DnsResponse | HttpRequest
-    | HttpResponse | ConnectionAttempt | ConnectionOutcome | EthernetBrokerExchange | FixtureExit | ResourceSample | Lifecycle
+    | HttpResponse | ConnectionAttempt | InboundConnection | ConnectionOutcome | EthernetBrokerExchange
+    | FixtureExit | ResourceSample | Lifecycle
 )
 
 
@@ -421,6 +435,23 @@ def _connection_attempt(value: object) -> ConnectionAttempt:
     )
 
 
+def _connection_inbound(value: object) -> InboundConnection:
+    data = _object(value, "payload", ("protocol", "source_ip", "source_port", "destination_ip", "destination_port", "pid"))
+    source = _text(data["source_ip"], "payload.source_ip", 128)
+    destination = _text(data["destination_ip"], "payload.destination_ip", 128)
+    try:
+        if "%" in source or "%" in destination or ip_address(source).version != ip_address(destination).version:
+            raise ValueError
+    except ValueError:
+        raise EventValidationError("Inbound endpoints require unscoped addresses of the same IP family") from None
+    return InboundConnection(
+        _choice(data["protocol"], "payload.protocol", ("tcp", "udp")),
+        source, _integer(data["source_port"], "payload.source_port", 0, 65535),
+        destination, _integer(data["destination_port"], "payload.destination_port", 0, 65535),
+        _pid(data["pid"], "payload.pid"),
+    )
+
+
 def _connection_outcome(value: object) -> ConnectionOutcome:
     data = _object(value, "payload", ("outcome",), ("attempt_event_id", "error", "pid"))
     outcome = _choice(data["outcome"], "payload.outcome", ("connected", "failed", "timed-out"))
@@ -506,6 +537,7 @@ _PAYLOAD_PARSERS: dict[EventType, Callable[[object], Payload]] = {
     EventType.HTTP_REQUEST: _http_request,
     EventType.HTTP_RESPONSE: _http_response,
     EventType.CONNECTION_ATTEMPT: _connection_attempt,
+    EventType.CONNECTION_INBOUND: _connection_inbound,
     EventType.CONNECTION_OUTCOME: _connection_outcome,
     EventType.ETHERNET_EXCHANGE: _ethernet_exchange,
     EventType.FIXTURE_EXIT: _fixture_exit,

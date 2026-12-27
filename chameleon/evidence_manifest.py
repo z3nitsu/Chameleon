@@ -50,6 +50,7 @@ WINDOWS_KINDS = (
 SYSMON_KINDS = (
     EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FILE_CREATE_OR_OVERWRITE, EventType.FILE_DELETE,
     EventType.REGISTRY_KEY_CREATE, EventType.REGISTRY_KEY_DELETE, EventType.CONNECTION_ATTEMPT,
+    EventType.CONNECTION_INBOUND,
 )
 _WINDOWS_LIMITS = {WINDOWS_CONTEXT: MAX_CONFIG_BYTES, WINDOWS_TRACE: MAX_WINDOWS_TRACE_BYTES}
 
@@ -422,8 +423,8 @@ def _validate_windows_manifest(manifest: EvidenceManifest) -> None:
     expected = set(WINDOWS_KINDS)
     sysmon = manifest.run.collectors == ((WINDOWS_TRACE, "2"),)
     present = {row.event_type for row in manifest.coverage if row.status is not CoverageStatus.UNAVAILABLE}
-    if sysmon and EventType.FILE_CREATE_OR_OVERWRITE in present:
-        expected.add(EventType.FILE_CREATE_OR_OVERWRITE)
+    if sysmon:
+        expected.update(present.intersection(SYSMON_KINDS))
     if (
         manifest.exit_code is not None or manifest.limitations != (WINDOWS_NOTICE,)
         or not 1 <= manifest.event_count <= MAX_WINDOWS_TRACE_EVENTS

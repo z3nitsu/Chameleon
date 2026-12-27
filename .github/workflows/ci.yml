@@ -67,7 +67,7 @@ jobs:
           test_windows_inputs test_windows_deployment test_windows_installer test_windows_installer_files test_windows_installer_monitor
           test_windows_restored_monitor test_windows_prepare test_windows_snapshot test_windows_sysmon
           test_windows_event_reader test_windows_evtx test_windows_application test_windows_application_cli
-          test_windows_application_link test_windows_process_lookup test_windows_source_link
+          test_windows_application_link test_windows_process_lookup test_windows_source_link test_windows_inbound
           test_normalization test_comparison test_research_api
 
   packages:

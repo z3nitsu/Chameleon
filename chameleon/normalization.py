@@ -20,6 +20,7 @@ from .events import (
     FixtureExit,
     HttpRequest,
     HttpResponse,
+    InboundConnection,
     ProcessExit,
     ProcessStart,
     RegistryActivity,
@@ -168,7 +169,9 @@ def _normalize_event(
         key_payload.pop("parent_pid", None)
     elif isinstance(payload, ProcessExit):
         process = source.active.pop(payload.pid, _NO_PROCESS)
-    elif isinstance(payload, (FileActivity, RegistryActivity, ConnectionAttempt, ConnectionOutcome, ResourceSample)):
+    elif isinstance(payload, (
+        FileActivity, RegistryActivity, ConnectionAttempt, InboundConnection, ConnectionOutcome, ResourceSample,
+    )):
         if payload.pid is not None:
             process = source.active.get(payload.pid, _NO_PROCESS)
     if process is not None:

@@ -91,6 +91,7 @@ function report(version) {
 }
 
 const sysmonWrite = 'file-create-or-overwrite';
+const sysmonInbound = 'connection-inbound';
 
 function windowsReport(version = '1', operation = version === '2' ? 'registry-key-delete' : 'registry-value-set',
   observedIn = [0]) {
@@ -110,12 +111,12 @@ function windowsReport(version = '1', operation = version === '2' ? 'registry-ke
     'connection-attempt', 'connection-outcome', 'file-create', 'file-delete', 'file-modify', 'process-exit',
     'process-start', 'registry-key-create', 'registry-key-delete', 'registry-value-delete', 'registry-value-set',
   ];
-  if (operation === sysmonWrite) types.push(operation);
+  if (operation === sysmonWrite || operation === sysmonInbound) types.push(operation);
   input.scopes = types.map(event_type => ({
     collector_id, event_type, matched_controller_window_us: null,
     runs: runs.map(({ experiment_id }, i) => {
       const seen = event_type === 'process-start' || (event_type === operation && observedIn.includes(i));
-      const status = seen ? 'partial' : event_type === sysmonWrite ? 'missing' : 'unavailable';
+      const status = seen ? 'partial' : (event_type === sysmonWrite || event_type === sysmonInbound) ? 'missing' : 'unavailable';
       return {
         experiment_id, normalization_limitations: [], unmatchable_event_count: 0, unmatchable_examples: [],
         omitted_unmatchable_references: 0, distinct_keys_with_unknown_optional_fields: 0,
@@ -131,6 +132,8 @@ function windowsReport(version = '1', operation = version === '2' ? 'registry-ke
   const detail = operation.startsWith('registry-')
     ? { key_path: 'HKEY_USERS\\Example', view: 'shared', ...(operation.startsWith('registry-value-') ? { value_name: '' } : {}) }
     : operation.startsWith('file-') ? { path: 'C:\\Example.txt' }
+    : operation === sysmonInbound ? { protocol: 'tcp', source_ip: '192.0.2.2', source_port: 65535,
+      destination_ip: '192.0.2.1', destination_port: 0 }
     : operation === 'connection-attempt' ? { protocol: 'tcp', destination_ip: '192.0.2.1', destination_port: 443 }
     : operation === 'connection-outcome' ? { outcome: 'failed' } : {};
   for (const [sequence, kind] of [[1, 'process-start'], [2, operation]]) {
@@ -238,8 +241,46 @@ test('Sysmon ID 11 is an optional twelfth scope with no absence claim on either 
   assert.equal(validComparisonFindings(truncated), false);
 });
 
-test('Sysmon ID 11 rejects spoofed scope, collector and observation claims', () => {
-  assert.equal(validComparisonFindings(windowsReport('1', sysmonWrite)), false);
+test('Sysmon inbound observations require both endpoints, selected process and partial evidence', () => {
+  const input = windowsReport('2', sysmonInbound, [1]);
+  assert.ok(validComparisonFindings(input));
+  const finding = input.findings.at(-1);
+  const fields = finding.normalized;
+  for (const patch of [
+    { protocol: 'icmp' }, { source_ip: 'name.test' }, { destination_ip: 'fe80::1%eth0' },
+    { source_ip: '2001:db8::1' }, { destination_ip: '::ffff:192.0.2.1' },
+    { source_port: -1 }, { destination_port: 65536 }, { outcome: 'completed' }, { pid: 42 }, { process: null },
+    ...Object.keys(fields).map(key => ({ [key]: undefined })),
+  ]) {
+    finding.normalized = { ...fields, ...patch };
+    assert.equal(validComparisonFindings(input), false, Object.keys(patch).join(','));
+  }
+  finding.normalized = { ...fields, protocol: 'udp', source_ip: '2001:db8::A', destination_ip: '2001:db8::b' };
+  assert.ok(validComparisonFindings(input));
+  input.scopes = [];
+  input.omitted_scopes = 12;
+  assert.ok(validComparisonFindings(input));
+  input.omitted_scopes = 11;
+  assert.equal(validComparisonFindings(input), false);
+});
+
+test('optional Sysmon observations each require their own supporting evidence', () => {
+  const input = windowsReport('2', sysmonInbound);
+  const write = windowsReport('2', sysmonWrite);
+  write.findings.at(-1).baseline.runs[0].references[0].event_id = 'windows-3';
+  input.scopes.push(write.scopes.at(-1));
+  assert.equal(validComparisonFindings(input), false);
+  input.findings.push(write.findings.at(-1));
+  assert.ok(validComparisonFindings(input));
+  input.scopes = [];
+  input.omitted_scopes = 13;
+  assert.ok(validComparisonFindings(input));
+  input.omitted_scopes = 12;
+  assert.equal(validComparisonFindings(input), false);
+});
+
+for (const operation of [sysmonWrite, sysmonInbound]) test(`Sysmon ${operation} rejects spoofed scope, collector and observation claims`, () => {
+  assert.equal(validComparisonFindings(windowsReport('1', operation)), false);
   for (const change of [
     input => { input.scopes.shift(); },
     input => { input.omitted_scopes++; },
@@ -261,9 +302,9 @@ test('Sysmon ID 11 rejects spoofed scope, collector and observation claims', () 
       finding.candidate.runs[0].comparison_limited_by = 'coverage-partial';
     },
     (_, rows, finding) => { finding.classification = 'baseline-only'; },
-    (_, rows, finding) => { finding.normalized.path = ''; },
+    (_, rows, finding) => { finding.normalized[operation === sysmonWrite ? 'path' : 'source_ip'] = ''; },
   ]) {
-    const input = windowsReport('2', sysmonWrite);
+    const input = windowsReport('2', operation);
     change(input, input.scopes.at(-1).runs, input.findings.at(-1));
     assert.equal(validComparisonFindings(input), false, change.toString());
   }
