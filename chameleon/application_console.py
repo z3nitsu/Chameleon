@@ -141,7 +141,7 @@ def parse_world_trace(raw: bytes, world: str) -> ApplicationTrace:
     return _records(lines, lines[2:boundary], exchanges, network)
 
 
-def parse_input_trace(raw: bytes, run_id: str, inputs_sha256: str) -> ApplicationTrace:
+def parse_input_trace(raw: bytes, run_id: str, inputs_sha256: str, *, version: int = 1) -> ApplicationTrace:
     """Bind the supervisor's input readback to one Blackout launch."""
     if (
         type(raw) is not bytes or not 0 < len(raw) < SERIAL_LIMIT
@@ -155,7 +155,7 @@ def parse_input_trace(raw: bytes, run_id: str, inputs_sha256: str) -> Applicatio
         or lines[-5] != b"CHAMELEON NETWORK disabled" or lines[-2:] != [b"CHAMELEON END 6", b""]
     ):
         raise ConfigurationError("Invalid guest input trace framing")
-    verify_readback(lines[0][len(prefix):], inputs_sha256)
+    verify_readback(lines[0][len(prefix):], inputs_sha256, version)
     return _records(lines, lines[2:-5], network="disabled")
 
 

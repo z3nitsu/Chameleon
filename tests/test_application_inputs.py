@@ -30,6 +30,21 @@ def _console(wire=_WIRE, run=_RUN):
 
 
 class InputEncodingTests(unittest.TestCase):
+    def test_standard_input_has_an_exact_byte_limit_and_preserves_line_endings(self):
+        text = "\t  $term\r\n" + "x" * 502
+        spec = {"version": 2, "arguments": [], "environment": {}, "stdin": text}
+        wire = encode_inputs(spec)
+        self.assertEqual(len(text), 512)
+        self.assertEqual(wire, b"CHI2\0\0" + text.encode())
+        self.assertEqual(encode_inputs(dict(_VALUE, version=2, stdin="\n")), b"CHI2" + _WIRE[4:] + b"\n")
+        for value in ("", None, 1, b"x", "x\0", "é", "\x1b", "\x7f", "x" * 513):
+            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+                encode_inputs(dict(spec, stdin=value))
+        for invalid in (dict(spec, version=1), dict(spec, arguments=["x" * 128] * 2),
+                        dict(_VALUE, version=2), dict(spec, stdin_path="example.txt")):
+            with self.assertRaises(ConfigurationError):
+                encode_inputs(invalid)
+
     def test_preserves_argument_order_and_empty_values_but_sorts_environment(self):
         self.assertIs(type(encode_inputs(_VALUE)), bytes)
         self.assertEqual(encode_inputs(_VALUE), _WIRE)
@@ -74,6 +89,27 @@ class InputEncodingTests(unittest.TestCase):
 
 
 class InputTraceTests(unittest.TestCase):
+    def test_stdin_requires_matching_plan_mode_and_readback_even_with_valid_digest(self):
+        block = b"CHI2" + _WIRE[4:] + b"example\r\n"
+        digest = sha256(block).hexdigest()
+        settings = plan_settings("blackout", inputs_sha256=digest, inputs_version=2)
+        self.assertEqual(settings["inputs_version"], 2)
+        self.assertTrue(settings["kernel_arguments"].endswith(" -- blackout inputs-v2 {run_id}"))
+        raw = _console(block)
+        records = journal(raw, run_id=_RUN, **settings)
+        self.assertEqual(_guest_outcome(raw, records["plan.json"], run_id=_RUN)[0], "completed")
+        self.assertEqual(_project(_RUN, records)[2]["outcome"], "completed")
+        for invalid in (_WIRE, b"CHI2\0\0", block + b"\0", block + b"\x01", b"CHI2\0\0" + b"y" * 513):
+            with self.assertRaises(ConfigurationError):
+                parse_input_trace(_console(invalid), _RUN, sha256(invalid).hexdigest(), version=2)
+        legacy = plan_settings("blackout", inputs_sha256=digest)
+        for bad in (legacy, dict(settings, inputs_version=True), dict(settings, inputs_version=2.0),
+                    dict(settings, kernel_arguments=legacy["kernel_arguments"]),
+                    {k: v for k, v in settings.items() if k != "inputs_version"}):
+            self.assertEqual(_guest_outcome(raw, canonical_json(bad), run_id=_RUN), ("invalid-console", None))
+            with self.assertRaises(ValueError):
+                _project(_RUN, journal(raw, run_id=_RUN, **bad))
+
     def test_fresh_run_and_exact_inputs_are_required_for_outcome_and_trace(self):
         settings = plan_settings("blackout", inputs_sha256=_DIGEST)
         raw = _console()

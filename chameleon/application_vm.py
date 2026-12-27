@@ -58,7 +58,8 @@ def _argv(image: GuestImage, run_id: str, kernel: int, initrd: int, serial: int,
     pin = input_plan_pin(plan)
     if pin is not None and plan.get("initramfs_sha256") != sha256(image.initramfs).hexdigest():
         raise ContainmentRejected("Guest input image differs from the approved plan")
-    boot = plan_settings(image.world, image.service, image.scheduler, inputs_sha256=pin)
+    boot = plan_settings(image.world, image.service, image.scheduler, inputs_sha256=pin,
+                         inputs_version=plan.get("inputs_version", 1))
     arguments = boot["kernel_arguments"].replace("{run_id}", UUID(hex=run_id).hex)
     channel = (
         "-chardev", f"socket,id=sharedsvc,fd={service_fd},server=off",

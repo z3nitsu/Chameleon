@@ -90,6 +90,31 @@ class ApplicationPlanTests(unittest.TestCase):
                     run_application(*args, plan_sha256=image.digest, authorized=True, world="blackout")
                 launch.assert_not_called()
 
+    def test_stdin_contents_are_private_and_bound_to_the_reviewed_image(self):
+        from chameleon.application_vm import _argv
+        from test_blackout_probe_build import archive_entries
+
+        spec = {"version": 2, "arguments": [], "environment": {}, "stdin": "line of input\n"}
+        self.cfg.update(inputs=spec)
+        self.profile.write_text(json.dumps(self.cfg))
+        self.profile.chmod(0o600)
+        args = self.profile, self.store, self.pin
+        image = prepare_guest(*args, world="blackout")
+        plan = _validate_plan(image.manifest)
+        _, payload = archive_entries(image.initramfs)["inputs.bin"]
+        self.assertEqual(payload, b"CHI2\0\0line of input\n")
+        self.assertEqual(plan["inputs_sha256"], sha256(payload).hexdigest())
+        self.assertNotIn(b"line of input", image.manifest)
+        argv = _argv(image, "a" * 32, 4, 5, 6, 7)
+        self.assertNotIn("line of input", " ".join(argv))
+        self.assertTrue(argv[argv.index("-append") + 1].endswith(" -- blackout inputs-v2 " + "a" * 32))
+        spec["stdin"] += "changed"
+        self.profile.write_text(json.dumps(self.cfg))
+        with patch("chameleon.application_run._run_prepared") as launch:
+            with self.assertRaises(ConfigurationError):
+                run_application(*args, plan_sha256=image.digest, authorized=True, world="blackout")
+            launch.assert_not_called()
+
     def dynamic_profile(self, schema=2):
         factory, names = {
             2: (runtime_images, ("loader", "libc")),

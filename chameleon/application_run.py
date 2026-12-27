@@ -53,7 +53,7 @@ def _guest_outcome(raw: bytes, plan: bytes = b"{}", *, service_attempts: int = 0
         if inputs_sha256 is not None:
             from .application_console import parse_input_trace
 
-            result = parse_input_trace(raw, run_id, inputs_sha256).result
+            result = parse_input_trace(raw, run_id, inputs_sha256, version=settings.get("inputs_version", 1)).result
         elif collector == PACKET_COLLECTOR:
             from .application_console import parse_packet_trace
 

@@ -54,7 +54,9 @@ def _static_executable(data: bytes) -> None:
 
 
 def plan_settings(world: str | None, service: ServicePolicy | None = None, scheduler: PacketScheduler | None = None,
-                  *, inputs_sha256: str | None = None) -> dict:
+                  *, inputs_sha256: str | None = None, inputs_version: int = 1) -> dict:
+    if type(inputs_version) is not int or inputs_version not in (1, 2) or (inputs_version == 2 and inputs_sha256 is None):
+        raise ConfigurationError("Invalid input mode for guest plan")
     if inputs_sha256 is not None:
         if world != "blackout" or service is not None or scheduler is not None:
             raise ConfigurationError("Guest inputs require a standalone run with --world blackout")
@@ -62,7 +64,8 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
             raise ConfigurationError("Invalid guest input digest")
         return {
             **plan_settings(world), "collector": INPUT_COLLECTOR, "inputs_sha256": inputs_sha256,
-            "kernel_arguments": BOOT_ARGS + " -- blackout inputs-v1 {run_id}",
+            "kernel_arguments": f"{BOOT_ARGS} -- blackout inputs-v{inputs_version} {{run_id}}",
+            **({"inputs_version": 2} if inputs_version == 2 else {}),
         }
     if scheduler and not service:
         raise ConfigurationError("Packet shaping requires a shared application service")
@@ -91,7 +94,7 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
 def with_world(plan: dict, world: str | None, service: ServicePolicy | None = None,
                scheduler: PacketScheduler | None = None) -> dict:
     """Change the policy of a validated world-aware plan, keeping the same guest inputs."""
-    if "inputs_sha256" in plan or plan.get("collector") == INPUT_COLLECTOR:
+    if input_plan_pin(plan) is not None:
         raise ConfigurationError("Guest inputs are restricted to a single Blackout run")
     return {**plan, **plan_settings(world, service, scheduler), "schema_version": plan["schema_version"]}
 
@@ -114,13 +117,15 @@ def runtime_schema(plan: dict) -> int:
 
 def input_plan_pin(plan: dict) -> str | None:
     """Reject missing acknowledgements and downgrades of the input collector."""
-    if ("inputs_sha256" not in plan and plan.get("collector") != INPUT_COLLECTOR
-            and not str(plan.get("kernel_arguments", "")).startswith(BOOT_ARGS + " -- blackout inputs-v1")):
+    if ("inputs_sha256" not in plan and "inputs_version" not in plan and plan.get("collector") != INPUT_COLLECTOR
+            and not str(plan.get("kernel_arguments", "")).startswith(BOOT_ARGS + " -- blackout inputs-v")):
         return None
     pin = plan.get("inputs_sha256")
     if pin is None or "service" in plan or "scheduler" in plan:
         raise ConfigurationError("Invalid guest input plan")
-    settings = plan_settings("blackout", inputs_sha256=pin)
+    if "inputs_version" in plan and plan["inputs_version"] != 2:
+        raise ConfigurationError("Invalid guest input version marker")
+    settings = plan_settings("blackout", inputs_sha256=pin, inputs_version=plan.get("inputs_version", 1))
     settings["schema_version"] = runtime_schema(plan)
     if canonical_json({k: plan.get(k) for k in settings}) != canonical_json(settings):
         raise ConfigurationError("Guest inputs disagree with boot settings")
@@ -280,7 +285,8 @@ def prepare_guest(profile: Path, store: Path, pin: str, *, world: str | None = N
         raise ConfigurationError("Guest profile or authorized application identity is invalid") from exc
     inputs = encode_inputs(cfg["inputs"]) if "inputs" in cfg else None
     inputs_sha256 = sha256(inputs).hexdigest() if inputs is not None else None
-    settings = plan_settings(world, service, scheduler, inputs_sha256=inputs_sha256)
+    settings = plan_settings(world, service, scheduler, inputs_sha256=inputs_sha256,
+                             inputs_version=cfg["inputs"]["version"] if inputs is not None else 1)
     application, _ = _read_application(store, pin)
     init = read_operator_file(Path(cfg["init"]), limit=4 * 1024 * 1024, label="guest supervisor")
     kernel = read_operator_file(Path(cfg["kernel"]), limit=64 * 1024 * 1024, label="guest kernel")

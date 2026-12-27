@@ -176,16 +176,16 @@ static int limit(int resource, rlim_t value)
 /* PID 1 keeps the validated bytes alive through fork and acknowledges exactly
  * the buffer used for execve. The extra array slots hold argv[0]/LANG and NULL. */
 static unsigned char input_bytes[768];
-static size_t input_size;
+static size_t input_size, stdin_size;
 static char *application_argv[10] = {"/application"};
 static char *application_env[5] = {"LANG=C"};
 
-static int parse_inputs(size_t size)
+static int parse_inputs(size_t size, int with_stdin)
 {
-    if (size < 6 || size > sizeof input_bytes || memcmp(input_bytes, "CHI1", 4))
+    if (size < 6 || size > sizeof input_bytes || memcmp(input_bytes, with_stdin ? "CHI2" : "CHI1", 4))
         return 0;
     unsigned args = input_bytes[4], vars = input_bytes[5];
-    if (args > 8 || vars > 3 || !(args + vars))
+    if (args > 8 || vars > 3 || (!with_stdin && !(args + vars)))
         return 0;
     size_t pos = 6;
     for (unsigned i = 0; i < args + vars; i++) {
@@ -211,10 +211,21 @@ static int parse_inputs(size_t size)
     }
     application_argv[args + 1] = NULL;
     application_env[vars + 1] = NULL;
-    return pos == size;
+    stdin_size = 0;
+    if (!with_stdin)
+        return pos == size;
+    if (pos == size || size - pos > 512)
+        return 0;
+    for (size_t i = pos; i < size; i++) {
+        unsigned char c = input_bytes[i];
+        if ((c < 32 || c > 126) && c != '\n' && c != '\r' && c != '\t')
+            return 0;
+    }
+    stdin_size = size - pos;
+    return 1;
 }
 
-static int read_inputs(const char *run_id)
+static int read_inputs(const char *run_id, int with_stdin)
 {
     if (strlen(run_id) != 32 || strspn(run_id, hex) != 32)
         return 0;
@@ -227,17 +238,49 @@ static int read_inputs(const char *run_id)
              st.st_uid == 0 && st.st_gid == 0 && st.st_nlink == 1 &&
              st.st_size >= 6 && st.st_size <= (off_t)sizeof input_bytes &&
              read(fd, input_bytes, (size_t)st.st_size) == st.st_size && read(fd, &extra, 1) == 0;
-    if (close(fd) || !ok || !parse_inputs((size_t)st.st_size))
+    if (close(fd) || !ok || !parse_inputs((size_t)st.st_size, with_stdin))
         return 0;
     input_size = (size_t)st.st_size;
     return 1;
 }
 
+static int setup_stdin(void)
+{
+    int input;
+    if (stdin_size) {
+        /* One write of at most 512 bytes fits in an empty Linux pipe. Only
+         * this child owns the writer, so the application sees EOF immediately
+         * after consuming the reviewed text. */
+        int ends[2];
+        if (pipe2(ends, O_CLOEXEC))
+            return 0;
+        ssize_t n = write(ends[1], input_bytes + (input_size - stdin_size), stdin_size);
+        int error = n < 0 ? errno : (n == (ssize_t)stdin_size ? 0 : EIO);
+        if (close(ends[1]) && !error)
+            error = errno;
+        if (error) {
+            close(ends[0]);
+            errno = error;
+            return 0;
+        }
+        input = ends[0];
+    } else {
+        input = open("/dev/null", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (input < 0)
+            return 0;
+    }
+    if (dup2(input, 0) != 0) {
+        int error = errno;
+        close(input);
+        errno = error;
+        return 0;
+    }
+    return close(input) == 0;
+}
+
 static void launch(int out, int failure)
 {
-    int input = open("/dev/null", O_RDONLY | O_NOFOLLOW);
-    if (input >= 0 && dup2(input, 0) == 0 && dup2(out, 1) == 1 &&
-        dup2(out, 2) == 2 && close(input) == 0 &&
+    if (setup_stdin() && dup2(out, 1) == 1 && dup2(out, 2) == 2 &&
         !limit(RLIMIT_CORE, 0) && !limit(RLIMIT_FSIZE, 0) &&
         !limit(RLIMIT_AS, 64 * 1024 * 1024) && !limit(RLIMIT_CPU, 4) &&
         !limit(RLIMIT_NOFILE, 16) && !limit(RLIMIT_NPROC, 1) &&
@@ -622,9 +665,11 @@ int main(int argc, char **argv)
         world = argv[1];
     packets_enabled = world && !strcmp(world, "packets");
     shared = packets_enabled || (world && !strcmp(world, "shared"));
-    int inputs = argc == 4 && !strcmp(world, "blackout") && !strcmp(argv[2], "inputs-v1");
+    int input_mode = argc == 4 && !strcmp(world, "blackout");
+    int with_stdin = input_mode && !strcmp(argv[2], "inputs-v2");
+    int inputs = input_mode && (with_stdin || !strcmp(argv[2], "inputs-v1"));
     if ((packets_enabled ? argc != 6 || !packet_arguments(argv) : argc > 2 && !inputs) ||
-        (inputs ? !read_inputs(argv[3]) : !lstat("/inputs.bin", &st) || errno != ENOENT) ||
+        (inputs ? !read_inputs(argv[3], with_stdin) : !lstat("/inputs.bin", &st) || errno != ENOENT) ||
         (world && !shared && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&
                      strcmp(world, "broken-internet")) || !preflight() ||
         (world && strcmp(world, "blackout") && !start_services()) || !scratch_ready()) {
