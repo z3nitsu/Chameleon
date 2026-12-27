@@ -151,9 +151,15 @@ def _open_pinned(root: "_EvidenceRoot", runs: tuple[ReportRunPin, ...]) -> tuple
     return tuple(bundles)
 
 
+@dataclass(frozen=True, slots=True)
+class _Reproduction:
+    report: dict[str, object]
+    service_sequences: dict | None = None
+
+
 def _recompute_saved_report(
-    saved: _SavedComparison, primary: "_EvidenceRoot", secondary: "_EvidenceRoot",
-) -> dict[str, object]:
+    saved: _SavedComparison, primary: "_EvidenceRoot", secondary: "_EvidenceRoot", *, include_sequences: bool = False,
+) -> _Reproduction:
     from .research_api import ResearchAPIError
 
     selection = saved.verification
@@ -166,6 +172,13 @@ def _recompute_saved_report(
             ).to_dict()
         else:
             expected = report_fixture_profiles(before, after)
+        if saved.canonical != canonical_json(expected):
+            raise ReportVerificationError("Saved report differs from the recomputed comparison.", reason="evidence")
+        sequences = None
+        if include_sequences and before[0].manifest.run.fixture_id == "application-guest":
+            from .application_sequences import service_sequences
+
+            sequences = service_sequences(before, after)
         primary.check()
         secondary.check()
     except ResearchAPIError as exc:
@@ -178,12 +191,11 @@ def _recompute_saved_report(
         if isinstance(exc.__cause__, (EvidenceError, EventValidationError, NormalizationError)):
             raise ReportVerificationError("Evidence required by the report failed verification.", reason="evidence") from None
         raise ReportVerificationError("The supplied evidence is incompatible with the saved comparison.", reason="evidence") from None
-    if saved.canonical != canonical_json(expected):
-        raise ReportVerificationError("Saved report differs from the recomputed comparison.", reason="evidence")
-    return expected
+    return _Reproduction(expected, sequences)
 
 
-def _reproduce(saved: _SavedComparison, root: Path, candidate_root: Path | None) -> dict[str, object]:
+def _reproduce(saved: _SavedComparison, root: Path, candidate_root: Path | None, *,
+               include_sequences: bool = False) -> _Reproduction:
     from .research_api import ResearchAPIError, _EvidenceRoot
 
     try:
@@ -191,7 +203,7 @@ def _reproduce(saved: _SavedComparison, root: Path, candidate_root: Path | None)
         secondary = primary if candidate_root is None else _EvidenceRoot(candidate_root)
     except ResearchAPIError as exc:
         raise ReportVerificationError(str(exc), reason="evidence") from None
-    return _recompute_saved_report(saved, primary, secondary)
+    return _recompute_saved_report(saved, primary, secondary, include_sequences=include_sequences)
 
 
 def verify_comparison_report(path: Path, root: Path, *, candidate_root: Path | None = None) -> ReportVerification:
@@ -212,7 +224,8 @@ def summarize_report(path: Path, root: Path, *, report_sha256: str, candidate_ro
         raise ReportVerificationError("The saved report differs from the supplied SHA-256.")
     if saved.verification.kind != "strict":
         raise ReportVerificationError("Finding summaries require a strict comparison.")
-    report = _reproduce(saved, root, candidate_root)
+    verified = _reproduce(saved, root, candidate_root, include_sequences=True)
+    report = verified.report
     return {
         **saved.verification.to_dict(),
         "baseline_world_sha256": cast(dict, report["baseline"])["world_sha256"],
@@ -220,4 +233,5 @@ def summarize_report(path: Path, root: Path, *, report_sha256: str, candidate_ro
         "normalization_version": report["normalization_version"],
         "limitations": report["limitations"],
         "variability": finding_variability(report),
+        **({"service_sequences": verified.service_sequences} if verified.service_sequences is not None else {}),
     }

@@ -1062,7 +1062,7 @@ class ResearchAPI:
             selection = saved.verification
             if candidate_source is None:
                 candidate_source = "primary" if selection.kind == "strict" else "candidate"
-            report = _recompute_saved_report(saved, self._primary, self._source(candidate_source))
+            report = _recompute_saved_report(saved, self._primary, self._source(candidate_source)).report
         except ReportVerificationError as exc:
             problem = {
                 "format": ResearchProblem.INVALID_REQUEST,

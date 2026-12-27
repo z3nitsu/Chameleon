@@ -57,6 +57,18 @@ Each entry in `variability.findings` summarizes one retained normalized key. Its
 
 In the example, all three baselines and both candidates create `/demo/request.tmp`. The change for creation is zero. All three baselines record deletion. One candidate has a verified absence and the other lacks sufficient coverage. The deletion change therefore ranges from −6/6 to −3/6. Neither endpoint identifies what happened in the incomplete run. These bounds describe missing observations in the supplied records. They do not quantify sampling error, establish comparable exposure times or identify a cause.
 
+### Inspect application service order
+
+For strict application comparisons, `summarize-report` also returns `service_sequences`. Use `baseline.patterns` and `candidate.patterns` to compare recorded sequences. Each pattern lists the zero-based indexes of matching runs in that cohort. For example, two runs can both record two HTTP 200 responses and one 503. The sequences `503, 200, 200` and `200, 503, 200` identify different positions for the failure. A comparison of distinct status codes alone would miss that difference.
+
+Patterns preserve the recorded protocol, request fields, outcome and code. Timestamps, event identifiers and offsets do not affect grouping. Check the coverage of each run before interpreting a match. Partial observations can share a pattern with complete records. Runs with no recorded exchanges appear under `without_exchanges`. Unsupported collection, unavailable observations and an idle collection window can all produce an empty list.
+
+Follow a run's `exchanges` in collector sequence order. The one-based ordinal counts recorded exchanges across protocols. A scheduled outage counts only plain HTTP requests. Use `request_ref` or `response_ref` with the run ID and manifest pin to [inspect the source event](#try-a-comparison-without-a-vm).
+
+- In a standalone trace, a request and response come from one console line with one guest timestamp. Their time difference cannot measure latency. Separate lines can have equal timestamps.
+- In a shared trace, the simulator records an attempt on its own clock. An explicit response drop has a request, a null code and no response reference. Packet queue counters cannot attribute a loss to a particular request. A recorded write leaves delivery to the guest unconfirmed.
+- The trace order describes each run independently. Do not merge guest and simulator timestamps into one chronology or infer that a DNS observation caused a later request.
+
 ## Application network measurements
 
 For shared application traces with pre-dispatch session records, the workspace and HTML report show **Application network**. The JSON section `application_network` (version 1) names the machine, environment and shaping layer. Its rows follow the baseline runs, then the candidate runs. Each row identifies the session and reviewed group digest. The verifier reconstructs these values from the retained plan and receipt. A session cannot count twice in this comparison. Distinct sessions can still share workload or host conditions.
