@@ -2,6 +2,7 @@
 """Exercise the private exec guard and its descriptor handoff."""
 
 from contextlib import ExitStack
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -213,6 +214,60 @@ class ExecShimTests(unittest.TestCase):
         with patch.dict(sys.modules, self.modules):
             exec(code, {})
 
+    def _blackout(self):
+        self.modules["sys"].argv.extend(("-nic", "none"))
+        self.resource.RLIMIT_CPU = 2
+        lib = Mock()
+        lib.seccomp_syscall_resolve_name.return_value = 1
+        lib.seccomp_rule_add.return_value = lib.seccomp_load.return_value = 0
+        ctypes = self.modules["ctypes"]
+        ctypes.c_uint32 = ctypes.c_void_p = ctypes.c_uint = int
+        ctypes.CDLL.side_effect = (SimpleNamespace(prctl=self.prctl), lib)
+        probes = (Mock(), Mock())
+        for probe in probes:
+            probe.connect_ex.return_value = errno.EPERM
+        denied = [PermissionError(errno.EPERM, "denied") for _ in range(5)]
+        self.modules["socket"] = SimpleNamespace(
+            AF_INET=2, AF_INET6=10, AF_UNIX=1, AF_PACKET=17, AF_NETLINK=16, SOCK_DGRAM=2,
+            socket=Mock(side_effect=(*probes, *denied)),
+        )
+        return lib, probes
+
+    def test_blackout_refuses_failed_filter_installation_before_connect_or_exec(self):
+        lib, probes = self._blackout()
+        lib.seccomp_load.return_value = -1
+        with self.assertRaises(_ChildExit):
+            self._run_shim()
+        lib.seccomp_load.assert_called_once_with(lib.seccomp_init.return_value)
+        for probe in probes:
+            probe.connect_ex.assert_not_called()
+        self.os._exit.assert_called_once_with(126)
+        self.os.execve.assert_not_called()
+
+    def test_blackout_refuses_inconclusive_loopback_denial(self):
+        lib, (ipv4, ipv6) = self._blackout()
+        ipv6.connect_ex.return_value = errno.ENETUNREACH
+        with self.assertRaises(_ChildExit):
+            self._run_shim()
+        lib.seccomp_load.assert_called_once_with(lib.seccomp_init.return_value)
+        for probe, address in ((ipv4, "127.0.0.1"), (ipv6, "::1")):
+            probe.bind.assert_called_once_with((address, 0))
+            probe.connect_ex.assert_called_once_with(probe.getsockname.return_value)
+        self.os._exit.assert_called_once_with(126)
+        self.os.execve.assert_not_called()
+
+    def test_blackout_refuses_inconclusive_socket_creation_denial(self):
+        _, probes = self._blackout()
+        create = self.modules["socket"].socket
+        create.side_effect = (*probes, OSError(errno.EAFNOSUPPORT, "unsupported family"))
+        with self.assertRaises(_ChildExit):
+            self._run_shim()
+        for probe in probes:
+            probe.close.assert_called_once_with()
+        self.assertEqual(create.call_count, 3)
+        self.os._exit.assert_called_once_with(126)
+        self.os.execve.assert_not_called()
+
     def test_shim_applies_guards_and_enters_firmware_directory_after_release(self):
         ordered = Mock()
         ordered.attach_mock(self.prctl, "prctl")
@@ -292,8 +347,6 @@ class ExecShimTests(unittest.TestCase):
 )
 class NativeExecShimTests(unittest.TestCase):
     def test_inert_child_uses_pinned_directory_and_does_not_inherit_its_descriptor(self):
-        import fcntl
-
         probe = """
 import errno
 import os
@@ -309,6 +362,38 @@ except OSError as exc:
 else:
     raise AssertionError('The firmware directory descriptor survived exec')
 """
+        self._run_probe(probe)
+
+    def test_inert_child_inherits_blackout_filter_after_exec(self):
+        import ctypes
+
+        try:
+            ctypes.CDLL("libseccomp.so.2")
+        except OSError:
+            self.skipTest("requires libseccomp.so.2")
+        # The shim performs its own loopback controls. After exec, check
+        # creation and an invalid descriptor without contacting any endpoint.
+        probe = """
+import ctypes
+import errno
+import socket
+
+for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX, socket.AF_PACKET, socket.AF_NETLINK):
+    try:
+        socket.socket(family, socket.SOCK_DGRAM).close()
+    except OSError as exc:
+        assert exc.errno == errno.EPERM, (family, exc)
+    else:
+        raise AssertionError(f'Socket creation allowed for family {family}')
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.connect(-1, None, 0) == -1 and ctypes.get_errno() == errno.EPERM
+print("denied")
+"""
+        self.assertEqual(self._run_probe(probe, "-nic", "none"), b"denied\n")
+
+    def _run_probe(self, probe, *args):
+        import fcntl
+
         with ExitStack() as stack:
             root = Path(stack.enter_context(TemporaryDirectory()))
             firmware = root / "firmware"
@@ -332,13 +417,14 @@ else:
                     str(os.getpid()), str(os.getuid()), str(os.getgid()), str(executable), str(_LIMIT),
                     str(release_fd), str(firmware_fd),
                     "python3", "-I", "-S", "-B", "-c", probe,
-                    str(firmware_fd), str(pinned.st_dev), str(pinned.st_ino),
+                    str(firmware_fd), str(pinned.st_dev), str(pinned.st_ino), *args,
                 ),
                 executable="/proc/self/exe", cwd="/", env={}, close_fds=True,
                 pass_fds=(executable, release_fd, firmware_fd), stdin=subprocess.DEVNULL,
                 capture_output=True, timeout=5, check=False,
             )
         self.assertEqual(child.returncode, 0, child.stderr.decode("utf-8", errors="replace"))
+        return child.stdout
 
 
 if __name__ == "__main__":

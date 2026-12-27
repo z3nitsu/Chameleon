@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Application run storage and refusal paths. No hypervisor is started here."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from hashlib import sha256
 from io import StringIO
@@ -10,16 +10,22 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier
+from time import monotonic
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, Mock, patch
 
+from chameleon import application_vm as vm
 from chameleon.__main__ import main
+from chameleon.application_channel import ServiceChannel
 from chameleon.application_guest import GuestImage
 from chameleon.application_recovery import STAGES
 from chameleon.application_run import _guest_outcome, run_application, verify_run
+from chameleon.application_services import ServicePort, ServicePolicy
 from chameleon.application_vm import _argv, _sealed
 from chameleon.config import ConfigurationError
-from chameleon.controller import RunCancelled
+from chameleon.controller import Budget, ContainmentRejected, RunCancelled
 from chameleon.qemu_guard_identity import QemuGuardIdentity
 from chameleon.qemu_native_firmware import NativeQemuFirmware, NATIVE_QEMU_FIRMWARE_FILES, QemuNativeFirmwareError
 
@@ -104,6 +110,66 @@ class GuestRunTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.ftruncate(fd, 0)
             self.assertEqual(os.read(fd, 4), b"abc")
+
+    @unittest.skipUnless(getattr(os, "geteuid", lambda: 0)() != 0, "requires an unprivileged operator")
+    def test_service_socket_lost_during_startup_prevents_resume_and_retires_child(self):
+        policy = ServicePolicy("team", "alpha", "a" * 64, 0, 0, 1, False)
+        guest = replace(self.image, service=policy)
+        channel = ServiceChannel(ServicePort(policy, Mock()), Barrier(1), "b" * 32, "c" * 64)
+        budget = Budget("d" * 32, monotonic() + 5)
+        serial = os.open(self.root / "console", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND, 0o600)
+        self.addCleanup(os.close, serial)
+
+        # Use this process's fd and fdinfo entries, exposing only the descriptors
+        # of the simulated child. Preserve both socket peers across parent close.
+        child = SimpleNamespace(pid=os.getpid())
+        visible = [serial]
+        read_entry = vm._read_entry
+
+        def spawn(argv, *, inherited, service_fd, claim_dispatch, **kwargs):
+            claim_dispatch()
+            child.cmdline = "\0".join((*argv, "")).encode("ascii")
+            for fd in (inherited[-1], service_fd):
+                visible.append(os.dup(fd))
+                self.addCleanup(os.close, visible[-1])
+            return child
+
+        def read(process, name, limit):
+            return child.cmdline if name == "cmdline" else read_entry(process, name, limit)
+
+        host = self.enterContext(patch.multiple(
+            vm, pin_network_namespace=DEFAULT, require_current_qemu_guard_identity=DEFAULT,
+            require_kvm_api=DEFAULT, open_qemu_launch_executable=DEFAULT, require_qemu_executable_profile=DEFAULT,
+            open_native_qemu_firmware=DEFAULT, require_native_linux_boot_image=DEFAULT, _require_guest_namespace=DEFAULT,
+            spawn_guarded_qemu=spawn, read_qemu_guard_identity=DEFAULT, open_qmp_monitor=DEFAULT,
+            _read_entry=read, _recheck_qemu_executable=DEFAULT, _thread_ids=DEFAULT, _check_status=DEFAULT,
+            _retire_owned_child=DEFAULT, _wait_child_clean_exit=DEFAULT,
+        ))
+        owner = QemuGuardIdentity(**stage_facts()["owner"])
+        host["read_qemu_guard_identity"].return_value = replace(owner, pid=child.pid)
+        host["_thread_ids"].return_value = (child.pid,)
+        monitor = host["open_qmp_monitor"].return_value.__enter__.return_value
+        channel.start = Mock(side_effect=lambda _: visible.pop())
+        channel.finish = Mock(wraps=channel.finish)
+        record = Mock()
+        observed = []
+
+        def inventory(_directory):
+            observed.append(len(visible))
+            return nullcontext([SimpleNamespace(name=str(fd)) for fd in visible])
+
+        provider_os = SimpleNamespace(**vars(os))
+        provider_os.pidfd_open = lambda *_: os.dup(serial)
+        provider_os.waitid = Mock(return_value=None)
+        provider_os.scandir = inventory
+        with patch.object(vm, "os", provider_os), self.assertRaisesRegex(ContainmentRejected, "Unexpected paused socket"):
+            vm.provision(guest, serial, budget, record, channel)
+        self.assertEqual(observed, [3, 2])
+        channel.start.assert_called_once_with(budget)
+        monitor.resume_paused.assert_not_called()
+        host["_retire_owned_child"].assert_called_once_with(child, provider_os.waitid.call_args.args[1])
+        channel.finish.assert_called_once_with(resumed=False)
+        self.assertEqual([item.args[0] for item in record.call_args_list], ["dispatch", "owner", "admitted", "retired"])
 
     def test_no_launch_on_unauthorized_busy_or_unsafe_directory(self):
         for changes in ({"authorized": False}, {"authorized": 1}, {"plan_sha256": "0" * 64}):
