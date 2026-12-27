@@ -221,17 +221,26 @@ class ResearchAPITests(unittest.TestCase):
 
     def test_reparse_directory_metadata_is_refused(self) -> None:
         self.write_bundle(FIRST)
-        run_path = self.root / FIRST
+        # Windows can expand a short temporary directory name during root resolution.
+        alias = self.root / ".." / self.root.name
+        api = ResearchAPI(alias)
+        run_path = self.root.resolve(strict=True) / FIRST
+        self.assertNotEqual(alias / FIRST, run_path)
         original_lstat = Path.lstat
+        intercepted = []
 
         def reparse_lstat(path: Path):
             if path == run_path:
+                intercepted.append(path)
                 return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
             return original_lstat(path)
 
         with patch.object(Path, "lstat", reparse_lstat):
             self.assert_problem(ResearchProblem.UNAVAILABLE, ResearchAPI, run_path)
-            self.assert_problem(ResearchProblem.UNAVAILABLE, self.api.events, FIRST)
+            for reader in (self.api, api):
+                intercepted.clear()
+                self.assert_problem(ResearchProblem.UNAVAILABLE, reader.events, FIRST)
+                self.assertIn(run_path, intercepted)
 
     def test_replaced_root_is_refused(self) -> None:
         self.root.rename(self.parent / "original")
