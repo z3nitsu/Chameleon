@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise shaped UDP delivery over owned anonymous Linux sockets."""
+"""Exercise shaped peer and service delivery over owned anonymous Linux sockets."""
 
 import socket
 import sys
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +17,7 @@ from chameleon.comparison import compare_bundles
 from chameleon.comparison_verification import verify_comparison_report
 from chameleon.config import read_json_object
 from chameleon.controller import Budget
+from chameleon.enterprise_demo_fixture import _client as enterprise_client
 from chameleon.ethernet_broker_evidence import ingest_ethernet_broker_capture
 from chameleon.ethernet_broker_format import ETHERNET_BROKER_COLLECTOR, ROW_HEADER
 from chameleon.ethernet_broker_inventory import verify_ethernet_broker_observations
@@ -27,6 +29,7 @@ from chameleon.local_ethernet import open_local_ethernet_environments, serve_loc
 from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentBindings
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet import EthernetPort
+from chameleon.network_frames import decode_tcp_frame
 from chameleon.network_policy import NetworkImpairment
 from chameleon.replay import prepare_bundle_replay
 from chameleon.udp_peer_probe_enrollment import CONTROL_PORT, RECEIVER_PORT
@@ -88,6 +91,101 @@ def _routed(frame, target):
 
 @unittest.skipUnless(sys.platform == "linux" and hasattr(socket, "AF_UNIX"), "Requires Linux anonymous Unix sockets")
 class LocalEthernetShapingTests(unittest.TestCase):
+    def test_outage_changes_only_one_of_four_clients_in_overlapping_environments(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        topology = read_json_object(_TOPOLOGY.with_name("http-outage.v4.json"))
+        scheduled = validate_network_environment(topology)
+        world = validate_world(topology["machines"][0]["world"])
+        topology["version"] = 2
+        for machine in topology["machines"]:
+            del machine["http_outage"], machine["http_proxy"]
+        healthy = validate_network_environment(topology)
+        groups, _ = _groups(shaped=False)
+        groups = tuple((replace(env, plan=scheduled if env.instance_id == "alpha" else healthy), ports)
+                       for env, ports in groups)
+        self.assertEqual([port.guest_mac for port in groups[0][1]], [port.guest_mac for port in groups[1][1]])
+        cancelled = Event()
+        budget = Budget("local-ethernet-outage", monotonic() + 10, cancelled)
+        with (
+            open_local_ethernet_environments(groups, complete=True) as (runtimes, peers),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            service = pool.submit(
+                serve_local_ethernet_environments, runtimes, budget=budget, max_ports=len(peers), max_frames_per_port=24,
+            )
+            try:
+                self._exercise_http_rounds(peers, groups, budget.deadline)
+                for _, channel in peers.values():
+                    channel.shutdown(socket.SHUT_WR)
+                results = service.result(timeout=3)
+                for stream, _ in peers.values():
+                    self.assertIsNone(stream.read_frame(deadline=budget.deadline))
+            finally:
+                cancelled.set()
+
+        for (env, ports), result in zip(groups, results, strict=True):
+            self.assertEqual((result.instance_id, result.reason, result.cleanup_failed), (env.instance_id, "ports-closed", False))
+            for port, capture in zip(ports, result.captures, strict=True):
+                self.assertTrue(capture.eof)
+                self.assertEqual(capture.port, port)
+                for exchange in capture.exchanges:
+                    if exchange.delivery:
+                        delivery = exchange.delivery
+                        self.assertEqual(delivery.egress.instance_id, env.instance_id)
+                        self.assertEqual(delivery.decision.source.machine_id, port.attachment.machine_id)
+                        self.assertEqual(delivery.decision.environment_sha256, env.plan.sha256)
+            # A denied peer port and an unplanned TEST-NET destination precede each allowed datagram.
+            sender, receiver = result.captures
+            self.assertEqual(len(sender.exchanges), 18)
+            self.assertEqual(len(receiver.exchanges), 9)
+            for index in (0, 6, 12):
+                for rejected in sender.exchanges[index:index + 2]:
+                    self.assertIsNone(rejected.delivery)
+                    self.assertIsNone(rejected.impairment)
+                self.assertEqual(sender.exchanges[index + 2].delivery.egress, receiver.port)
+        self._seal_capture(root, "ac" * 16, tuple(env for env, _ in groups), results, world,
+                           expected={"written": 15, "no-output": 12})
+
+    def _exercise_http_rounds(self, peers, groups, deadline):
+        def send(port, data):
+            peers[port][0].write_frame(data, deadline=deadline)
+
+        def receive(port):
+            return peers[port][0].read_frame(deadline=deadline)
+
+        # Read every reply before advancing to the next request in either instance.
+        for number in (1, 2, 3):
+            clients = []
+            for group_index, (env, (sender, receiver)) in enumerate(groups):
+                granted = _udp(sender, receiver, RECEIVER_PORT, f"round-{number}")
+                send(sender, _udp(sender, receiver, RECEIVER_PORT + 2, "denied"))
+                send(sender, udp_query(source=_ADDRESSES["sender"], target="203.0.113.20",
+                                       source_mac=sender.guest_mac, dest_mac=sender.frontend_mac,
+                                       port=RECEIVER_PORT, question=b"outside both plans"))
+                send(sender, granted)
+                self.assertEqual(receive(receiver), _routed(granted, receiver))
+                for role, port in enumerate((sender, receiver)):
+                    marker = 100 * group_index + 10 * role + number
+                    prefix = "192.0.2" if port == sender else "198.51.100"
+                    status = 503 if env.instance_id == "alpha" and port == sender and number == 2 else 200
+                    client = enterprise_client(
+                        port, _ADDRESSES[port.attachment.machine_id], f"{prefix}.53", f"{prefix}.80",
+                        f"{prefix}.80", status, marker, _ADDRESSES["receiver"], proxy=False,
+                    )
+                    send(port, client.http_syn())
+                    clients.append(client)
+            pending = []
+            for client in clients:
+                reply = receive(client.port)
+                isn = decode_tcp_frame(reply).sequence
+                self.assertEqual(reply, client.expected_http_syn_ack(isn))
+                send(client.port, client.http_request(isn))
+                pending.append((client, isn))
+            for client, isn in pending:
+                frame = receive(client.port)
+                self.assertEqual(frame, client.expected_http_response(isn))
+                send(client.port, client.http_final_ack(isn, len(decode_tcp_frame(frame).payload)))
+
     def test_limited_adapter_refuses_the_whole_rate_capped_batch(self):
         groups, _ = _groups(shaped=False, alpha_rate=32_000)
         with self.assertRaisesRegex(EthernetFrameStreamError, "complete Ethernet"):
@@ -289,10 +387,11 @@ class LocalEthernetShapingTests(unittest.TestCase):
         environments = tuple(environment for environment, _ in groups)
         if alpha_rate is None:
             self.assertEqual(environments[0].plan, environments[1].plan)
-        bundle = self._seal_capture(root, run_id, environments, results, world, shaped=shaped)
+        expected = {"written": 7, "simulated-loss": 2, "no-output": 1} if shaped else {"written": 9, "no-output": 1}
+        bundle = self._seal_capture(root, run_id, environments, results, world, expected=expected)
         return bundle, environments[0].plan.sha256
 
-    def _seal_capture(self, root, run_id, environments, results, world, *, shaped):
+    def _seal_capture(self, root, run_id, environments, results, world, *, expected):
         writer = EvidenceWriter(root, {
             "experiment_id": run_id,
             "fixture": {"id": "local-ethernet-shaping", "sha256": "b" * 64},
@@ -336,6 +435,6 @@ class LocalEthernetShapingTests(unittest.TestCase):
         for environment in environments:
             self.assertEqual(
                 Counter(row["disposition"] for row in payloads if row["environment_id"] == environment.instance_id),
-                {"written": 7, "simulated-loss": 2, "no-output": 1} if shaped else {"written": 9, "no-output": 1},
+                expected,
             )
         return bundle
