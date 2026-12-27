@@ -53,7 +53,10 @@ def inspect_gpt(fd: int, disk_bytes: int) -> list[dict[str, int | str]]:
     _require(2 * _TABLE_SECTORS + 3 <= last <= 0xffffffff)
     mbr = _read(fd, 0)
     _require(mbr[510:] == b"\x55\xaa" and not any(mbr[462:510]))
-    _require(struct.unpack_from("<B3xB3xII", mbr, 446) == (0, 0xee, 1, last))
+    active, kind, start, extent = struct.unpack_from("<B3xB3xII", mbr, 446)
+    # Windows Setup can write the all-ones extent even on a small disk.
+    # Only the pinned file size determines the backup header position.
+    _require((active, kind, start) == (0, 0xee, 1) and extent in (last, 0xffffffff))
     primary = _mirror(fd, last, backup=False)
     _require(primary == _mirror(fd, last, backup=True))
     disk_id, first, final, table = primary

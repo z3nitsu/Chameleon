@@ -89,6 +89,18 @@ class WindowsGPTTests(unittest.TestCase):
                 raw[offset:offset + len(value)] = value
                 self.reject(raw)
 
+    def test_setup_protective_mbr_sentinel_never_sets_the_disk_boundary(self):
+        raw = disk()
+        expected = self.inspect(raw)
+        struct.pack_into("<I", raw, 458, 0xffffffff)
+        self.assertEqual(self.inspect(raw), expected)
+        raw[LAST * SECTOR + 16] ^= 1
+        self.reject(raw)
+        for value in (0, LAST + 1, 0xfffffffe):
+            raw = disk()
+            struct.pack_into("<I", raw, 458, value)
+            self.reject(raw)
+
     def test_each_header_and_array_checksum_is_required(self):
         for offset in (SECTOR + 16, LAST * SECTOR + 16, 2 * SECTOR + 56, (LAST - 32) * SECTOR + 56):
             with self.subTest(offset=offset):

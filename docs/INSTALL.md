@@ -228,7 +228,9 @@ chameleon windows verify-snapshot "$SNAPSHOT" --inspect-gpt \
   --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
 ```
 
-After the snapshot digest matches, the verifier reads the protective MBR, both [GPT headers and partition arrays](https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html) from the same open disk. It checks checksums, mirror agreement, partition bounds, identifiers and overlap. It accepts the Setup layout with 512-byte sectors, 92-byte GPT 1.0 headers and two arrays of 128 entries of 128 bytes each, adjacent to their headers. Unused slots must be zero-filled for this profile. A blank disk, unsupported format or inconsistent mirror fails this optional check. Ordinary verification remains available for preinstallation snapshots.
+After the snapshot digest matches, the verifier reads the protective MBR and both copies of the [GPT header and partition array](https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html) from the same open disk. It verifies checksums, agreement between copies, partition bounds, identifiers and overlap.
+
+The supported Setup layout uses 512-byte sectors, 92-byte GPT 1.0 headers and two arrays of 128 entries of 128 bytes each. Each array sits beside its header. The protective MBR must cover the disk from sector 1. This profile accepts the exact sector count or the fixed `0xffffffff` value used by Windows Setup. Both GPT copies must match the actual disk size in either case. Unused slots must be zero-filled for this profile. A blank disk, unsupported format or inconsistent mirror fails this optional check. Ordinary verification remains available for preinstallation snapshots.
 
 The additional `gpt` object reports `disk_sha256`, `sector_bytes` and `partitions` in slot order. Each used slot has a one-based `index`, `type_guid`, `offset_bytes` and `length_bytes`. Compare these with your intended layout. This inspection does not mount filesystems or establish which edition was installed, whether Setup completed or whether the guest boots.
 
