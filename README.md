@@ -89,6 +89,8 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 ## Project status
 
+[Chameleon v0.6.0rc1](docs/RELEASE-0.6.md) shows how consistently each finding appeared and how missing evidence affects the result. [Summarize a saved comparison](docs/COMPARISON.md#summarize-repeated-observations) or [inspect application requests in recorded order](docs/COMPARISON.md#inspect-application-service-order).
+
 [Chameleon v0.5.0](docs/RELEASE-0.5.md) adds per-machine bandwidth caps, an offline HTTP proxy and scheduled HTTP outages. Try the [mixed enterprise network](docs/WORLDS.md#local-enterprise-network-demonstration) on private Linux sockets or [repeat an outage in isolated application guests](docs/APPLICATIONS.md#schedule-a-temporary-http-outage).
 
 [Chameleon v0.4.0](docs/RELEASE-0.4.md) adds two Linux runtime profiles and explicit inputs for standalone Blackout guests. Try [summing two numbers with mawk](docs/APPLICATIONS.md#supply-standard-input) or [tracing a single fork](docs/APPLICATIONS.md#observe-one-forked-child). A fork trace identifies both processes and links to the original file events. The file events do not identify the writer.
