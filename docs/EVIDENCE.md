@@ -257,7 +257,9 @@ This is an offline interchange format. Older readers can refuse bundles containi
 
 ## Integrity and limits
 
-`chameleon.evidence.EvidenceWriter` accepts validated run metadata and bounded raw streams, then appends normalized event mappings. `EvidenceBundle.open` reads the sealed manifest and checks its initial run identity. `verify` checks file sizes, SHA-256, event counts, attribution, and byte ranges. `inspect` expects a locator resolved from an event in the same bundle and verifies the referenced artifact before reading its bytes. Hashes detect changes relative to the recorded manifest. They carry no independent attestation of a guest or collector's truthfulness.
+`chameleon.evidence.EvidenceWriter` accepts validated run metadata and bounded raw streams, then appends normalized event mappings. `EvidenceBundle.open` reads the sealed manifest and checks its initial run identity. `verify` checks file sizes, SHA-256, event counts, attribution, and byte ranges. Hashes detect changes relative to the recorded manifest. They carry no independent attestation of a guest or collector's truthfulness.
+
+The event reader parses an in-memory copy of the log captured during digest verification. `open_artifact` returns a read-only, seekable snapshot of one verified artifact. Budget memory for the entire artifact while the stream is open, even for small reads. For one observation, use `inspect` with a locator from the same bundle. It checks the whole file while retaining only the requested range. Each operation checks its own input. Separate reads do not provide an atomic snapshot of the directory.
 
 Each bundle can retain up to 128 raw artifacts, 64 MiB per artifact, 256 MiB total raw evidence, and 25,000 normalized events with a 32 MiB total event log. Individual serialized events and returned raw spans are bounded to 32 KiB. The evidence root must be private and stable during writes and reads. Readers reject linked files, invalid IDs, unexpected fields, duplicate JSON keys, and oversized input.
 

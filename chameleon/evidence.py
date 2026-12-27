@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+from io import BytesIO, UnsupportedOperation
 from pathlib import Path
 from typing import BinaryIO
 
@@ -111,37 +112,53 @@ def _read_regular(path: Path, maximum: int, *, directory_fd: int | None = None) 
 
 
 def _verify_file_content(
-    stream: BinaryIO, record: ArtifactRecord, *, capture: RawReference | None = None,
+    stream: BinaryIO, record: ArtifactRecord, *, offset: int = 0, length: int = 0,
 ) -> bytes:
     """Verify the entire file and optionally retain a range from the same reads."""
+    if offset < 0 or length < 0 or offset + length > record.size_bytes:
+        raise EvidenceError("Raw evidence locator exceeds the artifact")
     stream.seek(0)
     checksum = sha256()
     size = 0
-    selected = bytearray()
+    selected = BytesIO()
     while chunk := stream.read(min(_CHUNK_BYTES, record.size_bytes + 1 - size)):
         start = size
         size += len(chunk)
         if size > record.size_bytes:
             raise EvidenceError("Evidence file exceeds its recorded size")
         checksum.update(chunk)
-        if capture is not None:
-            left = max(start, capture.offset)
-            right = min(size, capture.offset + capture.length)
+        if length:
+            left = max(start, offset)
+            right = min(size, offset + length)
             if left < right:
-                selected.extend(chunk[left - start:right - start])
+                selected.write(chunk[left - start:right - start])
     if size != record.size_bytes or checksum.hexdigest() != record.sha256:
         raise EvidenceError("Evidence file failed integrity verification")
-    if capture is not None and len(selected) != capture.length:
-        raise EvidenceError("Raw evidence locator exceeds the artifact")
-    stream.seek(0)
-    return bytes(selected)
+    return selected.getvalue()
 
 
-@contextmanager
-def _checked_file(path: Path, record: ArtifactRecord) -> Iterator[BinaryIO]:
+def _verify_file(path: Path, record: ArtifactRecord) -> None:
     with _read_regular(path, record.size_bytes) as stream:
         _verify_file_content(stream, record)
-        yield stream
+
+
+class _ArtifactSnapshot(BytesIO):
+    """Keep the read-only stream contract without copying a whole artifact on read()."""
+
+    def writable(self) -> bool:
+        return False
+
+    def getbuffer(self) -> memoryview:
+        return memoryview(self.getvalue())
+
+    def write(self, data, /):
+        raise UnsupportedOperation("Artifact snapshots are read-only")
+
+    def writelines(self, lines, /):
+        raise UnsupportedOperation("Artifact snapshots are read-only")
+
+    def truncate(self, size=None, /):
+        raise UnsupportedOperation("Artifact snapshots are read-only")
 
 
 def _raw_path(bundle: Path, name: str) -> Path:
@@ -416,7 +433,7 @@ class EvidenceBundle:
         return cls(path, manifest)
 
     def events(self) -> tuple[Event, ...]:
-        with _checked_file(self._path / _EVENT_FILE, self.manifest.events) as stream:
+        with _read_regular(self._path / _EVENT_FILE, self.manifest.events.size_bytes) as stream:
             events = self._read_verified_events(stream)
         if self.manifest.run.fixture_id == WINDOWS_FIXTURE:
             from .windows_bundle import verify_windows_records
@@ -428,8 +445,10 @@ class EvidenceBundle:
             verify_windows_records(self.manifest, events, records)
         return events
 
-    def _read_verified_events(self, stream: BinaryIO) -> tuple[Event, ...]:
-        """Parse the event stream after verifying its digest on this descriptor."""
+    def _read_verified_events(self, source: BinaryIO) -> tuple[Event, ...]:
+        """Parse only the bounded bytes used to verify the complete event log."""
+        record = self.manifest.events
+        stream = BytesIO(_verify_file_content(source, record, length=record.size_bytes))
         index = _EventIndex(self.manifest.run, self._artifacts)
         coverage = {(record.collector_id, record.event_type.value): record for record in self.manifest.coverage}
         events: list[Event] = []
@@ -468,17 +487,18 @@ class EvidenceBundle:
             verify_application_trace(self, events)
             return events
         for name, record in self._artifacts.items():
-            with _checked_file(_raw_path(self._path, name), record):
-                pass
+            _verify_file(_raw_path(self._path, name), record)
         return events
 
     @contextmanager
     def open_artifact(self, name: str) -> Iterator[BinaryIO]:
-        """Open a manifest-listed, verified raw artifact for bounded sequential reads."""
+        """Return a read-only snapshot of the bytes that matched the artifact digest."""
         record = self._artifacts.get(artifact_id(name))
         if record is None:
             raise EvidenceError("Raw evidence artifact is absent from the manifest")
-        with _checked_file(_raw_path(self._path, name), record) as stream:
+        with _read_regular(_raw_path(self._path, name), record.size_bytes) as source:
+            data = _verify_file_content(source, record, length=record.size_bytes)
+        with _ArtifactSnapshot(data) as stream:
             yield stream
 
     def inspect(self, reference: RawReference) -> bytes:
@@ -491,7 +511,7 @@ class EvidenceBundle:
         if record is None or reference.offset + reference.length > record.size_bytes or reference.length > MAX_EVENT_BYTES:
             raise EvidenceError("Raw evidence locator exceeds the artifact or inspection limit")
         with _read_regular(_raw_path(self._path, reference.artifact_id), record.size_bytes) as stream:
-            return _verify_file_content(stream, record, capture=reference)
+            return _verify_file_content(stream, record, offset=reference.offset, length=reference.length)
 
 
 @dataclass(frozen=True, slots=True)
@@ -541,8 +561,7 @@ def inspect_pending(root: Path, run_id: str) -> PendingEvidence:
     if len(artifacts) > MAX_ARTIFACTS or sum(record.size_bytes for record in artifacts.values()) > MAX_RAW_BYTES:
         raise EvidenceError("Pending raw evidence exceeds the bundle limit")
     for name, record in artifacts.items():
-        with _checked_file(_raw_path(path, name), record):
-            pass
+        _verify_file(_raw_path(path, name), record)
     _require_unsealed(path)
     return PendingEvidence(
         run, tuple(artifacts[name] for name in sorted(artifacts)), tuple(sorted(raw_ids - artifacts.keys()))

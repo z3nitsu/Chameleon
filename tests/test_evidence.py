@@ -23,6 +23,23 @@ RUN_ID = "a" * 32
 ARTIFACT = b"start\nexecute\nfinish\n"
 
 
+class ChangedAfterEnd(io.BytesIO):
+    """Change the next read of a file immediately after its digest pass reaches EOF."""
+
+    def __init__(self, original: bytes, replacement: bytes):
+        super().__init__(original)
+        self.replacement = replacement
+
+    def read(self, size=-1):
+        chunk = super().read(size)
+        if not chunk and self.replacement is not None:
+            self.seek(0)
+            self.write(self.replacement)
+            self.truncate()
+            self.replacement = None
+        return chunk
+
+
 def metadata() -> dict:
     world = load_world(REPOSITORY / "examples" / "blackout.v1.json")
     return {
@@ -164,17 +181,40 @@ class BundleTests(unittest.TestCase):
         bundle = EvidenceBundle.open(self.root, RUN_ID)
         reference = bundle.events()[0].raw_ref
 
-        class ChangedAfterEnd(io.BytesIO):
-            def read(self, size=-1):
-                chunk = super().read(size)
-                if not chunk and self.tell() == len(ARTIFACT):
-                    self.seek(reference.offset)
-                    self.write(b"changed\n")
-                    self.seek(0, os.SEEK_END)
-                return chunk
-
-        with patch("chameleon.evidence._read_regular", return_value=ChangedAfterEnd(ARTIFACT)):
+        source = ChangedAfterEnd(ARTIFACT, ARTIFACT.replace(b"execute", b"changed"))
+        with patch("chameleon.evidence._read_regular", return_value=source):
             self.assertEqual(bundle.inspect(reference), b"execute\n")
+
+    def test_event_parser_uses_only_the_verified_log(self) -> None:
+        self._write_event()
+        seal(self.writer, [coverage()])
+        bundle = EvidenceBundle.open(self.root, RUN_ID)
+        log = (self.run_path / "events.jsonl").read_bytes()
+        changed = log.replace(b"first-event", b"other-event")
+        self.assertNotEqual(log, changed)
+        with patch("chameleon.evidence._read_regular", return_value=ChangedAfterEnd(log, changed)):
+            self.assertEqual(bundle.events()[0].event_id, "first-event")
+
+    def test_artifact_stream_returns_only_verified_content(self) -> None:
+        self._write_event()
+        seal(self.writer, [coverage()])
+        bundle = EvidenceBundle.open(self.root, RUN_ID)
+        source = ChangedAfterEnd(ARTIFACT, ARTIFACT.replace(b"execute", b"changed"))
+        with patch("chameleon.evidence._read_regular", return_value=source), bundle.open_artifact("source-log") as stream:
+            self.assertEqual(stream.read(6), b"start\n")
+            self.assertEqual(stream.readline(), b"execute\n")
+            self.assertEqual(stream.read(), b"finish\n")
+            self.assertFalse(stream.writable())
+            with self.assertRaises(io.UnsupportedOperation):
+                stream.write(b"new")
+            with self.assertRaises(io.UnsupportedOperation):
+                stream.writelines([b"new"])
+            with self.assertRaises(io.UnsupportedOperation):
+                stream.truncate(0)
+            self.assertTrue(stream.getbuffer().readonly)
+            stream.seek(0)
+            self.assertEqual(stream.read(), ARTIFACT)
+        self.assertTrue(stream.closed)
 
     def test_inspection_covers_chunk_edges_and_checks_the_remaining_bytes(self) -> None:
         self._write_event()

@@ -255,17 +255,18 @@ def _measure_bundle(
 
     bundle = EvidenceBundle(root / run_id, manifest)
     with _observed_file(directory, _EVENT_FILE, manifest.events.size_bytes, device, observed) as stream:
-        _verify_file_content(stream, manifest.events)
         events = bundle._read_verified_events(stream)
     lifecycle = None
     windows_records = {}
     for record, raw_name, index_name in zip(manifest.artifacts, raw_names, index_names, strict=True):
         with _observed_file(directory, raw_name, record.size_bytes, device, observed) as stream:
-            _verify_file_content(stream, record)
             if manifest.run.fixture_id == WINDOWS_FIXTURE:
-                windows_records[record.artifact_id] = stream.read(record.size_bytes + 1)
-            if target.spool is not None and record.artifact_id == CONTROLLER_LIFECYCLE_COLLECTOR.id:
-                lifecycle = stream.read(MAX_CONTROLLER_LIFECYCLE_BYTES + 1)
+                windows_records[record.artifact_id] = _verify_file_content(stream, record, length=record.size_bytes)
+            elif target.spool is not None and record.artifact_id == CONTROLLER_LIFECYCLE_COLLECTOR.id:
+                limit = min(record.size_bytes, MAX_CONTROLLER_LIFECYCLE_BYTES + 1)
+                lifecycle = _verify_file_content(stream, record, length=limit)
+            else:
+                _verify_file_content(stream, record)
         if index_name in names:
             with _observed_file(directory, index_name, _MAX_ARTIFACT_INDEX_BYTES, device, observed) as stream:
                 if stream.read(_MAX_ARTIFACT_INDEX_BYTES + 1) != canonical_json(record.to_dict()) + b"\n":
