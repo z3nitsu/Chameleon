@@ -148,12 +148,18 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     verify = operations.add_parser(
         "verify-deployment", help="Recheck all staged inputs against a pinned deployment plan", allow_abbrev=False,
     )
-    verify.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private plan-deployment receipt")
-    verify.add_argument("--deployment-sha256", action=_Once, required=True, help="Independently retained deployment digest")
+    prepare = operations.add_parser(
+        "prepare-install", help="Create blank Windows disk and variable storage without booting", allow_abbrev=False,
+    )
+    prepare.add_argument("destination", help="New machine directory under a private parent")
+    for command in (verify, prepare):
+        command.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private plan-deployment receipt")
+        command.add_argument("--deployment-sha256", action=_Once, required=True, help="Independently retained deployment digest")
     for option, description in _WINDOWS_INPUTS.items():
         for command in (inputs, plan):
             command.add_argument(option, required=True, action=_Once, nargs=2, metavar=("PATH", "SHA256"), help=description)
-        verify.add_argument(option, required=True, action=_Once, metavar="PATH", help=description)
+        for command in (verify, prepare):
+            command.add_argument(option, required=True, action=_Once, metavar="PATH", help=description)
 
     for action, help_text in (
         ("capture-snapshot", "Copy powered-off state into a new read-only snapshot"),

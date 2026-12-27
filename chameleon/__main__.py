@@ -167,6 +167,13 @@ def main(argv: list[str] | None = None) -> int:
                     disk_bytes=args.disk_bytes, media=tuple(args.media), uefi_code=tuple(args.uefi_code),
                     uefi_vars=tuple(args.uefi_vars),
                 )
+            elif args.action == "prepare-install":
+                from .windows_snapshot import prepare_install
+
+                output = prepare_install(
+                    args.destination, args.deployment, args.deployment_sha256, media=args.media,
+                    uefi_code=args.uefi_code, uefi_vars=args.uefi_vars,
+                )
             elif args.action == "verify-deployment":
                 from .windows_deployment import verify_deployment
 

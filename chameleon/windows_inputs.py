@@ -2,6 +2,7 @@
 """Read-only verification of staged Windows installation and UEFI inputs."""
 
 from contextlib import ExitStack
+from hashlib import sha256
 import os
 from pathlib import PurePosixPath
 import stat
@@ -28,6 +29,15 @@ def verify_windows_inputs(
     *, media: tuple[str, str], uefi_code: tuple[str, str], uefi_vars: tuple[str, str],
 ) -> dict[str, object]:
     """Check all three pins together without parsing, mounting or starting a guest."""
+    result, _ = inspect_inputs(media=media, uefi_code=uefi_code, uefi_vars=uefi_vars, retain_template=False)
+    return result
+
+
+def inspect_inputs(
+    *, media: tuple[str, str], uefi_code: tuple[str, str], uefi_vars: tuple[str, str], retain_template: bool,
+) -> tuple[dict[str, object], bytes]:
+    """Optionally retain the bounded variable template from the same verified descriptor."""
+    template = b""
     budget = Budget(uuid4().hex, monotonic() + 600)
     try:
         directory_flags, file_flags = _linux_flags()
@@ -68,6 +78,10 @@ def verify_windows_inputs(
                 digest = _hash_file(fd, info.st_size, check_budget=budget.check)
                 if digest != pins[role].sha256:
                     raise ConfigurationError(f"Windows {role} SHA-256 mismatch")
+                if role == "uefi_vars" and retain_template:
+                    template = os.pread(fd, info.st_size, 0)
+                    if len(template) != info.st_size or sha256(template).hexdigest() != digest:
+                        raise ConfigurationError("UEFI template changed during inspection")
                 inputs[role] = {"sha256": digest, "bytes": info.st_size}
 
             for role, (chain, name, fd, info) in held.items():
@@ -84,4 +98,4 @@ def verify_windows_inputs(
         raise ConfigurationError("Windows input verification timed out") from None
     except (BootArtifactError, OSError):
         raise ConfigurationError("Windows input verification requires protected Linux files and valid pins") from None
-    return {"ok": True, "execution_allowed": False, "guest_started": False, "inputs": inputs}
+    return {"ok": True, "execution_allowed": False, "guest_started": False, "inputs": inputs}, template

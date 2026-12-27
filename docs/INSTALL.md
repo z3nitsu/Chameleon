@@ -157,6 +157,22 @@ chameleon windows verify-deployment \
 
 Both commands are offline. Neither allocates storage, starts a VM, checks host support nor grants execution authority. See the [deployment trust boundary](THREAT_MODEL.md#assets-and-trust-boundaries).
 
+### Prepare Windows installation storage
+
+On Linux, supply the [pinned deployment](#plan-a-disconnected-windows-deployment) and all three staged inputs. Choose a new destination under an existing operator-owned mode `0700` directory. Use canonical absolute paths. Keep the receipt outside the state directory.
+
+```sh
+chameleon windows prepare-install "$NEW_STATE" \
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --media "$INSTALL_IMAGE" --uefi-code "$UEFI_CODE" --uefi-vars "$UEFI_VARS"
+```
+
+The command rechecks the input bytes and creates a mode `0700` directory with two independent, writable mode `0600` files. It verifies that `disk.raw` reads as zeros at the planned logical length and that `uefi-vars.fd` matches the original template. The receipt includes the size and SHA-256 of each file and the deployment digest. The disk can be sparse. Ensure the destination has capacity for the full logical size. The command reads the complete disk even when few storage blocks are allocated.
+
+An existing destination is never replaced. If storage fails, preserve any private `.chameleon-cold-*` staging directory or unconfirmed destination. Retry with a new destination. Do not reuse a partial copy.
+
+This step prepares storage only. The receipt reports `tpm_initialized: false`, `guest_started: false` and `execution_allowed: false`. The directory cannot serve as a cold snapshot. Initializing a private software TPM, installing Windows, checking live isolation and qualifying guest collection remain separate operations.
+
 ### Capture and restore a powered-off Windows guest
 
 Use the Linux CLI as an unprivileged operator. Confirm independently that the VM is powered off, its software TPM has shut down cleanly and no process can change its storage. A paused or suspended machine does not meet this requirement. Keep the original files, snapshot, restored state and receipts private. The commands never boot a machine.

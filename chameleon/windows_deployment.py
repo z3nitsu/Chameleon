@@ -12,7 +12,7 @@ from uuid import UUID
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
 from .operator_files import read_operator_file
-from .windows_inputs import INPUT_LIMITS, verify_windows_inputs
+from .windows_inputs import INPUT_LIMITS, inspect_inputs, verify_windows_inputs
 
 
 MAX_DISK_BYTES = 256 * 1024**3
@@ -108,12 +108,22 @@ def verify_deployment(
     path: Path, expected_sha256: str, *, media: str, uefi_code: str, uefi_vars: str,
 ) -> dict:
     """Reopen all three files supplied by the operator and compare sizes as well as digests."""
+    receipt, _ = inspect_deployment(
+        path, expected_sha256, media=media, uefi_code=uefi_code, uefi_vars=uefi_vars, retain_template=False,
+    )
+    return receipt
+
+
+def inspect_deployment(
+    path: Path, expected_sha256: str, *, media: str, uefi_code: str, uefi_vars: str, retain_template: bool,
+) -> tuple[dict, bytes]:
     receipt = read_deployment(path, expected_sha256)
     inputs = receipt["deployment"]["inputs"]
-    checked = verify_windows_inputs(
+    checked, template = inspect_inputs(
+        retain_template=retain_template,
         media=(media, inputs["media"]["sha256"]), uefi_code=(uefi_code, inputs["uefi_code"]["sha256"]),
         uefi_vars=(uefi_vars, inputs["uefi_vars"]["sha256"]),
     )
     if checked["inputs"] != inputs:
         raise ConfigurationError("Windows deployment input lengths differ")
-    return receipt
+    return receipt, template

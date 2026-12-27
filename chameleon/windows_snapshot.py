@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Capture and restore private, powered-off Windows machine state on Linux."""
+"""Prepare, capture and restore private, powered-off Windows machine state on Linux."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
@@ -17,7 +19,7 @@ from .config import ConfigurationError
 from .controller import Budget
 from .evidence_manifest import canonical_json
 from .linux_file_publication import rename_noreplace
-from .windows_deployment import MAX_DISK_BYTES, read_deployment, require_operator
+from .windows_deployment import MAX_DISK_BYTES, inspect_deployment, read_deployment, require_operator
 from .windows_inputs import INPUT_LIMITS
 
 
@@ -99,6 +101,15 @@ def _open_state(stack: ExitStack, directory: int, flags: int, mode: int, *, capt
     return files
 
 
+def _write_bytes(fd: int, data: bytes, budget: Budget) -> None:
+    pending = memoryview(data)
+    while pending:
+        budget.check()
+        written = os.write(fd, pending)
+        _require(0 < written <= len(pending))
+        pending = pending[written:]
+
+
 def _copy(source: _File, fd: int, budget: Budget) -> None:
     os.lseek(source.fd, 0, os.SEEK_SET)
     remaining = source.info.st_size
@@ -110,45 +121,65 @@ def _copy(source: _File, fd: int, budget: Budget) -> None:
         if data.count(0) == len(data):
             os.lseek(fd, len(data), os.SEEK_CUR)
             continue
-        pending = memoryview(data)
-        while pending:
-            budget.check()
-            written = os.write(fd, pending)
-            _require(0 < written <= len(pending))
-            pending = pending[written:]
+        _write_bytes(fd, data, budget)
     _require(not os.read(source.fd, 1))
     os.ftruncate(fd, source.info.st_size)
 
 
+@dataclass(frozen=True)
+class _Output:
+    size: int
+    fill: Callable[[int], None]
+    expected_sha256: str | None  # A new sparse disk must read back entirely as zeros.
+
+
+def _blank_digest(file: _File, budget: Budget) -> str:
+    os.lseek(file.fd, 0, os.SEEK_SET)
+    digest = sha256()
+    remaining = file.info.st_size
+    while remaining:
+        budget.check()
+        block = os.read(file.fd, min(remaining, _CHUNK))
+        if not block or block.count(0) != len(block):
+            raise ConfigurationError("New Windows disk failed the blank disk check")
+        digest.update(block)
+        remaining -= len(block)
+    _require(not os.read(file.fd, 1))
+    return digest.hexdigest()
+
+
 def _write_file(
-    stack: ExitStack, directory: int, flags: int, name: str, source: _File, mode: int, budget: Budget,
+    stack: ExitStack, directory: int, flags: int, name: str, output: _Output, mode: int,
 ) -> _File:
     fd = _open(stack, directory, name, (flags & ~os.O_ACCMODE) | os.O_RDWR | os.O_CREAT | os.O_EXCL)
     initial = os.fstat(fd)
     _require(stat.S_ISREG(initial.st_mode) and initial.st_uid == os.geteuid() and initial.st_nlink == 1
              and initial.st_dev == os.fstat(directory).st_dev and initial.st_size == 0
              and stat.S_IMODE(initial.st_mode) == 0o600)
-    _copy(source, fd, budget)
+    output.fill(fd)
     if mode == 0o400:
         os.fchmod(fd, mode)
     os.fsync(fd)
     final = os.fstat(fd)
-    _require(os.path.samestat(initial, final) and final.st_size == source.info.st_size and final.st_nlink == 1
+    _require(os.path.samestat(initial, final) and final.st_size == output.size and final.st_nlink == 1
              and final.st_uid == initial.st_uid and stat.S_IMODE(final.st_mode) == mode)
     return _File(fd, final)
 
 
 def _publish(
-    stack: ExitStack, destination: PurePosixPath, mode: int, source: list[boot._Directory],
-    files: dict[str, _File], hashes: dict[str, str], budget: Budget,
-) -> None:
+    stack: ExitStack, destination: PurePosixPath, mode: int, outputs: dict[str, _Output], budget: Budget,
+    *, source: tuple[list[boot._Directory], dict[str, _File]] | None = None,
+) -> dict[str, dict]:
+    """Publish a new machine directory only after reading every file back through its own descriptor."""
     import fcntl
 
     dirs, flags = boot._linux_flags()
     parents = boot._directory_chain(str(destination.parent), os.geteuid(), dirs, stack)
     parent = parents[-1]
     _require(stat.S_IMODE(parent.initial.st_mode) == 0o700)
-    _require(not any(os.path.samestat(item.initial, source[-1].initial) for item in parents))
+    if source is not None:
+        chain, originals = source
+        _require(not any(os.path.samestat(item.initial, chain[-1].initial) for item in parents))
     fcntl.flock(parent.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         boot._entry_stat(destination.name, parent.fd)
@@ -161,8 +192,8 @@ def _publish(
         free, inodes, unit = _available(parent.fd)
     except ConfigurationError:
         raise ConfigurationError("Cannot confirm writable capacity for Windows machine state") from None
-    required = sum((files[name].info.st_size + unit - 1) // unit * unit for name in _LIMITS)
-    if free < required + unit or inodes < len(_LIMITS) + 1:
+    required = sum((output.size + unit - 1) // unit * unit for output in outputs.values())
+    if free < required + unit or inodes < len(outputs) + 1:
         raise ConfigurationError("Insufficient space or inodes for a private Windows state copy")
 
     temporary = _STAGING + uuid4().hex
@@ -180,14 +211,23 @@ def _publish(
         boot._check_chain(parents, exact_private=False)
         _require(boot._identity(created) == boot._identity(boot._entry_stat(name, parent.fd)))
         _check_set(directory, copies)
-        _check_set(source[-1].fd, files)
-        boot._check_chain(source)
+        if source is not None:
+            _check_set(chain[-1].fd, originals)
+            boot._check_chain(chain)
         budget.check()
 
     recheck(temporary)
-    for name in _LIMITS:
-        copies[name] = _write_file(stack, directory, flags, name, files[name], mode, budget)
-        _require(copies[name].digest(budget) == hashes[name])
+    inventory = {}
+    for name, output in outputs.items():
+        budget.check()
+        item = copies[name] = _write_file(stack, directory, flags, name, output, mode)
+        if output.expected_sha256 is None:
+            _require(name == "disk.raw" and source is None)
+            digest = _blank_digest(item, budget)
+        else:
+            digest = item.digest(budget)
+            _require(digest == output.expected_sha256)
+        inventory[name] = {"bytes": item.info.st_size, "sha256": digest}
     os.fsync(directory)
     recheck(temporary)
     try:
@@ -196,6 +236,36 @@ def _publish(
         recheck(destination.name)
     except (OSError, boot.BootArtifactError, ConfigurationError):
         raise ConfigurationError("Windows state publication unconfirmed. Preserve both directories and verify before reuse") from None
+    return inventory
+
+
+def prepare_install(
+    destination: str, deployment: Path, deployment_sha256: str, *, media: str, uefi_code: str, uefi_vars: str,
+) -> dict[str, object]:
+    """Stage a fresh disk and writable firmware variables without creating a TPM or a VM."""
+    target = _path(destination)
+    receipt, template = inspect_deployment(
+        deployment, deployment_sha256, media=media, uefi_code=uefi_code, uefi_vars=uefi_vars, retain_template=True,
+    )
+    plan = receipt["deployment"]
+    size = plan["disk_bytes"]
+    budget = Budget(uuid4().hex, monotonic() + 7200)
+    outputs = {
+        "disk.raw": _Output(size, lambda fd: os.ftruncate(fd, size), None),
+        "uefi-vars.fd": _Output(len(template), partial(_write_bytes, data=template, budget=budget),
+                                plan["inputs"]["uefi_vars"]["sha256"]),
+    }
+    try:
+        with ExitStack() as stack:
+            inventory = _publish(stack, target, 0o600, outputs, budget)
+    except TimeoutError:
+        raise ConfigurationError("Windows installation preparation timed out. Preserve private staging files") from None
+    except (boot.BootArtifactError, OSError):
+        raise ConfigurationError("Cannot prepare Windows storage on Linux. Preserve private staging files") from None
+    return {
+        "ok": True, "schema_version": 1, "kind": "windows-install-storage", "deployment_sha256": deployment_sha256,
+        "files": inventory, "tpm_initialized": False, "guest_started": False, "execution_allowed": False,
+    }
 
 
 def windows_snapshot(
@@ -246,7 +316,11 @@ def windows_snapshot(
             if not capture and snapshot_sha256 != digest:
                 raise ConfigurationError("Windows state differs from the pinned snapshot or deployment")
             if target is not None:
-                _publish(stack, target, 0o400 if capture else 0o600, chain, files, hashes, budget)
+                outputs = {
+                    name: _Output(files[name].info.st_size, partial(_copy, files[name], budget=budget), hashes[name])
+                    for name in _LIMITS
+                }
+                _publish(stack, target, 0o400 if capture else 0o600, outputs, budget, source=(chain, files))
     except TimeoutError:
         raise ConfigurationError("Windows state operation timed out. Preserve private staging files") from None
     except (boot.BootArtifactError, OSError):
