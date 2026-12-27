@@ -1,5 +1,34 @@
 # Reviewed fixture candidates
 
+## Windows observation control
+
+[`windows_observation.c`](windows_observation.c) is a harmless x64 console fixture for a disposable, disconnected Windows desktop. Its source SHA-256 with LF endings is `22da2618aea63b76aa1b26b7e1d8eecc16d550912328f21752de692c831dbfb3`. The automated check builds the file twice, compares the executable digests, and uses simulated Sysmon records. Guest execution and collector coverage still require [live qualification](../docs/ROADMAP.md#v08-windows-guest-analysis).
+
+From the repository root in an x64 Visual Studio developer command prompt, run the build check without executing the guest program.
+
+```bat
+set "CHAMELEON_BUILD_WINDOWS_FIXTURE=1"
+python -B -m unittest discover -s tests -p test_windows_observation.py -v
+```
+
+For a private guest build, copy only the reviewed C file to a new private build directory. Use the same pinned MSVC toolset and Windows SDK in each build. Run the following commands in that directory. Retain the compiler version, input digest and independently reviewed output digest. Recheck the exact file with [Windows application inspection](../docs/INSTALL.md#inspect-a-reviewed-windows-application). Keep binaries and build records outside the source tree.
+
+```bat
+cl.exe /nologo /std:c17 /W4 /WX /O2 /MT /utf-8 windows_observation.c /link /Brepro /INCREMENTAL:NO advapi32.lib ws2_32.lib
+certutil -hashfile windows_observation.exe SHA256
+```
+
+Use only inside an authorized guest after external containment and collector readiness checks. Use a fresh restore per trial and a dedicated, unprivileged account. The working directory must be a private `ChameleonFixture` directory directly under a fixed drive root, without links, shares or concurrent writers. Require a hard controller deadline. The program accepts exactly one argument.
+
+| Condition | Expected observations |
+| --- | --- |
+| `--control` | Process start, creation of `chameleon-control.tmp`, a ten-byte write and deletion on close, creation of the volatile `HKCU\Software\ChameleonFixtureProbe` key in the 64-bit view, one five-byte UDP datagram between its own loopback sockets to port 43172, then exit |
+| `--changed` | The same actions plus creation, write and deletion of `chameleon-changed.tmp` before exit |
+
+The fixture refuses existing file names and fails if the registry key already exists. It leaves the volatile key for inspection until profile retirement. Retire the complete disposable copy even if an operation fails or is interrupted. Verify restoration independently.
+
+On success it emits one JSON line identifying the fixture and condition and exits with code 0. Exit codes 2 through 7 indicate arguments, working directory or control file, registry, loopback exchange, changed file and output failures respectively. An exit or receipt alone cannot prove cleanup or collection. A Sysmon configuration may omit loopback, deletion or other activity. [Match selected events to the reviewed image](../docs/EVIDENCE.md#check-the-recorded-process-against-a-reviewed-executable) and retain partial coverage. An extra observed file in one trace cannot prove its absence from another.
+
 ## Blackout smoke
 
 | Field | Value |
