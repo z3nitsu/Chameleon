@@ -2,6 +2,12 @@
 
 Use the [release gates](#release-gates) to qualify each deployment. The [five-world case study](CASE_STUDY.md) shows how to reproduce and interpret the measurements.
 
+## v0.6 differential analysis
+
+Use [campaigns](APPLICATIONS.md#run-a-comparison-campaign) to compare each machine against its own baseline. Repeat an unchanged control and a known service change at least three times each. Include an incomplete observation. Inspect process, file, DNS and HTTP findings in repetition order. Require run identities, original byte ranges, observed counts, complete denominators, missing coverage and the rules used to normalize each comparison.
+
+Verify that repeated requests with the same set of response codes can still differ in frequency or order. Preserve the distinction between request order, collector order and timestamps from different clocks. Test the [evidence graph](RESEARCH.md#browser-workspace) and exported comparisons against original records. Reject inconsistent manifest pins and report digests. A recorded sequence alone cannot establish why a change occurred.
+
 ## v0.5 network simulation
 
 Qualify [network providers](ARCHITECTURE.md#network-provider-contract) against their own scopes. From a clean install, validate each [topology schema](WORLDS.md#network-environments), check complete and limited adapters, and exercise [direct and proxy HTTP](WORLDS.md#local-enterprise-network-demonstration). Verify packet pins and reject mismatched ports, headers, instance identities and endpoint reads. In the browser, check the exported digest and the imported flow decisions.
