@@ -185,6 +185,14 @@ The provider builds paused QEMU arguments with no NIC, host display, serial cons
 
 This is a provider interface. The offline CLI does not launch Setup, install Windows or authorize an application run.
 
+### Restored Windows hardware
+
+Use the disk-only profile for a [fresh writable restore](#capture-and-restore-a-powered-off-windows-guest) of a version 2 snapshot. The controller must verify the deployment, firmware code and complete restored disk, variable store and TPM state under exclusive control before starting either process. Do not use Setup's blank-disk check on a restored guest.
+
+`RestoredProfile.from_deployment` in `chameleon.windows_installer` binds the machine settings to the firmware code, variable store, disk, QMP and TPM control descriptors. Its `qemu_arguments()` selects the SATA disk as the sole boot device and starts paused. No installation or answer image is accepted. The profile describes expected hardware and does not verify file contents.
+
+After checking the host processes, use `open_restored_monitor` in `chameleon.qemu_monitor`. It rejects installer profiles and requires exactly the firmware, variable and system disk nodes. Both Windows profiles reject events during QMP negotiation and repeat the hardware checks before the synchronous host approval callback. For a prelaunch inspection only, use `request_quit` while paused and confirm both processes have exited. A successful hardware check grants no permission to start a guest or run an application.
+
 ### Capture and restore a powered-off Windows guest
 
 Use the Linux CLI as an unprivileged operator. Confirm independently that the VM is powered off, its software TPM has shut down cleanly and no process can change its storage. A paused or suspended machine does not meet this requirement. Keep the original files, snapshot, restored state and receipts private. The commands never boot a machine.

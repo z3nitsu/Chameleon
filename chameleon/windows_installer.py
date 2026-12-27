@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""A disconnected Windows Setup profile and its expected QMP observations."""
+"""Disconnected Windows Setup and restored-disk profiles with closed QMP inventories."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +24,7 @@ _PCI = {
 
 def _require(condition: bool) -> None:
     if not condition:
-        raise ValueError("Unexpected Windows installer inventory")
+        raise ValueError("Unexpected Windows machine inventory")
 
 
 def _number(value: object, expected: int) -> bool:
@@ -84,10 +84,10 @@ class SetupDisc:
         _require(type(self.sha256) is str and re.fullmatch(r"[0-9a-f]{64}", self.sha256) is not None)
 
 
-@dataclass(frozen=True, slots=True)
-class InstallerProfile:
-    """Caller-owned, independently checked inputs for one paused Setup process."""
+class _WindowsProfile:
+    """Common device policy for two distinct, immutable Windows profiles."""
 
+    __slots__ = ()
     vm_uuid: str
     machine: str
     vcpus: int
@@ -95,59 +95,38 @@ class InstallerProfile:
     disk_bytes: int
     code_bytes: int
     vars_bytes: int
-    media_bytes: int
     code_fd: int
     vars_fd: int
     disk_fd: int
-    media_fd: int
     monitor_fd: int
     tpm_fd: int
-    answer: SetupDisc | None = None
 
-    @classmethod
-    def from_deployment(
-        cls, path: Path, deployment_sha256: str, *, code_fd: int, vars_fd: int, disk_fd: int, media_fd: int,
-        monitor_fd: int, tpm_fd: int,
-    ) -> "InstallerProfile":
-        """Bind a reviewed post-install plan to temporary installer descriptors."""
-        plan = read_deployment(path, deployment_sha256)["deployment"]
-        return cls._from_plan(
-            plan, code_fd=code_fd, vars_fd=vars_fd, disk_fd=disk_fd, media_fd=media_fd,
-            monitor_fd=monitor_fd, tpm_fd=tpm_fd,
-        )
-
-    @classmethod
-    def _from_plan(
-        cls, plan: dict, *, code_fd: int, vars_fd: int, disk_fd: int, media_fd: int, monitor_fd: int, tpm_fd: int,
-    ) -> "InstallerProfile":
-        files = plan["inputs"]
-        return cls(
-            plan["vm_uuid"], plan["machine"], plan["vcpus"], plan["memory_mib"], plan["disk_bytes"],
-            files["uefi_code"]["bytes"], files["uefi_vars"]["bytes"], files["media"]["bytes"],
-            code_fd, vars_fd, disk_fd, media_fd, monitor_fd, tpm_fd,
-        )
+    def _optical(self) -> tuple[tuple[str, str, int, int], ...]:
+        return ()
 
     def __post_init__(self) -> None:
         _Machine(self.vm_uuid, self.machine, self.vcpus, self.memory_mib, self.disk_bytes)
-        for size, role in ((self.code_bytes, "uefi_code"), (self.vars_bytes, "uefi_vars"), (self.media_bytes, "media")):
-            _require(type(size) is int and 0 < size <= INPUT_LIMITS[role])
-        _require(self.media_bytes % 2048 == 0 and self.code_bytes % 512 == self.vars_bytes % 512 == 0)
-        fds = (self.code_fd, self.vars_fd, self.disk_fd, self.media_fd, self.monitor_fd, self.tpm_fd)
-        if self.answer is not None:
-            _require(type(self.answer) is SetupDisc)
-            fds = (*fds, self.answer.fd)
+        for size, role in ((self.code_bytes, "uefi_code"), (self.vars_bytes, "uefi_vars")):
+            _require(type(size) is int and 0 < size <= INPUT_LIMITS[role] and size % 512 == 0)
+        fds = [self.code_fd, self.vars_fd, self.disk_fd, self.monitor_fd, self.tpm_fd]
+        for _, _, fd, size in self._optical():
+            _require(type(size) is int and 0 < size <= INPUT_LIMITS["media"] and size % 2048 == 0)
+            fds.append(fd)
         _require(all(type(fd) is int and 3 <= fd < 2**31 for fd in fds) and len(set(fds)) == len(fds))
 
     def qemu_arguments(self) -> tuple[str, ...]:
         """Return closed arguments. The caller separately pins and guards the executable."""
-        answer = ()
-        if self.answer is not None:
-            answer = (
-                "-drive", f"if=none,id=answer,media=cdrom,format=raw,readonly=on,file=/proc/self/fd/{self.answer.fd}",
-                "-device", "ide-cd,id=answerdvd,bus=ide.2,drive=answer",
-            )
+        drives = []
+        for bus, (name, device, fd, _) in enumerate(self._optical(), start=1):
+            first = ",bootindex=1" if bus == 1 else ""
+            drives.extend((
+                "-drive", f"if=none,id={name},media=cdrom,format=raw,readonly=on,file=/proc/self/fd/{fd}",
+                "-device", f"ide-cd,id={device},bus=ide.{bus},drive={name}{first}",
+            ))
+        label = "chameleon-setup" if drives else "chameleon-restored"
+        boot = 2 if drives else 1
         return (
-            "-S", "-nodefaults", "-no-user-config", "-name", "chameleon-setup", "-uuid", self.vm_uuid,
+            "-S", "-nodefaults", "-no-user-config", "-name", label, "-uuid", self.vm_uuid,
             "-machine", f"{self.machine},accel=kvm,smm=on,usb=off", "-cpu", "host",
             "-smp", f"{self.vcpus},sockets=1,cores={self.vcpus},threads=1", "-m", str(self.memory_mib),
             "-global", "driver=cfi.pflash01,property=secure,value=on",
@@ -160,10 +139,8 @@ class InstallerProfile:
             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file=/proc/self/fd/{self.code_fd}",
             "-drive", f"if=pflash,unit=1,format=raw,file=/proc/self/fd/{self.vars_fd}",
             "-drive", f"if=none,id=osdisk,format=raw,file=/proc/self/fd/{self.disk_fd}",
-            "-device", "ide-hd,id=system,bus=ide.0,drive=osdisk,bootindex=2",
-            "-drive", f"if=none,id=install,media=cdrom,format=raw,readonly=on,file=/proc/self/fd/{self.media_fd}",
-            "-device", "ide-cd,id=dvd,bus=ide.1,drive=install,bootindex=1",
-            *answer, "-nic", "none",
+            "-device", f"ide-hd,id=system,bus=ide.0,drive=osdisk,bootindex={boot}",
+            *drives, "-nic", "none",
         )
 
     def _check_storage(self, replies: dict) -> None:
@@ -171,10 +148,8 @@ class InstallerProfile:
             ("pflash0", "/machine/system.flash0", self.code_fd, self.code_bytes, True),
             ("pflash1", "/machine/system.flash1", self.vars_fd, self.vars_bytes, False),
             ("osdisk", "system", self.disk_fd, self.disk_bytes, False),
-            ("install", "dvd", self.media_fd, self.media_bytes, True),
         ]
-        if self.answer is not None:
-            expected.append(("answer", "answerdvd", self.answer.fd, self.answer.size, True))
+        expected.extend((*disc, True) for disc in self._optical())
         blocks = _index(replies["query-block"], "device", len(expected))
         nodes = _index(replies["query-named-block-nodes"], "node-name", 2 * len(expected))
         for name, device, fd, size, readonly in expected:
@@ -231,4 +206,93 @@ class InstallerProfile:
             _check_pci(replies["query-pci"])
             self._check_storage(replies)
         except (AttributeError, KeyError, TypeError, ValueError):
-            raise ValueError("Unexpected Windows installer inventory") from None
+            raise ValueError("Unexpected Windows machine inventory") from None
+
+
+@dataclass(frozen=True, slots=True)
+class InstallerProfile(_WindowsProfile):
+    """Caller-owned, independently checked inputs for one paused Setup process."""
+
+    vm_uuid: str
+    machine: str
+    vcpus: int
+    memory_mib: int
+    disk_bytes: int
+    code_bytes: int
+    vars_bytes: int
+    media_bytes: int
+    code_fd: int
+    vars_fd: int
+    disk_fd: int
+    media_fd: int
+    monitor_fd: int
+    tpm_fd: int
+    answer: SetupDisc | None = None
+
+    @classmethod
+    def from_deployment(
+        cls, path: Path, deployment_sha256: str, *, code_fd: int, vars_fd: int, disk_fd: int, media_fd: int,
+        monitor_fd: int, tpm_fd: int,
+    ) -> "InstallerProfile":
+        """Bind a reviewed post-install plan to temporary installer descriptors."""
+        plan = read_deployment(path, deployment_sha256)["deployment"]
+        return cls._from_plan(
+            plan, code_fd=code_fd, vars_fd=vars_fd, disk_fd=disk_fd, media_fd=media_fd,
+            monitor_fd=monitor_fd, tpm_fd=tpm_fd,
+        )
+
+    @classmethod
+    def _from_plan(
+        cls, plan: dict, *, code_fd: int, vars_fd: int, disk_fd: int, media_fd: int, monitor_fd: int, tpm_fd: int,
+    ) -> "InstallerProfile":
+        files = plan["inputs"]
+        return cls(
+            plan["vm_uuid"], plan["machine"], plan["vcpus"], plan["memory_mib"], plan["disk_bytes"],
+            files["uefi_code"]["bytes"], files["uefi_vars"]["bytes"], files["media"]["bytes"],
+            code_fd, vars_fd, disk_fd, media_fd, monitor_fd, tpm_fd,
+        )
+
+    def _optical(self) -> tuple[tuple[str, str, int, int], ...]:
+        drives = (("install", "dvd", self.media_fd, self.media_bytes),)
+        if self.answer is None:
+            return drives
+        _require(type(self.answer) is SetupDisc)
+        return (*drives, ("answer", "answerdvd", self.answer.fd, self.answer.size))
+
+
+@dataclass(frozen=True, slots=True)
+class RestoredProfile(_WindowsProfile):
+    """Caller-owned, independently checked inputs for a disk-only, paused restore."""
+
+    vm_uuid: str
+    machine: str
+    vcpus: int
+    memory_mib: int
+    disk_bytes: int
+    code_bytes: int
+    vars_bytes: int
+    code_fd: int
+    vars_fd: int
+    disk_fd: int
+    monitor_fd: int
+    tpm_fd: int
+
+    @classmethod
+    def from_deployment(
+        cls, path: Path, deployment_sha256: str, *, code_fd: int, vars_fd: int, disk_fd: int,
+        monitor_fd: int, tpm_fd: int,
+    ) -> "RestoredProfile":
+        """Select the post-install hardware. The controller separately verifies the snapshot."""
+        plan = read_deployment(path, deployment_sha256)["deployment"]
+        return cls._from_plan(plan, code_fd=code_fd, vars_fd=vars_fd, disk_fd=disk_fd,
+                              monitor_fd=monitor_fd, tpm_fd=tpm_fd)
+
+    @classmethod
+    def _from_plan(
+        cls, plan: dict, *, code_fd: int, vars_fd: int, disk_fd: int, monitor_fd: int, tpm_fd: int,
+    ) -> "RestoredProfile":
+        files = plan["inputs"]
+        return cls(
+            plan["vm_uuid"], plan["machine"], plan["vcpus"], plan["memory_mib"], plan["disk_bytes"],
+            files["uefi_code"]["bytes"], files["uefi_vars"]["bytes"], code_fd, vars_fd, disk_fd, monitor_fd, tpm_fd,
+        )

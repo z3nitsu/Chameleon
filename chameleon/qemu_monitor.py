@@ -17,7 +17,7 @@ from .config import ConfigurationError, decode_json_object
 from .controller import Budget, RunCancelled
 
 if TYPE_CHECKING:
-    from .windows_installer import InstallerProfile
+    from .windows_installer import InstallerProfile, RestoredProfile
 
 
 _MAX_RECORD_BYTES = 16 * 1024
@@ -135,7 +135,8 @@ class _QmpMonitor:
         self._received = bytearray()
         self._request_id = 0
         self._guarded_start = False
-        self._installer: InstallerProfile | None = None
+        self._windows: InstallerProfile | RestoredProfile | None = None
+        self._event_seen = False
         self._start_invalidated = False
 
     def _close(self) -> None:
@@ -260,8 +261,9 @@ class _QmpMonitor:
         if events == _MAX_EVENTS_PER_COMMAND:
             raise QmpMonitorError("QMP command exceeds its asynchronous event limit")
         _check_event(message)
-        if self._installer is not None and not self._start_invalidated:
-            raise QmpMonitorError("Unexpected QMP event before installer first start")
+        self._event_seen = True
+        if self._windows is not None and not self._start_invalidated:
+            raise QmpMonitorError("Unexpected QMP event before Windows first start")
         if message["event"] in ("RESUME", "STOP", "RESET", "SHUTDOWN", "SUSPEND", "WAKEUP"):
             self._start_invalidated = True
         return events + 1
@@ -293,7 +295,7 @@ class _QmpMonitor:
     def require_diskless_q35(self, budget: Budget) -> None:
         """Require just the Q35 host, ISA, SATA and SMBus controllers on bus zero."""
         with self._operation(budget):
-            if self._installer is not None:
+            if self._windows is not None:
                 raise QmpMonitorError("QMP first-start profile already selected")
             if self._status(budget).status != "prelaunch" or self._request(_Command.QUERY_BLOCK, budget) != []:
                 raise QmpMonitorError("Expected a prelaunch guest without block devices")
@@ -319,36 +321,49 @@ class _QmpMonitor:
             self._require_quiet_prelaunch()
             self._guarded_start = True
 
-    def _check_installer(self, profile: "InstallerProfile", budget: Budget) -> None:
-        from .windows_installer import INSTALLER_QUERIES, InstallerProfile
+    def _check_windows(self, profile: "InstallerProfile | RestoredProfile", budget: Budget) -> None:
+        from .windows_installer import INSTALLER_QUERIES
 
-        if self._start_invalidated or type(profile) is not InstallerProfile or self._status(budget).status != "prelaunch":
-            raise QmpMonitorError("Expected a paused Windows installer profile")
+        if self._start_invalidated or self._event_seen or self._status(budget).status != "prelaunch":
+            raise QmpMonitorError("Expected a quiet Windows guest in prelaunch")
         replies = {name: self._request(_Command(name), budget) for name in INSTALLER_QUERIES}
         try:
             profile.check_inventory(replies)
         except ValueError:
-            raise QmpMonitorError("Unexpected Windows installer inventory") from None
+            raise QmpMonitorError("Unexpected Windows machine inventory") from None
         if self._status(budget).status != "prelaunch":
-            raise QmpMonitorError("Windows installer left prelaunch during inspection")
+            raise QmpMonitorError("Windows machine left prelaunch during inspection")
         self._require_quiet_prelaunch()
 
-    def require_windows_installer(self, profile: "InstallerProfile", budget: Budget) -> None:
-        """Bind this stream to one disconnected installer and check the paused devices."""
+    def _require_windows(
+        self, profile: "InstallerProfile | RestoredProfile", budget: Budget, *, restored: bool,
+    ) -> None:
+        from .windows_installer import InstallerProfile, RestoredProfile
+
         with self._operation(budget):
             if self._guarded_start:
                 raise QmpMonitorError("QMP first-start profile already selected")
-            self._installer = profile
-            self._check_installer(profile, budget)
+            if type(profile) is not (RestoredProfile if restored else InstallerProfile):
+                raise QmpMonitorError("Unexpected Windows first-start profile")
+            self._windows = profile
+            self._check_windows(profile, budget)
             self._guarded_start = True
+
+    def require_windows_installer(self, profile: "InstallerProfile", budget: Budget) -> None:
+        """Bind this stream to one disconnected installer and check the paused devices."""
+        self._require_windows(profile, budget, restored=False)
+
+    def require_windows_restore(self, profile: "RestoredProfile", budget: Budget) -> None:
+        """Bind this stream to one disconnected restore with no optical drives."""
+        self._require_windows(profile, budget, restored=True)
 
     def resume_paused(self, budget: Budget, *, before_continue: Callable[[], bool | None] | None = None) -> None:
         """Recheck guarded guests immediately before the one permitted first start."""
         with self._operation(budget):
-            if self._installer is not None:
+            if self._windows is not None:
                 if not callable(before_continue):
-                    raise QmpMonitorError("Installer first start requires a host preflight callback")
-                self._check_installer(self._installer, budget)
+                    raise QmpMonitorError("Windows first start requires a host preflight callback")
+                self._check_windows(self._windows, budget)
             else:
                 status = self._status(budget)
                 if self._guarded_start and status.status != "prelaunch":
@@ -359,12 +374,12 @@ class _QmpMonitor:
                 if self._guarded_start:
                     self._require_quiet_prelaunch()
                 result = before_continue()
-                if self._installer is not None and result is not True:
+                if self._windows is not None and result is not True:
                     from inspect import iscoroutine
 
                     if iscoroutine(result):
                         result.close()
-                    raise QmpMonitorError("Installer host preflight did not explicitly approve first start")
+                    raise QmpMonitorError("Windows host preflight did not explicitly approve first start")
             self._expect_empty_ack(_Command.CONTINUE, budget)
 
     def request_quit(self, budget: Budget) -> None:
@@ -424,4 +439,17 @@ def open_installer_monitor(
         channel, expected_version=expected_version, budget=budget, operator_authorized=operator_authorized,
     ) as monitor:
         monitor.require_windows_installer(profile, budget)
+        yield monitor
+
+
+@contextmanager
+def open_restored_monitor(
+    channel: socket.socket, *, profile: "RestoredProfile", expected_version: tuple[int, int, int],
+    budget: Budget, operator_authorized: bool,
+) -> Iterator[_QmpMonitor]:
+    """Inspect a paused disk-only restore after independent host and snapshot verification."""
+    with open_qmp_monitor(
+        channel, expected_version=expected_version, budget=budget, operator_authorized=operator_authorized,
+    ) as monitor:
+        monitor.require_windows_restore(profile, budget)
         yield monitor
