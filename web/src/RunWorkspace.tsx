@@ -36,6 +36,7 @@ type View = keyof typeof views;
 
 export type PinnedEvidenceSelection = {
   syntheticDemo?: boolean;
+  campaignReplayEligible?: boolean;
   runId: string;
   manifestSha256: string;
   source: EvidenceSource;
@@ -343,9 +344,10 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const [history, setHistory] = useState([0]);
   const [retry, setRetry] = useState(0);
   const [rawRetry, setRawRetry] = useState(0);
-  const [replayRequest, setReplayRequest] = useState<{ client: ResearchClient; manifestSha256: string }>();
   const [lineageRequest, setLineageRequest] = useState<{ client: ResearchClient; selection: ReplayLineageSelection }>();
   const [selection, setSelection] = useState<{ client: ResearchClient; id: string | undefined; event?: Observation }>({ client, id: focusEventId });
+  const replayAnchor = pin ? selection : undefined;
+  const [replayRequest, setReplayRequest] = useState<{ client: ResearchClient; manifestSha256: string; anchor: typeof replayAnchor }>();
   const opener = useRef<HTMLButtonElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const inspector = useRef<HTMLElement>(null);
@@ -402,10 +404,14 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
     }
     return { raw, observation };
   } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin, linkedEvent]);
+  const replaySource = !syntheticDemo && (pin
+    ? pin.source === 'primary' && pin.campaignReplayEligible && 'eventId' in pin
+    : run?.availability === 'sealed' && run.exit_code != null);
   const fetchReplay = useMemo<Request<ReplayPlan> | null>(() => (
-    !pin && !syntheticDemo && canReadEvidence && replayRequest?.client === client && replayRequest.manifestSha256 === manifestSha256
+    replaySource && replayRequest?.client === client && replayRequest.manifestSha256 === manifestSha256
+      && replayRequest.anchor === replayAnchor
       ? signal => client.prepareReplay(runId, signal, replayRequest.manifestSha256) : null
-  ), [client, runId, pin, syntheticDemo, canReadEvidence, manifestSha256, replayRequest]);
+  ), [client, runId, replaySource, manifestSha256, replayRequest, replayAnchor]);
   const lineageSelection = useMemo<ReplayLineageSelection | undefined>(() => {
     if (pin || run?.availability !== 'sealed' || run.outcome !== 'completed' || run.exit_code == null
         || !run.manifest_sha256 || !run.replay_of || !run.replay_source_manifest_sha256) return undefined;
@@ -433,7 +439,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const outcome = page?.outcome ?? run?.outcome;
   const cleanup = page?.cleanup ?? run?.cleanup;
   const evidence = page?.evidence_status ?? run?.evidence_status;
-  const canReplay = !syntheticDemo && outcome === 'completed' && cleanup === 'verified' && evidence === 'complete' && run?.exit_code != null;
+  const canReplay = replaySource && outcome === 'completed' && cleanup === 'verified' && evidence === 'complete'
+    && (!pin || (selectedId === focusEventId && rawResult.phase === 'ready'));
   const kinds: readonly EventKind[] = views[view];
   const processRelations = view === 'Processes' && page ? observedProcesses(page.events, !eventType) : undefined;
   const term = search.trim().toLowerCase();
@@ -471,12 +478,12 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   return <section className="panel run-workspace" aria-label="Run evidence">
     <header className="section-head run-heading">
       <div><h2 ref={heading} tabIndex={-1}>Run evidence</h2><p className="mono subtle">{runId}</p></div>
-      {!pin && (worldSha256 || canReplay || lineageSelection) && <div className="toolbar">
+      {(worldSha256 || canReplay || lineageSelection) && <div className="toolbar">
         {worldSha256 && <button className="button" type="button" onClick={() => onOpenWorld({
           runId, worldSha256, source: 'primary',
         })}>Open recorded world</button>}
         {canReplay && manifestSha256 && <button className="button" type="button" disabled={replayResult.phase === 'loading'}
-          onClick={() => setReplayRequest({ client, manifestSha256 })}>
+          onClick={() => setReplayRequest({ client, manifestSha256, anchor: replayAnchor })}>
           {replayResult.phase === 'loading' ? 'Preparing replay…' : 'Prepare replay'}
         </button>}
         {lineageSelection && <button className="button" type="button" disabled={lineageResult.phase === 'loading'}

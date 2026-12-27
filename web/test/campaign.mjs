@@ -204,6 +204,36 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     const inspector = page.getByRole('region', { name: 'Selected evidence' });
     await inspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
     assert.equal(await inspector.locator('pre.run-preview-text:visible').textContent(), span.toString('utf8'));
+
+    const replayPath = '/api/v1/replay/prepare';
+    const prepareReplay = async () => {
+      const pending = page.waitForResponse(reply => new URL(reply.url()).pathname === replayPath
+        && reply.request().method() === 'POST');
+      await button('Prepare replay').click();
+      const reply = await pending;
+      assert.equal(reply.status(), 200);
+      assert.deepEqual(reply.request().postDataJSON(), { run_id: run.run_id, manifest_sha256: run.manifest_sha256 });
+    };
+    const other = runs.find(item => item.manifest_sha256 !== run.manifest_sha256);
+    await page.route(url => url.pathname === replayPath, async route => {
+      const reply = await route.fetch();
+      const altered = await reply.json();
+      altered.source_manifest_sha256 = other.manifest_sha256;
+      await route.fulfill({ response: reply, json: altered });
+    }, { times: 1 });
+    await prepareReplay();
+    await page.getByRole('alert').filter({ hasText: 'The replay plan does not match the selected source evidence.' }).waitFor();
+    assert.equal(await button('Export plan').count(), 0);
+    await prepareReplay();
+    const [planDownload] = await Promise.all([page.waitForEvent('download'), button('Export plan').click()]);
+    const replay = JSON.parse(await readFile(await planDownload.path(), 'utf8'));
+    assert.equal(replay.scope, 'preparation-only');
+    assert.equal(replay.source_experiment_id, run.run_id);
+    assert.equal(replay.source_manifest_sha256, run.manifest_sha256);
+    await inspector.getByRole('button', { name: 'Close', exact: true }).click();
+    assert.equal(await button('Prepare replay').count(), 0);
+    assert.equal(await button('Export plan').count(), 0);
+
     await button('Campaigns').click();
     await text(expected).waitFor();
     await button('Refresh records').click();

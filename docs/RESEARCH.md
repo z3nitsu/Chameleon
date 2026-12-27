@@ -292,6 +292,8 @@ Once the controller publishes the index, enter the **Campaign SHA-256** saved in
 
 Under **Cross-world comparisons**, select a pair. For more than two comparisons, choose **Machine** and **Candidate condition**, review both network policies and select **Inspect comparison**. Changing either selection clears the previous report. The workspace recomputes the selected comparison and checks its digest and cohort manifest pins before showing findings, network observations and links to original evidence. A verified snapshot describes the collection at verification time. Use **Refresh records** to discard it and repeat verification after any change. Launch, cancellation and recovery stay in the CLI.
 
+To prepare a replay of one campaign run, follow a finding to its original observation. For a completed run with a recorded exit code, verified cleanup and complete required evidence, select **Prepare replay** in **Run evidence**, then **Export plan**. This uses the primary run ID and manifest digest from the verified comparison. Check `source_experiment_id` and `source_manifest_sha256` in the download. The plan records the inputs for one run. It grants no permission to launch guests or repeat a schedule.
+
 ### World study
 
 Use **World study** to reopen a [version 1 repeatability plan](COMPARISON.md#verify-recorded-repeatability-across-worlds). Start the service with the root containing the Blackout controls. If the connected runs share a second root, add `--candidate-root` when serving and select **Candidate evidence root** under **Connected runs**. The CLI can also read a different root for each world.

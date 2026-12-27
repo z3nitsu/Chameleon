@@ -213,6 +213,16 @@ function Comparisons({ client, record, onEvidence }: Pick<Props, 'client' | 'onE
     }
   }
 
+  function openEvidence(selection: PinnedEvidenceSelection) {
+    if (!document) return;
+    const { baseline, candidate } = document.report;
+    const eligible = [...baseline.runs, ...candidate.runs].some(run =>
+      run.experiment_id === selection.runId && run.manifest_sha256 === selection.manifestSha256
+      && run.outcome === 'completed' && run.cleanup === 'verified'
+      && run.evidence_status === 'complete' && Number.isInteger(run.exit_code));
+    onEvidence({ ...selection, campaignReplayEligible: eligible });
+  }
+
   return <div className="compare-workspace">
     <section className="panel campaign-comparisons">
       <h2>Cross-world comparisons</h2>
@@ -230,7 +240,7 @@ function Comparisons({ client, record, onEvidence }: Pick<Props, 'client' | 'onE
       {document && <p>Verified report <code>{document.sha256}</code></p>}
     </section>
     {document && <ComparisonResults key={document.sha256} client={client} report={document.report}
-      candidateSource="primary" onEvidence={onEvidence} onExport={() => downloadReport(document, 'comparison')} />}
+      candidateSource="primary" onEvidence={openEvidence} onExport={() => downloadReport(document, 'comparison')} />}
   </div>;
 }
 
