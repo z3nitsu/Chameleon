@@ -20,6 +20,8 @@ certutil -hashfile windows_observation.exe SHA256
 
 Use only inside an authorized guest after external containment and collector readiness checks. Use a fresh restore per trial and a dedicated, unprivileged account. The working directory must be a private `ChameleonFixture` directory directly under a fixed drive root, without links, shares or concurrent writers. Require a hard controller deadline. The program accepts exactly one argument.
 
+Keep a separate [pinned invocation record](../docs/EVIDENCE.md#verify-a-windows-invocation) for each condition. The two trials have the same executable digest. Check the expected argument and working directory against each selected Sysmon start before comparing observations.
+
 | Condition | Expected observations |
 | --- | --- |
 | `--control` | Process start, creation of `chameleon-control.tmp`, a ten-byte write and deletion on close, creation of the volatile `HKCU\Software\ChameleonFixtureProbe` key in the 64-bit view, one five-byte UDP datagram between its own loopback sockets to port 43172, then exit |

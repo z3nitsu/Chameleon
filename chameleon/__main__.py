@@ -1048,6 +1048,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.root, args.experiment_id, args.action, getattr(args, "event_id", None),
                     manifest_sha256=getattr(args, "manifest_sha256", None),
                     windows_application=getattr(args, "windows_application", None),
+                    windows_invocation=getattr(args, "windows_invocation", None),
                     windows_source=getattr(args, "windows_source", None), sequence=getattr(args, "sequence", None),
                 )
         elif args.command == "compare":
@@ -1219,6 +1220,8 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
     from .windows_bundle import import_windows_trace, preview_windows_import, select_source
     from .windows_trace import MAX_TRACE_BYTES
 
+    if args.windows_invocation and not args.windows_application:
+        raise ConfigurationError("A Windows invocation check requires --windows-application")
     context = read_local_input(args.context, limit=MAX_CONFIG_BYTES, label="Windows context")
     pin = args.context_sha256
     selection = {}
@@ -1238,6 +1241,11 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
             selection["trace_sha256"] = sha256(trace).hexdigest()
         else:
             trace = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
+        if args.windows_invocation is not None:
+            from .windows_bundle import check_sysmon_invocation
+
+            path, expected = args.windows_invocation
+            selection["invocation_check"] = check_sysmon_invocation(context, trace, pin, Path(path), expected)
         if args.action == "preview-windows-import":
             preview = preview_windows_import(context, trace, context_sha256=pin, sequence=args.sequence)
             return {"ok": True, **preview, **selection}
@@ -1255,6 +1263,7 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
 
 def _check_evidence(
     root: Path, experiment_id: str, action: str, event_id: str | None, *, manifest_sha256: str | None = None,
+    windows_invocation: list[str] | None = None,
     windows_application: list[str] | None = None, windows_source: list[str] | None = None, sequence: int | None = None,
 ) -> dict[str, object]:
     from .evidence import EvidenceBundle, EvidenceError, inspect_pending
@@ -1264,6 +1273,8 @@ def _check_evidence(
     try:
         if sequence is not None and windows_source is None:
             raise EvidenceError("Verifying a sequence requires an original Windows source")
+        if windows_invocation and not windows_application:
+            raise EvidenceError("A Windows invocation check requires --windows-application")
         if (windows_application or windows_source) and (action != "verify" or manifest_sha256 is None):
             raise EvidenceError("Verifying Windows inputs requires a pinned experiment manifest")
         if action == "pending":
@@ -1285,6 +1296,11 @@ def _check_evidence(
 
                 source_path, expected = windows_application
                 result["application_check"] = check_sysmon_application(bundle.manifest.run, Path(source_path), expected)
+            if windows_invocation is not None:
+                from .windows_bundle import check_retained_invocation
+
+                path, expected = windows_invocation
+                result["invocation_check"] = check_retained_invocation(bundle, Path(path), expected)
             if windows_source is not None:
                 from .windows_bundle import check_sysmon_source
 

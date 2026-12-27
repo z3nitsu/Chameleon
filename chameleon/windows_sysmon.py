@@ -115,9 +115,11 @@ def _operation(
     raise ValueError
 
 
-def parse_sysmon(raw: bytes, context: dict) -> tuple[Event, ...]:
+def parse_sysmon(
+    raw: bytes, context: dict, *, invocation: dict[str, str] | None = None,
+) -> tuple[Event, ...]:
     """Strict input for a single process. Do not filter during bundle verification."""
-    events, _ = _parse(raw, context, mixed=False)
+    events, _ = _parse(raw, context, mixed=False, invocation=invocation)
     return events
 
 
@@ -244,12 +246,16 @@ def _walk(raw: bytes, computer: str, trace_sha256: str, visit: Callable[[_Record
     parser.EndElementHandler = end
     try:
         parser.Parse(raw, True)
+    except EvidenceError:
+        raise
     except (expat.ExpatError, KeyError, ValueError):
         raise EvidenceError(f"Invalid Sysmon selection near record {records + 1}") from None
     return records
 
 
-def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...], int]:
+def _parse(
+    raw: bytes, context: dict, *, mixed: bool, invocation: dict[str, str] | None = None,
+) -> tuple[tuple[Event, ...], int]:
     computer, guid = validate_selection_context(context)
     views = context["registry_views"].copy()
     events: list[Event] = []
@@ -270,6 +276,10 @@ def _parse(raw: bytes, context: dict, *, mixed: bool) -> tuple[tuple[Event, ...]
             digest = _application_hash(fields["Hashes"])
             if digest is None or digest != context["application_sha256"]:
                 raise ValueError
+            if invocation is not None and any(
+                fields.get(name) != invocation[name] for name in ("Image", "CommandLine", "CurrentDirectory")
+            ):
+                raise EvidenceError("The selected Sysmon start does not match the reviewed Windows invocation")
             identity = pid, fields["Image"]
         elif kind == 1 or identity != (pid, fields["Image"]) or events[-1].event_type == EventType.PROCESS_EXIT:
             raise ValueError

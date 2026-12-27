@@ -19,7 +19,7 @@ _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
-    "--windows-application", "--application-sha256", "--windows-xml", "--windows-evtx",
+    "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
 }
 
 
@@ -794,6 +794,11 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     )
     verify.add_argument("--sequence", action=_Once, type=int,
                         help="Locate a Sysmon record in the supplied Windows source and the verified selection")
+    for operation in (preview, ingest, verify):
+        operation.add_argument(
+            "--windows-invocation", action=_Once, nargs=2, metavar=("PATH", "SHA256"),
+            help="Check the exact Sysmon start against a private launch record (requires --windows-application)",
+        )
     for operation in (preview, ingest, verify, lookup):
         operation.add_argument(
             "--windows-application", action=_Once, nargs=2, required=operation is lookup, metavar=("PATH", "SHA256"),

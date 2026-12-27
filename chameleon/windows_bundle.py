@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .events import Event, EventType
-from .evidence import EvidenceWriter
+from .evidence import EvidenceBundle, EvidenceWriter
 from .evidence_manifest import (
     MAX_EVENT_BYTES, MAX_EVENT_LOG_BYTES, WINDOWS_CONTEXT, WINDOWS_FIXTURE, WINDOWS_KINDS, WINDOWS_NOTICE, WINDOWS_TRACE,
     CoverageRecord, CoverageStatus,
@@ -106,6 +106,47 @@ def check_import_application(
     """Check the original pinned context before opening the trace or allocating evidence."""
     _, run, _ = _context(context, context_sha256, archive=archive)
     return check_sysmon_application(run, path, expected_sha256)
+
+
+def check_sysmon_invocation(
+    context: bytes, trace: bytes, context_sha256: str, path: Path, expected_sha256: str,
+) -> dict[str, object]:
+    """Compare the selected process start with a private, independently pinned launch record."""
+    from .windows_sysmon import parse_sysmon
+
+    data, _, _ = _context(context, context_sha256)
+    if data["schema_version"] != 2:
+        raise EvidenceError("Invocation checks require a Sysmon version 2 trace")
+    raw = read_local_input(path, limit=MAX_CONFIG_BYTES, label="Windows invocation")
+    if sha256(raw).hexdigest() != expected_sha256:
+        raise EvidenceError("Windows invocation differs from the expected SHA-256")
+    try:
+        record = decode_json_object(raw)
+    except ConfigurationError:
+        # A duplicate key can itself contain private input.
+        raise EvidenceError("Invalid Windows invocation JSON") from None
+    fields = {"Image": "image", "CommandLine": "command_line", "CurrentDirectory": "current_directory"}
+    if (
+        record.keys() != {"schema_version", "application_sha256", *fields.values()}
+        or type(record["schema_version"]) is not int or record["schema_version"] != 1
+        or record["application_sha256"] != data["application_sha256"]
+        or any(not isinstance(record[k], str) or record[k].strip() in ("", "-") for k in fields.values())
+    ):
+        raise EvidenceError("Invalid Windows invocation or mismatched application digest")
+    required = {name: record[key] for name, key in fields.items()}
+    start = parse_sysmon(trace, data, invocation=required)[0]
+    return {
+        "invocation_sha256": expected_sha256, "start_event_id": start.event_id, "raw_ref": start.raw_ref.to_dict(),
+    }
+
+
+def check_retained_invocation(bundle: EvidenceBundle, path: Path, expected_sha256: str) -> dict[str, object]:
+    """Recheck launch fields that are intentionally absent from normalized events."""
+    pins = {a.artifact_id: a.sha256 for a in bundle.manifest.artifacts}
+    with bundle.open_artifact(WINDOWS_CONTEXT) as context, bundle.open_artifact(WINDOWS_TRACE) as trace:
+        return check_sysmon_invocation(
+            context.read(MAX_CONFIG_BYTES + 1), trace.read(MAX_TRACE_BYTES + 1), pins[WINDOWS_CONTEXT], path, expected_sha256,
+        )
 
 
 @dataclass(frozen=True)

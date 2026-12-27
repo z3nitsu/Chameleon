@@ -154,6 +154,32 @@ Use the manifest digest from the import receipt for verification. The optional c
 
 `application_check` appears only in the response to a successful check. The executable and its local path stay outside the bundle. Keep the reviewed file and its digest to repeat the check. Ordinary verification still works without the file. The match cannot authenticate the guest log or establish what executed.
 
+### Verify a Windows invocation
+
+Two trials can use the same executable with different arguments. To check which launch the selected process start describes, keep a private record of the intended invocation and its whole-file SHA-256 before the trial. Use the executable digest from the independent application review. This example shows the control condition of the [Windows observation fixture](../fixtures/README.md#windows-observation-control).
+
+```json
+{
+  "schema_version": 1,
+  "application_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "image": "C:\\ChameleonFixture\\windows_observation.exe",
+  "command_line": "\"C:\\ChameleonFixture\\windows_observation.exe\" --control",
+  "current_directory": "C:\\ChameleonFixture\\"
+}
+```
+
+Use exactly these five keys in UTF-8 JSON up to 64 KiB. Replace the example digest and strings with the expected values for the trial. Supply this record together with the [reviewed application](#check-the-recorded-process-against-a-reviewed-executable).
+
+```sh
+chameleon evidence verify "$ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256" \
+  --windows-application "$APPLICATION" "$APPLICATION_SHA256" \
+  --windows-invocation invocation.json "$INVOCATION_SHA256"
+```
+
+The same two options work with `preview-windows-import` and `import-windows-trace`. Import checks the invocation before creating the run directory. For a mixed export or saved archive, only the selected process can supply the match. The reader compares `Image`, `CommandLine` and `CurrentDirectory` from that process's Sysmon ID 1 record after XML decoding. Case, quoting, spaces and trailing separators must match exactly. Missing fields, blank values and the `-` placeholder fail the check.
+
+On success `invocation_check` contains the record digest, `start_event_id` and `raw_ref` within the retained XML. Keep the launch record and digest separately for repeat verification. An existing version 2 bundle can be checked without changing its manifest. The check does not add arguments to comparison keys or establish how the application interpreted them. Coverage stays partial. Use [source verification](#select-one-process-from-a-mixed-sysmon-export) to check the original selection as well.
+
 ### Select one process from a mixed Sysmon export
 
 Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file, `root_process_guid` set to the reviewed process and registry views supplied only for its selected registry records. Keep the pinned context and the mixed source private.
