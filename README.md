@@ -89,7 +89,7 @@ For a dedicated connected lab, use `python -m chameleon paired assemble-lab --re
 
 ## Project status
 
-[Chameleon v0.7.0rc1](docs/RELEASE-0.7.md) adds [guided application intake, reusable campaign schedules and direct evidence links](docs/RESEARCH.md#campaigns). Search a verified timeline across pages, inspect the original bytes and check coverage before interpreting a missing result.
+[Chameleon v0.7.0](docs/RELEASE-0.7.md) adds [guided application intake, reusable campaign schedules and direct evidence links](docs/RESEARCH.md#campaigns). Search a verified timeline across pages, inspect the original bytes and check coverage before interpreting a missing result.
 
 [Chameleon v0.6.0](docs/RELEASE-0.6.md) shows how consistently each finding appeared and how missing evidence affects the result. [Summarize a saved comparison](docs/COMPARISON.md#summarize-repeated-observations) or [inspect application requests in recorded order](docs/COMPARISON.md#inspect-application-service-order).
 
