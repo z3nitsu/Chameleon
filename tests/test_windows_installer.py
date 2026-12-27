@@ -2,10 +2,10 @@
 """Synthetic paused QMP inventory for an offline Windows installer."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 import unittest
 
-from chameleon.windows_installer import InstallerProfile
+from chameleon.windows_installer import InstallerProfile, SetupDisc
 
 
 VM_UUID = "12345678-1234-4234-8234-123456789abc"
@@ -25,10 +25,13 @@ def profile():
     )
 
 
-def inventory():
+def inventory(*, answer=None):
     """Fresh, independent replies, including both views of every inserted raw node."""
     blocks, nodes = [], []
-    for device, qdev, ro, fd, size in BLOCKS:
+    storage = BLOCKS
+    if answer is not None:
+        storage += (("answer", "answerdvd", True, answer.fd, answer.size),)
+    for device, qdev, ro, fd, size in storage:
         filename = f"/proc/self/fd/{fd}"
         raw_name, file_name = f"#block{123 + len(nodes)}", f"#block{124 + len(nodes)}"
         for driver, name in (("raw", raw_name), ("file", file_name)):
@@ -40,11 +43,11 @@ def inventory():
             })
         block = {
             "device": device, "qdev": qdev, "locked": False, "type": "unknown",
-            "removable": device == "install", "inserted": deepcopy(nodes[-2]),
+            "removable": device in ("install", "answer"), "inserted": deepcopy(nodes[-2]),
         }
-        if device == "install":
+        if block["removable"]:
             block["tray_open"] = False
-        if device in ("osdisk", "install"):
+        if device in ("osdisk", "install", "answer"):
             block["io-status"] = "ok"
         blocks.append(block)
     return {
@@ -110,6 +113,65 @@ class WindowsInstallerTests(unittest.TestCase):
             replies[query].reverse()
         replies["query-pci"][0]["devices"].reverse()
         self.assertIsNone(profile().check_inventory(replies))
+
+    def test_answer_disc_requires_an_independent_descriptor_aligned_size_and_pin(self):
+        disc = SetupDisc(3, 2048, "a" * 64)
+        with self.assertRaises(FrozenInstanceError):
+            disc.fd = 11
+        self.assertEqual(replace(disc, fd=2**31 - 1, size=1048576).size, 1048576)
+        for key, value in (
+            ("fd", 2), ("fd", True), ("fd", 2**31), ("size", 0), ("size", 2049),
+            ("size", 2048.0), ("size", 1048576 + 2048), ("sha256", "A" * 64),
+            ("sha256", "g" * 64), ("sha256", "a" * 63), ("sha256", None),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                replace(disc, **{key: value})
+        p = profile()
+        for fd in (p.code_fd, p.vars_fd, p.disk_fd, p.media_fd, p.monitor_fd, p.tpm_fd):
+            with self.subTest(fd=fd), self.assertRaises(ValueError):
+                replace(p, answer=replace(disc, fd=fd))
+        with self.assertRaises(ValueError):
+            replace(p, answer=False)
+
+    def test_answer_disc_is_opt_in_and_read_only_on_its_own_cd_bus(self):
+        disc = SetupDisc(11, 4096, "a" * 64)
+        default = profile()
+        setup = replace(default, answer=disc)
+        self.assertIsNone(default.answer)
+        self.assertFalse(any("answer" in arg for arg in default.qemu_arguments()))
+        args = setup.qemu_arguments()
+        self.assertEqual(args[-2:], ("-nic", "none"))
+        self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "-drive" and "id=answer," in args[i + 1]],
+                         ["if=none,id=answer,media=cdrom,format=raw,readonly=on,file=/proc/self/fd/11"])
+        self.assertIn("ide-cd,id=answerdvd,bus=ide.2,drive=answer", args)
+        self.assertNotIn(disc.sha256, " ".join(args))
+        self.assertIsNone(setup.check_inventory(inventory(answer=disc)))
+        self.reject(inventory(answer=disc))
+        with self.assertRaises(ValueError):
+            setup.check_inventory(inventory())
+
+    def test_answer_inventory_rejects_wrong_media_state_or_shared_storage(self):
+        disc = SetupDisc(11, 4096, "a" * 64)
+        setup = replace(profile(), answer=disc)
+        for key, value in (("qdev", "dvd"), ("tray_open", True), ("removable", False),
+                           ("io-status", "failed"), ("locked", True)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                replies = inventory(answer=disc)
+                replies["query-block"][-1][key] = value
+                setup.check_inventory(replies)
+        for change in ("writable", "wrong-size", "installer-fd", "shared-child"):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replies = inventory(answer=disc)
+                for node in self.block_views(replies, len(BLOCKS)):
+                    if change == "writable":
+                        node["ro"] = False
+                    elif change == "wrong-size":
+                        node["image"]["virtual-size"] += 2048
+                    elif change == "installer-fd":
+                        node["file"] = node["image"]["filename"] = "/proc/self/fd/10"
+                    elif node["drv"] == "raw":
+                        node["children"][0]["node-name"] = replies["query-named-block-nodes"][7]["node-name"]
+                setup.check_inventory(replies)
 
     def test_profile_rejects_invalid_machine_sizes_and_descriptor_aliases(self):
         valid = profile()

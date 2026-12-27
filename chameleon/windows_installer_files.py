@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Verify the exact open files selected for a disconnected Windows Setup launch."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from math import isfinite
 import os
@@ -14,7 +14,7 @@ from .boot_artifacts import _state
 from .config import ConfigurationError
 from .controller import Budget
 from .windows_deployment import read_deployment
-from .windows_installer import InstallerProfile
+from .windows_installer import InstallerProfile, SetupDisc
 
 
 _ERROR = "Windows installer descriptors are unsafe, changed or inconsistent with the deployment"
@@ -46,10 +46,13 @@ def _file_states(profile: InstallerProfile) -> tuple[tuple[int, ...], ...]:
     import fcntl
 
     states = []
-    for fd, size, writable in (
+    expected = [
         (profile.code_fd, profile.code_bytes, False), (profile.vars_fd, profile.vars_bytes, True),
         (profile.disk_fd, profile.disk_bytes, True), (profile.media_fd, profile.media_bytes, False),
-    ):
+    ]
+    if profile.answer is not None:
+        expected.append((profile.answer.fd, profile.answer.size, False))
+    for fd, size, writable in expected:
         info = os.fstat(fd)
         flags = fcntl.fcntl(fd, fcntl.F_GETFL)
         _require(not os.get_inheritable(fd) and not flags & (os.O_PATH | os.O_APPEND | os.O_DIRECT))
@@ -104,7 +107,7 @@ def _verify_bytes(fd: int, size: int, expected: str | None, budget: Budget) -> N
 
 def pin_installer_files(
     deployment: Path, deployment_sha256: str, *, code_fd: int, vars_fd: int, disk_fd: int, media_fd: int,
-    monitor_fd: int, tpm_fd: int, budget: Budget,
+    monitor_fd: int, tpm_fd: int, budget: Budget, answer: SetupDisc | None = None,
 ) -> InstallerFiles:
     """Verify pre-opened Setup inputs without taking ownership or changing file offsets."""
     _require(type(budget) is Budget and type(budget.deadline) in (int, float) and isfinite(budget.deadline))
@@ -115,12 +118,18 @@ def pin_installer_files(
             plan, code_fd=code_fd, vars_fd=vars_fd, disk_fd=disk_fd, media_fd=media_fd,
             monitor_fd=monitor_fd, tpm_fd=tpm_fd,
         )
+        if answer is not None:
+            _require(type(answer) is SetupDisc)
+            _require(all(item["sha256"] != answer.sha256 for item in plan["inputs"].values()))
+            profile = replace(profile, answer=answer)
         channels = (_channel(monitor_fd), _channel(tpm_fd))
         _require(channels[0] != channels[1])
         pinned = InstallerFiles(profile, _file_states(profile), channels)
         inputs = plan["inputs"]
         _verify_bytes(code_fd, profile.code_bytes, inputs["uefi_code"]["sha256"], budget)
         _verify_bytes(vars_fd, profile.vars_bytes, inputs["uefi_vars"]["sha256"], budget)
+        if answer is not None:
+            _verify_bytes(answer.fd, answer.size, answer.sha256, budget)
         _verify_bytes(media_fd, profile.media_bytes, inputs["media"]["sha256"], budget)
         _verify_bytes(disk_fd, profile.disk_bytes, None, budget)
         pinned.recheck()

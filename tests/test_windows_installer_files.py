@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pin inert Windows Setup inputs using caller-owned Linux files and Unix socket pairs."""
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -14,11 +14,12 @@ import unittest
 from chameleon.config import ConfigurationError
 from chameleon.controller import Budget
 from chameleon.evidence_manifest import canonical_json
-from chameleon.windows_installer import InstallerProfile
+from chameleon.windows_installer import InstallerProfile, SetupDisc
 from test_windows_deployment import MACHINE, VM_UUID, invoke
 
 
 MEDIA = b"m" * 2048
+ANSWER = b"a" * 2048
 CODE = b"c" * 512
 # Identical bytes and lengths make the disk and writable variable copy distinguishable only by identity.
 VARS = bytes(4096)
@@ -97,6 +98,58 @@ class WindowsInstallerFileTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.pin(budget=Budget("expired", monotonic() - 1))
         self.assertIsNone(self.pin().recheck())
+
+    def test_answer_disc_is_pinned_without_consuming_it_and_rechecked_after_handoff(self):
+        path = self.write(self.root / "answer.iso", ANSWER, 0o400)
+        disc = SetupDisc(self.open_fd(path, os.O_RDONLY), len(ANSWER), sha256(ANSWER).hexdigest())
+        os.lseek(disc.fd, 17, os.SEEK_SET)
+        pinned = self.pin(answer=disc)
+        self.assertEqual(pinned.profile.answer, disc)
+        self.assertIsNone(pinned.recheck())
+        self.assertIsNone(pinned.recheck_files())
+        self.assertEqual(os.lseek(disc.fd, 0, os.SEEK_CUR), 17)
+        info = path.stat()
+        path.chmod(0o600)
+        self.write(path, ANSWER[:-1] + b"x", 0o400)
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns - 10_000_000_000))
+        with self.assertRaises(ConfigurationError):
+            pinned.recheck()
+        with self.assertRaises(ConfigurationError):
+            pinned.recheck_files()
+        with self.assertRaises(ConfigurationError):
+            self.pin(answer=disc)
+        self.assertIsNone(self.pin().profile.answer)
+
+    def test_answer_disc_requires_matching_bytes_size_and_read_only_access(self):
+        path = self.write(self.root / "answer.iso", ANSWER, 0o600)
+        writable = self.open_fd(path, os.O_RDWR)
+        disc = SetupDisc(self.open_fd(path, os.O_RDONLY), len(ANSWER), sha256(ANSWER).hexdigest())
+        with self.assertRaises(ConfigurationError):
+            self.pin(answer=disc)
+        path.chmod(0o400)
+        self.assertIsNone(self.pin(answer=disc).recheck())
+        for invalid in (replace(disc, fd=writable), replace(disc, size=4096), replace(disc, sha256="0" * 64)):
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                self.pin(answer=invalid)
+        os.set_inheritable(disc.fd, True)
+        try:
+            with self.assertRaises(ConfigurationError):
+                self.pin(answer=disc)
+        finally:
+            os.set_inheritable(disc.fd, False)
+
+    def test_answer_disc_cannot_reuse_or_replace_the_installer_media(self):
+        media = self.paths["media_fd"]
+        copy = self.write(self.root / "copy.iso", MEDIA, 0o400)
+        for fd in (self.fds["media_fd"], self.open_fd(media, os.O_RDONLY), self.open_fd(copy, os.O_RDONLY)):
+            disc = SetupDisc(fd, len(MEDIA), sha256(MEDIA).hexdigest())
+            with self.subTest(fd=fd), self.assertRaises(ConfigurationError):
+                self.pin(answer=disc)
+        answer = self.write(self.root / "answer.iso", ANSWER, 0o400)
+        answer_fd = self.open_fd(answer, os.O_RDONLY)
+        swapped = SetupDisc(self.fds["media_fd"], len(ANSWER), sha256(ANSWER).hexdigest())
+        with self.assertRaises(ConfigurationError):
+            self.pin(media_fd=answer_fd, answer=swapped)
 
     def test_same_size_corruption_refused_at_pin_and_recheck(self):
         for role, path in self.paths.items():

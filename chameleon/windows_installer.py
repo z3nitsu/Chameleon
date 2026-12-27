@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 
 from .windows_deployment import _Machine, read_deployment
 from .windows_inputs import INPUT_LIMITS
@@ -70,6 +71,20 @@ def _check_node(node: dict, driver: str, fd: int, size: int, readonly: bool) -> 
 
 
 @dataclass(frozen=True, slots=True)
+class SetupDisc:
+    """An independently reviewed, private, read-only Setup answer image."""
+
+    fd: int
+    size: int
+    sha256: str
+
+    def __post_init__(self) -> None:
+        _require(type(self.fd) is int and 3 <= self.fd < 2**31)
+        _require(type(self.size) is int and 0 < self.size <= 1024**2 and self.size % 2048 == 0)
+        _require(type(self.sha256) is str and re.fullmatch(r"[0-9a-f]{64}", self.sha256) is not None)
+
+
+@dataclass(frozen=True, slots=True)
 class InstallerProfile:
     """Caller-owned, independently checked inputs for one paused Setup process."""
 
@@ -87,6 +102,7 @@ class InstallerProfile:
     media_fd: int
     monitor_fd: int
     tpm_fd: int
+    answer: SetupDisc | None = None
 
     @classmethod
     def from_deployment(
@@ -117,10 +133,19 @@ class InstallerProfile:
             _require(type(size) is int and 0 < size <= INPUT_LIMITS[role])
         _require(self.media_bytes % 2048 == 0 and self.code_bytes % 512 == self.vars_bytes % 512 == 0)
         fds = (self.code_fd, self.vars_fd, self.disk_fd, self.media_fd, self.monitor_fd, self.tpm_fd)
+        if self.answer is not None:
+            _require(type(self.answer) is SetupDisc)
+            fds = (*fds, self.answer.fd)
         _require(all(type(fd) is int and 3 <= fd < 2**31 for fd in fds) and len(set(fds)) == len(fds))
 
     def qemu_arguments(self) -> tuple[str, ...]:
         """Return closed arguments. The caller separately pins and guards the executable."""
+        answer = ()
+        if self.answer is not None:
+            answer = (
+                "-drive", f"if=none,id=answer,media=cdrom,format=raw,readonly=on,file=/proc/self/fd/{self.answer.fd}",
+                "-device", "ide-cd,id=answerdvd,bus=ide.2,drive=answer",
+            )
         return (
             "-S", "-nodefaults", "-no-user-config", "-name", "chameleon-setup", "-uuid", self.vm_uuid,
             "-machine", f"{self.machine},accel=kvm,smm=on,usb=off", "-cpu", "host",
@@ -137,23 +162,28 @@ class InstallerProfile:
             "-drive", f"if=none,id=osdisk,format=raw,file=/proc/self/fd/{self.disk_fd}",
             "-device", "ide-hd,id=system,bus=ide.0,drive=osdisk,bootindex=2",
             "-drive", f"if=none,id=install,media=cdrom,format=raw,readonly=on,file=/proc/self/fd/{self.media_fd}",
-            "-device", "ide-cd,id=dvd,bus=ide.1,drive=install,bootindex=1", "-nic", "none",
+            "-device", "ide-cd,id=dvd,bus=ide.1,drive=install,bootindex=1",
+            *answer, "-nic", "none",
         )
 
     def _check_storage(self, replies: dict) -> None:
-        blocks = _index(replies["query-block"], "device", 4)
-        nodes = _index(replies["query-named-block-nodes"], "node-name", 8)
-        for name, device, fd, size, readonly in (
+        expected = [
             ("pflash0", "/machine/system.flash0", self.code_fd, self.code_bytes, True),
             ("pflash1", "/machine/system.flash1", self.vars_fd, self.vars_bytes, False),
             ("osdisk", "system", self.disk_fd, self.disk_bytes, False),
             ("install", "dvd", self.media_fd, self.media_bytes, True),
-        ):
+        ]
+        if self.answer is not None:
+            expected.append(("answer", "answerdvd", self.answer.fd, self.answer.size, True))
+        blocks = _index(replies["query-block"], "device", len(expected))
+        nodes = _index(replies["query-named-block-nodes"], "node-name", 2 * len(expected))
+        for name, device, fd, size, readonly in expected:
             block = blocks[name]
-            _require(block["qdev"] == device and block["locked"] is False and block["removable"] is (name == "install"))
-            if name == "install":
+            optical = name in ("install", "answer")
+            _require(block["qdev"] == device and block["locked"] is False and block["removable"] is optical)
+            if optical:
                 _require(block["tray_open"] is False)
-            if name in ("osdisk", "install"):
+            if optical or name == "osdisk":
                 _require(block["io-status"] == "ok")
             inserted = block["inserted"]
             raw = nodes.pop(inserted["node-name"])
