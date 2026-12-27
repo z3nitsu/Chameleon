@@ -1,4 +1,4 @@
-# Chameleon 0.4.0rc1
+# Chameleon 0.4.0rc2
 
 This release candidate extends Linux application studies to two additional library combinations, controlled input, short writable workloads and one forked child. The [deployment checks](ROADMAP.md#v04-linux-applications) apply to each guest kernel, provider and reviewed program.
 
@@ -17,12 +17,14 @@ Supply the matching loader and libraries for dynamic programs. No third-party pr
 
 ## Reproduce the arithmetic study
 
-1. [Install and verify](INSTALL.md#install-and-verify) the desired wheel outside the checkout. For a [source archive](INSTALL.md#prepare-a-source-archive) use `CHAMELEON_VERSION=0.4.0rc1`. Keep the two wheel variants in separate directories. They have identical filenames and different digests.
+1. [Install and verify](INSTALL.md#install-and-verify) the desired wheel outside the checkout. For a [source archive](INSTALL.md#prepare-a-source-archive) use `CHAMELEON_VERSION=0.4.0rc2`. Keep the two wheel variants in separate directories. They have identical filenames and different digests.
 2. [Check the Linux host](APPLICATIONS.md#check-the-application-host) and [build the supervisor](APPLICATIONS.md#prepare-a-guest-profile) with the matching headers. Review a distribution build of `mawk`, import it and enroll the exact loader, libc and libm. Keep all private inputs and journals outside the source tree.
 3. Add the [standard input example](APPLICATIONS.md#supply-standard-input) to the profile. Follow the [application commands](APPLICATIONS.md#run-one-reviewed-application) with `--world blackout` on both plan and run. Check the input, runtime and boot image digests before authorizing one launch. A missing library or digest mismatch must stop planning.
 4. Verify the receipt, retirement and output. The expected sum of 15 and 27 is 42. Expect `34320a` in `output_hex`. The input acknowledgement establishes what the supervisor received. The output checks the program's response. Repeat with an unchanged profile to [compare traces](APPLICATIONS.md#compare-application-traces).
 
 ## Upgrade and limits
+
+When returning to [Fixture profiles](RESEARCH.md), wait for both inventories to reload. This candidate clears cached rows on leaving the comparison mode and restores a selection only when its run ID and manifest digest still match.
 
 Keep previous profiles, installations, raw records and trusted digests. Use a fresh private run root and replan when changing the supervisor, inputs or runtime. Omit `inputs` to keep the previous argument, environment, scratch and deadline defaults. Shared services and campaigns require this omission.
 
