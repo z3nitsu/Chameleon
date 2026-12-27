@@ -5,10 +5,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 from chameleon.__main__ import main
+from chameleon.evidence_manifest import canonical_json
 from chameleon.windows_bundle import import_windows_trace
 from test_windows_application import pe_image
 from test_windows_bundle import digest
@@ -108,6 +111,26 @@ class WindowsObservationReviewTests(unittest.TestCase):
                     }}
                     for op, (n, row) in zip(operations + ["process-exit"], self.records.items(), strict=True)
                 ])
+
+    def test_cli_bytes_are_portable_for_both_fixture_conditions(self):
+        # Each receipt commits to the sealed manifest, including its event log and artifact digests.
+        pins = {
+            "control": "d5a16cb19befaca603f0b1de01fc5ca95161ebe7590b90a776ad4dcec51278a1",
+            "changed": "907fa412d85617c6beb79536d945ca1ccde4fb2d08fe0622cb35d7aa043c2250",
+        }
+        for condition, pin in pins.items():
+            with self.subTest(condition=condition):
+                extra = {6: event(3, 6, Initiated="false", **UDP)} if condition == "changed" else {}
+                self.prepare(condition, changes=extra)
+                expected = self.review()
+                self.assertEqual(expected["manifest_sha256"], digest((self.root / RUN / "manifest.json").read_bytes()))
+                response = subprocess.run(
+                    [sys.executable, "-B", "-m", "chameleon", *self.args], cwd=Path(__file__).resolve().parents[1],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=45,
+                )
+                self.assertEqual((response.returncode, response.stderr), (0, b""))
+                self.assertEqual(response.stdout, canonical_json(expected) + b"\n")
+                self.assertEqual(digest(response.stdout), pin)
 
     def test_missing_observations_leave_changed_profile_incomplete(self):
         self.prepare("changed", changes={5: None, 7: None, 8: None, 9: None})

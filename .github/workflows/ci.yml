@@ -71,6 +71,30 @@ jobs:
           test_windows_observation_review
           test_normalization test_comparison test_research_api
 
+  observation-compatibility:
+    name: Windows evidence on ${{ matrix.os }} with Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        python: ['3.12', '3.13']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Reproduce synthetic Windows trial receipts and verify attribution
+        env:
+          PYTHONPATH: tests
+        run: >-
+          python -B -m unittest
+          test_windows_observation_review test_windows_invocation test_windows_source_link
+          test_windows_inbound test_windows_sysmon test_windows_comparison
+
   packages:
     name: Wheels and browser workspace
     runs-on: ubuntu-24.04

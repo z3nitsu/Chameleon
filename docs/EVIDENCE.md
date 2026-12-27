@@ -198,6 +198,8 @@ chameleon evidence review-windows-observation "$ROOT" "$RUN_ID" \
 
 For the other condition, select its run and pins and use `--condition changed`. The profile requires the exact directory `C:\ChameleonFixture\` with a trailing separator, allowing another drive letter. The image must be `windows_observation.exe` in that directory. The command line must contain its full path, optionally double quoted, one space and exactly `--control` or `--changed`. The check compares strings and never launches the image.
 
+Save standard output as bytes to compare reviews across systems. A successful review writes compact JSON with sorted keys and one final LF. Compare the receipt digest only when the inputs and review version match. Earlier indented output can contain platform-specific line endings. Preserve any original receipt and its digest separately.
+
 The review expects one record for each of the following observations.
 
 | Operation | Required evidence |
