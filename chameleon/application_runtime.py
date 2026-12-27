@@ -10,6 +10,7 @@ from .config import ConfigurationError
 _LOADER = b"ld-linux-x86-64.so.2"
 _LIBC = b"libc.so.6"
 _LIBM = b"libm.so.6"
+_LIBBZ2 = b"libbz2.so.1.0"
 _INTERPRETER = b"/lib64/" + _LOADER + b"\0"
 _PAGE_SIZE = 4096
 _PT_DYNAMIC = 2
@@ -84,7 +85,7 @@ def _declarations(raw: bytes, segment: _Segment) -> tuple[dict[int, int], list[i
 def _check_image(raw: bytes, *, soname: bytes | None, needed: tuple[bytes, ...]) -> None:
     if type(raw) is not bytes:
         raise ConfigurationError("Expected immutable ELF runtime bytes")
-    info = _identify(raw, entryless_library=soname == _LIBM)
+    info = _identify(raw, entryless_library=soname in (_LIBM, _LIBBZ2))
     if soname is not None and info["elf_type"] != "ET_DYN":
         raise ConfigurationError("Guest runtime libraries must be shared objects")
     header = _HEADER.unpack_from(raw)
@@ -138,10 +139,20 @@ def _check_image(raw: bytes, *, soname: bytes | None, needed: tuple[bytes, ...])
         raise ConfigurationError("Missing or unsupported guest runtime dependency or object name")
 
 
-def validate_runtime(application: bytes, loader: bytes, libc: bytes, libm: bytes | None = None) -> None:
+def validate_runtime(application: bytes, loader: bytes, libc: bytes, libm: bytes | None = None,
+                     *, libbz2: bytes | None = None) -> None:
     """Check declared dependencies only. Provenance and ABI compatibility require separate review."""
-    _check_image(application, soname=None, needed=(_LIBC,) if libm is None else (_LIBC, _LIBM))
+    if libm is not None and libbz2 is not None:
+        raise ConfigurationError("Select a single guest library profile")
+    needed = (_LIBC,)
+    if libm is not None:
+        needed += (_LIBM,)
+    if libbz2 is not None:
+        needed += (_LIBBZ2,)
+    _check_image(application, soname=None, needed=needed)
     _check_image(loader, soname=_LOADER, needed=())
     _check_image(libc, soname=_LIBC, needed=(_LOADER,))
     if libm is not None:
         _check_image(libm, soname=_LIBM, needed=(_LIBC, _LOADER))
+    if libbz2 is not None:
+        _check_image(libbz2, soname=_LIBBZ2, needed=(_LIBC,))

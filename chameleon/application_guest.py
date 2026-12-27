@@ -27,10 +27,16 @@ BOOT_ARGS = "console=ttyS0 quiet loglevel=0 rdinit=/init panic=-1"
 _PIN = re.compile("[0-9a-f]{64}")
 _FIELDS = {"schema_version", "application_sha256", "kernel", "kernel_sha256", "init", "init_sha256",
            "qemu_sha256", "qemu_version", "firmware", "runs"}
-_RUNTIME_LIMITS = {"loader": 2 * 1024 * 1024, "libc": 8 * 1024 * 1024, "libm": 4 * 1024 * 1024}
-_RUNTIME_ROLES = {2: ("loader", "libc"), 3: ("loader", "libc", "libm")}
+_RUNTIME_LIMITS = {"loader": 2 * 1024 * 1024, "libc": 8 * 1024 * 1024, "libm": 4 * 1024 * 1024, "libbz2": 1024 * 1024}
+_RUNTIME_PATHS = {
+    "loader": "lib64/ld-linux-x86-64.so.2",
+    "libc": "lib/x86_64-linux-gnu/libc.so.6",
+    "libm": "lib/x86_64-linux-gnu/libm.so.6",
+    "libbz2": "lib/x86_64-linux-gnu/libbz2.so.1.0",
+}
+_RUNTIME_ROLES = {2: ("loader", "libc"), 3: ("loader", "libc", "libm"), 4: ("loader", "libc", "libbz2")}
 _RUNTIME_PINS = {schema: {name + "_sha256" for name in roles} for schema, roles in _RUNTIME_ROLES.items()}
-RuntimeFiles = tuple[bytes, bytes] | tuple[bytes, bytes, bytes]
+RuntimeFiles = dict[str, bytes] | tuple[bytes, bytes] | tuple[bytes, bytes, bytes]
 PLAN_SETTINGS = {
     "schema_version": 1, "world": "blackout", "vcpus": 1, "memory_mib": MEMORY_MIB,
     "nics": 0, "disks": 0, "kernel_arguments": BOOT_ARGS,
@@ -133,7 +139,7 @@ def scheduler_from_plan(plan: dict) -> PacketScheduler | None:
     return scheduler
 
 
-def _read_runtime(spec: dict, schema: int) -> RuntimeFiles:
+def _read_runtime(spec: dict, schema: int) -> dict[str, bytes]:
     roles = _RUNTIME_ROLES[schema]
     if type(spec) is not dict or spec.keys() != set(roles) | _RUNTIME_PINS[schema]:
         raise ConfigurationError("Guest runtime files differ from the selected profile version")
@@ -145,9 +151,31 @@ def _read_runtime(spec: dict, schema: int) -> RuntimeFiles:
         parts[name] = read_operator_file(Path(path), limit=_RUNTIME_LIMITS[name], label="guest runtime")
         if sha256(parts[name]).hexdigest() != pin:
             raise ConfigurationError("Guest runtime digest mismatch")
-    if schema == 3:
-        return parts["loader"], parts["libc"], parts["libm"]
-    return parts["loader"], parts["libc"]
+    return parts
+
+
+def _runtime_entries(application: bytes, runtime: RuntimeFiles) -> tuple:
+    # Preserve positional callers of the libc and math profiles. New profiles
+    # use explicit roles so two three-file runtimes cannot be confused.
+    if type(runtime) is tuple and len(runtime) in (2, 3):
+        positional = _RUNTIME_ROLES[3] if len(runtime) == 3 else _RUNTIME_ROLES[2]
+        files = dict(zip(positional, runtime, strict=True))
+    elif type(runtime) is dict:
+        files = runtime.copy()
+    else:
+        raise ConfigurationError("Expected guest runtime files")
+    roles = next((names for names in _RUNTIME_ROLES.values() if files.keys() == set(names)), None)
+    if roles is None or any(type(part) is not bytes for part in files.values()):
+        raise ConfigurationError("Expected immutable files for a single guest runtime profile")
+    for role in roles:
+        if len(files[role]) > _RUNTIME_LIMITS[role]:
+            raise ConfigurationError(f"Guest {role} exceeds the runtime file limit")
+    validate_runtime(application, **files)
+    return (
+        *((name, stat.S_IFDIR | 0o755, b"", 0, 0) for name in ("lib64", "lib", "lib/x86_64-linux-gnu")),
+        *((_RUNTIME_PATHS[role], stat.S_IFREG | (0o555 if role == "loader" else 0o444), files[role], 0, 0)
+          for role in roles),
+    )
 
 
 def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, certificate: bytes = b"",
@@ -162,20 +190,7 @@ def build_initramfs(init: bytes, application: bytes, *, resolver: bool = False, 
     if runtime is None:
         _static_executable(application)
     else:
-        if type(runtime) is not tuple or len(runtime) not in (2, 3) or any(type(part) is not bytes for part in runtime):
-            raise ConfigurationError("Expected immutable guest runtime files")
-        roles = _RUNTIME_ROLES[3] if len(runtime) == 3 else _RUNTIME_ROLES[2]
-        for role, part in zip(roles, runtime, strict=True):
-            if len(part) > _RUNTIME_LIMITS[role]:
-                raise ConfigurationError(f"Guest {role} exceeds the runtime file limit")
-        validate_runtime(application, *runtime)
-        runtime_files = (
-            *((name, stat.S_IFDIR | 0o755, b"", 0, 0) for name in ("lib64", "lib", "lib/x86_64-linux-gnu")),
-            ("lib64/ld-linux-x86-64.so.2", stat.S_IFREG | 0o555, runtime[0], 0, 0),
-            ("lib/x86_64-linux-gnu/libc.so.6", stat.S_IFREG | 0o444, runtime[1], 0, 0),
-        )
-        if len(runtime) == 3:
-            runtime_files += (("lib/x86_64-linux-gnu/libm.so.6", stat.S_IFREG | 0o444, runtime[2], 0, 0),)
+        runtime_files = _runtime_entries(application, runtime)
     image = bytearray()
     resolver_files = (
         ("etc", stat.S_IFDIR | 0o755, b"", 0, 0),

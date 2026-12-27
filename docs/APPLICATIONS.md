@@ -138,6 +138,14 @@ For a reviewed program that declares exactly `libc.so.6` and `libm.so.6`, use gu
 
 The math library must be a shared object named `libm.so.6` with a zero entry point, an executable code segment and no interpreter. It must declare exactly two dependencies, `libc.so.6` and `ld-linux-x86-64.so.2`. The private boot image installs at most 4 MiB at `/lib/x86_64-linux-gnu/libm.so.6`, owned by root with mode 0444. Applications still need an executable entry point. Review the three runtime hashes and the boot image hash before authorization. A new digest requires a new plan. Keep version 2 for libc-only applications.
 
+### Pinned bzip2 library
+
+For programs declaring exactly `libbz2.so.1.0` and `libc.so.6`, start with the [version 2 runtime](#pinned-glibc-runtime). Set `schema_version` to 4 and add `libbz2` and `libbz2_sha256` to the runtime object. Use a protected regular copy of the reviewed library, even when the package installs a symbolic link. Verify the distribution, package version, license, integrity and compatibility with the selected libc before enrollment.
+
+The library must be a shared object with the name `libbz2.so.1.0`, zero entry point, executable code, no interpreter and only a libc dependency. The image installs at most 1 MiB at `/lib/x86_64-linux-gnu/libbz2.so.1.0` with root ownership and mode 0444. This profile excludes libm.
+
+To check a reviewed `bzip2` executable, use [explicit Blackout inputs](#pass-reviewed-arguments-and-environment-values) with `"arguments": ["-c"]` and `"environment": {}`. With null stdin, expect an exit code of zero and a compressed empty stream. Check the exact output bytes against an independent known result before drawing conclusions.
+
 ## Run one reviewed application
 
 Set `PIN` to the trusted example digest. Import once, then inspect the plan.

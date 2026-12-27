@@ -5,7 +5,7 @@ import unittest
 
 from chameleon.application_guest import build_initramfs, parse_console
 from chameleon.config import ConfigurationError
-from test_application_runtime import runtime_images, runtime_math_images
+from test_application_runtime import runtime_bzip2_images, runtime_images, runtime_math_images
 from test_blackout_probe_build import archive_entries, synthetic_elf
 
 
@@ -80,6 +80,25 @@ class ApplicationGuestTests(unittest.TestCase):
             oversized[index] = files[index].ljust(mib * 1024 * 1024 + 1, b"\0")
             with self.subTest(index=index), self.assertRaisesRegex(ConfigurationError, "runtime file limit"):
                 build_initramfs(synthetic_elf(), application, runtime=tuple(oversized))
+
+    def test_explicit_roles_preserve_legacy_images_and_install_only_the_selected_library(self):
+        init = synthetic_elf()
+        for images in (runtime_images(), runtime_math_images()):
+            app, *runtime = images
+            roles = ("loader", "libc", "libm")[:len(runtime)]
+            named = dict(reversed(list(zip(roles, runtime, strict=True))))
+            self.assertEqual(build_initramfs(init, app, runtime=named),
+                             build_initramfs(init, app, runtime=tuple(runtime)))
+        app, loader, libc, library = runtime_bzip2_images()
+        files = {"libbz2": library, "loader": loader, "libc": libc}
+        entries = archive_entries(build_initramfs(init, app, runtime=files))
+        self.assertNotIn("lib/x86_64-linux-gnu/libm.so.6", entries)
+        fields, data = entries["lib/x86_64-linux-gnu/libbz2.so.1.0"]
+        self.assertEqual((fields[1:4], data), ((stat.S_IFREG | 0o444, 0, 0), library))
+        for bad in ((loader, libc, library), dict(files, libm=library), dict(files, libbz2=bytearray(library)),
+                    dict(files, libbz2=library.ljust(1024 * 1024 + 1, b"\0")), dict(files, extra=b"x")):
+            with self.assertRaises(ConfigurationError):
+                build_initramfs(init, app, runtime=bad)
 
     def test_both_programs_must_be_static_executables_without_runtime(self):
         valid = synthetic_elf()

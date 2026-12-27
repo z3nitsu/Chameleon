@@ -16,7 +16,7 @@ from chameleon.applications import import_application
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
 from chameleon.qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
-from test_application_runtime import runtime_images, runtime_math_images
+from test_application_runtime import runtime_bzip2_images, runtime_images, runtime_math_images
 from test_blackout_probe_build import synthetic_elf
 
 
@@ -63,7 +63,7 @@ class ApplicationPlanTests(unittest.TestCase):
 
         for dynamic in (False, True):
             if dynamic:
-                self.dynamic_profile(math=True)
+                self.dynamic_profile(3)
             inputs = {"version": 1, "arguments": ["literal $NAME", ""], "environment": {"TZ": "UTC0"}}
             with self.assertRaises(ConfigurationError):
                 self.prepare(inputs=inputs)
@@ -90,24 +90,46 @@ class ApplicationPlanTests(unittest.TestCase):
                     run_application(*args, plan_sha256=image.digest, authorized=True, world="blackout")
                 launch.assert_not_called()
 
-    def dynamic_profile(self, *, math=False):
-        application, *libraries = runtime_math_images() if math else runtime_images()
+    def dynamic_profile(self, schema=2):
+        factory, names = {
+            2: (runtime_images, ("loader", "libc")),
+            3: (runtime_math_images, ("loader", "libc", "libm")),
+            4: (runtime_bzip2_images, ("loader", "libc", "libbz2")),
+        }[schema]
+        application, *libraries = factory()
         source = self.profile.parent / "pie"
         source.write_bytes(application)
         self.pin = self.cfg["application_sha256"] = sha256(application).hexdigest()
         import_application(source, self.store, self.pin)
         runtime = {}
-        names = ("loader", "libc", "libm") if math else ("loader", "libc")
         for name, data in zip(names, libraries, strict=True):
             path = self.profile.parent / name
             path.write_bytes(data)
             runtime[name] = str(path)
             runtime[name + "_sha256"] = sha256(data).hexdigest()
-        self.cfg.update(schema_version=3 if math else 2, runtime=runtime)
+        self.cfg.update(schema_version=schema, runtime=runtime)
         return runtime
 
+    def test_bzip2_profile_rejects_swapped_schema_or_modified_library(self):
+        runtime = self.dynamic_profile(4)
+        guest = self.prepare()
+        plan = _validate_plan(guest.manifest)
+        self.assertEqual(plan["schema_version"], 4)
+        self.assertEqual(plan["runtime"], {key: value for key, value in runtime.items() if key.endswith("_sha256")})
+        self.assertNotIn(bytes(self.store.parent), guest.manifest)
+        with self.assertRaises(ValueError):
+            _validate_plan(canonical_json(dict(plan, schema_version=3)))
+        with self.assertRaises(ConfigurationError):
+            self.prepare(schema_version=3)
+        file = Path(runtime["libbz2"])
+        file.write_bytes(file.read_bytes() + b"changed")
+        with patch("chameleon.application_run._run_prepared") as launch:
+            with self.assertRaises(ConfigurationError):
+                run_application(self.profile, self.store, self.pin, plan_sha256=guest.digest, authorized=True)
+            launch.assert_not_called()
+
     def test_math_plan_binds_exactly_three_runtime_digests_without_paths(self):
-        runtime = self.dynamic_profile(math=True)
+        runtime = self.dynamic_profile(3)
         image = self.prepare()
         plan = _validate_plan(image.manifest)
         pins = {name: runtime[name] for name in ("loader_sha256", "libc_sha256", "libm_sha256")}
@@ -124,7 +146,7 @@ class ApplicationPlanTests(unittest.TestCase):
                 _validate_plan(canonical_json(plan | {"runtime": {k: v for k, v in pins.items() if k != key}}))
 
     def test_math_profile_requires_all_three_path_and_digest_pairs(self):
-        runtime = self.dynamic_profile(math=True)
+        runtime = self.dynamic_profile(3)
         for key in runtime:
             with self.subTest(missing=key), self.assertRaises(ConfigurationError):
                 self.prepare(runtime={k: v for k, v in runtime.items() if k != key})
@@ -139,7 +161,7 @@ class ApplicationPlanTests(unittest.TestCase):
                 self.prepare(**changes)
 
     def test_changed_math_runtime_or_pin_cannot_launch_under_prior_review(self):
-        runtime = self.dynamic_profile(math=True)
+        runtime = self.dynamic_profile(3)
         image = self.prepare()
         with patch("chameleon.application_run._run_prepared") as launch:
             path = Path(runtime["libm"])

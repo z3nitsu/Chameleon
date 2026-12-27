@@ -12,6 +12,7 @@ from chameleon.applications import MAX_APPLICATION_BYTES
 from chameleon.config import ConfigurationError
 from test_runtime_elf_dependencies import _BASE, _DYNAMIC, _program, _record, dependency_elf
 
+_LIBBZ2 = b"libbz2.so.1.0"
 _LIBC = b"libc.so.6"
 _LIBM = b"libm.so.6"
 _LOADER = b"ld-linux-x86-64.so.2"
@@ -39,8 +40,8 @@ def _zero_entry(raw):
     return raw[:24] + bytes(8) + raw[32:]
 
 
-def _libm(names=(_LIBC, _LOADER), *, interpreter=False, tags=()):
-    table = b"\0" + _LIBM + b"\0"
+def _entryless_library(soname, names, *, interpreter=False, tags=()):
+    table = b"\0" + soname + b"\0"
     offsets = []
     for name in names:
         offsets.append(len(table))
@@ -50,9 +51,18 @@ def _libm(names=(_LIBC, _LOADER), *, interpreter=False, tags=()):
     ))
 
 
+def _libm(names=(_LIBC, _LOADER), *, interpreter=False, tags=()):
+    return _entryless_library(_LIBM, names, interpreter=interpreter, tags=tags)
+
+
 def runtime_math_images() -> tuple[bytes, bytes, bytes, bytes]:
     """Return inert application, loader, libc and libm images in validation order."""
     return dependency_elf((_LIBM, _LIBC)), _loader(), _libc(), _libm()
+
+
+def runtime_bzip2_images() -> tuple[bytes, bytes, bytes, bytes]:
+    """Return inert application, loader, libc and libbz2 images in validation order."""
+    return dependency_elf((_LIBBZ2, _LIBC)), _loader(), _libc(), _entryless_library(_LIBBZ2, (_LIBC,))
 
 
 def _executable(raw):
@@ -80,6 +90,36 @@ class ApplicationRuntimeTests(unittest.TestCase):
                       (_LIBC, b"../libm.so.6"), (_LIBC, _LIBM, b"other.so")):
             with self.subTest(names=names), self.assertRaises(ConfigurationError):
                 validate_runtime(dependency_elf(names), loader, libc, libm)
+
+    def test_bzip2_requires_exact_application_dependencies_and_one_library_profile(self):
+        app, loader, libc, libbz2 = runtime_bzip2_images()
+        validate_runtime(app, loader, libc, libbz2=libbz2)
+        validate_runtime(_executable(dependency_elf((_LIBC, _LIBBZ2))), loader, libc, libbz2=libbz2)
+        for names in ((_LIBC,), (_LIBBZ2,), (_LIBBZ2, _LIBBZ2), (_LIBC, _LIBM), (_LIBC, _LIBBZ2, _LIBM)):
+            with self.subTest(names=names), self.assertRaises(ConfigurationError):
+                validate_runtime(dependency_elf(names), loader, libc, libbz2=libbz2)
+        for options in ({}, {"libm": libbz2}, {"libbz2": _libm()}, {"libm": _libm(), "libbz2": libbz2}):
+            with self.subTest(libraries=tuple(options)), self.assertRaises(ConfigurationError):
+                validate_runtime(app, loader, libc, **options)
+        with self.assertRaises(ConfigurationError):
+            validate_runtime(*runtime_math_images(), libbz2=libbz2)
+        with self.assertRaises(ConfigurationError):
+            validate_runtime(app, loader, libbz2, libbz2=libc)
+
+    def test_bzip2_requires_exact_shared_object_role_and_libc_only(self):
+        app, loader, libc, libbz2 = runtime_bzip2_images()
+        for names in ((), (_LOADER,), (_LIBC, _LIBC), (_LIBC, _LOADER)):
+            with self.subTest(names=names), self.assertRaises(ConfigurationError):
+                validate_runtime(app, loader, libc, libbz2=_entryless_library(_LIBBZ2, names))
+        for reason, invalid in (
+            ("missing", b""), ("ET_EXEC", _executable(libbz2)),
+            ("entry", libbz2[:24] + app[24:32] + libbz2[32:]),
+            ("interpreter", _entryless_library(_LIBBZ2, (_LIBC,), interpreter=True)),
+            ("wrong SONAME", _entryless_library(b"libbz2.so.1", (_LIBC,))),
+            ("missing SONAME", _record(libbz2, 3, 7, 0)), ("invalid SONAME offset", _record(libbz2, 3, 14, 2**64 - 1)),
+        ):
+            with self.subTest(reason=reason), self.assertRaises(ConfigurationError):
+                validate_runtime(app, loader, libc, libbz2=invalid)
 
     def test_libm_requires_exact_shared_object_role_and_dependencies(self):
         app, loader, libc, libm = runtime_math_images()
