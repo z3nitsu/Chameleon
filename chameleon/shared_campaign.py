@@ -33,6 +33,8 @@ from .shared_campaign_records import (
 
 def _variant(base: dict, group: dict) -> dict:
     """Bind each policy to the original enrollment and immutable guest inputs."""
+    if base["version"] == 3:
+        raise ConfigurationError("Provide explicit group enrollments for HTTP outages")
     if {entry["id"] for entry in group["machines"]} != base["machines"].keys():
         raise ConfigurationError("Scheduled machines must match the shared enrollment")
     machines = {}

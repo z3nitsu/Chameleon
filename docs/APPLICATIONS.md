@@ -897,6 +897,22 @@ For a response-layer control with the expanded HTTPS example, run the healthy ba
 
 Verify every session against its roster and check the same requests on the unchanged peer. A missing response code is an unknown observation. The `broken` setting changes both DNS and web responses, so that comparison alone cannot isolate either effect. Packet shaping has a separate random sequence.
 
+### Schedule a temporary HTTP outage
+
+Use the [shared campaign](#run-a-shared-service-campaign) with two explicit group files. Keep the same test certificate and review each guest profile. For a control that probes the service three times, build the [retry example](../fixtures/application_retry_example.c), inspect and import it, and use its digest for both machines.
+
+```bash
+cc -std=c11 -O2 -Wall -Wextra -Werror -static -no-pie fixtures/application_retry_example.c -o "$private/retry"
+```
+
+1. Use a version 1 control group. Set every machine to `broken: false`, zero delay and loss, and seed 1.
+2. Copy the control group, set the group version to 3, and add `"http_outage": {"first": 2, "count": 1}` to alpha and `"http_outage": null` to beta. Every machine needs the field and at least one needs a schedule. Keep all other settings unchanged.
+3. Use `--repeat 3` and both `--group` paths with `campaign plan-shared`. Review the machine policies, world digests and plan before authorizing the run. Version 1 schedule files cannot express outages. Packet shaping is a separate experiment.
+
+Each port counts accepted plain HTTP requests for `GET /fixture` starting at one. It returns 503 for `count` requests beginning at `first` and 200 otherwise. Both values must be positive integers whose sum is at most eight. Every new session resets the counter. DNS and HTTPS stay healthy and consume the shared eight-exchange budget without advancing the HTTP counter. A short run may end before the outage or recovery.
+
+For this fixture expect `200 503 200` and a `recovered` file event on alpha in the candidate sessions. Expect `200 200 200` and `healthy` on beta and both controls. Compare the guest output and exit code with the simulator's ordered attempts. The report groups statuses by code, so read the original journal for order. The guest checks the full response bytes before reporting success.
+
 ### Shape packets inside each guest
 
 The group format selects one shaping layer. Version 1 applies delay and loss to simulator responses. Version 2 applies them to the guest's Linux loopback queue. It covers DNS requests and replies, TCP connection setup, TLS handshakes, acknowledgments and retransmissions. The simulator adds no second delay or loss. Each member keeps its own delay, loss and seed. No host interface changes are needed.

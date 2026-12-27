@@ -14,7 +14,7 @@ from uuid import UUID
 from .config import ConfigurationError
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .events import Collector, EventType, ObservationTime
-from .worlds import validate_world
+from .worlds import validate_recorded_world
 
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _RUN_ID = re.compile(r"[0-9a-f]{32}")
@@ -208,7 +208,7 @@ class RunMetadata:
         except ValueError as exc:
             raise EvidenceError("Invalid lab VM UUID") from exc
         try:
-            world = validate_world(data["world"])
+            world = validate_recorded_world(data["world"])
         except ConfigurationError as exc:
             raise EvidenceError("Invalid recorded world") from exc
         if world.sha256 != data["world_sha256"]:
@@ -229,6 +229,10 @@ class RunMetadata:
             if collector.id in sources:
                 raise EvidenceError("Duplicate collector ID")
             sources[collector.id] = collector.version
+        if data["world"]["version"] == 2 and (
+            fixture_id != "application-guest" or sources != {"application-trace": "4"}
+        ):
+            raise EvidenceError("An HTTP outage requires a shared application response trace")
         required = set()
         for entry in _items(data["required_coverage"], "required coverage", MAX_COVERAGE):
             scope = _fields(entry, "required coverage", {"collector_id", "event_type"})

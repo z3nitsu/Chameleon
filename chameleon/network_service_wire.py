@@ -33,6 +33,11 @@ _HTTP_REPLIES = {
 }
 
 
+def http_response_bytes(status_code: int) -> bytes:
+    """Return the fixed fixture bytes for an accepted HTTP request."""
+    return _HTTP_REPLIES[status_code]
+
+
 def _canonical_ipv4(value: str | None) -> IPv4Address | None:
     if type(value) is not str or not 7 <= len(value) <= 15:
         return None
@@ -106,4 +111,4 @@ def http_reply(request: bytes, *, status_code: Literal[200, 503], frontend_addre
         or fields.get(b"accept-encoding", b"identity") != b"identity"
     ):
         return None
-    return _HTTP_REPLIES[status_code]
+    return http_response_bytes(status_code)

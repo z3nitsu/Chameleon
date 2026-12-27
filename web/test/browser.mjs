@@ -624,6 +624,81 @@ async function checkInvalidGuestEvidence(page, origin, endpoint, packet, mutatio
   }
 }
 
+async function checkRecordedOutage(page, session) {
+  // Keep the fixture in canonical key order so the expected bytes and digest
+  // are independent of the browser's world serializer.
+  const world = {
+    experiment: { restore_snapshot: true, timeout_seconds: 3 },
+    name: 'custom',
+    network: {
+      dns: { mode: 'simulated', response: 'address' },
+      external_access: false,
+      http: { enabled: true, outage: { count: 2, first: 3 }, status_code: 200 },
+      latency_ms: 0, packet_loss_percent: 0,
+    },
+    version: 2,
+  };
+  const bytes = Buffer.from(JSON.stringify(world));
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const inventoryUrl = url => url.origin === session.origin && url.pathname === '/api/v1/runs'
+    && !url.searchParams.has('source');
+  await page.route(inventoryUrl, async route => {
+    const response = await route.fetch();
+    const inventory = await response.json();
+    const run = inventory.runs.find(item => item.availability === 'sealed');
+    assert.ok(run);
+    await route.fulfill({ response, json: {
+      ...inventory, next_cursor: null, runs: [{ ...run, world: 'custom', world_sha256: digest }],
+    } });
+  }, { times: 1 });
+  await page.getByLabel('Bearer token', { exact: true }).fill(session.bearer_token);
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
+  const row = page.getByRole('complementary', { name: 'Experiment inventory' }).getByRole('button', { name: /^Custom run / });
+  const runId = await row.locator('.run-id').getAttribute('title');
+  assert.match(runId, /^[0-9a-f]{32}$/);
+  const editor = page.getByRole('region', { name: 'World configuration' });
+  const preset = editor.getByLabel('Preset', { exact: true });
+  const timeout = editor.getByLabel('Timeout (seconds)');
+  const exportButton = editor.getByRole('button', { name: 'Export JSON', exact: true });
+  const outage = editor.getByRole('heading', { name: 'Recorded HTTP outage', exact: true });
+  async function openRecord(config) {
+    await page.route(url => url.origin === session.origin && url.pathname === `/api/v1/runs/${runId}/world`,
+      route => route.fulfill({ json: { experiment_id: runId, world: config, world_sha256: digest } }), { times: 1 });
+    await row.click();
+    await page.getByRole('button', { name: 'Open recorded world', exact: true }).click();
+  }
+  await page.getByRole('button', { name: 'World editor', exact: true }).click();
+  await preset.selectOption('slow-internet');
+  await timeout.fill('119');
+  await openRecord(world);
+  await outage.waitFor();
+  for (const text of ['Schema v2 · Read only', 'Only accepted HTTP requests count, starting at 1.',
+    'Requests 3–4 · HTTP 503', 'HTTP 200 from request 5 onward', runId, digest]) {
+    await editor.getByText(text, { exact: true }).waitFor();
+  }
+  assert.equal(await editor.locator('form, input, select, textarea').count(), 0);
+  const pending = page.waitForEvent('download');
+  await exportButton.click();
+  const download = await pending;
+  assert.equal(download.suggestedFilename(), `custom.v2.${digest}.json`);
+  assert.deepEqual(await readFile(await download.path()), bytes);
+  await editor.getByRole('button', { name: 'Return to v1 editor' }).click();
+  assert.equal(await preset.inputValue(), 'slow-internet');
+  assert.equal(await timeout.inputValue(), '119');
+  assert.equal(await exportButton.isDisabled(), true);
+
+  // A different valid schedule with the original digest must fail verification.
+  const changed = structuredClone(world);
+  changed.network.http.outage.first = 4;
+  await openRecord(changed);
+  await editor.getByRole('alert').filter({ hasText: 'The recorded world does not match the selected run.' }).waitFor();
+  assert.equal(await outage.count(), 0);
+  assert.equal(await exportButton.isDisabled(), true);
+  assert.equal(await timeout.inputValue(), '119');
+  await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
+  await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
+}
+
 async function checkObserverNamespaces(page) {
   await page.getByText('PID · device 9007199254740995 · inode 18446744073709551615', { exact: true }).waitFor();
   await page.getByText('Time · device 9007199254740995 · inode 18446744073709551614', { exact: true }).waitFor();
@@ -3046,6 +3121,7 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(reportPosts, requestedReports);
+  await checkRecordedOutage(page, session);
   // Add examples to a mixed inventory after the earlier pagination and coverage checks.
   const demo = join(temporary, 'comparison-demo');
   const generated = spawnSync(cliProgram, [...cliPrefix, 'demo', 'comparison', demo], {

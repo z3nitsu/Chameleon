@@ -331,7 +331,10 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
     ):
         raise ValueError
     plan_bytes = read("plan.json")
-    if version == 1 and input_plan_pin(decode_json_object(plan_bytes)) is not None:
+    plan_data = decode_json_object(plan_bytes)
+    if "http_outage" in plan_data.get("service", {}) and (version != 2 or "service_session" not in receipt):
+        raise ConfigurationError("An HTTP outage requires a bound shared session")
+    if version == 1 and input_plan_pin(plan_data) is not None:
         raise ConfigurationError("Guest input evidence requires a version two receipt")
     plan = sha256(plan_bytes).hexdigest()
     start = {"run_id": run_id, "plan_sha256": plan, "time_ns": receipt["started_ns"]}
@@ -345,7 +348,7 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
         if "service_session" in receipt:
             fields = fields | {"service_session"}
             binding = receipt["service_session"]
-            if (decode_json_object(read("plan.json")).get("collector") not in SERVICE_COLLECTORS
+            if (plan_data.get("collector") not in SERVICE_COLLECTORS
                     or type(binding) is not dict or binding.keys() != {"version", "session", "group_sha256"}
                     or type(binding["version"]) is not int or binding["version"] != 1
                     or not re.fullmatch("[a-f0-9]{32}", binding["session"])

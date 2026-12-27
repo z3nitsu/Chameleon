@@ -16,7 +16,7 @@ from .application_guest import GuestImage, MEMORY_MIB, prepare_guest
 from .application_leases import GuestReservations
 from .application_packets import read_scheduler
 from .application_run import _run_prepared
-from .application_services import ServicePolicy, SharedInternet, tls_summary
+from .application_services import ServicePolicy, SharedInternet, tls_summary, validate_group_services
 from .application_storage import journal_capacity
 from .config import ConfigurationError, MAX_CONFIG_BYTES, decode_json_object
 from .evidence_manifest import canonical_json
@@ -56,7 +56,7 @@ def _prepare(path: Path, store: Path, reservations: GuestReservations,
     raw = _read(path, MAX_CONFIG_BYTES, "shared service enrollment")
     cfg = decode_json_object(raw)
     fields = _GROUP | {"netem"} if cfg.get("version") == 2 else _GROUP
-    if (cfg.keys() != fields or type(cfg["version"]) is not int or cfg["version"] not in (1, 2)
+    if (cfg.keys() != fields or type(cfg["version"]) is not int or cfg["version"] not in (1, 2, 3)
             or type(cfg["machines"]) is not list or not 1 <= len(cfg["machines"]) <= MAX_GUESTS
             or type(cfg["certificate"]) is not str or not cfg["certificate"].startswith("/")):
         raise ValueError
@@ -71,12 +71,16 @@ def _prepare(path: Path, store: Path, reservations: GuestReservations,
     certificate = _read(Path(cfg["certificate"]), 8192, "public simulator certificate")
     guests = {}
     roots = [store.absolute()]
+    machine_fields = _MACHINE | {"http_outage"} if cfg["version"] == 3 else _MACHINE
+    services = []
     for entry in cfg["machines"]:
-        if (type(entry) is not dict or entry.keys() != _MACHINE or type(entry["profile"]) is not str
+        if (type(entry) is not dict or entry.keys() != machine_fields or type(entry["profile"]) is not str
                 or not entry["profile"].startswith("/")):
             raise ValueError
         policy = ServicePolicy(cfg["environment"], entry["id"], cfg["certificate_sha256"],
-                               entry["delay_ms"], entry["loss_percent"], entry["seed"], entry["broken"])
+                               entry["delay_ms"], entry["loss_percent"], entry["seed"], entry["broken"],
+                               entry.get("http_outage"))
+        services.append(policy.settings())
         if policy.machine in guests:
             raise ValueError
         image = prepare_guest(Path(entry["profile"]), store, entry["application_sha256"],
@@ -86,6 +90,7 @@ def _prepare(path: Path, store: Path, reservations: GuestReservations,
             raise ConfigurationError("Each guest needs a separate private run root outside the store")
         roots.append(image.runs)
         guests[policy.machine] = image
+    validate_group_services(cfg["version"], services)
     _check_storage(guests, reservations.other_guests())
     manifest = {
         "version": cfg["version"], "environment": cfg["environment"], "enrollment_sha256": sha256(raw).hexdigest(),

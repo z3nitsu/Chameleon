@@ -52,7 +52,7 @@ from .udp_peer_probe_packet import _SCOPE as _SINGLE_UDP_PROBE_SCOPE
 from .udp_peer_probe_packet import _COMPLETE, _VerifiedUdpProbePacket, _read_verified_udp_probe_packet
 from .world_repeatability import study_requirements_met, verify_world_repeatability
 from .world_repeatability_plan import decode_world_repeatability_plan
-from .worlds import WorldPlan, validate_world
+from .worlds import WorldPlan, validate_recorded_world
 
 MAX_INVENTORY_ENTRIES = 512
 MAX_RUN_PAGE = 20
@@ -805,7 +805,7 @@ class ResearchAPI:
         _verified_timeline(bundle)
         metadata = bundle.manifest.run.to_dict()
         try:
-            world = validate_world(metadata["world"])
+            world = validate_recorded_world(metadata["world"])
         except ConfigurationError:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Recorded world failed verification.") from None
         if world.sha256 != metadata["world_sha256"]:

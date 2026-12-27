@@ -8,7 +8,7 @@ import custom from "../../examples/custom.v1.json";
 import ghost from "../../examples/ghost-internet.v1.json";
 import slow from "../../examples/slow-internet.v1.json";
 import { canonicalConfigJson } from "./api";
-import type { RecordedWorldSelection, ResearchClient, WorldConfig, WorldValidation } from "./api";
+import type { RecordedWorld, RecordedWorldSelection, ResearchClient, WorldConfig, WorldValidation } from "./api";
 import "./world-workspace.css";
 
 type WorldName = WorldConfig["name"];
@@ -26,12 +26,13 @@ type Draft = {
 };
 
 type NumericField = "latency" | "loss" | "seed" | "timeout";
+type WorldResult = WorldValidation | RecordedWorld;
 
 type Activity =
   | { state: "idle" }
   | { state: "checking"; message: string; client: ResearchClient }
   | { state: "error"; message: string; field: NumericField | null; client: ResearchClient }
-  | { state: "valid"; result: WorldValidation; client: ResearchClient; recorded?: RecordedWorldSelection };
+  | { state: "valid"; result: WorldResult; client: ResearchClient; recorded?: RecordedWorldSelection };
 
 const MAX_IMPORT_BYTES = 16 * 1024;
 
@@ -130,12 +131,12 @@ async function readWorldFile(file: File): Promise<unknown> {
   return world;
 }
 
-function downloadWorld(result: WorldValidation): void {
+function downloadWorld(result: WorldResult): void {
   const source = canonicalConfigJson(result.world);
   const url = URL.createObjectURL(new Blob([source], { type: "application/json" }));
   const link = document.createElement("a");
   link.href = url;
-  link.download = `${result.world.name}.v1.${result.world_sha256}.json`;
+  link.download = `${result.world.name}.v${result.world.version}.${result.world_sha256}.json`;
   document.body.append(link);
   link.click();
   link.remove();
@@ -228,7 +229,7 @@ export function WorldWorkspace({ client, recordedWorld }: {
   }
 
   const load = useCallback(async (
-    getResult: (signal: AbortSignal) => Promise<WorldValidation>, message: string, recorded?: RecordedWorldSelection,
+    getResult: (signal: AbortSignal) => Promise<WorldResult>, message: string, recorded?: RecordedWorldSelection,
   ) => {
     pending.current?.abort();
     const request = new AbortController();
@@ -237,7 +238,11 @@ export function WorldWorkspace({ client, recordedWorld }: {
     try {
       const result = await getResult(request.signal);
       if (request.signal.aborted || pending.current !== request) return;
-      setDraft(draftFromWorld(result.world));
+      if (result.world.version === 1) {
+        setDraft(draftFromWorld(result.world));
+      } else if (!recorded || result.world.version !== 2) {
+        throw new Error("The editor requires a version 1 world configuration.");
+      }
       setActivity({ state: "valid", result, client, recorded });
     } catch (error) {
       if (request.signal.aborted || pending.current !== request) return;
@@ -298,6 +303,43 @@ export function WorldWorkspace({ client, recordedWorld }: {
     return <NumberInput field={field} value={draft[field]} disabled={disabled}
       invalid={invalid?.field === field}
       change={(value) => update((current) => ({ ...current, [field]: value }))} />;
+  }
+
+  if (recorded && validated?.world.version === 2) {
+    const { first, count } = validated.world.network.http.outage;
+    const affected = count === 1 ? `Request ${first}` : `Requests ${first}–${first + count - 1}`;
+    return (
+      <section className="panel world-workspace" aria-labelledby={title}>
+        <div className="section-head world-workspace__head">
+          <h2 ref={heading} id={title} tabIndex={-1}>World configuration</h2>
+          <span className="subtle">Schema v2 · Read only</span>
+        </div>
+        <div className="world-workspace__topology">
+          <h3>Recorded HTTP outage</h3>
+          <p>Only accepted HTTP requests count, starting at 1.</p>
+          <dl className="world-workspace__services">
+            {first > 1 && <div><dt>Before the outage</dt><dd>HTTP 200</dd></div>}
+            <div><dt>Outage</dt><dd>{affected} · HTTP 503</dd></div>
+            <div><dt>Recovery</dt><dd>HTTP 200 from request {first + count} onward</dd></div>
+            <div><dt>DNS</dt><dd>Simulated address</dd></div>
+            <div><dt>Internet access</dt><dd>Blocked in configuration</dd></div>
+            <div><dt>Timeout</dt><dd>{validated.world.experiment.timeout_seconds} seconds</dd></div>
+          </dl>
+          <div className="world-workspace__validation" role="status">
+            <span>Recorded world from{recorded.source === "candidate" ? " candidate evidence" : ""}</span>
+            <code>{recorded.runId}</code>
+            <span>Validated SHA-256</span><code>{validated.world_sha256}</code>
+          </div>
+          <div className="toolbar world-workspace__actions">
+            <button type="button" className="button primary" onClick={() => downloadWorld(validated)}>Export JSON</button>
+            <button type="button" className="button" onClick={() => {
+              setActivity({ state: "idle" });
+              heading.current?.focus();
+            }}>Return to v1 editor</button>
+          </div>
+        </div>
+      </section>
+    );
   }
 
   return (

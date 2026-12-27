@@ -14,6 +14,7 @@ MAX_LATENCY_MS = 2000
 MAX_LOSS_PERCENT = 100
 DEFAULT_LOSS_SEED = 1
 MAX_LOSS_SEED = 2**32 - 1
+MAX_SERVICE_EXCHANGES = 8
 WORLD_NAMES = ("blackout", "ghost-internet", "broken-internet", "slow-internet", "custom")
 
 
@@ -50,6 +51,48 @@ def _bounded_int(value: object, label: str, minimum: int, maximum: int) -> int:
     if type(value) is not int or not minimum <= value <= maximum:
         raise ConfigurationError(f"{label} must be an integer from {minimum} to {maximum}")
     return value
+
+
+@dataclass(frozen=True, slots=True)
+class HttpOutage:
+    """A contiguous window of unavailable replies on one simulated HTTP port."""
+
+    first: int
+    count: int
+
+    def __post_init__(self) -> None:
+        _bounded_int(self.first, "first", 1, MAX_SERVICE_EXCHANGES - 1)
+        _bounded_int(self.count, "count", 1, MAX_SERVICE_EXCHANGES - self.first)
+
+    @classmethod
+    def parse(cls, value: object) -> "HttpOutage":
+        fields = _object(value, "HTTP outage", {"first", "count"})
+        return cls(fields["first"], fields["count"])
+
+    def world(self) -> WorldPlan:
+        data = {
+            "version": 2, "name": "custom",
+            "experiment": {"timeout_seconds": 3, "restore_snapshot": True},
+            "network": {
+                "external_access": False, "latency_ms": 0, "packet_loss_percent": 0,
+                "dns": {"mode": "simulated", "response": "address"},
+                "http": {"enabled": True, "status_code": 200, "outage": {"first": self.first, "count": self.count}},
+            },
+        }
+        return WorldPlan(json.dumps(data, sort_keys=True, separators=(",", ":")).encode(), 3)
+
+
+def validate_recorded_world(value: object) -> WorldPlan:
+    """Read service-only records without enabling them in general-purpose world execution."""
+    if type(value) is not dict or value.get("version") != 2:
+        return validate_world(value)
+    try:
+        world = HttpOutage.parse(value["network"]["http"]["outage"]).world()
+        if json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() != world.canonical_json:
+            raise ConfigurationError("Invalid HTTP outage world")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConfigurationError("Invalid HTTP outage world") from exc
+    return world
 
 
 def _validate_dns(value: object) -> dict[str, object]:

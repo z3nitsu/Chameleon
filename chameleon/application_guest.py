@@ -84,6 +84,8 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
     if service is not None:
         if world is not None:
             raise ConfigurationError("A shared port supplies its own world")
+        if scheduler and service.http_outage:
+            raise ConfigurationError("Packet shaping does not support HTTP outages")
         policy = service.world()
         settings = {
             **PLAN_SETTINGS, "world": policy.settings()["name"], "world_sha256": policy.sha256,
@@ -152,13 +154,18 @@ def input_plan_pin(plan: dict) -> str | None:
 
 def scheduler_from_plan(plan: dict) -> PacketScheduler | None:
     schema = runtime_schema(plan)
-    if plan.get("collector") != PACKET_COLLECTOR:
+    if plan.get("collector") == PACKET_COLLECTOR:
+        scheduler = PacketScheduler(plan["scheduler"]["module_sha256"])
+    elif plan.get("collector") == SHARED_COLLECTOR and "scheduler" not in plan:
+        scheduler = None
+    elif "scheduler" in plan or "service" in plan or plan.get("collector") == SHARED_COLLECTOR:
+        raise ConfigurationError("Service settings disagree with the guest collector")
+    else:
         return None
-    scheduler = PacketScheduler(plan["scheduler"]["module_sha256"])
     settings = plan_settings(None, ServicePolicy(**plan["service"]), scheduler)
     settings["schema_version"] = schema
     if canonical_json({k: plan[k] for k in settings}) != canonical_json(settings):
-        raise ConfigurationError("Packet scheduler enrollment disagrees with guest boot settings")
+        raise ConfigurationError("Service enrollment disagrees with guest boot settings")
     return scheduler
 
 

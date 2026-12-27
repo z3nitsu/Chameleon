@@ -38,6 +38,8 @@ def policies(plans: list[dict], shared: bool) -> list[dict]:
             for name, item in sorted(plan["machines"].items()):
                 guest = item["plan"]
                 fields = {k: guest["service"][k] for k in ("delay_ms", "loss_percent", "broken", "seed")}
+                if "http_outage" in guest["service"]:
+                    fields["http_outage"] = guest["service"]["http_outage"]
                 machines.append({"machine": name, "world": guest["world"], **fields})
         else:
             machines.append({"machine": "application", "world": plan["world"]})

@@ -20,6 +20,12 @@ A world is a versioned JSON object. Chameleon validates input, resolves defaults
 
 The [DNS full-loss control](../examples/dns-full-loss.v1.json) is a custom world with the same services and timeout as Ghost Internet. It applies 100% loss to simulator egress with zero added delay. Use the [paired DNS queue profile](INSTALL.md#paired-dns-measurements) so the analysis guest can send each query without waiting for an ARP reply. Verify the guest deadlines, simulator ingress, DNS capture and queue counters together. [Control interpretation](COMPARISON.md#verify-a-paired-dns-measurement)
 
+## Recorded schema version 2
+
+The [shared HTTP outage](APPLICATIONS.md#schedule-a-temporary-http-outage) is a recorded Custom world. The HTTP settings include `"enabled": true`, `"status_code": 200` and `"outage": {"first": 2, "count": 1}` for one 503 response on the second accepted plain HTTP request. The schedule participates in the world digest. DNS resolves to the simulated address. External access is disabled, both shaping values are zero, the timeout is three seconds and snapshot restoration is required.
+
+Only a shared response trace can attest to this schema. The workspace displays the recorded settings read-only and exports their exact JSON. Use the group enrollment for execution. The general world editor, compiler and topology inputs still require version 1.
+
 ## Network environments
 
 An environment combines per-machine world profiles with named segments, shared simulated services, and explicit inter-machine permissions. Validate and share the example plan using the output's `environment` object and `environment_sha256`.

@@ -12,12 +12,12 @@ from time import monotonic_ns, sleep
 from .config import ConfigurationError
 from .network_ethernet_shaping import _seeded_ethernet_drop
 from .network_policy import NetworkImpairment
-from .network_service_wire import dns_reply, http_reply
+from .network_service_wire import dns_reply, http_reply, http_response_bytes
 from .simulation import FIXTURE_ZONE
-from .worlds import WorldPlan, validate_world
+from .worlds import HttpOutage, MAX_SERVICE_EXCHANGES, WorldPlan, validate_world
 
 SHARED_COLLECTOR = "application-console-v4"
-MAX_EXCHANGES = 8
+MAX_EXCHANGES = MAX_SERVICE_EXCHANGES
 MAX_RECORDS = 64
 LIMITS = {b"D": 512, b"H": 1024, b"T": 2048, b"R": 0}
 _ID = re.compile("[a-z][a-z0-9-]{0,31}")
@@ -38,6 +38,7 @@ class ServicePolicy:
     loss_percent: int
     seed: int
     broken: bool
+    http_outage: HttpOutage | dict | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -50,7 +51,23 @@ class ServicePolicy:
         ):
             raise ConfigurationError("Invalid shared application service policy")
 
+        if self.http_outage is not None:
+            if self.broken or self.delay_ms or self.loss_percent:
+                raise ConfigurationError("HTTP outages require otherwise healthy, unshaped services")
+            if type(self.http_outage) is not HttpOutage:
+                object.__setattr__(self, "http_outage", HttpOutage.parse(self.http_outage))
+
+    def status(self, protocol: str, http_ordinal: int) -> int:
+        if protocol == "dns":
+            return 3 if self.broken else 0
+        outage = self.http_outage
+        if protocol == "http" and outage and outage.first <= http_ordinal < outage.first + outage.count:
+            return 503
+        return 503 if self.broken else 200
+
     def world(self) -> WorldPlan:
+        if self.http_outage:
+            return self.http_outage.world()
         shaped = self.delay_ms or self.loss_percent
         name = "broken-internet" if self.broken else "ghost-internet"
         if shaped:
@@ -72,7 +89,19 @@ class ServicePolicy:
         return _seeded_ethernet_drop(self.machine, profile, attempt)
 
     def settings(self) -> dict:
-        return asdict(self)
+        fields = asdict(self)
+        if self.http_outage is None:
+            del fields["http_outage"]
+        return fields
+
+
+def validate_group_services(version: int, services: list[dict]) -> None:
+    """Keep scheduled outages exclusive to unshaped version three groups."""
+    scheduled = any("http_outage" in service for service in services)
+    if scheduled != (version == 3):
+        raise ConfigurationError("HTTP outages require a version three group with at least one schedule")
+    if scheduled and any(p["delay_ms"] or p["loss_percent"] or p["broken"] for p in services):
+        raise ConfigurationError("Use healthy, unshaped peers in HTTP outage groups")
 
 
 def _validate_tls_starts(data: dict) -> None:
@@ -107,7 +136,7 @@ def validate_attempts(policy: ServicePolicy, data: dict) -> None:
             or type(data["complete"]) is not bool
             or type(data["attempts"]) is not list or len(data["attempts"]) > MAX_EXCHANGES):
         raise ValueError("Invalid service journal")
-    previous = 0
+    previous = http_ordinal = 0
     for index, item in enumerate(data["attempts"], 1):
         if type(item) is not dict or item.get("protocol") not in ("dns", "http", "https"):
             raise ValueError("Invalid service observation")
@@ -124,7 +153,12 @@ def validate_attempts(policy: ServicePolicy, data: dict) -> None:
                 raise ValueError("Invalid HTTPS route")
             fields.update(("host", "target"))
         lost = policy.drops(index)
-        code = (3 if policy.broken else 0) if item["protocol"] == "dns" else (503 if policy.broken else 200)
+        if item["protocol"] == "http":
+            http_ordinal += 1
+        code = policy.status(item["protocol"], http_ordinal)
+        if policy.http_outage and item["protocol"] == "http":
+            if item.get("response_sha256") != sha256(http_response_bytes(code)).hexdigest():
+                raise ValueError("HTTP response bytes disagree with the outage schedule")
         if (
             item.keys() != fields or type(item["attempt"]) is not int or item["attempt"] != index
             or (not sent and (data["complete"] or index != len(data["attempts"])))
@@ -192,16 +226,16 @@ def server_context(pem: bytes, pin: str, key: bytes) -> ssl.SSLContext:
     return context
 
 
-def _response(policy: ServicePolicy, kind: str, request: bytes, sni: str | None) -> tuple[bytes, int, dict]:
+def _response(policy: ServicePolicy, kind: str, request: bytes, sni: str | None,
+              http_ordinal: int) -> tuple[bytes, int, dict]:
+    status = policy.status(kind, http_ordinal)
     if kind == "dns":
         api = request[12:16].lower() == b"\x03api"
         response = dns_reply(request, response="nxdomain" if policy.broken else "address",
                              answer_address=None if policy.broken else "127.0.0.1", api=api)
-        status = 3 if policy.broken else 0
         if api and response is not None:
             return response, status, {"host": _HTTPS_NAMES[1]}
     else:
-        status = 503 if policy.broken else 200
         if kind == "https":
             match = _JSON_REQUEST.fullmatch(request)
             if match:
@@ -297,7 +331,8 @@ class ServicePort:
         if len(self.attempts) >= MAX_EXCHANGES:
             raise ValueError("Shared service exchange limit reached")
         sni = self.tls.peer.sni if opcode == b"T" else None
-        reply, code, route = _response(self.policy, kind, request, sni)
+        http_ordinal = 1 + sum(item["protocol"] == "http" for item in self.attempts)
+        reply, code, route = _response(self.policy, kind, request, sni, http_ordinal)
         attempt = len(self.attempts) + 1
         drop = self.policy.drops(attempt)
         start = monotonic_ns()

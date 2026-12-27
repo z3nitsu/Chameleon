@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { startupReport, type StartupReport } from './startupEvidence';
-import { validComparisonFindings } from './comparisonFindings';
+import { validComparisonFindings, validHttpOutage, validOutageWorld } from './comparisonFindings';
 import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
 import { appendFilePage, FILE_PAGE_SIZE, type FileActivity, type FileActivityPage } from './fileActivity';
 import { appendProcessPage, PROCESS_PAGE_SIZE, type ProcessTree, type ProcessTreePage } from './processTree';
@@ -386,6 +386,26 @@ export interface WorldValidation {
   world_sha256: string;
 }
 
+type HttpOutage = { first: number; count: number };
+
+export type RecordedWorldConfig = WorldConfig | {
+  version: 2;
+  name: 'custom';
+  network: {
+    external_access: false;
+    dns: { mode: 'simulated'; response: 'address' };
+    http: { enabled: true; status_code: 200; outage: HttpOutage };
+    latency_ms: 0;
+    packet_loss_percent: 0;
+  };
+  experiment: { restore_snapshot: true; timeout_seconds: 3 };
+};
+
+interface WorldRecord {
+  world: RecordedWorldConfig;
+  world_sha256: string;
+}
+
 export interface TopologyNetwork {
   id: string;
   subnet: string;
@@ -452,7 +472,7 @@ export interface TopologyFlowInspection {
 
 export const MAX_TOPOLOGY_BYTES = 64 * 1024;
 
-export interface RecordedWorld extends WorldValidation {
+export interface RecordedWorld extends WorldRecord {
   experiment_id: string;
 }
 
@@ -472,7 +492,7 @@ export interface ReplayNetworkPlan {
   plan: NetworkTopology;
 }
 
-interface ReplayPlanFields extends WorldValidation {
+interface ReplayPlanFields extends WorldRecord {
   scope: 'preparation-only';
   source_experiment_id: string;
   source_manifest_sha256: string;
@@ -727,8 +747,8 @@ interface ComparisonReportFields {
     fixture: { id: string; sha256: string };
     collectors: { id: string; version: string }[];
   };
-  baseline: WorldValidation & { runs: ComparisonRun[] };
-  candidate: WorldValidation & { runs: ComparisonRun[] };
+  baseline: WorldRecord & { runs: ComparisonRun[] };
+  candidate: WorldRecord & { runs: ComparisonRun[] };
   limitations: string[];
   findings: {
     collector_id: string;
@@ -1634,8 +1654,8 @@ function responseError(response: Response, data: unknown): ResearchError {
   return new ResearchError(detail?.code ?? 'response', detail?.message ?? `Request failed (${response.status}).`);
 }
 
-export function canonicalConfigJson(config: WorldConfig | NetworkTopology | NativeWorkloadProfile): string {
-  // Validated v1 configuration uses ASCII values and lexicographically sorted keys.
+export function canonicalConfigJson(config: RecordedWorldConfig | NetworkTopology | NativeWorkloadProfile): string {
+  // Validated configuration uses ASCII values and lexicographically sorted keys.
   return JSON.stringify(config, (_, value: unknown) => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
     const entries = Object.entries(value) as [string, unknown][];
@@ -1774,7 +1794,7 @@ export interface CampaignSummary {
   layer: 'response' | 'packet' | 'standalone';
   kind: 'shared' | 'standalone';
   repeat: number;
-  groups: { number: number; plan_sha256: string; machines: ({ machine: string; world: string } & Partial<CampaignPolicy>)[] }[];
+  groups: { number: number; plan_sha256: string; machines: ({ machine: string; world: string; http_outage?: HttpOutage } & Partial<CampaignPolicy>)[] }[];
   sessions: { number: number; group: number; session: string | null; members: CampaignMember[] }[];
   comparisons: { machine: string; baseline_group: number; candidate_group: number; report_sha256: string }[];
 }
@@ -1800,7 +1820,10 @@ function validCampaign(summary: CampaignSummary, digest?: string): boolean {
     || new Set(roster.map(m => m?.machine)).size !== roster.length
     || !groups.every((g, i) => g?.number === i + 1 && isDigest(g.plan_sha256)
       && Array.isArray(g.machines) && g.machines.length === roster.length
-      && g.machines.every((m, j) => isLogicalId(m?.machine) && m.machine === roster[j].machine && isLogicalId(m.world)))) return false;
+      && g.machines.every((m, j) => isLogicalId(m?.machine) && m.machine === roster[j].machine && isLogicalId(m.world)
+        && (m.http_outage === undefined || (summary.layer === 'response' && m.world === 'custom'
+          && m.broken === false && m.delay_ms === 0 && m.loss_percent === 0 && m.seed === 1
+          && validHttpOutage(m.http_outage)))))) return false;
   const seen = new Set<string>();
   if (sessions.length > groups.length * repeat || !sessions.every((s, i) =>
     s?.number === i + 1 && s.group === Math.floor(i / repeat) + 1
@@ -2098,8 +2121,12 @@ export class ResearchClient {
     return this.request(`/runs/${encodeURIComponent(runId)}/event-window${parameters}`, signal);
   }
 
-  recordedWorld(runId: string, source: EvidenceSource, signal?: AbortSignal): Promise<RecordedWorld> {
-    return this.request(`/runs/${encodeURIComponent(runId)}/world${query({ source })}`, signal);
+  async recordedWorld(runId: string, source: EvidenceSource, signal?: AbortSignal): Promise<RecordedWorld> {
+    const result = await this.request<RecordedWorld>(`/runs/${encodeURIComponent(runId)}/world${query({ source })}`, signal);
+    if (result?.world?.version !== 1 && (result?.world?.version !== 2 || !validOutageWorld(result.world))) {
+      throw new ResearchError('response', 'The recorded world has an unsupported configuration.');
+    }
+    return result;
   }
 
   inspect(runId: string, eventId: string, signal?: AbortSignal, source?: EvidenceSource, manifestSha256?: string): Promise<RawInspection> {

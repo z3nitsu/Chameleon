@@ -7,7 +7,7 @@ const bundle = await build({
   absWorkingDir: import.meta.dirname, entryPoints: ['../src/comparisonFindings.ts'],
   bundle: true, write: false, format: 'esm',
 });
-const { validComparisonFindings } = await import(
+const { validComparisonFindings, validOutageWorld } = await import(
   'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64')
 );
 
@@ -103,6 +103,151 @@ test('application network binds the shaping layer, run order, session and world 
   ]) {
     const input = networkReport();
     change(input, input.application_network, input.application_network.runs[1]);
+    assert.equal(validComparisonFindings(input), false, change.toString());
+  }
+});
+
+function outageReport(first = 2, count = 2, observations = [[2, 2]]) {
+  const input = networkReport('response');
+  input.comparison_identity.timeout_seconds = 3;
+  input.candidate.world = {
+    version: 2, name: 'custom', experiment: { timeout_seconds: 3, restore_snapshot: true },
+    network: {
+      external_access: false, latency_ms: 0, packet_loss_percent: 0,
+      dns: { mode: 'simulated', response: 'address' },
+      http: { enabled: true, status_code: 200, outage: { first, count } },
+    },
+  };
+  const plain = input.application_responses[0];
+  plain.request.host = 'fixture.test';
+  plain.candidate = [];
+  const network = input.application_network.runs;
+  network.length = 1;
+  for (const [i, [ok, failed]] of observations.entries()) {
+    const experiment_id = String(i + 2).repeat(32);
+    if (i) input.candidate.runs.push({ ...input.candidate.runs[0], experiment_id });
+    network.push({
+      ...network[0], experiment_id, session: String(i + 2).repeat(32),
+      requests: ok + failed, written: ok + failed, tls_starts: 0,
+    });
+    for (const [code, n] of [[200, ok], [503, failed]]) {
+      if (!n) continue;
+      const example = structuredClone(plain.baseline[0].runs[0].example);
+      Object.assign(example, { experiment_id, event_id: 'response-' + code });
+      let result = plain.candidate.find(row => row.code === code);
+      if (!result) {
+        result = { code, runs: [] };
+        plain.candidate.push(result);
+      }
+      result.runs.push({ experiment_id, observations: n, example });
+    }
+  }
+  plain.candidate.sort((a, b) => a.code - b.code);
+  plain.observed_codes_differ = !plain.candidate.length ? null : plain.candidate.some(row => row.code !== 200);
+  return input;
+}
+
+test('outage counts use each run independently and compare the full sets of observed codes', () => {
+  for (const [first, count, runs] of [
+    [1, 7, [[0, 7], [1, 7]]], [7, 1, [[6, 0], [6, 1], [7, 1]]],
+    [2, 2, [[0, 0]]], [2, 2, [[1, 0], [1, 1], [1, 2], [2, 2]]],
+  ]) assert.ok(validComparisonFindings(outageReport(first, count, runs)));
+  for (const runs of [[[2, 0]], [[0, 1]], [[1, 3]], [[3, 1]], [[2, 2], [3, 1]]]) {
+    assert.equal(validComparisonFindings(outageReport(2, 2, runs)), false);
+  }
+  for (const change of [
+    row => { row.observed_codes_differ = false; }, row => row.candidate.reverse(),
+    row => { row.candidate[0].code = 503; }, row => { row.candidate[1].code = 504; },
+    row => { row.candidate[1].runs[0].example = row.candidate[0].runs[0].example; },
+  ]) {
+    const input = outageReport();
+    change(input.application_responses[0]);
+    assert.equal(validComparisonFindings(input), false, change.toString());
+  }
+  const split = outageReport(2, 2, [[1, 0]]);
+  const duplicate = structuredClone(split.application_responses[0]);
+  duplicate.baseline = [];
+  duplicate.observed_codes_differ = null;
+  duplicate.candidate[0].runs[0].example.event_id = 'another-response';
+  split.application_responses.push(duplicate);
+  Object.assign(split.application_network.runs[1], { requests: 2, written: 2 });
+  assert.equal(validComparisonFindings(split), false);
+
+  const both = outageReport();
+  both.baseline.world = structuredClone(both.candidate.world);
+  const row = both.application_responses[0];
+  row.baseline = structuredClone(row.candidate);
+  for (const { runs } of row.baseline) {
+    runs[0].experiment_id = runs[0].example.experiment_id = both.baseline.runs[0].experiment_id;
+  }
+  Object.assign(both.application_network.runs[0], { requests: 4, written: 4, tls_starts: 0 });
+  row.observed_codes_differ = false;
+  assert.ok(validComparisonFindings(both));
+  row.observed_codes_differ = true;
+  assert.equal(validComparisonFindings(both), false);
+});
+
+test('DNS and HTTPS remain healthy and do not advance an HTTP outage', () => {
+  const input = outageReport(2, 2, [[1, 0]]);
+  for (const [request, code] of [
+    [{ name: 'fixture.test', query_type: 1 }, 0],
+    [{ host: 'fixture.test:443', method: 'GET', target: '/fixture' }, 200],
+  ]) {
+    const row = structuredClone(input.application_responses[0]);
+    Object.assign(row, { request, baseline: [], observed_codes_differ: null });
+    if (!code) row.event_type = 'dns-response';
+    row.candidate[0].code = code;
+    row.candidate[0].runs[0].example.event_id = 'healthy-' + code;
+    input.application_responses.push(row);
+  }
+  Object.assign(input.application_network.runs[1], { requests: 3, written: 3, tls_starts: 1 });
+  assert.ok(validComparisonFindings(input));
+  for (const [index, code] of [[1, 3], [2, 503]]) {
+    const invalid = structuredClone(input);
+    invalid.application_responses[index].candidate[0].code = code;
+    assert.equal(validComparisonFindings(invalid), false);
+  }
+});
+
+test('recorded outages require a complete version two world', () => {
+  const { world } = outageReport().candidate;
+  assert.ok(validOutageWorld(world));
+  for (const value of [
+    null, [], {}, { ...world, version: 1 }, { ...world, version: '2' }, { ...world, experiment: null },
+    { ...world, network: null }, { ...world, network: { ...world.network, dns: null } },
+    { ...world, network: { ...world.network, http: null } },
+  ]) assert.equal(validOutageWorld(value), false);
+});
+
+test('even a quiet outage requires the exact version two shared response policy', () => {
+  for (const change of [
+    world => { world.version = 1; }, world => { delete world.version; }, world => { world.version = 3; },
+    world => { world.name = 'broken-internet'; }, world => { world.extra = true; },
+    world => { world.experiment.timeout_seconds = 4; }, world => { world.experiment.restore_snapshot = false; },
+    (_, network) => { network.external_access = true; }, (_, network) => { network.dns.response = 'nxdomain'; },
+    (_, network) => { network.loss_seed = 1; }, (_, network) => { network.dns.extra = true; },
+    (_, network) => { network.http.status_code = 503; }, (_, network) => { network.http.enabled = false; },
+    (_, network) => { delete network.http.outage; }, (_, network) => { network.http.outage = null; },
+    (_, network, outage) => { outage.first = 0; }, (_, network, outage) => { outage.count = 0; },
+    (_, network, outage) => { outage.first = 2.5; }, (_, network, outage) => { outage.count = true; },
+    (_, network, outage) => { outage.count = 7; }, (_, network, outage) => { outage.extra = 1; },
+    (_, network, outage, input) => { network.latency_ms = input.application_network.runs[1].delay_ms = 1; },
+    (_, network, outage, input) => { network.packet_loss_percent = input.application_network.runs[1].loss_percent = 1; },
+    (_, network, outage, input) => { input.comparison_identity.timeout_seconds = 10; },
+    (_, network, outage, input) => { Object.assign(input.application_network.runs[1], { requests: 1, dropped: 1 }); },
+    (_, network, outage, input) => { delete input.application_network; },
+    (_, network, outage, input) => {
+      input.comparison_identity.collectors[0].version = '5';
+      input.application_network.layer = 'packet';
+      for (const row of input.application_network.runs) row.packet_queue = { sent: 0, queued: 0, dropped: 0 };
+    },
+  ]) {
+    const input = outageReport(2, 2, [[0, 0]]);
+    input.application_responses = [];
+    Object.assign(input.application_network.runs[0], { requests: 0, written: 0 });
+    assert.ok(validComparisonFindings(input));
+    const world = input.candidate.world;
+    change(world, world.network, world.network.http.outage, input);
     assert.equal(validComparisonFindings(input), false, change.toString());
   }
 });

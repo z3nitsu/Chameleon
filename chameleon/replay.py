@@ -17,7 +17,7 @@ from .network_smoke_analysis_evidence import (
 )
 from .observation_verification import verify_recorded_collectors
 from .paired_dns_measurement_evidence import claims_paired_dns_measurement, verify_paired_dns_measurement_evidence
-from .worlds import WorldPlan, validate_world
+from .worlds import WorldPlan, validate_recorded_world
 
 
 class ReplayError(EvidenceError):
@@ -140,7 +140,7 @@ def prepare_bundle_replay(
         source_manifest_sha256=source_manifest,
         fixture_id=run.fixture_id,
         fixture_sha256=fixture["sha256"],
-        world=validate_world(metadata["world"]),
+        world=validate_recorded_world(metadata["world"]),
         lab=ReplayLab(
             binding_sha256=lab["binding_sha256"],
             vm_uuid=lab["vm_uuid"],

@@ -14,7 +14,7 @@ from .application_packets import PACKET_COLLECTOR
 from .application_quarantine import guard_storage
 from .application_recovery import STAGES, lock_root, prepare_recovery, recovery_error
 from .application_run import _validate_receipt, read_verified_run, verify_quarantined
-from .application_services import SHARED_COLLECTOR, tls_summary
+from .application_services import SHARED_COLLECTOR, tls_summary, validate_group_services
 from .application_storage import check_recovery_storage
 from .application_trace import _validate_plan
 from .application_witness import watch_root
@@ -41,13 +41,14 @@ def validate_group_plan(plan: dict) -> dict:
     """Validate every guest identity and its shared origin without opening profile paths."""
     if (type(plan) is not dict or plan.keys() != {
             "version", "environment", "enrollment_sha256", "guest_memory_mib", "machines"}
-            or type(plan["version"]) is not int or plan["version"] not in (1, 2)
+            or type(plan["version"]) is not int or plan["version"] not in (1, 2, 3)
             or not re.fullmatch("[a-f0-9]{64}", plan["enrollment_sha256"])
             or type(plan["machines"]) is not dict or not 1 <= len(plan["machines"]) <= MAX_GUESTS
             or type(plan["guest_memory_mib"]) is not int
             or plan["guest_memory_mib"] != MEMORY_MIB * len(plan["machines"])):
         raise ValueError
-    expected = SHARED_COLLECTOR if plan["version"] == 1 else PACKET_COLLECTOR
+    expected = PACKET_COLLECTOR if plan["version"] == 2 else SHARED_COLLECTOR
+    services = []
     origins = set()
     for name, member in plan["machines"].items():
         if type(member) is not dict or member.keys() != {"plan", "plan_sha256"}:
@@ -55,10 +56,12 @@ def validate_group_plan(plan: dict) -> dict:
         raw = canonical_json(member["plan"])
         guest = _validate_plan(raw)
         service = guest["service"]
+        services.append(service)
         if (guest["collector"] != expected or service["machine"] != name
                 or service["environment"] != plan["environment"] or sha256(raw).hexdigest() != member["plan_sha256"]):
             raise ValueError
         origins.add((service["certificate_sha256"], canonical_json(guest.get("scheduler"))))
+    validate_group_services(plan["version"], services)
     if len(origins) != 1:
         raise ValueError
     return plan

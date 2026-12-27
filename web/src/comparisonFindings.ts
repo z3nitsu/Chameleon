@@ -7,6 +7,9 @@ type Run = ComparisonReport['baseline']['runs'][number];
 type Finding = ComparisonReport['findings'][number];
 type Scope = ComparisonReport['scopes'][number];
 type Evidence = { seen: Set<string>; count: number };
+type World = ComparisonReport['baseline']['world'];
+type OutageWorld = Extract<World, { version: 2 }>;
+type ResponseRow = NonNullable<ComparisonReport['application_responses']>[number];
 
 const MAX_EVENTS = 20_000;
 const outcomes = new Set(['completed', 'rejected', 'failed', 'cancelled', 'timed-out', 'interrupted']);
@@ -213,6 +216,25 @@ function validResources(report: ComparisonReport, runs: Run[], collectors: Set<s
   return true;
 }
 
+export function validHttpOutage(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { first, count } = value as Partial<OutageWorld['network']['http']['outage']>;
+  return integer(first, 1, 7) && integer(count, 1, 8 - first) && Object.keys(value).length === 2;
+}
+
+export function validOutageWorld(world: unknown): world is OutageWorld {
+  if (!world || typeof world !== 'object' || Array.isArray(world)) return false;
+  const { version, name, experiment, network } = world as Partial<OutageWorld>;
+  const dns = network?.dns, http = network?.http, outage = http?.outage;
+  return version === 2 && name === 'custom' && Object.keys(world).length === 4
+    && experiment?.timeout_seconds === 3 && experiment.restore_snapshot === true && Object.keys(experiment).length === 2
+    && network?.external_access === false && network.latency_ms === 0 && network.packet_loss_percent === 0
+    && Object.keys(network).length === 5
+    && dns?.mode === 'simulated' && dns.response === 'address' && Object.keys(dns).length === 2
+    && http?.enabled === true && http.status_code === 200 && Object.keys(http).length === 3
+    && validHttpOutage(outage);
+}
+
 function validApplicationNetwork(report: ComparisonReport, version: string): boolean {
   const network = report.application_network;
   if (network === undefined) return true;
@@ -226,6 +248,7 @@ function validApplicationNetwork(report: ComparisonReport, version: string): boo
   for (const cohort of [report.baseline, report.candidate]) {
     const policy = cohort.world.network;
     if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return false;
+    const seed = 'loss_seed' in policy ? policy.loss_seed : undefined;
     for (const run of cohort.runs) {
       const row = network.runs[index++];
       if (row?.experiment_id !== run.experiment_id
@@ -234,9 +257,11 @@ function validApplicationNetwork(report: ComparisonReport, version: string): boo
         || !integer(row.delay_ms, 0, 250) || row.delay_ms !== (policy.latency_ms ?? 0)
         || !integer(row.loss_percent, 0, 100) || row.loss_percent !== (policy.packet_loss_percent ?? 0)
         || !integer(row.seed, 1, row.loss_percent ? 0xffff_ffff : 1)
-        || row.seed !== (row.loss_percent ? policy.loss_seed : policy.loss_seed ?? 1)
-        || !integer(row.requests, 0, 8) || !integer(row.written, 0, 8) || !integer(row.dropped, 0, packet ? 0 : 8)
+        || row.seed !== (row.loss_percent ? seed : seed ?? 1)
+        || !integer(row.requests, 0, 8) || !integer(row.written, 0, 8)
+        || !integer(row.dropped, 0, packet || cohort.world.version === 2 ? 0 : 8)
         || row.written + row.dropped !== row.requests
+        || (cohort.world.version === 2 && row.tls_starts === null)
         || (row.tls_starts !== null && !integer(row.tls_starts, 0, row.requests))) return false;
       sessions.add(row.session);
       const queue = row.packet_queue;
@@ -249,11 +274,45 @@ function validApplicationNetwork(report: ComparisonReport, version: string): boo
   return true;
 }
 
+function validResponseCodes(world: World, shared: boolean, request: ResponseRow['request'],
+  results: ResponseRow['baseline']): boolean {
+  const dns = 'name' in request;
+  if (world.version === 2 && !dns && request.host === 'fixture.test') {
+    // Only plain HTTP advances the outage. Each run starts again at request one.
+    const counts = new Map<string, { total: number; failed: number }>();
+    for (const result of results) {
+      if (result.code !== 200 && result.code !== 503) return false;
+      for (const item of result.runs) {
+        const count = counts.get(item.experiment_id) ?? { total: 0, failed: 0 };
+        count.total += item.observations;
+        if (result.code === 503) count.failed += item.observations;
+        counts.set(item.experiment_id, count);
+      }
+    }
+    const { first, count } = world.network.http.outage;
+    for (const { total, failed } of counts.values()) {
+      if (failed !== Math.min(count, Math.max(0, total - first + 1))) return false;
+    }
+    return true;
+  }
+  const normal = world.version === 2 || world.name === 'ghost-internet' || (shared && world.name === 'slow-internet');
+  const broken = world.name === 'broken-internet' || (shared && world.name === 'custom');
+  const code = normal ? (dns ? 0 : 200) : broken ? (dns ? 3 : 503) : null;
+  return code !== null && results.length === 1 && results[0].code === code;
+}
+
 function validApplicationResponses(report: ComparisonReport, scopes: Map<string, Scope>): boolean {
   const rows = report.application_responses;
   const { fixture, collectors } = report.comparison_identity;
   const traced = fixture.id === 'application-guest' && collectors.length === 1
     && collectors[0].id === 'application-trace' && ['3', '4', '5'].includes(collectors[0].version);
+  for (const { world } of [report.baseline, report.candidate]) {
+    if (world.version === 2) {
+      if (!traced || collectors[0].version !== '4' || !report.application_network
+        || report.comparison_identity.timeout_seconds !== 3 || !validOutageWorld(world)) return false;
+    } else if ((world.version !== undefined && world.version !== 1)
+      || (world.network?.http && Object.hasOwn(world.network.http, 'outage'))) return false;
+  }
   if (!traced) return rows === undefined && report.application_network === undefined;
   if (!validApplicationNetwork(report, collectors[0].version)) return false;
   const shared = ['4', '5'].includes(collectors[0].version);
@@ -261,6 +320,7 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
   const totals = new Map<string, number>();
   const secure = new Map<string, number>();
   const seen = new Set<string>();
+  const requests = new Set<string>();
   const runs = [...report.baseline.runs, ...report.candidate.runs];
   for (const row of rows) {
     const dns = row?.event_type === 'dns-response';
@@ -275,39 +335,46 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
     if (dns ? !('name' in request && typeof request.name === 'string' && request.query_type === 1)
       : !('host' in request && typeof request.host === 'string' && request.method === 'GET'
           && typeof request.target === 'string')) return false;
+    if (dns !== ('name' in request)) return false;
+    if (shared) {
+      if (Object.keys(request).length !== (dns ? 2 : 3)) return false;
+      const key = 'name' in request ? request.name : request.host + request.target;
+      if (requests.has(key)) return false;
+      requests.add(key);
+    }
     const scope = scopes.get('application-trace/' + row.event_type);
     for (const side of ['baseline', 'candidate'] as const) {
       const results = row[side];
-      if (!Array.isArray(results) || results.length > 1) return false;
+      if (!Array.isArray(results) || results.length > 2) return false;
       if (!results.length) continue;
-      const world = report[side].world.name;
-      const normal = world === 'ghost-internet' || (shared && world === 'slow-internet');
-      const broken = world === 'broken-internet' || (shared && world === 'custom');
-      const code = normal ? (dns ? 0 : 200) : broken ? (dns ? 3 : 503) : null;
-      const result = results[0];
-      if (code === null || result?.code !== code || !Array.isArray(result.runs)
-        || !integer(result.runs.length, 1, report[side].runs.length)) return false;
-      const ids = new Set<string>();
-      for (const item of result.runs) {
-        const run = report[side].runs.find(r => r.experiment_id === item?.experiment_id);
-        if (!run || ids.has(run.experiment_id) || !integer(item.observations, 1, 8)
-          || !validReference(run, item.example, scope?.runs[runs.indexOf(run)].coverage)
-          || item.example.observed_at.basis !== 'monotonic'
-          || item.example.observed_at.clock_domain !== (shared ? 'simulator' : 'guest')
-          || item.example.raw_ref.artifact_id !== (shared ? 'application-retired' : 'application-console')) return false;
-        const identity = run.experiment_id + '/' + item.example.event_id;
-        const count = (totals.get(run.experiment_id) ?? 0) + item.observations;
-        if (seen.has(identity) || count > 8) return false;
-        ids.add(run.experiment_id);
-        seen.add(identity);
-        totals.set(run.experiment_id, count);
-        if ('host' in request && request.host.endsWith(':443')) {
-          secure.set(run.experiment_id, (secure.get(run.experiment_id) ?? 0) + item.observations);
+      for (const [index, result] of results.entries()) {
+        if (!integer(result?.code, 0, 503) || (index > 0 && results[index - 1].code >= result.code)
+          || !Array.isArray(result.runs) || !integer(result.runs.length, 1, report[side].runs.length)) return false;
+        const ids = new Set<string>();
+        for (const item of result.runs) {
+          const run = report[side].runs.find(r => r.experiment_id === item?.experiment_id);
+          if (!run || ids.has(run.experiment_id) || !integer(item.observations, 1, 8)
+            || !validReference(run, item.example, scope?.runs[runs.indexOf(run)].coverage)
+            || item.example.observed_at.basis !== 'monotonic'
+            || item.example.observed_at.clock_domain !== (shared ? 'simulator' : 'guest')
+            || item.example.raw_ref.artifact_id !== (shared ? 'application-retired' : 'application-console')) return false;
+          const identity = run.experiment_id + '/' + item.example.event_id;
+          const count = (totals.get(run.experiment_id) ?? 0) + item.observations;
+          if (seen.has(identity) || count > 8) return false;
+          ids.add(run.experiment_id);
+          seen.add(identity);
+          totals.set(run.experiment_id, count);
+          if ('host' in request && request.host.endsWith(':443')) {
+            secure.set(run.experiment_id, (secure.get(run.experiment_id) ?? 0) + item.observations);
+          }
         }
       }
+      if (!validResponseCodes(report[side].world, shared, request, results)) return false;
     }
     if (!row.baseline.length && !row.candidate.length) return false;
-    const differ = row.baseline.length && row.candidate.length ? row.baseline[0].code !== row.candidate[0].code : null;
+    const differ = row.baseline.length && row.candidate.length
+      ? row.baseline.length !== row.candidate.length || row.baseline.some((entry, i) => entry.code !== row.candidate[i].code)
+      : null;
     if (row.observed_codes_differ !== differ) return false;
   }
   for (const row of report.application_network?.runs ?? []) {

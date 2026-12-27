@@ -2,6 +2,7 @@
 """Cross-world comparison of observations from independent simulator ports."""
 
 from dataclasses import replace
+from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
@@ -12,18 +13,25 @@ from uuid import uuid4
 
 from chameleon.application_guest import plan_settings
 from chameleon.application_packets import port_policy
+from chameleon.application_recovery import _validate_prefix
+from chameleon.application_run import _validate_receipt
 from chameleon.application_trace import _ARTIFACTS, _project
 from chameleon.comparison import ComparisonError, compare_bundles
-from chameleon.evidence import EvidenceBundle, EvidenceWriter
-from chameleon.evidence_manifest import canonical_json
+from chameleon.config import ConfigurationError
+from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter
+from chameleon.evidence_manifest import RunMetadata, canonical_json
+from chameleon.network_service_wire import http_response_bytes
+from chameleon.replay import prepare_replay
+from chameleon.research_api import ResearchAPI
+from chameleon.worlds import validate_recorded_world, validate_world
 from test_application_group import channel, observation
 from test_application_services import BASE
 from test_application_trace import journal
 from test_application_worlds import world_console
 
 
-def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(12, 0, 0), route=None,
-                  session=None, legacy=False, group_sha256=None, member_index=0):
+def shared_records(policy, protocol="https", *, scheduler=None, counters=(12, 0, 0), route=None,
+                  session=None, legacy=False, group_sha256=None, member_index=0, http_codes=()):
     run = uuid4().hex
     raw = (world_console("blackout").replace(b"3 blackout", b"4 shared")
            .replace(b"NETWORK disabled", b"NETWORK shared").replace(b"END 3", b"END 4"))
@@ -39,6 +47,10 @@ def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(1
     stages = receipt["stages"]
     stages["admitted"]["facts"].update(channel(Barrier(1)).identity)
     attempts = [observation(port_policy(policy, scheduler is not None), protocol)] if protocol else []
+    for i, code in enumerate(http_codes, 1):
+        attempts.append(dict(observation(policy, "http"), attempt=i, code=code, started_ns=i * 100,
+                             ready_ns=i * 100, finished_ns=i * 100 + 1,
+                             response_sha256=sha256(http_response_bytes(code)).hexdigest()))
     if route:
         attempts[0].update(route)
     stages["retired"]["facts"]["services"] = dict(complete=True, attempts=attempts)
@@ -61,6 +73,11 @@ def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(1
     for name, event in stages.items():
         records[name + ".json"] = canonical_json(event)
     records["receipt.json"] = canonical_json(receipt)
+    return run, records
+
+
+def shared_bundle(root, policy, protocol="https", **options):
+    run, records = shared_records(policy, protocol, **options)
     metadata, rows, final = _project(run, records)
     writer = EvidenceWriter(root, metadata)
     for key, name in _ARTIFACTS.items():
@@ -72,6 +89,66 @@ def shared_bundle(root, policy, protocol="https", *, scheduler=None, counters=(1
 
 
 class SharedTraceTests(unittest.TestCase):
+    def test_outage_binds_retained_records_and_compares_repetitions(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        outage = replace(BASE, http_outage={"first": 2, "count": 1})
+        controls = [shared_bundle(root, BASE, None, http_codes=(200, 200, 200)) for _ in range(2)]
+        treated = [shared_bundle(root, outage, None, http_codes=(200, 503, 200)) for _ in range(2)]
+        report = compare_bundles(controls, treated).to_dict()
+        self.assertEqual(report["candidate"]["world"], outage.world().settings())
+        self.assertEqual(report["application_network"]["layer"], "response")
+        row, = report["application_responses"]
+        self.assertTrue(row["observed_codes_differ"])
+        for side, expected in (("baseline", {200: [3, 3]}), ("candidate", {200: [2, 2], 503: [1, 1]})):
+            self.assertEqual({r["code"]: [run["observations"] for run in r["runs"]] for r in row[side]}, expected)
+        run_id = treated[0].manifest.run.experiment_id
+        self.assertEqual(ResearchAPI(root).recorded_world(run_id).world, outage.world())
+        self.assertEqual(prepare_replay(root, run_id).world, outage.world())
+        with self.assertRaises(ComparisonError):
+            compare_bundles(controls, [treated[0], shared_bundle(root, BASE, None)])
+        with self.assertRaises(ValueError):
+            shared_bundle(root, outage, None, http_codes=(200, 200, 503))
+        with self.assertRaises(ValueError):
+            shared_bundle(root, outage, None, legacy=True)
+        with self.assertRaises(ConfigurationError):
+            port_policy(outage, True)
+
+    def test_quiet_receipt_and_recovery_prefix_reject_changed_world_even_with_fresh_plan_pin(self):
+        policy = replace(BASE, http_outage={"first": 2, "count": 1})
+        run, records = shared_records(policy, None)
+        receipt = json.loads(records["receipt.json"])
+        start = json.loads(records["start.json"])
+        _validate_receipt(run, receipt, records.__getitem__)
+        original = json.loads(records["plan.json"])
+        for change in ({"world_sha256": BASE.world().sha256}, {"service": BASE.settings()},
+                       {"service": replace(policy, http_outage={"first": 1, "count": 1}).settings()}):
+            records["plan.json"] = canonical_json({**original, **change})
+            pin = sha256(records["plan.json"]).hexdigest()
+            records["start.json"] = canonical_json(dict(start, plan_sha256=pin))
+            with self.assertRaises(ConfigurationError):
+                _validate_receipt(run, dict(receipt, plan_sha256=pin), records.__getitem__)
+            with self.assertRaises(ConfigurationError):
+                _validate_prefix(records.__getitem__, set(), run)
+
+    def test_outage_world_is_closed_and_restricted_to_response_evidence(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        policy = replace(BASE, http_outage={"first": 1, "count": 2})
+        bundle = shared_bundle(root, policy, None)
+        data = bundle.manifest.run.to_dict()
+        world = data["world"]
+        self.assertEqual(validate_recorded_world(world), policy.world())
+        with self.assertRaises(ConfigurationError):
+            validate_world(world)
+        for change in ({"version": 2.0}, {"name": "ghost-internet"}, {"network": {}},
+                       {"network": dict(world["network"], external_access=0)},
+                       {"experiment": dict(world["experiment"], timeout_seconds=3.0)}):
+            with self.assertRaises(ConfigurationError):
+                validate_recorded_world({**world, **change})
+        for change in ({"fixture": dict(data["fixture"], id="network-smoke")},
+                       {"collectors": [{"id": "application-trace", "version": "5"}]}):
+            with self.assertRaises(EvidenceError):
+                RunMetadata.from_mapping({**data, **change})
+
     def test_network_measurements_distinguish_response_drops_and_legacy_coverage(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         baseline = shared_bundle(root, BASE, legacy=True)

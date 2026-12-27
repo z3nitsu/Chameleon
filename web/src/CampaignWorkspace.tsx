@@ -29,6 +29,10 @@ function worldName(name: string) {
 }
 
 function policyDetails(m: Machine) {
+  if (m.http_outage) {
+    const { first, count } = m.http_outage;
+    return `HTTP 503 for ${count} from request ${first} · HTTP 200 from request ${first + count}`;
+  }
   if (m.delay_ms === undefined) return '';
   return `${m.delay_ms} ms · ${m.loss_percent}% loss`
     + (m.loss_percent ? ' · seed ' + m.seed : '') + (m.broken ? ' · NXDOMAIN / 503' : '');
