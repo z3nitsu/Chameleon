@@ -188,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.action, args.source, deployment=args.deployment, deployment_sha256=args.deployment_sha256,
                     destination=getattr(args, "destination", None), snapshot_sha256=getattr(args, "snapshot_sha256", None),
                     restored=getattr(args, "restored", None) is True,
+                    inspect_gpt=getattr(args, "inspect_gpt", None) is True,
                 )
         elif args.command == "application":
             from .applications import import_application, inspect_application, verify_application

@@ -221,6 +221,17 @@ chameleon windows verify-snapshot "$NEW_STATE" --restored \
 
 The last command checks writable permissions and the original bytes before first use. It cannot establish how the files were created. Treat each restored copy as sensitive state with the same machine identity. Keep copies isolated and never reuse a modified copy as a clean baseline.
 
+To inspect partitioning after Setup has written to disk and the guest has stopped, add `--inspect-gpt` to either version 2 verification command. For example, check the read-only copy with
+
+```sh
+chameleon windows verify-snapshot "$SNAPSHOT" --inspect-gpt \
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
+```
+
+After the snapshot digest matches, the verifier reads the protective MBR, both [GPT headers and partition arrays](https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html) from the same open disk. It checks checksums, mirror agreement, partition bounds, identifiers and overlap. It accepts the Setup layout with 512-byte sectors, 92-byte GPT 1.0 headers and two arrays of 128 entries of 128 bytes each, adjacent to their headers. Unused slots must be zero-filled for this profile. A blank disk, unsupported format or inconsistent mirror fails this optional check. Ordinary verification remains available for preinstallation snapshots.
+
+The additional `gpt` object reports `disk_sha256`, `sector_bytes` and `partitions` in slot order. Each used slot has a one-based `index`, `type_guid`, `offset_bytes` and `length_bytes`. Compare these with your intended layout. This inspection does not mount filesystems or establish which edition was installed, whether Setup completed or whether the guest boots.
+
 For version 1 compatibility, omit `--deployment` and retain the original `--deployment-sha256` and `--snapshot-sha256` pins. Version 1 treats the configuration digest as an opaque operator assertion. Capturing without a plan still creates version 1. The snapshot digest covers the schema version, so a version 2 pin cannot verify or restore in version 1 mode, even for identical files. Never change a pin to resolve a mismatch.
 
 The copy requires free capacity for the full logical contents even when the disk is sparse. Each command checks a two-hour deadline between operations. A blocked filesystem call can take longer. A failed or interrupted copy can leave private `.chameleon-cold-*` staging directories. Preserve them for inspection. If publication is unconfirmed, preserve the destination too. Verification checks current bytes only. Resolve storage failures before retrying from a verified source into a fresh destination. [Storage and identity limits](THREAT_MODEL.md)

@@ -16,6 +16,7 @@ from unittest.mock import patch
 from chameleon.__main__ import main
 from chameleon.evidence_manifest import canonical_json
 from test_windows_deployment import VARS, invoke, plan_args
+from test_windows_gpt import disk as gpt_disk
 
 
 DEPLOY = ("--deployment-sha256", "a" * 64)
@@ -74,8 +75,9 @@ class SnapshotParserTests(SnapshotCLI):
                 self.invoke(*base, *options, "private-extra", expected=2)
                 self.invoke(*base, *options, "--deployment", "/private-plan", "--deployment", "/private-other", expected=2)
                 self.invoke(*base, *options, "--deploy", "/private-plan", expected=2)
-                flags = ["--restored"] * (2 if action == "verify-snapshot" else 1)
-                self.invoke(*base, *options, *flags, expected=2)
+                for flag in ("--restored", "--inspect-gpt"):
+                    flags = [flag] * (2 if action == "verify-snapshot" else 1)
+                    self.invoke(*base, *options, *flags, expected=2)
                 with patch.object(sys, "platform", "win32"):
                     self.reject(*base, *options)
 
@@ -86,7 +88,7 @@ class DeploymentSnapshotTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-bound-"))).resolve()
         self.state, self.cold, self.copy = (self.root / name for name in ("state", "cold", "copy"))
         self.state.mkdir(mode=0o700)
-        self.size = 1024 * 1024
+        self.size = len(gpt_disk())
         self.plan = self.root / "private-plan.json"
         self.receipt = invoke(*plan_args(self.root, self.size))
         self.plan.write_bytes(canonical_json(self.receipt))
@@ -99,6 +101,52 @@ class DeploymentSnapshotTests(unittest.TestCase):
             path.chmod(0o600)
         os.truncate(self.state / "disk.raw", self.size)
         self.capture = ["capture-snapshot", self.state, self.cold, *self.binding]
+
+    def test_gpt_is_optional_and_bound_to_verified_disk_and_plan(self):
+        (self.state / "disk.raw").write_bytes(gpt_disk())
+        sealed = invoke(*self.capture)
+        args = [*self.binding, SNAP, sealed["snapshot_sha256"]]
+        verify = ["verify-snapshot", self.cold, *args]
+        self.assertNotIn("gpt", invoke(*verify))
+        checked = invoke(*verify, "--inspect-gpt")
+        self.assertEqual(checked["snapshot_sha256"], sealed["snapshot_sha256"])
+        self.assertEqual(checked["gpt"]["sector_bytes"], 512)
+        self.assertEqual(checked["gpt"]["disk_sha256"], sealed["files"]["disk.raw"]["sha256"])
+        self.assertEqual([part["index"] for part in checked["gpt"]["partitions"]], [1, 128])
+        invoke("restore-snapshot", self.cold, self.copy, *args)
+        restored = invoke("verify-snapshot", self.copy, *args, "--restored", "--inspect-gpt")
+        self.assertEqual(restored["gpt"], checked["gpt"])
+        with patch("chameleon.windows_gpt.inspect_gpt") as inspect:
+            invoke(*verify[:-1], "0" * 64, "--inspect-gpt", expected=1)
+            inspect.assert_not_called()
+
+    def test_gpt_rejects_a_freshly_pinned_blank_or_corrupt_disk(self):
+        corrupt = gpt_disk()
+        corrupt[-512 + 16] ^= 1
+        for name, data in (("blank", bytes(self.size)), ("damaged", corrupt)):
+            with self.subTest(disk=name):
+                (self.state / "disk.raw").write_bytes(data)
+                cold = self.root / name
+                pin = invoke("capture-snapshot", self.state, cold, *self.binding)["snapshot_sha256"]
+                args = ["verify-snapshot", cold, *self.binding, SNAP, pin]
+                invoke(*args)
+                invoke(*args, "--inspect-gpt", expected=1)
+
+    def test_gpt_rechecks_identity_after_reading_the_held_descriptor(self):
+        (self.state / "disk.raw").write_bytes(gpt_disk())
+        pin = invoke(*self.capture)["snapshot_sha256"]
+        path = self.cold / "disk.raw"
+
+        def replace(fd, size):
+            self.assertTrue(os.path.samestat(os.fstat(fd), path.stat()))
+            path.rename(self.root / "original")
+            path.write_bytes(gpt_disk())
+            path.chmod(0o400)
+            return []
+
+        with patch("chameleon.windows_gpt.inspect_gpt", side_effect=replace) as inspect:
+            invoke("verify-snapshot", self.cold, *self.binding, SNAP, pin, "--inspect-gpt", expected=1)
+            inspect.assert_called_once()
 
     def test_plan_checked_capture_restore_and_independent_manifest_digest(self):
         sealed = invoke(*self.capture)
@@ -132,6 +180,7 @@ class DeploymentSnapshotTests(unittest.TestCase):
                 invoke("restore-snapshot", directory, self.copy, *binding, SNAP, wrong_mode, expected=1)
                 self.assertFalse(self.copy.exists())
         invoke("verify-snapshot", legacy, *opaque, SNAP, old["snapshot_sha256"])
+        invoke("verify-snapshot", legacy, *opaque, SNAP, old["snapshot_sha256"], "--inspect-gpt", expected=1)
 
     def test_wrong_geometry_refused_before_disk_read_or_staging(self):
         for name, length in (("disk.raw", self.size - 512), ("disk.raw", self.size + 512),

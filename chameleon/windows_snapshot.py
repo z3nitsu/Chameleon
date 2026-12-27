@@ -14,6 +14,7 @@ from typing import Literal
 from uuid import uuid4
 
 from . import boot_artifacts as boot
+from . import windows_gpt
 from .application_storage import _available
 from .config import ConfigurationError
 from .controller import Budget
@@ -271,12 +272,15 @@ def prepare_install(
 def windows_snapshot(
     action: Literal["capture-snapshot", "restore-snapshot", "verify-snapshot"], source: str, *,
     deployment_sha256: str, deployment: Path | None = None, destination: str | None = None,
-    snapshot_sha256: str | None = None, restored: bool = False,
+    snapshot_sha256: str | None = None, restored: bool = False, inspect_gpt: bool = False,
 ) -> dict[str, object]:
     """Bind one cold state to a reviewed deployment. No guest admission is implied."""
     capture, verify = action == "capture-snapshot", action == "verify-snapshot"
     _require(action in ("capture-snapshot", "restore-snapshot", "verify-snapshot"))
     _require(type(restored) is bool and (not restored or verify) and verify == (destination is None))
+    if type(inspect_gpt) is not bool or (inspect_gpt and (not verify or deployment is None)):
+        raise ConfigurationError("GPT inspection requires verify-snapshot with a pinned deployment plan")
+    inspection = {}
     if not isinstance(deployment_sha256, str) or not boot._SHA256.fullmatch(deployment_sha256):
         raise ConfigurationError("Supply a lowercase deployment SHA-256")
     if capture:
@@ -315,6 +319,15 @@ def windows_snapshot(
             budget.check()
             if not capture and snapshot_sha256 != digest:
                 raise ConfigurationError("Windows state differs from the pinned snapshot or deployment")
+            if inspect_gpt:
+                disk = files["disk.raw"]
+                inspection["gpt"] = {
+                    "sector_bytes": windows_gpt.SECTOR_BYTES, "disk_sha256": hashes["disk.raw"],
+                    "partitions": windows_gpt.inspect_gpt(disk.fd, disk.info.st_size),
+                }
+                _check_set(root.fd, files)
+                boot._check_chain(chain)
+                budget.check()
             if target is not None:
                 outputs = {
                     name: _Output(files[name].info.st_size, partial(_copy, files[name], budget=budget), hashes[name])
@@ -326,5 +339,5 @@ def windows_snapshot(
     except (boot.BootArtifactError, OSError):
         raise ConfigurationError("Cannot access protected Windows state on Linux. Preserve private staging files") from None
     layout = "writable" if restored or action == "restore-snapshot" else "snapshot"
-    return {**manifest, "ok": True, "snapshot_sha256": digest, "action": action, "layout": layout,
+    return {**manifest, **inspection, "ok": True, "snapshot_sha256": digest, "action": action, "layout": layout,
             "guest_started": False, "execution_allowed": False}
