@@ -2,6 +2,12 @@
 
 Use the [release gates](#release-gates) to qualify each deployment. The [five-world case study](CASE_STUDY.md) shows how to reproduce and interpret the measurements.
 
+## v0.5 network simulation
+
+Qualify [network providers](ARCHITECTURE.md#network-provider-contract) against their own scopes. From a clean install, validate each [topology schema](WORLDS.md#network-environments), check complete and limited adapters, and exercise [direct and proxy HTTP](WORLDS.md#local-enterprise-network-demonstration). Verify packet pins and reject mismatched ports, headers, instance identities and endpoint reads. In the browser, check the exported digest and the imported flow decisions.
+
+Run the [overlapping network test](../tests/test_local_ethernet_shaping.py) on Linux. Verify the allowed and denied peer ports, out-of-plan address denial, identical address plans, per-port bandwidth and one temporary HTTP failure in three rounds. Verify sealed frames and replay inputs. Check [native isolation](WORLDS.md#run-the-managed-udp-isolation-study) separately from socketpair results. On each supported application deployment, repeat the [guest outage study](APPLICATIONS.md#schedule-a-temporary-http-outage) with controls. Check individual status order, guest markers, campaign comparisons and retirement. Retain partial coverage and report unexercised combinations explicitly.
+
 ## v0.4 Linux applications
 
 On the [reference deployments](ENVIRONMENT.md#live-linux-deployments), use a clean installation and separately packaged, reviewed programs with the [math](APPLICATIONS.md#pinned-math-library) and [compression](APPLICATIONS.md#pinned-bzip2-library) profiles. Check their output against independent expected values. Reject missing or changed dependencies before dispatch. Recheck the original campaign path without any added inputs.

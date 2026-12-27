@@ -1,6 +1,6 @@
 # Architecture
 
-This specification describes the v0.1 architecture. The [release gates](ROADMAP.md#release-gates) define how to verify each subsystem.
+This specification describes the core contracts and provider-specific execution paths. The [release gates](ROADMAP.md#release-gates) define how to verify each subsystem.
 
 Chameleon runs reviewed Linux fixtures under controlled network conditions and records the evidence needed to compare executions. The libvirt provider manages dedicated KVM guests with enrolled snapshots, and the native provider launches reviewed diskless QEMU guests on private streams. Offline research tools operate on sealed evidence independently of either execution provider. Live deployments qualify their own provider, topology, and cleanup. [Supported environments](ENVIRONMENT.md)
 
@@ -11,18 +11,19 @@ The controller owns orchestration. Modules exchange typed records through Python
 | Module | Contract | Responsibility |
 | --- | --- | --- |
 | Controller | Accept a `RunSpec`, assign a `RunId`, emit lifecycle records, support cancellation and recovery. | Hold the lab lease, authorize the transition to execution, and persist run, cleanup, and evidence outcomes. |
-| Virtualization adapter | Inspect an owned `LabBinding`, restore the selected baseline, inspect post-restore state, start, observe, stop, and verify reset. | Check UUID, storage, snapshot, resources, and effective device identity. Map provider-specific errors into typed results. |
+| Libvirt adapter | Inspect an owned `LabBinding`, restore the selected baseline, inspect post-restore state, start, observe, stop, and verify reset. | Check UUID, storage, snapshot, resources, and effective device identity. Map provider-specific errors into typed results. |
+| Native Ethernet batch provider | Start each owned generation paused. Verify the complete roster before resume and prove retirement after shutdown. | Keep launch ownership, process identity and the private frame channel bound to the same guest generation across each operation. |
 | World engine | Validate a versioned configuration, resolve it to a `WorldPlan`, report capability and verification results, and release applied resources. | Retain the resolved declarative configuration and digest. Reject configurations the selected backend cannot enforce. |
 | Evidence collectors | Declare a collector identity, version, and observed event classes. Prepare, begin, stop, and finalize evidence with coverage and loss counters. | Preserve bounded raw artifacts and produce observations that reference the source. |
 | Evidence store | Reserve a run, append lifecycle and observation records, register checksummed artifacts, and publish a manifest. | Own storage names, bounds, access rules, atomic publication, and incomplete-run detection. |
 | Comparison engine | Read manifests and normalized observations under a versioned normalization policy and emit a `ComparisonReport`. | Compare recorded, compatible executions. Link results to source observations and explain uncertainty. |
 | Interface | Submit validated requests, query state, cancel runs, compare runs, inspect evidence, and create replay requests. | Keep CLI, API, and future research UI clients of the same controller and read-side contracts. |
 
-`RunSpec` includes a fixture ID and expected SHA-256, a resolved world, a bounded timeout, and a provisioned lab binding. `LabBinding` identifies the dedicated local hypervisor connection, allowed domain UUID, snapshot identity, approved baseline and storage, device policy, and a resource budget. The operator provisions this binding separately. Experiment requests cannot select arbitrary host paths, commands, or hypervisor objects. A capability mismatch or missing containment evidence rejects the run.
+For the libvirt path, `RunSpec` includes a fixture ID and expected SHA-256, a resolved world, a bounded timeout, and a provisioned lab binding. `LabBinding` identifies the dedicated local hypervisor connection, allowed domain UUID, snapshot identity, approved baseline and storage, device policy, and a resource budget. The operator provisions this binding separately. Experiment requests cannot select arbitrary host paths, commands, or hypervisor objects. A capability mismatch or missing containment evidence rejects the run.
 
 ## Lifecycle and recovery
 
-Each exclusive lease is scoped to a provisioned lab. One run is admitted at a time, including across controller processes. The controller persists the run identity and intended side effects before operations whose result may be lost on interruption.
+The following sequence describes an exclusive libvirt lab lease. It admits one run at a time across controller processes. Native batches instead admit a bounded roster under [per-generation ownership](#network-provider-contract). The controller persists the run identity and intended side effects before operations whose result may be lost on interruption.
 
 1. **Validate.** Validate the fixture, world, host capability, selected target, approved snapshot, and resource limits. Acquire the lab lease and reject a pending recovery or an unverified idle state.
 2. **Restore.** Restore the approved powered-off baseline. Re-read the inactive device, storage, and baseline state. Require a match with policy before startup and reject saved-state resumes.
@@ -65,9 +66,21 @@ Cleanup stops and resets both owned domains and verifies their idle baselines an
 
 ## Worlds and fixtures
 
-Network environments compose world profiles with independent segments, shared offline service frontends and directed machine-to-machine policy. The topology validator and attachment attribution use logical IDs and adapter-provided identities. The Linux paired runner is the existing deployment specialization. The managed QEMU batch checks the full adapter scope before launch and records a separate ownership and retirement state for each guest. [Network environment schema](WORLDS.md#network-environments) · [Managed QEMU batch](../chameleon/qemu_managed_batch.py)
+Network environments compose world profiles with independent segments, shared offline service frontends and directed machine-to-machine policy. The topology validator and attachment attribution use logical IDs and adapter-provided identities. The paired libvirt runner uses a fixed two-guest deployment. The managed QEMU batch checks the full adapter scope before launch and records a separate ownership and retirement state for each guest. [Network environment schema](WORLDS.md#network-environments) · [Managed QEMU batch](../chameleon/qemu_managed_batch.py)
 
 The private Ethernet broker consumes framed streams from an admitted port set. Its shared runtime handles policy, simulated services and frame routing, and its supervisor owns worker lifetimes and capture limits. The QEMU adapter binds each native stream to its verified attachment. The local adapter admits anonymous socketpairs it owns directly. Both use the shared runtime and the same capture types. Local demonstration packets record broker and peer-stream observations from their own evidence scope. [Broker runtime](../chameleon/ethernet_broker_runtime.py) · [Supervisor](../chameleon/ethernet_broker_service.py) · [QEMU admission](../chameleon/qemu_ethernet_environment.py) · [Local broker demonstration](WORLDS.md#local-broker-demonstration)
+
+### Network provider contract
+
+1. Compile an immutable [network plan](../chameleon/network_environment.py) and retain its digest. Compare [declared requirements](../chameleon/network_capabilities.py) with the selected adapter and scope before allocating ports. Refuse missing capabilities. A configuration match cannot establish host containment.
+2. Give each instance a unique ID. Build [`NetworkEnvironmentBindings`](../chameleon/network_attribution.py) from the plan and one trusted `NetworkAttachment` per connected machine. A logical segment maps to exactly one adapter segment owned by that instance. Identify each port by adapter, segment, port ID and current generation. Verify the whole batch with `NetworkAttributor` before processing ingress. Guests cannot assign these identities.
+3. For each frame, bind its observed port and generation to a [`NetworkIngress`](../chameleon/network_policy.py). `NetworkPolicy.decide()` checks the source address and selects a local service or directed peer. A missing decision denies the flow. Use the broker's TCP state for replies and retransmissions. Keep sessions, shaping and HTTP request counters local to each attachment, even when other instances reuse all its addresses.
+4. Supply only the owned private streams for the selected scope. The [broker](../chameleon/ethernet_broker_runtime.py) shapes authorized outputs before writing. The [single-message adapter](../chameleon/network_service_dispatch.py) leaves impairment and channel retirement to its caller and refuses scheduled HTTP. Neither interface provides a route to a host network.
+5. Bound each stage by a deadline, port count and frame limit. Revoke and close channels before reusing an attachment. Retain [broker observations](COLLECTION.md#private-ethernet-broker) and independent endpoint reads. Report a failed cleanup separately from service and collection outcomes.
+
+For native Ethernet, implement [`QemuEthernetBatchProvider`](../chameleon/qemu_managed_batch.py). Bind `read_boot_id` and `start_paused` to durable launch ownership. Keep process anchors live while the controller checks each `verify_paused` result and the whole [stream inventory](../chameleon/qemu_ethernet_environment.py). Only then may `resume` act on the recorded generation. On interruption, `stop_verified` and `prove_retired` must account for pending launches as well as running processes. A missing PID alone cannot prove that an earlier launch request will never take effect.
+
+### World profiles
 
 A versioned schema validates supported keys, types, sizes, timeout ranges, and combinations. Start with strict JSON input and reject duplicate keys. Add YAML after choosing a safe parser that enforces the same duplicate-key and input limits. Hash the canonical resolved document, including defaults and schema version, and preserve the submitted document when supplied. The resolved plan must always prohibit external connectivity and require baseline restoration.
 
@@ -79,7 +92,7 @@ A versioned schema validates supported keys, types, sizes, timeout ranges, and c
 | Slow Internet | A qualified simulator applies a bounded latency, loss, and timeout profile. Record the observed impairment and seed where supported. Treat stochastic conditions as distributions across repeated runs. |
 | Custom World | A strict composition of supported options that preserves the same containment policy. |
 
-The simulator is a second, separately owned guest confined to the experiment's private layer-2 segment. It serves responses locally. Validate the selected topology on the deployment host before enabling any network world. Evaluate INetSim against the required deterministic DNS and HTTP response matrix with the same containment checks. See [prior art](PRIOR_ART.md).
+The paired libvirt deployment confines a separate simulator guest to a private layer-2 segment. The Ethernet broker serves fixtures in process on owned streams. [Shared application campaigns](APPLICATIONS.md#run-a-shared-service-campaign) use another private transport bound to each zero-NIC guest. Each path needs its own deployment and containment checks. See [prior art](PRIOR_ART.md).
 
 The current world layer validates all five v1 profiles and compiles fixed CoreDNS and NGINX settings and a structured Linux netem plan. Applying that plan depends on separate provider and containment qualification. [World schema and export](WORLDS.md)
 

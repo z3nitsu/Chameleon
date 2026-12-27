@@ -40,9 +40,18 @@ Open **Topology editor** in the research workspace to load the enterprise exampl
 
 The validator checks a closed topology document with up to 32 segments, 128 machines, 64 services, and 512 directed permissions within its 64 KiB configuration limit. The declared services have one address per selected segment. The effective world for each machine keeps its own timeout, simulated replies, and shaping. Live execution of these plans requires a separately qualified network adapter. [Network environment validator](../chameleon/network_environment.py) · [Adapter scope](../chameleon/qemu_network_scope.py)
 
-Use `chameleon network check-adapter examples/enterprise-network.v1.json --adapter qemu-ethernet` to compare the declared topology with the selected data path. The command reports missing capabilities per machine and exits with status 1 when the adapter cannot implement the full plan. Simulated DNS requires UDP and TCP. The report is a configuration check. Host admission and containment are verified separately.
+### Check a network adapter
 
-The complete Ethernet scope serves one reviewed `fixture.test` DNS question or `GET /fixture` HTTP request per TCP connection. Multiple machines can share the same service address and receive the response selected by their own worlds, with their own delay and packet loss settings. [TCP simulator services](../chameleon/network_tcp_service.py) · [Per-machine shaping](../chameleon/network_ethernet_shaping.py)
+```sh
+chameleon network check-adapter examples/enterprise-network.v1.json --adapter qemu-ethernet
+chameleon network check-adapter examples/enterprise-network.v1.json --adapter qemu-dns
+```
+
+Both commands report the canonical `environment_sha256` and the selected adapter. Each entry in `missing` identifies a `machine_id` and `capability`, with `service_id`, `peer_id` and `destination_port` set where applicable. The first example expects exit 0 and an empty list. The second expects exit 1. The DNS-only adapter can answer UDP DNS but lacks `dns-tcp`, HTTP, peer routing and shaping. Full simulated DNS requires both transports.
+
+The check compares declared capabilities without opening a guest. The fixed UDP and TCP peer qualification scopes exercise only their reviewed protocols, disable TCP services and shaping, and refuse unsupported link or HTTP controls on participants. A pass in either scope does not qualify a complete topology. Verify the [provider contract](ARCHITECTURE.md#network-provider-contract), host admission, endpoint observations and retirement separately.
+
+The complete Ethernet scope serves one reviewed `fixture.test` DNS question, direct `GET /fixture` or [proxy request](#simulated-http-proxy) per TCP connection. Multiple machines can share the same service address and receive the response selected by their own worlds, with their own delay and packet loss settings. [TCP simulator services](../chameleon/network_tcp_service.py) · [Per-machine shaping](../chameleon/network_ethernet_shaping.py)
 
 The Ethernet shaper serializes one authorized output at a time per ingress machine. Its internal rate model adds the frame size in bits divided by the configured bits per second to the fixed delay, rounding up to the next nanosecond. It counts the exact Ethernet frame passed to the writer, excluding transport framing. A simulated drop consumes its attempt number with no serialization wait. This models a maximum rate. Scheduling and writer delays can lower measured throughput. Version 1 topologies configure only delay and loss.
 
