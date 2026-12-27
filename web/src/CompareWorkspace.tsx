@@ -10,7 +10,7 @@ import type {
 import "./compare-workspace.css";
 import { FixtureProfileResults } from "./FixtureProfileResults";
 import type { PinnedEvidenceSelection } from "./RunWorkspace";
-import { FindingEvidenceGraph, findingTimeline } from "./FindingEvidenceGraph";
+import { FindingEvidenceGraph, findingTimeline, orderedRuns, positionLabel } from "./FindingEvidenceGraph";
 import { RunTimelines, type TimelineFocus } from "./RunTimelines";
 
 interface CompareWorkspaceProps {
@@ -321,8 +321,7 @@ function CohortFinding({ role, cohort, onEvidence, positions }: {
   cohort: Finding["baseline"];
   onEvidence: EvidenceHandler;
 }) {
-  const observations = cohort.runs.map(run => ({ run, position: positions?.get(run.experiment_id) }));
-  if (positions) observations.sort((a, b) => a.position!.session - b.position!.session);
+  const observations = orderedRuns(cohort, positions);
   const segments = [
     { name: "Observed", count: cohort.observed_runs, style: "observed" },
     { name: "Observed absence", count: cohort.observed_absence_runs, style: "absent" },
@@ -349,7 +348,7 @@ function CohortFinding({ role, cohort, onEvidence, positions }: {
       <ul className="compare-observations">
         {observations.map(({ run, position }) => (
           <li key={run.experiment_id}>
-            {position && <p><strong>Session {position.session} · Repetition {position.repetition} · {position.machine}</strong></p>}
+            {position && <p><strong>{positionLabel(position)}</strong></p>}
             <code className="mono">{run.experiment_id}</code>
             <p>{readable(run.status)}
               {run.observed_count === null ? " · count unknown" : ` · ${run.observed_count} recorded`}
@@ -590,7 +589,7 @@ export function ComparisonResults({ client, report, candidateSource, onEvidence:
     ({ finding }) => classification === "all" || finding.classification === classification
   );
   const active = filtered.find(({ index }) => index === findingIndex) ?? filtered[0];
-  const focusForFinding = active ? findingTimeline(report, active.finding) : null;
+  const focusForFinding = active ? findingTimeline(report, active.finding, positions) : null;
   const scope = report.scopes[scopeIndex];
   const matched = scope?.matched_controller_window_us;
   const resourceValue = (value: number | string) =>
@@ -680,7 +679,7 @@ export function ComparisonResults({ client, report, candidateSource, onEvidence:
               <pre className="mono compare-normalized">{JSON.stringify(active.finding.normalized, null, 2)}</pre>
               <FindingPresence finding={active.finding} />
               {graph ? (
-                <FindingEvidenceGraph key={active.index} report={report} finding={active.finding}
+                <FindingEvidenceGraph key={active.index} report={report} finding={active.finding} positions={positions}
                   onEvidence={evidenceFor(active.finding)} onTimeline={showTimeline} reasonText={reasonText} />
               ) : (
                 <div className="compare-two-columns">

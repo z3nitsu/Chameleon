@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useState } from "react";
 import type { ComparisonReport, EventReference } from "./api";
+import type { CampaignPosition } from "./CompareWorkspace";
 import type { TimelineFocus } from "./RunTimelines";
 import "./finding-graph.css";
 
@@ -10,16 +11,30 @@ type Choice = { run: number; event: number };
 const roles = ["baseline", "candidate"] as const;
 const labels = { baseline: "Baseline", candidate: "Candidate" };
 
-function initialChoice(finding: Finding, role: Role): Choice {
-  const first = finding[role].runs.findIndex(row => row.references.length > 0);
-  return { run: Math.max(0, first), event: 0 };
+type Positions = ReadonlyMap<string, CampaignPosition>;
+
+export function positionLabel(position: CampaignPosition) {
+  return `Session ${position.session} · Repetition ${position.repetition} · ${position.machine}`;
 }
 
-function firstChoices(finding: Finding) {
-  return { baseline: initialChoice(finding, "baseline"), candidate: initialChoice(finding, "candidate") };
+export function orderedRuns(cohort: Finding["baseline"], positions?: Positions) {
+  // Presentation follows the schedule. Evidence and manifest lookups use the original index.
+  const rows = cohort.runs.map((run, index) => ({ run, index, position: positions?.get(run.experiment_id) }));
+  if (positions) rows.sort((a, b) => a.position!.session - b.position!.session);
+  return rows;
 }
 
-export function findingTimeline(report: ComparisonReport, finding: Finding, choices = firstChoices(finding)): TimelineFocus | null {
+function firstChoices(finding: Finding, positions?: Positions) {
+  function initialChoice(role: Role): Choice {
+    const rows = orderedRuns(finding[role], positions);
+    const first = rows.find(({ run }) => run.references.length > 0) ?? rows[0];
+    return { run: first.index, event: 0 };
+  }
+  return { baseline: initialChoice("baseline"), candidate: initialChoice("candidate") };
+}
+
+export function findingTimeline(report: ComparisonReport, finding: Finding, positions?: Positions,
+  choices = firstChoices(finding, positions)): TimelineFocus | null {
   const focus: TimelineFocus = {};
   const collector = report.comparison_identity.collectors.find(item => item.id === finding.collector_id)!;
   for (const role of roles) {
@@ -40,16 +55,17 @@ function status(row: Observation) {
   return `${row.observed_count} recorded${row.count_complete ? "" : " · incomplete count"}`;
 }
 
-export function FindingEvidenceGraph({ report, finding, onEvidence, onTimeline, reasonText }: {
+export function FindingEvidenceGraph({ report, finding, positions, onEvidence, onTimeline, reasonText }: {
+  positions?: Positions;
   report: ComparisonReport;
   finding: Finding;
   onEvidence: (reference: EventReference) => void;
   onTimeline: (focus: TimelineFocus) => void;
   reasonText: (reason: string) => string;
 }) {
-  const [choices, setChoices] = useState(() => firstChoices(finding));
+  const [choices, setChoices] = useState(() => firstChoices(finding, positions));
   const collector = report.comparison_identity.collectors.find(item => item.id === finding.collector_id)!;
-  const focus = findingTimeline(report, finding, choices);
+  const focus = findingTimeline(report, finding, positions, choices);
   const anchors = focus ? Object.keys(focus).length : 0;
 
   return <section className="finding-graph" aria-label="Finding evidence graph">
@@ -62,6 +78,7 @@ export function FindingEvidenceGraph({ report, finding, onEvidence, onTimeline, 
         const cohort = finding[role];
         const { run, event } = choices[role];
         const row = cohort.runs[run];
+        const position = positions?.get(row.experiment_id);
         const metadata = report[role].runs[run];
         const link = row.references[event];
         const label = labels[role];
@@ -71,18 +88,19 @@ export function FindingEvidenceGraph({ report, finding, onEvidence, onTimeline, 
             <h5>{label} <span>{cohort.observed_runs} of {cohort.total_runs} observed</span></h5>
             <div className="subtle">{report[role].world.name}</div>
             <div className="finding-runs" role="group" aria-label={`${label} runs`}>
-              {cohort.runs.map((item, index) => (
+              {orderedRuns(cohort, positions).map(({ run: item, index }, ordinal) => (
                 <button key={item.experiment_id} type="button" aria-pressed={run === index}
-                  aria-label={`${label} run ${index + 1} · ${status(item)}`} title={item.experiment_id}
+                  aria-label={`${label} run ${ordinal + 1} · ${status(item)}`} title={item.experiment_id}
                   className={`finding-run finding-${item.status}`} onClick={() => change({ run: index, event: 0 })}>
-                  <span>{label[0]}{index + 1}</span>
+                  <span>{label[0]}{ordinal + 1}</span>
                   <strong>{item.observed_count ?? "?"}{item.observed_count !== null && !item.count_complete && "+"}</strong>
                 </button>
               ))}
             </div>
           </div>
           <div className="finding-node">
-            <strong aria-live="polite">{label[0]}{run + 1} · {status(row)}</strong>
+            <strong aria-live="polite">{label[0]}{position?.repetition ?? run + 1} · {status(row)}</strong>
+            {position && <p>{positionLabel(position)}</p>}
             <code>{row.experiment_id}</code>
             <details>
               <summary>Manifest SHA-256</summary>

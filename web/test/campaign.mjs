@@ -222,6 +222,7 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     const monitor = page.locator('.campaign-monitor');
     await monitor.locator('.compare-finding-list button').nth(findingIndex).click();
     const observations = monitor.locator('.compare-finding-detail .compare-observations > li');
+    const sessionLabel = index => `Session ${index + 1} · Repetition ${index % 2 + 1} · application`;
     assert.equal(await observations.count(), 4);
     for (const [index, member] of runs.entries()) {
       const cohort = index < 2 ? finding.baseline : finding.candidate;
@@ -229,8 +230,7 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
       assert.ok(expectedRow);
       assert.notEqual(cohort.runs[index % 2].experiment_id, member.run_id);
       const row = observations.nth(index);
-      const label = `Session ${index + 1} · Repetition ${index % 2 + 1} · application`;
-      await row.getByText(label, { exact: true }).waitFor();
+      await row.getByText(sessionLabel(index), { exact: true }).waitFor();
       await row.getByText(member.run_id, { exact: true }).waitFor();
       const status = expectedRow.status.replaceAll('-', ' ');
       const count = expectedRow.observed_count === null ? 'count unknown'
@@ -246,30 +246,33 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     await page.setViewportSize({ width: 360, height: 850 });
     await page.locator('.campaign-member summary').first().click();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    const raw = page.waitForResponse(response => /\/events\/[^/]+\/raw$/.test(new URL(response.url()).pathname));
-    await observations.nth(2).locator('button[title]').first().click();
-    const response = await raw;
-    assert.equal(response.status(), 200);
-    const url = new URL(response.url());
-    assert.equal(url.pathname, `/api/v1/runs/${reference.experiment_id}/events/${reference.event_id}/raw`);
-    assert.equal(url.searchParams.get('manifest_sha256'), run.manifest_sha256);
-    assert.equal(url.searchParams.get('source'), 'primary');
-    assert.ok((await response.request().headerValue('authorization')) === `Bearer ${session.bearer_token}`,
-      'The campaign observation request did not carry the workspace credential.');
-    const observation = await response.json();
-    assert.equal(observation.experiment_id, reference.experiment_id);
-    assert.equal(observation.event_id, reference.event_id);
-    assert.deepEqual(observation.raw_ref, reference.raw_ref);
-    assert.equal(observation.encoding, 'base64');
     const { artifact_id: artifact, offset, length } = reference.raw_ref;
     assert.equal(artifact, 'application-console');
     const original = await readFile(join(evidence, run.run_id, 'artifact-application-console.raw'));
     const span = original.subarray(offset, offset + length);
     assert.ok(length > 0 && span.length === length);
-    assert.deepEqual(Buffer.from(observation.data, 'base64'), span);
     const inspector = page.getByRole('region', { name: 'Selected evidence' });
-    await inspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
-    assert.equal(await inspector.locator('pre.run-preview-text:visible').textContent(), span.toString('utf8'));
+    async function inspectSessionThree(trigger) {
+      const raw = page.waitForResponse(response => /\/events\/[^/]+\/raw$/.test(new URL(response.url()).pathname));
+      await trigger.click();
+      const response = await raw;
+      assert.equal(response.status(), 200);
+      const url = new URL(response.url());
+      assert.equal(url.pathname, `/api/v1/runs/${reference.experiment_id}/events/${reference.event_id}/raw`);
+      assert.equal(url.searchParams.get('manifest_sha256'), run.manifest_sha256);
+      assert.equal(url.searchParams.get('source'), 'primary');
+      assert.ok((await response.request().headerValue('authorization')) === `Bearer ${session.bearer_token}`,
+        'The campaign observation request did not carry the workspace credential.');
+      const observation = await response.json();
+      assert.equal(observation.experiment_id, reference.experiment_id);
+      assert.equal(observation.event_id, reference.event_id);
+      assert.deepEqual(observation.raw_ref, reference.raw_ref);
+      assert.equal(observation.encoding, 'base64');
+      assert.deepEqual(Buffer.from(observation.data, 'base64'), span);
+      await inspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
+      assert.equal(await inspector.locator('pre.run-preview-text:visible').textContent(), span.toString('utf8'));
+    }
+    await inspectSessionThree(observations.nth(2).locator('button[title]').first());
 
     const replayPath = '/api/v1/replay/prepare';
     const prepareReplay = async () => {
@@ -302,6 +305,38 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
 
     await button('Campaigns').click();
     await text(expected).waitFor();
+    await monitor.getByRole('button', { name: 'Evidence graph', exact: true }).click();
+    const graph = monitor.getByRole('region', { name: 'Finding evidence graph' });
+    for (const [role, start] of [['Baseline', 0], ['Candidate', 2]]) {
+      const branch = graph.getByRole('region', { name: `${role} evidence` });
+      const choices = branch.getByRole('group', { name: `${role} runs` }).getByRole('button');
+      await choices.first().waitFor();
+      assert.equal(await choices.count(), 2);
+      for (const index of [0, 1]) {
+        const choice = choices.nth(index);
+        assert.equal(await choice.getAttribute('title'), runs[start + index].run_id);
+        assert.ok((await choice.getAttribute('aria-label')).startsWith(`${role} run ${index + 1} · `));
+        await choice.getByText(`${role[0]}${index + 1}`, { exact: true }).waitFor();
+      }
+      // Verify the initial selection before switching away and back.
+      for (const [step, index] of [0, 1, 0].entries()) {
+        if (step) await choices.nth(index).click();
+        assert.equal(await choices.nth(index).getAttribute('aria-pressed'), 'true');
+        assert.equal(await choices.nth(1 - index).getAttribute('aria-pressed'), 'false');
+        const member = runs[start + index];
+        const event = finding[role.toLowerCase()].runs.find(row => row.experiment_id === member.run_id).references[0];
+        await branch.getByText(sessionLabel(start + index), { exact: true }).waitFor();
+        await branch.getByText(member.run_id, { exact: true }).waitFor();
+        await branch.getByText(event.event_id, { exact: true }).waitFor();
+        const manifest = branch.getByText('Manifest SHA-256', { exact: true });
+        await manifest.click();
+        await branch.getByText(member.manifest_sha256, { exact: true }).waitFor();
+        await manifest.click();
+      }
+    }
+    await inspectSessionThree(graph.getByRole('button', { name: `Inspect candidate bytes for ${reference.event_id}`, exact: true }));
+    await inspector.getByRole('button', { name: 'Close', exact: true }).click();
+    await button('Campaigns').click();
     await button('Refresh records').click();
     await text('Published · unverified').waitFor();
     assert.equal(await text(expected).count(), 0);
