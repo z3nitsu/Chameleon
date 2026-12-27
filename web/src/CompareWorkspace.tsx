@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { presenceChange } from "./comparisonFindings";
+import { OfflineWindowsNotice } from "./OfflineWindowsNotice";
 import { downloadReport } from "./downloadReport";
 import { isDigest, SYNTHETIC_COMPARISON_FIXTURE } from "./api";
 import type {
@@ -639,6 +640,7 @@ export function ComparisonResults({ client, report, candidateSource, onEvidence:
           </div>
         </div>
         {syntheticDemo && <p><strong>Synthetic demo</strong> · No VM ran.</p>}
+        <OfflineWindowsNotice collector={report.comparison_identity.collectors[0]} />
         <p className="subtle compare-section-note">
           {ROLES.map((role) => (
             <span key={role}>

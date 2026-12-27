@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { canonicalConfigJson, SYNTHETIC_COMPARISON_FIXTURE } from './api';
 import { hexDump, matchesAnchor, sameLocator, useLoad, visibleText, type EvidenceAnchor, type Request } from './runEvidence';
 import { PairedStartup } from './PairedStartup';
+import { isSysmon, OfflineWindowsNotice } from './OfflineWindowsNotice';
 import { PacketWorkspace } from './PacketWorkspace';
 import { FileActivityView, type FileFocus } from './FileActivityView';
 import { matchesFileEvent, validFileEvent } from './fileActivity';
@@ -173,7 +174,9 @@ function observedProcesses(events: readonly Observation[], includesBothKinds: bo
     const collector = `${event.collector.id}@${event.collector.version}`;
     const sequence = BigInt(event.source_sequence);
     const previous = active.get(collector);
-    const processes = previous && sequence === previous.sequence + 1n
+    // A verified Sysmon selection binds each retained record to the same process GUID.
+    const processes = previous && (sequence === previous.sequence + 1n
+      || (isSysmon(event.collector) && sequence > previous.sequence))
       ? previous.processes : new Map<number, ProcessRelation | null>();
     active.set(collector, { sequence, processes });
     if (event.event_type !== 'process-start' && event.event_type !== 'process-exit') continue;
@@ -519,6 +522,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
       </div>}
     </header>
     {syntheticDemo && <p><strong>Synthetic demo</strong> · No VM ran.</p>}
+    <OfflineWindowsNotice collector={page?.collectors[0] ?? selectedEvent?.collector} />
     {!canReadEvidence ? <p className="empty">The sealed manifest for this run is unavailable.</p> : <>
       <dl className="run-facts">
         {pin ? <>
@@ -672,7 +676,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
             <dl className="run-facts run-event-facts">
               <div><dt>Kind</dt><dd>{kindLabel(selectedEvent.event_type)}</dd></div>
               <div><dt>Collector</dt><dd className="mono">{selectedEvent.collector.id} · {selectedEvent.collector.version}</dd></div>
-              <div><dt>Source sequence</dt><dd className="mono">{safeInteger(selectedEvent.source_sequence)}</dd></div>
+              <div><dt>{isSysmon(selectedEvent.collector) ? 'Event record ID' : 'Source sequence'}</dt>
+                <dd className="mono">{safeInteger(selectedEvent.source_sequence)}</dd></div>
               <div><dt>Source clock</dt><dd className="mono">{clockLabel(selectedEvent.observed_at)}</dd></div>
             </dl>
             <details><summary>Normalized payload</summary><pre className="run-preview run-preview-text" tabIndex={0}>{visibleText(JSON.stringify(selectedEvent.payload, null, 2))}</pre></details>

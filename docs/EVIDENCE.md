@@ -112,7 +112,7 @@ The version 1 event envelope supports four additional operation names. Use `regi
 | `key_path` | Literal `HKEY_LOCAL_MACHINE` or `HKEY_USERS` followed by one or more nonempty backslash-separated subkeys. Supply the resolved hive. |
 | `view` | The observed registry view, one of `32-bit`, `64-bit` or `shared`. Omit the observation if the view is unknown and mark the corresponding coverage incomplete. |
 | `value_name` | Required for value operations only. An empty string denotes the unnamed value. The name `(Default)` is a distinct literal. |
-| `pid` | Optional observed process ID. The normalizer resolves it within the same collector stream. A gap invalidates active process links. |
+| `pid` | Optional observed process ID. The normalizer resolves it within the same collector stream. A gap invalidates PID-only links. Sysmon XML also requires the selected process GUID and image in each record. |
 
 Paths and names each allow up to 4,096 UTF-8 bytes with no NUL. Comparisons preserve spelling and view. They make no inference about aliases or case-insensitive equivalence. Check the event type, collector coverage and source bytes in the timeline. A missing actor cannot establish a change in process attribution. Key paths and value names can themselves be sensitive. Raw records are retained without redaction and can contain value data. Review the collector's output before retaining or sharing a bundle.
 

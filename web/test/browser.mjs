@@ -3409,6 +3409,68 @@ sys.stdout.buffer.write(canonical_json(windows_comparison(Path(sys.argv[1]))))
   await comparison.getByRole('heading', { name: 'Findings', exact: true }).waitFor();
   await comparison.getByText(/Outcome unverified.*evidence partial.*cleanup unverified/i).first().waitFor();
   await assertReportExport(windows.stdout, 'chameleon-comparison');
+  const sysmon = spawnSync(python, ['-B', '-c', `
+from base64 import b64encode
+from pathlib import Path
+import sys
+sys.path.insert(0, 'tests')
+from chameleon.evidence_manifest import canonical_json
+from chameleon.research_api import ResearchAPI
+from chameleon.windows_bundle import import_windows_trace
+from test_windows_sysmon import digest, line, sysmon_context, sysmon_event, sysmon_trace
+root = Path(sys.argv[1])
+before, after = "ae" * 16, "be" * 16
+deletion = sysmon_event(26, 250)
+for run_id in (before, after):
+    rows = [sysmon_event(1, 205), sysmon_event(12, 224)]
+    if run_id == after:
+        rows.append(deletion)
+    trace = sysmon_trace(*rows, sysmon_event(5, 277))
+    context = line(sysmon_context(trace, experiment_id=run_id, registry_views={"224": "64-bit"}))
+    import_windows_trace(root, context, trace, context_sha256=digest(context))
+report = ResearchAPI(root).compare([before], [after]).to_dict()
+sys.stdout.buffer.write(canonical_json({"report": b64encode(canonical_json(report)).decode("ascii"),
+                                        "deletion": deletion.decode("utf-8")}))
+`, primaryRoot], { ...pythonOptions, timeout: 15000 });
+  assert.equal(sysmon.status, 0, sysmon.error?.message ?? sysmon.stderr?.toString('utf8'));
+  const sysmonFixture = JSON.parse(sysmon.stdout.toString('utf8'));
+  const sysmonBytes = Buffer.from(sysmonFixture.report, 'base64');
+  const sysmonReport = await verifiedSavedReport(await submitSavedReport('sysmon.json', sysmonBytes),
+    sysmonBytes, 'strict', 'primary');
+  await comparison.locator('p').filter({ hasText: 'Sysmon XML' }).locator('strong')
+    .filter({ hasText: /^Offline Windows evidence$/ }).waitFor();
+  const deletionIndex = sysmonReport.findings.findIndex(item => item.event_type === 'file-delete');
+  assert.ok(deletionIndex >= 0);
+  assert.equal(sysmonReport.findings[deletionIndex].classification, 'indeterminate');
+  await findings.getByRole('button').nth(deletionIndex).click();
+  const sysmonRun = sysmonReport.candidate.runs[0];
+  const sysmonRaw = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === session.origin && response.request().method() === 'GET'
+      && url.pathname === `/api/v1/runs/${sysmonRun.experiment_id}/events/windows-250/raw`;
+  });
+  await findingDetail.getByRole('button', { name: 'windows-250', exact: true }).click();
+  const sysmonResponse = await sysmonRaw;
+  assert.equal(sysmonResponse.status(), 200);
+  assert.equal(new URL(sysmonResponse.url()).searchParams.get('manifest_sha256'), sysmonRun.manifest_sha256);
+  assert.deepEqual(Buffer.from((await sysmonResponse.json()).data, 'base64'), Buffer.from(sysmonFixture.deletion));
+  const sysmonPane = page.getByRole('region', { name: 'Run evidence', exact: true });
+  await sysmonPane.getByText('Offline Windows evidence', { exact: true }).waitFor();
+  const sysmonInspector = sysmonPane.getByRole('region', { name: 'Selected evidence', exact: true });
+  const recordId = sysmonInspector.locator('dl > div').filter({ has: page.getByText('Event record ID', { exact: true }) });
+  await recordId.locator('dt').waitFor();
+  await recordId.getByText('250', { exact: true }).waitFor();
+  await sysmonInspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
+  const deletionPreview = sysmonInspector.locator('pre.run-preview-text:visible');
+  await deletionPreview.filter({ hasText: '筆記 &amp; notes.txt' }).waitFor();
+  assert.equal(await deletionPreview.textContent(), sysmonFixture.deletion);
+  await sysmonPane.getByRole('navigation', { name: 'Evidence views' })
+    .getByRole('button', { name: 'Processes', exact: true }).click();
+  await sysmonPane.getByRole('table', { name: 'Processes observations' })
+    .getByRole('row').filter({ hasText: 'process exit' })
+    .getByText('Start observed on this page', { exact: true }).waitFor();
+  assert.equal(await sysmonPane.getByRole('button', { name: /replay/i }).count(), 0);
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
   const application = spawnSync(python, ['-B', '-c', `
 import sys
 from pathlib import Path

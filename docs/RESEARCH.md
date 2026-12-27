@@ -53,7 +53,7 @@ chameleon evidence process-tree "$EVIDENCE_ROOT" "$RUN_ID" --manifest-sha256 "$M
 chameleon evidence inspect "$EVIDENCE_ROOT" "$RUN_ID" "$EVENT_ID" --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
-The tree groups starts and exits within each collector ID and version. It assumes one PID namespace per source. It uses stored sequence order, including intervening file and other events. A start links to its reported parent only when exactly one earlier start for that PID remains attributable. An exit closes that generation. Later reuse of the PID creates a new node. A sequence gap ends the active associations for the affected source. Overlapping starts remain ambiguous and their exit is shown separately.
+The tree groups starts and exits within each collector ID and version. It assumes one PID namespace per source. It uses stored sequence order, including intervening file and other events. A start links to its reported parent only when exactly one earlier start for that PID remains attributable. An exit closes that generation. Later reuse of the PID creates a new node. A sequence gap ends PID-only associations for that source. In a [Sysmon selection](EVIDENCE.md#import-selected-sysmon-xml-records), the verified record set also binds each observation to a single process GUID and image. Overlapping starts remain ambiguous and their exit is shown separately.
 
 Read `parent_status` and `lifetime_status` before interpreting a branch. A top-level node may be a process with an unreported or unresolved parent, a reported parent PID of zero, a self-reference, or an exit without an attributable start. Missing events establish neither absence nor continued execution. These are within-run observations. The separate [comparison](COMPARISON.md) uses normalized process identities for matching across runs.
 
@@ -199,6 +199,8 @@ python -m chameleon research serve /path/to/private/evidence --workspace
 
 Open the `workspace` URL printed by the service and enter its `bearer_token`. The browser holds the credential in the current page session. The inventory reads sealed manifests. Event views, byte inspection, comparison, and replay preparation use verified bundles. The comparison can open an exact raw reference in the original run. The editor accepts versioned world JSON and exports the validated canonical bytes with the SHA-256 in the filename. The operator launches experiments and eligible replay plans through the controller CLI.
 
+The **Offline Windows evidence** notice distinguishes [Sysmon XML selections](EVIDENCE.md#import-selected-sysmon-xml-records) from imported JSON Lines in both run and comparison views. For Sysmon, match the **Event record ID** to `System/EventRecordID` in the original XML. Each selected record names the same process GUID, so a start and exit on the same page can be linked across skipped channel numbers. The trace cannot establish what happened between them. Registry views come from the separate import context.
+
 Open **Evidence → Process tree** for [process relationships](#process-relationships) across the run. Expand a branch or search the loaded nodes by PID, executable, event ID or collector. Search keeps the ancestors of each match visible. **Load more processes** adds up to 64 nodes. Use **Previous nodes** and **Next nodes** to move through the results when more than 128 rows are visible.
 
 Select **Start** or **Exit** to inspect the normalized observation and its original bytes. The number beside each action is the collector's source sequence. Check the parent and lifetime labels before interpreting a branch. An unlinked exit has no attributable start. **Processes** still shows individual events on the current event page.
@@ -273,7 +275,7 @@ Select **Check independent evidence** on a fixture profile run to compare its re
 
 Choose **Open packet sequence** to follow the selected run into **Evidence → Packets**. This also works for a candidate outside the primary inventory. The workspace checks the capture counters, limits and linked DNS and TCP ranges against the report before showing the sequence. You can inspect individual records in an ambiguous handshake without assigning them to a connection or calculating a setup time. Return to **Compare** to continue with the same report.
 
-The process view links observed starts and exits within the loaded page and one collector. A source sequence gap clears the tracked process lifetimes. A reported parent PID can remain visible when the page cannot establish the corresponding parent observation.
+The process view links observed starts and exits within the loaded page and one collector. A source sequence gap clears lifetimes tracked by PID alone. A reported parent PID can remain visible when the page cannot establish the corresponding parent observation.
 
 Run `npm --prefix web run test:findings` to check comparison bounds and service policies without Chrome. After building, `npm --prefix web run test:browser` runs those checks and the full workflow in Chrome. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. To test an installed workspace wheel from a fresh directory, choose one entry point.
 
