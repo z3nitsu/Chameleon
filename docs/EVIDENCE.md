@@ -118,6 +118,23 @@ ID 11 has a separate partial coverage row only when selected. It contributes to 
 
 The reader rejects unsupported records. It preserves each `Event` element's exact bytes and uses the guest's millisecond `UtcTime` as the event clock. The source sequence and `windows-<number>` ID use the positive event record number up to 9,007,199,254,740,991. Gaps are allowed. The selection must contain 1 to 4,096 events within 4 MiB, with at most 32 KiB and 256 elements per event and 16 attributes per element. [Compare selections](COMPARISON.md) only with other version 2 traces from compatible deployments.
 
+### Check the recorded process against a reviewed executable
+
+Pass `--windows-application PATH SHA256` to [inspect the executable](INSTALL.md#inspect-a-reviewed-windows-application) independently of the guest log. Use the whole-file digest retained when the application was reviewed. For example, check the same private file at each step.
+
+```sh
+chameleon evidence preview-windows-import context.json selection.xml \
+  --context-sha256 "$CONTEXT_SHA256" --windows-application "$APPLICATION" "$APPLICATION_SHA256"
+chameleon evidence import-windows-trace "$ROOT" context.json selection.xml \
+  --context-sha256 "$CONTEXT_SHA256" --windows-application "$APPLICATION" "$APPLICATION_SHA256"
+chameleon evidence verify "$ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256" \
+  --windows-application "$APPLICATION" "$APPLICATION_SHA256"
+```
+
+Use the manifest digest from the import receipt for verification. The optional check requires a version 2 Sysmon trace. The file digest must agree with the independent pin, the context and the selected process creation record. It works with `--select-process` and `--saved-evtx`. A different process with the same PID cannot supply the hash. A mismatch during import prevents allocation of the run directory.
+
+`application_check` appears only in the response to a successful check. The executable and its local path stay outside the bundle. Keep the reviewed file and its digest to repeat the check. Ordinary verification still works without the file. The match cannot authenticate the guest log or establish what executed.
+
 ### Select one process from a mixed Sysmon export
 
 Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file, `root_process_guid` set to the reviewed process and registry views supplied only for its selected registry records. Keep the pinned context and the mixed source private.

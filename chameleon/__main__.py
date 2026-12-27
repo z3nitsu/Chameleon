@@ -1035,6 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = _check_evidence(
                     args.root, args.experiment_id, args.action, getattr(args, "event_id", None),
                     manifest_sha256=getattr(args, "manifest_sha256", None),
+                    windows_application=getattr(args, "windows_application", None),
                 )
         elif args.command == "compare":
             output = _compare(
@@ -1209,13 +1210,20 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
     pin = args.context_sha256
     selection = {}
     try:
+        if args.windows_application is not None:
+            from .windows_bundle import check_import_application
+
+            source_path, expected = args.windows_application
+            selection["application_check"] = check_import_application(
+                context, pin, Path(source_path), expected, archive=args.saved_evtx,
+            )
         if args.saved_evtx or args.select_process:
             if args.saved_evtx:
                 selected = select_saved_archive(context, args.trace, context_sha256=pin)
             else:
                 source = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
                 selected = select_windows_process(context, source, context_sha256=pin)
-            selection = selected.receipt(getattr(args, "sequence", None))
+            selection.update(selected.receipt(getattr(args, "sequence", None)))
             context, trace = selected.context, selected.trace
             pin = sha256(context).hexdigest()
             selection["trace_sha256"] = sha256(trace).hexdigest()
@@ -1238,12 +1246,15 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
 
 def _check_evidence(
     root: Path, experiment_id: str, action: str, event_id: str | None, *, manifest_sha256: str | None = None,
+    windows_application: list[str] | None = None,
 ) -> dict[str, object]:
     from .evidence import EvidenceBundle, EvidenceError, inspect_pending
     from .evidence_manifest import _SHA256
     from .observation_verification import read_verified_timeline
 
     try:
+        if windows_application is not None and (action != "verify" or manifest_sha256 is None):
+            raise EvidenceError("Verifying a Windows application requires a pinned experiment manifest")
         if action == "pending":
             return {"ok": True, "pending": inspect_pending(root, experiment_id).to_dict()}
         if manifest_sha256 is not None and not _SHA256.fullmatch(manifest_sha256):
@@ -1253,11 +1264,17 @@ def _check_evidence(
             raise EvidenceError("The experiment manifest no longer matches the requested SHA-256")
         events = read_verified_timeline(bundle).events
         if action == "verify":
-            return {
+            result = {
                 "ok": True,
                 "evidence_status": bundle.manifest.evidence_status.value,
                 "manifest": bundle.manifest.to_dict(),
             }
+            if windows_application is not None:
+                from .windows_bundle import check_sysmon_application
+
+                source_path, expected = windows_application
+                result["application_check"] = check_sysmon_application(bundle.manifest.run, Path(source_path), expected)
+            return result
         for event in events:
             if event.event_id == event_id:
                 original = base64.b64encode(bundle.inspect(event.raw_ref)).decode("ascii")

@@ -89,6 +89,25 @@ def _context(
     return data, run, ended
 
 
+def check_sysmon_application(run: RunMetadata, path: Path, expected_sha256: str) -> dict[str, object]:
+    """Match a reviewed file to the application digest required in the selected process start."""
+    from .windows_application import inspect_application
+
+    if run.fixture_id != WINDOWS_FIXTURE or run.collectors != ((WINDOWS_TRACE, "2"),):
+        raise EvidenceError("Application checks require a Sysmon version 2 trace")
+    if run.to_dict()["fixture"]["sha256"] != expected_sha256:
+        raise EvidenceError("Sysmon application identity differs from the reviewed SHA-256")
+    return inspect_application(path, sha256_pin=expected_sha256)
+
+
+def check_import_application(
+    context: bytes, context_sha256: str, path: Path, expected_sha256: str, *, archive: bool,
+) -> dict[str, object]:
+    """Check the original pinned context before opening the trace or allocating evidence."""
+    _, run, _ = _context(context, context_sha256, archive=archive)
+    return check_sysmon_application(run, path, expected_sha256)
+
+
 @dataclass(frozen=True)
 class ProcessSelection:
     """Derived v2 input and the information needed to repeat the selection."""

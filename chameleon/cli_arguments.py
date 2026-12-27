@@ -17,7 +17,7 @@ _WINDOWS_INPUTS = {
 }
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--vm-uuid", "--run-id",
-    "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
+    "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx", "--windows-application", "--application-sha256",
 }
 
 
@@ -127,7 +127,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
         ("evidence", "verify-device-refusals"), ("evidence", "preview-windows-import"),
-        ("evidence", "import-windows-trace"), ("evidence", "inspect-windows-trace"),
+        ("evidence", "import-windows-trace"), ("evidence", "inspect-windows-trace"), ("evidence", "verify"),
     }
     # Misplaced input options can make argparse interpret a private path as the command.
     private = private or any(arg.partition("=")[0] in _PRIVATE_IDENTITIES for arg in argv)
@@ -762,10 +762,15 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     windows.add_argument("experiment_id", help="Expected experiment UUID as 32 lowercase hex characters")
     windows.add_argument("--trace-sha256", action=_Once, required=True, help="Independently retained SHA-256 of the entire trace")
     windows.add_argument("--sequence", action=_Once, type=int, help="Return one observation and its exact source line in base64")
-    verify = operations.add_parser("verify", help="Verify integrity and print the experiment manifest")
+    verify = operations.add_parser("verify", help="Verify integrity and print the experiment manifest", allow_abbrev=False)
     verify.add_argument("root", type=Path, help="Private evidence root directory")
     verify.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
-    verify.add_argument("--manifest-sha256", help="Previously recorded digest of the sealed manifest")
+    verify.add_argument("--manifest-sha256", action=_Once, help="Previously recorded digest of the sealed manifest")
+    for operation in (preview, ingest, verify):
+        operation.add_argument(
+            "--windows-application", action=_Once, nargs=2, metavar=("PATH", "SHA256"),
+            help="Match Sysmon process creation to a pinned local x64 application (verify also needs --manifest-sha256)",
+        )
     for command, label, description in (
         ("process-tree", "process nodes", "Page process lifetimes and parent links from verified events"),
         ("file-activity", "file observations", "Page file operations and their observed process starts"),
