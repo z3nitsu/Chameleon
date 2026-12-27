@@ -646,6 +646,23 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 )
         self.assert_child_reaped_through_owned_pidfd()
 
+    def test_invalid_apparmor_profile_reports_the_required_prefix(self):
+        for profile in (None, b"chameleon-qemu", "qemu", "chameleon-", "chameleon-qemu/guest",
+                        "chameleon-qemu\n", "chameleon-" + "a" * 84):
+            with self.subTest(profile=profile):
+                with self.assertRaises(ContainmentRejected) as rejected:
+                    replace(self.policy, apparmor_profile=profile)
+                self.assertIn("AppArmor", str(rejected.exception))
+                self.assertIn("chameleon-", str(rejected.exception))
+        self.open_state.assert_not_called()
+        self.open_console.assert_not_called()
+
+    def test_apparmor_profile_accepts_valid_suffix_characters_and_length_boundaries(self):
+        for suffix in ("a", "Qemu_1.0-test", "a" * 83):
+            with self.subTest(suffix=suffix):
+                profile = "chameleon-" + suffix
+                self.assertEqual(replace(self.policy, apparmor_profile=profile).apparmor_profile, profile)
+
     def test_native_policy_rejects_unenrolled_versions_without_opening_state(self):
         self.assertEqual(self.policy.qemu_version, (11, 0, 0))
         for version in (None, (10, 2, 0), (11, 0, 3), (11, False, 0), [10, 2, 1]):

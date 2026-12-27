@@ -113,10 +113,14 @@ class NativeQemuLaunchPolicy:
     executable_path: str = _QEMU_EMULATOR
 
     def __post_init__(self) -> None:
+        if type(self.apparmor_profile) is not str or _APPARMOR_NAME.fullmatch(self.apparmor_profile) is None:
+            raise ContainmentRejected(
+                "Native QEMU AppArmor profile names must start with 'chameleon-' followed by "
+                "1 to 83 ASCII letters, digits, dots, underscores or hyphens"
+            )
         if (
             type(self.executable_sha256) is not str or _DIGEST.fullmatch(self.executable_sha256) is None
             or not _integer(self.uid, 1, 2**32 - 2)
-            or type(self.apparmor_profile) is not str or _APPARMOR_NAME.fullmatch(self.apparmor_profile) is None
             or not _integer(self.serial_limit_bytes, 1, MAX_CONSOLE_BYTES)
             or not _integer(self.max_vcpus, 1, MAX_MACHINES * _MAX_VCPUS)
             or not _integer(self.max_memory_mib, 128, MAX_MACHINES * (_MAX_MEMORY_KIB // 1024))
