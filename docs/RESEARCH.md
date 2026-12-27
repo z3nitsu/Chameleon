@@ -242,6 +242,10 @@ Use **Open recorded world** from a sealed run or from a row in the fixture profi
 
 For strict comparisons, the workspace checks the collector inventory, run coverage, per-run counts, classifications and retained evidence references before displaying or exporting a result. These checks apply to both new and reopened reports. The workspace can only check the scope details retained in the report.
 
+**Presence across runs** counts each selected run once. The lower fraction includes runs where the finding was observed. The upper fraction also includes indeterminate runs. **Change** subtracts the baseline fraction from the candidate fraction using the product of the two run totals as the denominator. For example, a baseline of 3/3 and a candidate of 0/2 with one indeterminate run give a change from −6/6 to −3/6. The range describes missing evidence in this sample. It gives no confidence level or prediction about future runs.
+
+**Guest service responses** compares the sets of codes observed for each request. Two runs can have the same codes in different orders or with different counts. Use `chameleon summarize-report` to inspect the recorded exchange order for an application comparison.
+
 Select **Evidence graph** on a finding to trace its normalized key through the baseline and candidate runs. Each run button shows its recorded count. `0` means observed absence, `?` means indeterminate, and `+` marks an incomplete count. Select a run on either side to see its experiment ID, manifest digest, coverage limits and retained references. The graph shows how many additional references the report omitted. Only recorded events have byte links.
 
 Choose an event on each side and use **Compare selected events** to center the two timeline windows independently. With a reference on only one side, **View selected event timeline** centers that run. **Inspect raw bytes** opens the selected record in Evidence. Selecting another finding resets both branches to their first available references. Toggle **Evidence graph** again for the full run list.

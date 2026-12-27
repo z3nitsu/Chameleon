@@ -7,9 +7,34 @@ const bundle = await build({
   absWorkingDir: import.meta.dirname, entryPoints: ['../src/comparisonFindings.ts'],
   bundle: true, write: false, format: 'esm',
 });
-const { validComparisonFindings, validOutageWorld } = await import(
+const { presenceChange, validComparisonFindings, validOutageWorld } = await import(
   'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64')
 );
+
+test('presence bounds cover exactly the extremes of every assignment to indeterminate runs', () => {
+  const cohorts = [];
+  for (let total = 1; total <= 8; total++) {
+    for (let seen = 0; seen <= total; seen++) {
+      for (let unknown = 0; unknown <= total - seen; unknown++) {
+        cohorts.push({ total_runs: total, observed_runs: seen, indeterminate_runs: unknown });
+      }
+    }
+  }
+  for (const baseline of cohorts) {
+    for (const candidate of cohorts) {
+      const changes = [];
+      for (let i = 0; i <= baseline.indeterminate_runs; i++) {
+        for (let j = 0; j <= candidate.indeterminate_runs; j++) {
+          changes.push((candidate.observed_runs + j) * baseline.total_runs
+            - (baseline.observed_runs + i) * candidate.total_runs);
+        }
+      }
+      assert.deepEqual(presenceChange({ baseline, candidate }), {
+        lower: Math.min(...changes), upper: Math.max(...changes), denominator: baseline.total_runs * candidate.total_runs,
+      });
+    }
+  }
+});
 
 const digest = 'a'.repeat(64);
 const collector_id = 'application-trace';

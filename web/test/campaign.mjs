@@ -109,7 +109,7 @@ async function checkShared(page, button, text, output, pin, kind) {
     await network.getByText(pair.machine, { exact: true }).waitFor();
     assert.equal(await network.locator('tbody tr').count(), 4);
     if (pair.machine === 'alpha') assert.equal(await network.getByText(/25 ms delay/).count(), 2);
-    if (pair.machine === 'beta') await text('Different').first().waitFor();
+    if (pair.machine === 'beta') await text('Different observed codes').first().waitFor();
   }
   await page.setViewportSize({ width: 360, height: 850 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

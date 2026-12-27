@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
+import { presenceChange } from "./comparisonFindings";
 import { downloadReport } from "./downloadReport";
 import { isDigest, SYNTHETIC_COMPARISON_FIXTURE } from "./api";
 import type {
@@ -285,6 +286,32 @@ function References({ references, omitted, onEvidence }: {
       ))}
       {omitted > 0 && <li className="subtle">{omitted} additional {omitted === 1 ? "reference" : "references"} omitted</li>}
     </ul>
+  );
+}
+
+function presenceRange(lower: number, upper: number, denominator: number, signed = false) {
+  const fraction = (n: number) => `${n < 0 ? "−" : signed && n > 0 ? "+" : ""}${Math.abs(n)}/${denominator}`;
+  return lower === upper ? fraction(lower) : `${fraction(lower)} to ${fraction(upper)}`;
+}
+
+function FindingPresence({ finding }: { finding: Finding }) {
+  const change = presenceChange(finding);
+  return (
+    <section className="compare-presence" aria-label="Presence across runs">
+      <h4>Presence across runs</h4>
+      <div className="compare-presence-values">
+        {ROLES.map(role => {
+          const { observed_runs, indeterminate_runs, total_runs } = finding[role];
+          return <strong key={role}>{ROLE_NAMES[role]} {presenceRange(observed_runs, observed_runs + indeterminate_runs, total_runs)}</strong>;
+        })}
+        <strong>Change {presenceRange(change.lower, change.upper, change.denominator, true)}</strong>
+      </div>
+      <p className="subtle">
+        Change is the candidate fraction minus the baseline fraction across all selected runs.
+        {change.lower !== change.upper && " Missing evidence leaves some runs indeterminate. Ranges include every possible outcome for those runs."}
+        {" "}Equal fractions can hide differences in counts or order.
+      </p>
+    </section>
   );
 }
 
@@ -651,6 +678,7 @@ export function ComparisonResults({ client, report, candidateSource, onEvidence:
                 </div>
               </div>
               <pre className="mono compare-normalized">{JSON.stringify(active.finding.normalized, null, 2)}</pre>
+              <FindingPresence finding={active.finding} />
               {graph ? (
                 <FindingEvidenceGraph key={active.index} report={report} finding={active.finding}
                   onEvidence={evidenceFor(active.finding)} onTimeline={showTimeline} reasonText={reasonText} />
@@ -703,8 +731,8 @@ export function ComparisonResults({ client, report, candidateSource, onEvidence:
       {report.application_responses && <section className="panel">
         <div className="section-head"><h3>Guest service responses</h3></div>
         <p className="subtle compare-section-note">
-          Each link opens a recorded reply for one run. A send does not confirm delivery.
-          Missing observations leave the comparison unresolved.
+          This table compares sets of observed codes. Each link shows the count and opens one recorded reply for that run.
+          A send does not confirm delivery. Use <code>summarize-report</code> to check the order of application exchanges.
         </p>
         {report.application_responses.length ? <div className="compare-table-scroll">
           <table className="data-table">
@@ -724,7 +752,7 @@ export function ComparisonResults({ client, report, candidateSource, onEvidence:
                     </div>)}
                   </div>
                 )) : "No observation"}</td>)}
-                <td>{row.observed_codes_differ === null ? "Unresolved" : row.observed_codes_differ ? "Different" : "Same"}</td>
+                <td>{row.observed_codes_differ === null ? "Unresolved" : row.observed_codes_differ ? "Different observed codes" : "Same observed codes"}</td>
               </tr>
             ))}</tbody>
           </table>

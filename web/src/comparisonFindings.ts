@@ -11,6 +11,17 @@ type World = ComparisonReport['baseline']['world'];
 type OutageWorld = Extract<World, { version: 2 }>;
 type ResponseRow = NonNullable<ComparisonReport['application_responses']>[number];
 
+export function presenceChange({ baseline, candidate }: Finding) {
+  // Use both cohort sizes so unequal and incomplete samples retain exact bounds.
+  const denominator = baseline.total_runs * candidate.total_runs;
+  const observed = candidate.observed_runs * baseline.total_runs - baseline.observed_runs * candidate.total_runs;
+  return {
+    lower: observed - baseline.indeterminate_runs * candidate.total_runs,
+    upper: observed + candidate.indeterminate_runs * baseline.total_runs,
+    denominator,
+  };
+}
+
 const MAX_EVENTS = 20_000;
 const outcomes = new Set(['completed', 'rejected', 'failed', 'cancelled', 'timed-out', 'interrupted']);
 const eventTypes = new Set([

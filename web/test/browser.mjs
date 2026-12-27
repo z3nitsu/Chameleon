@@ -3371,7 +3371,7 @@ sys.stdout.buffer.write(canonical_json(result.to_dict()))
   const services = comparison.locator('section.panel').filter({ hasText: 'Guest service responses' });
   await services.getByText('DNS A fixture.test', { exact: true }).waitFor();
   await services.getByText('GET fixture.test/', { exact: true }).waitFor();
-  assert.equal(await services.getByText('Different', { exact: true }).count(), 2);
+  assert.equal(await services.getByText('Different observed codes', { exact: true }).count(), 2);
   assert.equal(await services.getByRole('button').count(), 4);
   await services.getByText('503', { exact: true }).waitFor();
   await comparison.getByRole('heading', { name: 'Resource measurements', exact: true }).waitFor();
@@ -3404,12 +3404,30 @@ sys.stdout.buffer.write(canonical_json(result.to_dict()))
     'Application network measurements overflowed the mobile viewport.');
   await page.setViewportSize({ width: 1400, height: 950 });
   await services.getByText('HTTPS GET api.fixture.test:443/health', { exact: true }).waitFor();
-  assert.equal(await services.getByText('Different', { exact: true }).count(), 1);
+  assert.equal(await services.getByText('Different observed codes', { exact: true }).count(), 1);
   assert.equal(await services.getByRole('button').count(), 2);
   const demoReport = await readFile(join(demo, 'comparison.json'));
   await verifiedSavedReport(await submitSavedReport('comparison.json', demoReport), demoReport, 'strict', 'primary');
   await comparison.locator('p').filter({ hasText: 'Synthetic demo · No VM ran.' }).waitFor();
-  await comparison.getByRole('list', { name: 'Reported findings' }).getByRole('button').filter({ hasText: '503' }).click();
+  const demoFindings = comparison.getByRole('list', { name: 'Reported findings' }).getByRole('button');
+  const http503 = demoFindings.filter({ hasText: '503' });
+  const presence = comparison.getByRole('region', { name: 'Presence across runs', exact: true });
+  const checkPresence = async expected => {
+    await presence.waitFor();
+    const summary = (await presence.innerText()).replace(/\s+/g, ' ');
+    for (const label of expected) assert.ok(summary.includes(label), `Missing "${label}" in "${summary}"`);
+  };
+  await http503.click();
+  await checkPresence(['Baseline 0/3', 'Candidate 2/2', 'Change +6/6']);
+  await demoFindings.filter({ hasText: /file delete/i }).filter({ hasText: '/demo/request.tmp' }).click();
+  await checkPresence(['Baseline 3/3', 'Candidate 0/2 to 1/2', 'Change −6/6 to −3/6']);
+  await presence.getByText(/missing evidence/i).waitFor();
+  const demoViewport = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 850 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'The presence range overflowed the mobile viewport.');
+  await page.setViewportSize(demoViewport);
+  await http503.click();
   await graphToggle.click();
   const demoGraphReport = JSON.parse(demoReport);
   const demoFinding = demoGraphReport.findings.find(finding => finding.normalized.status_code === 503);
