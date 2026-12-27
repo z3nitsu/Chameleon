@@ -11,15 +11,16 @@ export async function testCampaignEditor(page) {
     ? editor.getByRole('combobox', { name, exact: true }) : editor.getByLabel(name, { exact: true });
   const download = button('Download JSON');
   const validate = button('Validate schedule');
+  const importFile = buffer => field('Import schedule JSON').setInputFiles({
+    name: 'campaign-schedule.json', mimeType: 'application/json', buffer,
+  });
+  const validationResponse = () => page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/v1/campaign/validate'
+    && reply.request().method() === 'POST');
   const cli = editor.locator('code').filter({ hasText: 'python -m chameleon' });
   const viewport = page.viewportSize();
 
   async function checkExport(draft, normalized, sessions, guests) {
-    const [response] = await Promise.all([
-      page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/v1/campaign/validate'
-        && reply.request().method() === 'POST'),
-      validate.click(),
-    ]);
+    const [response] = await Promise.all([validationResponse(), validate.click()]);
     assert.equal(response.status(), 200);
     assert.deepEqual(response.request().postDataJSON(), draft);
     const result = await response.json();
@@ -34,6 +35,21 @@ export async function testCampaignEditor(page) {
     const bytes = await readFile(await file.path());
     assert.equal(createHash('sha256').update(bytes).digest('hex'), result.schedule_sha256);
     assert.deepEqual(JSON.parse(bytes), normalized);
+    return bytes;
+  }
+
+  async function checkImport(bytes) {
+    const [response] = await Promise.all([validationResponse(), importFile(bytes)]);
+    assert.equal(response.status(), 200);
+    assert.deepEqual(response.request().postDataBuffer(), bytes);
+    const result = await response.json();
+    assert.equal(result.execution_allowed, false);
+    assert.deepEqual(result.schedule, JSON.parse(bytes));
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    assert.equal(result.schedule_sha256, digest);
+    await editor.getByRole('status').filter({ hasText: digest }).waitFor();
+    const [file] = await Promise.all([page.waitForEvent('download'), download.click()]);
+    assert.deepEqual(await readFile(await file.path()), bytes);
   }
 
   async function checkDraft() {
@@ -53,10 +69,14 @@ export async function testCampaignEditor(page) {
   };
   assert.equal(await cli.textContent(), 'python -m chameleon campaign plan --profile "$private/guest.json" '
     + '--sha256 "$PIN" --store "$private/objects" --schedule "$private/campaign-schedule.json"');
-  await checkExport(standalone, standalone, 9, 9);
+  const standaloneBytes = await checkExport(standalone, standalone, 9, 9);
   await button('Remove Candidate 2 world').click();
   await checkDraft();
 
+  const posts = [];
+  const trackPost = request => {
+    if (request.method() === 'POST') posts.push(new URL(request.url()).pathname);
+  };
   try {
     await page.setViewportSize({ width: 360, height: 800 });
     await field('Campaign type').selectOption('shared');
@@ -93,14 +113,90 @@ export async function testCampaignEditor(page) {
       version: 1, kind: 'shared', repeat: 3,
       groups: [{ machines: [zeta, beta] }, { machines: [slow, broken] }],
     };
-    await checkExport(shared, {
+    const sharedBytes = await checkExport(shared, {
       ...shared, groups: [{ machines: [beta, zeta] }, { machines: [broken, slow] }],
     }, 6, 12);
     assert.ok(await editor.evaluate(form => form.scrollWidth <= form.clientWidth
       && form.getBoundingClientRect().right <= window.innerWidth), 'Mobile campaign editor overflows');
     await loss.fill('0');
     await checkDraft();
+
+    page.on('request', trackPost);
+    const alert = editor.getByRole('alert');
+    async function rejectedImport(bytes, delay) {
+      // Each fresh edit clears the previous alert and must survive the failed import.
+      const edited = field('Candidate 1 · zeta · Delay (ms)');
+      await edited.fill(delay);
+      await alert.waitFor({ state: 'hidden' });
+      await importFile(bytes);
+      await alert.waitFor();
+      assert.equal(await field('Campaign type').inputValue(), 'shared');
+      assert.equal(await edited.inputValue(), delay);
+      assert.equal(await loss.inputValue(), '0');
+      await checkDraft();
+    }
+
+    const duplicate = Buffer.concat([Buffer.from('{"repeat":2,'), standaloneBytes.subarray(1)]);
+    const [rejected] = await Promise.all([validationResponse(), rejectedImport(duplicate, '11')]);
+    assert.equal(rejected.status(), 400);
+    assert.deepEqual(rejected.request().postDataBuffer(), duplicate);
+    await rejectedImport(Buffer.concat([standaloneBytes, Buffer.alloc(65537 - standaloneBytes.length, 32)]), '12');
+    await rejectedImport(Buffer.concat([standaloneBytes, Buffer.from([0xff])]), '13');
+    await page.route('**/api/v1/campaign/validate', async route => {
+      const response = await route.fetch();
+      const result = await response.json();
+      assert.equal(result.schedule_sha256, createHash('sha256').update(standaloneBytes).digest('hex'));
+      await route.fulfill({ response, json: { ...result, schedule_sha256: '0'.repeat(64) } });
+    }, { times: 1 });
+    await rejectedImport(standaloneBytes, '14');
+
+    // Editing while the service validates a file cancels the request.
+    const cancelled = page.waitForEvent('requestfailed', {
+      predicate: request => new URL(request.url()).pathname === '/api/v1/campaign/validate',
+    });
+    await page.route('**/api/v1/campaign/validate', async route => {
+      const response = await route.fetch();
+      await field('Repetitions').selectOption('2');
+      await cancelled;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await importFile(standaloneBytes);
+    await cancelled;
+    assert.equal(await field('Campaign type').inputValue(), 'shared');
+    assert.equal(await field('Repetitions').inputValue(), '2');
+    await checkDraft();
+    // Exercise a browser that supports only two arguments to the JSON reviver.
+    const nativeParse = await page.evaluateHandle(() => JSON.parse);
+    try {
+      await page.evaluate(parse => {
+        JSON.parse = (text, reviver) => parse(text, reviver && function (key, value) {
+          return reviver.call(this, key, value);
+        });
+      }, nativeParse);
+      await checkImport(standaloneBytes);
+      await checkExport(standalone, standalone, 9, 9);
+    } finally {
+      await page.evaluate(parse => { JSON.parse = parse; }, nativeParse);
+      await nativeParse.dispose();
+    }
+    assert.equal(await field('Campaign type').inputValue(), 'standalone');
+    assert.equal(await field('Repetitions').inputValue(), '3');
+    assert.equal(await field('Baseline world').inputValue(), 'blackout');
+    assert.equal(await field('Candidate 1 world').inputValue(), 'broken-internet');
+    assert.equal(await field('Candidate 2 world').inputValue(), 'ghost-internet');
+    await checkImport(sharedBytes);
+    assert.equal(await field('Campaign type').inputValue(), 'shared');
+    assert.equal(await field('Machine 1 ID').inputValue(), 'beta');
+    assert.equal(await field('Machine 2 ID').inputValue(), 'zeta');
+    assert.equal(await field('Candidate 1 · zeta · Delay (ms)').inputValue(), '10');
+    assert.ok(await field('Candidate 1 · beta · Broken').isChecked());
+    assert.equal(await loss.inputValue(), '100');
+    assert.equal(await seed.inputValue(), '239');
+    assert.deepEqual([...new Set(posts)], ['/api/v1/campaign/validate']);
+    assert.ok(await editor.evaluate(form => form.scrollWidth <= form.clientWidth
+      && document.documentElement.scrollWidth <= window.innerWidth), 'Imported schedule overflows on mobile');
   } finally {
+    page.off('request', trackPost);
     await page.setViewportSize(viewport);
   }
 }

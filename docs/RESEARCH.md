@@ -281,6 +281,8 @@ Choose **Campaigns → Design** to arrange standalone worlds or shared service g
 
 **Validate schedule** checks the design without reading guest files or starting any guests. **Download JSON** saves the canonical schedule. Changing a field clears the validation result. Follow [Use a workspace schedule](APPLICATIONS.md#use-a-workspace-schedule) to bind the design to private inputs and review the complete plan in the CLI. You can also monitor campaigns planned entirely in the CLI.
 
+Use **Import schedule JSON** to reuse a standalone or shared version 1 schedule. Save any edits first. A successful validation replaces the draft and displays the canonical digest. The service accepts up to 64 KiB and rejects duplicate fields, private enrollment paths and unsupported settings. A failed import leaves the fields intact. Changing a field or cancelling during validation discards the pending result. The schedule contains no application or execution authorization. Bind the application and environment separately for each deployment.
+
 To watch a campaign, first create the two dedicated directories required by the launch command. Start the service in another terminal, setting `PLAN` to the reviewed `plan_sha256`. Use the same directories for the campaign. On Linux both directories must belong to the operator and have mode 0700. Keep the terminal output, including the token, private.
 
 ```sh

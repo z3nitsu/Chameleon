@@ -1872,6 +1872,18 @@ export interface CampaignSummary {
 
 export type CampaignStatus = { configured: false } | { configured: true; phase: 'waiting'; plan_sha256: string } | CampaignSummary;
 
+function decodeSchedule(text: string): unknown {
+  // The service checks the original tokens. All schedule integers fit in 32 bits,
+  // even in browsers without JSON.parse reviver source context.
+  return JSON.parse(text, (_key: string, value: unknown, context?: { source: string }) => {
+    if (typeof value === 'number' && (!Number.isInteger(value) || value < 0 || value > 0xffffffff
+        || (context && !/^(?:0|[1-9][0-9]{0,9})$/.test(context.source)))) {
+      throw new ResearchError('response', 'Invalid campaign schedule number.');
+    }
+    return value;
+  });
+}
+
 export function scheduleJson(schedule: CampaignSchedule): string {
   // Schedules use only ASCII fields and bounded integers.
   return JSON.stringify(schedule, (_, value) =>
@@ -2278,10 +2290,21 @@ export class ResearchClient {
     return report;
   }
 
-  async validateCampaign(schedule: CampaignSchedule, signal?: AbortSignal) {
-    const result = await this.request<{
+  async validateCampaign(input: CampaignSchedule | Blob, signal?: AbortSignal) {
+    if (input instanceof Blob && (!input.size || input.size > 64 * 1024)) {
+      throw new ResearchError('invalid_request', 'Choose a nonempty campaign schedule up to 64 KiB.');
+    }
+    // Keep the original file bytes for the service's strict UTF-8 and duplicate-key checks.
+    const original = input instanceof Blob ? new Uint8Array(await input.arrayBuffer()) : null;
+    signal?.throwIfAborted();
+    const response = await this.send('/campaign/validate', signal, original ? new Blob([original]) : JSON.stringify(input));
+    const bytes = await readResponseBytes(response, 80 * 1024, 'campaign schedule', signal);
+    if (!response.ok) throw responseError(response, decodeJsonBytes(bytes));
+    const result = decodeJsonBytes(bytes, decodeSchedule) as {
       schedule: CampaignSchedule; schedule_sha256: string; guest_count: number; session_count: number; execution_allowed: false;
-    }>('/campaign/validate', signal, JSON.stringify(schedule));
+    };
+    const schedule = (original ? decodeJsonBytes(original, decodeSchedule) : input) as CampaignSchedule;
+    signal?.throwIfAborted();
     const normalized = schedule.kind === 'standalone' ? schedule : { ...schedule,
       groups: schedule.groups.map(g => ({ machines: [...g.machines].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) })) };
     const sessions = schedule.repeat * (schedule.kind === 'standalone' ? schedule.worlds.length : schedule.groups.length);

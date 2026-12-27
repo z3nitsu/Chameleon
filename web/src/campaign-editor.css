@@ -16,6 +16,7 @@
 .schedule-fields { container-type: inline-size; }
 .schedule-fields > .toolbar { border-bottom: 1px solid var(--line); padding-bottom: 14px; }
 .schedule-fields > .toolbar .field:first-child { flex: 1 1 140px; max-width: 240px; }
+.schedule-fields input[type="file"] { min-width: 0; width: 100%; }
 .schedule-fields .button { justify-self: start; }
 .schedule-fields .field { min-width: 0; }
 .schedule-fields :is(input, select) { font-weight: 400; font-variant-numeric: tabular-nums; }

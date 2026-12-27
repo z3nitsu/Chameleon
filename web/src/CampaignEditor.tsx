@@ -169,12 +169,24 @@ export function CampaignEditor({ client }: { client: ResearchClient }) {
     const schedule: CampaignSchedule = shared
       ? { version: 1, kind: 'shared', repeat, groups }
       : { version: 1, kind: 'standalone', repeat, worlds: order };
+    await check(schedule);
+  }
+
+  async function check(input: CampaignSchedule | File) {
     const controller = new AbortController();
     request.current = controller;
     setPending(true);
     try {
-      const response = await client.validateCampaign(schedule, controller.signal);
-      if (!controller.signal.aborted) setResult(response);
+      const response = await client.validateCampaign(input, controller.signal);
+      if (controller.signal.aborted) return;
+      if (input instanceof File) {
+        const { schedule } = response;
+        setRepeat(schedule.repeat);
+        setShared(schedule.kind === 'shared');
+        if (schedule.kind === 'standalone') setOrder(schedule.worlds);
+        else setGroups(schedule.groups);
+      }
+      setResult(response);
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Schedule validation failed.');
     } finally {
@@ -188,6 +200,19 @@ export function CampaignEditor({ client }: { client: ResearchClient }) {
   return (
     <form className="campaign-editor" aria-label="Campaign schedule" onSubmit={validate}>
       <div className="panel schedule-fields">
+        <label className="field">Import schedule JSON
+          <input type="file" accept=".json,application/json" aria-describedby="schedule-import-note"
+            onChange={event => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (!file) return;
+              invalidate();
+              void check(file);
+            }} />
+        </label>
+        <p className="subtle" id="schedule-import-note">
+          Choose a saved schedule up to 64 KiB. A valid file replaces this draft. Save edits first.
+        </p>
         <div className="toolbar">
           <label className="field">Campaign type
             <select value={shared ? 'shared' : 'standalone'} onChange={event => {
