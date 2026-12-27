@@ -40,7 +40,9 @@ export type PinnedEvidenceSelection = {
   runId: string;
   manifestSha256: string;
   source: EvidenceSource;
-} & ({ eventId: string; rawRef: RawReference; anchor?: EvidenceAnchor } | { capture: FixtureNetworkCorroborationReport });
+} & ({ eventId: string; rawRef: RawReference; anchor?: EvidenceAnchor }
+  | { capture: FixtureNetworkCorroborationReport }
+  | { campaignMember: { session: number; machine: string } });
 
 export interface RunWorkspaceProps {
   client: ResearchClient;
@@ -415,7 +417,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
     return { raw, observation };
   } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin, linkedEvent, query]);
   const replaySource = !syntheticDemo && (pin
-    ? pin.source === 'primary' && pin.campaignReplayEligible && 'eventId' in pin
+    ? pin.source === 'primary' && pin.campaignReplayEligible && ('eventId' in pin || 'campaignMember' in pin)
     : run?.availability === 'sealed' && run.exit_code != null);
   const fetchReplay = useMemo<Request<ReplayPlan> | null>(() => (
     replaySource && replayRequest?.client === client && replayRequest.manifestSha256 === manifestSha256
@@ -450,7 +452,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const cleanup = page?.cleanup ?? run?.cleanup;
   const evidence = page?.evidence_status ?? run?.evidence_status;
   const canReplay = replaySource && outcome === 'completed' && cleanup === 'verified' && evidence === 'complete'
-    && (!pin || (selectedId === focusEventId && rawResult.phase === 'ready'));
+    && (!pin || ('campaignMember' in pin ? page !== undefined : selectedId === focusEventId && rawResult.phase === 'ready'));
   const kinds: readonly EventKind[] = views[view];
   const processRelations = view === 'Processes' && page ? observedProcesses(page.events, !eventType) : undefined;
   const term = fullTimeline ? '' : search.trim().toLowerCase();
@@ -513,6 +515,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
     {!canReadEvidence ? <p className="empty">The sealed manifest for this run is unavailable.</p> : <>
       <dl className="run-facts">
         {pin ? <>
+          {'campaignMember' in pin && <div><dt>Campaign member</dt>
+            <dd>Session {pin.campaignMember.session} · {pin.campaignMember.machine}</dd></div>}
           <div><dt>Report manifest SHA-256</dt><dd className="mono">{pin.manifestSha256}</dd></div>
           <div><dt>Evidence source</dt><dd>{pin.source === 'primary' ? 'Primary' : 'Candidate'}</dd></div>
         </> : <>
@@ -696,8 +700,11 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
 }
 
 export function RunWorkspace({ client, run, pin, onOpenWorld }: RunWorkspaceProps) {
-  if (pin) return <RunSession key={`${pin.source}/${pin.runId}/${'eventId' in pin ? pin.eventId : 'packets'}/${pin.manifestSha256}`} client={client}
-    runId={pin.runId} run={undefined} pin={pin} onOpenWorld={onOpenWorld} />;
+  if (pin) {
+    const focus = 'eventId' in pin ? 'event/' + pin.eventId : 'campaignMember' in pin ? 'member' : 'packets';
+    return <RunSession key={`${pin.source}/${pin.runId}/${focus}/${pin.manifestSha256}`} client={client}
+      runId={pin.runId} run={undefined} pin={pin} onOpenWorld={onOpenWorld} />;
+  }
   if (!run) return <section className="panel run-workspace" aria-label="Run evidence"><p className="empty">Select a run to inspect its evidence.</p></section>;
   return <RunSession key={`${run.experiment_id}/${run.manifest_sha256}`} client={client} runId={run.experiment_id} run={run} onOpenWorld={onOpenWorld} />;
 }

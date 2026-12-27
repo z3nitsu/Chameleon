@@ -38,8 +38,10 @@ function policyDetails(m: Machine) {
     + (m.loss_percent ? ' · seed ' + m.seed : '') + (m.broken ? ' · NXDOMAIN / 503' : '');
 }
 
-function RecordedMember({ member }: { member: CampaignMember }) {
-  const obs = member.observations;
+function RecordedMember({ member, session, onEvidence }: {
+  member: CampaignMember; session: number; onEvidence?: Props['onEvidence'];
+}) {
+  const { run_id: runId, manifest_sha256: manifestSha256, observations: obs } = member;
   return <details className="campaign-member">
     <summary>
       <strong>{member.machine}</strong>
@@ -51,7 +53,13 @@ function RecordedMember({ member }: { member: CampaignMember }) {
     {obs && <p>Responses · {obs.responses_written} written · {obs.responses_dropped} dropped</p>}
     {member.packet_queue && <p>Packets · {member.packet_queue.sent} sent · {member.packet_queue.dropped} dropped
       {' · '}{member.packet_queue.queued} queued</p>}
-    {member.manifest_sha256 && <p>Manifest SHA-256 <code>{member.manifest_sha256}</code></p>}
+    {manifestSha256 && <p>Manifest SHA-256 <code>{manifestSha256}</code></p>}
+    {onEvidence && runId && manifestSha256 && <button type="button" className="button"
+      onClick={() => onEvidence({
+        source: 'primary', runId, manifestSha256, campaignMember: { session, machine: member.machine },
+        campaignReplayEligible: member.run_ok === true && member.outcome === 'completed'
+          && member.cleanup === 'retired' && (member.service_complete === true || member.service_complete === null),
+      })}>Open run evidence</button>}
   </details>;
 }
 
@@ -81,7 +89,7 @@ function CheckpointDetails({ record }: { record: CampaignSummary }) {
   </details>;
 }
 
-function Progress({ record }: { record: CampaignSummary }) {
+function Progress({ record, onEvidence }: { record: CampaignSummary; onEvidence: Props['onEvidence'] }) {
   const { groups, repeat, sessions, phase } = record;
   const total = groups.length * repeat;
   const runs = sessions.flatMap(s => s.members);
@@ -129,7 +137,8 @@ function Progress({ record }: { record: CampaignSummary }) {
                   <code>{session.session}</code>
                 </details>}
               </div>
-              {session ? session.members.map(m => <RecordedMember key={m.machine} member={m} />)
+              {session ? session.members.map(m => <RecordedMember key={m.machine} member={m}
+                session={session.number} onEvidence={phase === 'verified' ? onEvidence : undefined} />)
                 : <span className="subtle">No checkpoint</span>}
             </div>;
           })}
@@ -352,7 +361,7 @@ function Monitor({ active, client, onEvidence, design }: Props & { design: () =>
           <p className="subtle">Use the digest you saved independently when the run finished. Verification checks every bundle and rebuilds the reports.</p>
         </form>}
         {status.phase === 'verified' && <Comparisons record={status} client={client} onEvidence={onEvidence} />}
-        <Progress record={status} />
+        <Progress record={status} onEvidence={onEvidence} />
       </>)}
   </div>;
 }

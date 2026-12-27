@@ -84,6 +84,9 @@ async function checkCampaignBinding(page, button, text, pin, shared) {
 async function checkShared(page, button, text, output, pin, kind) {
   await text('Published · unverified').waitFor();
   assert.equal(await text('Requests 1 · TLS starts 1').count(), 0);
+  // Closed member details must not conceal an action on an unverified run.
+  const openRun = page.locator('.campaign-member button').filter({ hasText: 'Open run evidence' });
+  assert.equal(await openRun.count(), 0);
   if (kind === 'shared') await checkCampaignBinding(page, button, text, pin, true);
   await page.getByLabel('Campaign SHA-256', { exact: true }).fill(pin);
   await button('Verify campaign').click();
@@ -92,6 +95,61 @@ async function checkShared(page, button, text, output, pin, kind) {
   assert.equal(await page.locator('.campaign-member').count(), members);
   assert.equal(await text('Requests 1 · TLS starts 1').count(), members);
   const { comparisons, sessions } = JSON.parse(await readFile(join(output, 'campaign.json'), 'utf8'));
+  assert.equal(await openRun.count(), members);
+  const selected = sessions[2].machines.beta;
+  const member = page.locator('.campaign-session').nth(2).locator('.campaign-member')
+    .filter({ has: page.getByText('beta', { exact: true }) });
+  await member.locator('summary').click();
+  await member.getByText(selected.run_id, { exact: true }).waitFor();
+  await member.getByText(selected.manifest_sha256, { exact: true }).waitFor();
+  const evidence = page.getByRole('region', { name: 'Run evidence', exact: true });
+  const eventPath = `/api/v1/runs/${selected.run_id}/events`;
+  const open = member.getByRole('button', { name: 'Open run evidence', exact: true });
+  if (kind === 'shared') {
+    await page.route(url => url.pathname === eventPath, async route => {
+      const wrong = new URL(route.request().url());
+      wrong.searchParams.set('manifest_sha256', sessions[0].machines.beta.manifest_sha256);
+      const response = await route.fetch({ url: wrong.href });
+      await route.fulfill({ response });
+    }, { times: 1 });
+    const [stale] = await Promise.all([
+      page.waitForResponse(reply => new URL(reply.url()).pathname === eventPath),
+      open.click(),
+    ]);
+    assert.equal(stale.status(), 409);
+    await evidence.getByRole('alert').waitFor();
+    assert.equal(await button('Prepare replay').count(), 0);
+  }
+  const [events] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === eventPath
+      && response.request().method() === 'GET'),
+    (kind === 'shared' ? button('Retry') : open).click(),
+  ]);
+  assert.equal(events.status(), 200);
+  const query = new URL(events.url()).searchParams;
+  assert.equal(query.get('source'), 'primary');
+  assert.equal(query.get('manifest_sha256'), selected.manifest_sha256);
+  assert.equal((await events.json()).experiment_id, selected.run_id);
+  await evidence.getByText(selected.run_id, { exact: true }).waitFor();
+  await evidence.getByText(selected.manifest_sha256, { exact: true }).waitFor();
+  await evidence.getByText('Session 3 · beta', { exact: true }).waitFor();
+  await evidence.getByText('Required coverage', { exact: true }).waitFor();
+  const [plan] = await Promise.all([
+    page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/v1/replay/prepare'),
+    evidence.getByRole('button', { name: 'Prepare replay', exact: true }).click(),
+  ]);
+  assert.equal(plan.status(), 200);
+  assert.deepEqual(plan.request().postDataJSON(), {
+    run_id: selected.run_id, manifest_sha256: selected.manifest_sha256,
+  });
+  const prepared = await plan.json();
+  assert.equal(prepared.scope, 'preparation-only');
+  assert.equal(prepared.source_experiment_id, selected.run_id);
+  assert.equal(prepared.source_manifest_sha256, selected.manifest_sha256);
+  await evidence.getByText('Replay plan prepared', { exact: true }).waitFor();
+  await button('Campaigns').click();
+  await text('Verified snapshot').waitFor();
+  if (await member.getAttribute('open') !== null) await member.locator('summary').click();
   await text('Reviewed digests').click();
   await text(sessions[0].plan_sha256).waitFor();
   await text('Reviewed digests').click();
