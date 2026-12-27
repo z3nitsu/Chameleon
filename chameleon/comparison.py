@@ -618,7 +618,10 @@ def compare_bundles(
     version = report_schema_version if report_schema_version is not None else (2 if broker_measurement_count else 1)
     limitations = list(_REPORT_LIMITATIONS)
     if baseline[0].manifest.run.fixture_id == "application-guest":
-        limitations.append("Each process sample reports total CPU time and peak resident bytes for one supervised child.")
+        if baseline[0].manifest.run.collectors == (("application-trace", "7"),):
+            limitations.append("Fork observation omits per-process resources. File notifications have no writer identity.")
+        else:
+            limitations.append("Each process sample reports total CPU time and peak resident bytes for one supervised child.")
         limitations.append("Guest file observations cover only top-level /tmp notifications and can be coalesced.")
     else:
         limitations.append("Resource summaries contain measured sample extrema for guest and host scopes.")

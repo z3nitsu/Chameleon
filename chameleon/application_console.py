@@ -24,6 +24,15 @@ class Exchange:
 
 
 @dataclass(frozen=True, slots=True)
+class Fork:
+    pid: int
+    start_ns: int
+    finish_ns: int
+    kind: str
+    code: int
+
+
+@dataclass(frozen=True, slots=True)
 class ApplicationTrace:
     pid: int
     start_ns: int
@@ -36,6 +45,7 @@ class ApplicationTrace:
     exchanges: tuple[Exchange, ...] = ()
     network: str | None = None
     queue: tuple[int, int, int] | None = None
+    forks: tuple[Fork, ...] | None = None
 
 
 def _number(value: bytes) -> int:
@@ -141,6 +151,28 @@ def parse_world_trace(raw: bytes, world: str) -> ApplicationTrace:
     return _records(lines, lines[2:boundary], exchanges, network)
 
 
+def _fork_trace(lines: list[bytes]) -> ApplicationTrace:
+    boundary = len(lines) - 6
+    if lines[boundary] == b"CHAMELEON FORKS 0" and 2 <= boundary <= 18:
+        return replace(_records(lines, lines[2:boundary], network="disabled"), forks=())
+    if lines[boundary] != b"CHAMELEON FORKS 1" or not 4 <= boundary <= 20:
+        raise ConfigurationError("Invalid guest fork count")
+    start = re.fullmatch(rb"CHAMELEON FORK (\d+) (\d+) (\d+)", lines[boundary - 2])
+    end = re.fullmatch(rb"CHAMELEON REAP (\d+) (\d+) (exit|signal) (\d+)", lines[boundary - 1])
+    if start is None or end is None:
+        raise ConfigurationError("Missing or malformed child lifecycle")
+    trace = _records(lines, lines[2:boundary - 2], network="disabled")
+    parent, pid, started = map(_number, start.groups())
+    fork = Fork(pid, started, _number(end[2]), end[3].decode(), _number(end[4]))
+    low, high = _LIMITS[fork.kind]
+    if (
+        parent != trace.pid or not 1 < pid <= 4194304 or pid == parent or pid != _number(end[1])
+        or not trace.start_ns <= started <= fork.finish_ns <= trace.finish_ns or not low <= fork.code <= high
+    ):
+        raise ConfigurationError("Inconsistent child lifecycle")
+    return replace(trace, forks=(fork,))
+
+
 def parse_input_trace(raw: bytes, run_id: str, inputs_sha256: str, *, version: int = 1,
                       timeout_seconds: int = 3) -> ApplicationTrace:
     """Bind the supervisor's input readback to one Blackout launch."""
@@ -150,14 +182,15 @@ def parse_input_trace(raw: bytes, run_id: str, inputs_sha256: str, *, version: i
     ):
         raise ConfigurationError("Invalid guest input trace identity or size")
     lines = raw.split(b"\n")
-    prefix = b"CHAMELEON READY 6 blackout " + run_id.encode("ascii") + b" "
+    protocol = b"7" if version == 4 else b"6"
+    prefix = b"CHAMELEON READY " + protocol + b" blackout " + run_id.encode("ascii") + b" "
     if (
-        not 7 <= len(lines) <= 23 or not lines[0].startswith(prefix)
-        or lines[-5] != b"CHAMELEON NETWORK disabled" or lines[-2:] != [b"CHAMELEON END 6", b""]
+        not 7 <= len(lines) <= (26 if version == 4 else 23) or not lines[0].startswith(prefix)
+        or lines[-5] != b"CHAMELEON NETWORK disabled" or lines[-2:] != [b"CHAMELEON END " + protocol, b""]
     ):
         raise ConfigurationError("Invalid guest input trace framing")
     verify_readback(lines[0][len(prefix):], inputs_sha256, version, timeout_seconds)
-    trace = _records(lines, lines[2:-5], network="disabled")
+    trace = _fork_trace(lines) if version == 4 else _records(lines, lines[2:-5], network="disabled")
     if trace.result["kind"] == "timeout" and trace.finish_ns - trace.start_ns < timeout_seconds * 10**9:
         raise ConfigurationError("Guest reported timeout before its configured deadline")
     return trace

@@ -40,6 +40,8 @@ static int64_t start, finish;
 static pid_t child;
 static struct rusage usage;
 
+#include "application_fork.h"
+
 static int loopback_only(void)
 {
     DIR *dir = opendir("/sys/class/net");
@@ -184,10 +186,10 @@ static char *application_env[5] = {"LANG=C"};
 
 static int parse_inputs(size_t size, int version, int extended)
 {
-    static const char *const magic[] = {"CHI1", "CHI2", "CHI3"};
-    static const char *const timed_magic[] = {"CHT1", "CHT2", "CHT3"};
+    static const char *const magic[] = {"CHI1", "CHI2", "CHI3", "CHI4"};
+    static const char *const timed_magic[] = {"CHT1", "CHT2", "CHT3", "CHT4"};
     size_t pos = extended ? 5 : 4;
-    if (version < 1 || version > 3 || size < pos + 2 || size > sizeof input_bytes ||
+    if (version < 1 || version > 4 || size < pos + 2 || size > sizeof input_bytes ||
         memcmp(input_bytes, (extended ? timed_magic : magic)[version - 1], 4) ||
         (extended && input_bytes[4] != 10))
         return 0;
@@ -195,12 +197,14 @@ static int parse_inputs(size_t size, int version, int extended)
     pos += 2;
     if (args > 8 || vars > 3 || (version == 1 && !extended && !(args + vars)))
         return 0;
-    if (version == 3) {
+    if (version >= 3) {
         /* Only the fixed 16 KiB little-endian policy is supported. */
         if (size < pos + 4 || memcmp(input_bytes + pos, "\x00\x40\x00\x00", 4))
             return 0;
         pos += 4;
     }
+    if (version == 4 && (pos >= size || input_bytes[pos++] != 1))
+        return 0;
     for (unsigned i = 0; i < args + vars; i++) {
         size_t begin = pos;
         while (pos < size && input_bytes[pos]) {
@@ -255,7 +259,8 @@ static int read_inputs(const char *run_id, int version, int extended)
         return 0;
     if (extended)
         application_wall_ns = 10000000000LL;
-    application_file_limit = version == 3 ? 16384 : 0;
+    application_file_limit = version >= 3 ? 16384 : 0;
+    fork_mode = version == 4;
     input_size = (size_t)st.st_size;
     return 1;
 }
@@ -299,10 +304,10 @@ static void launch(int out, int failure)
     if (setup_stdin() && dup2(out, 1) == 1 && dup2(out, 2) == 2 &&
         !limit(RLIMIT_CORE, 0) && !limit(RLIMIT_FSIZE, application_file_limit) &&
         !limit(RLIMIT_AS, 64 * 1024 * 1024) && !limit(RLIMIT_CPU, 4) &&
-        !limit(RLIMIT_NOFILE, 16) && !limit(RLIMIT_NPROC, 1) &&
+        !limit(RLIMIT_NOFILE, 16) && !limit(RLIMIT_NPROC, fork_mode ? 2 : 1) &&
         !setgroups(0, NULL) && !setresgid(65534, 65534, 65534) &&
         !setresuid(65534, 65534, 65534) &&
-        !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+        !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) && (!fork_mode || trace_workload()))
         execve(application_argv[0], application_argv, application_env);
     int error = errno;
     if (write(failure, &error, sizeof error) != sizeof error)
@@ -544,6 +549,8 @@ static void supervise(void)
             goto stop;
         }
         drain_files();
+        if (fork_mode && !observe_workload(&status))
+            goto stop;
         if (streams[0].fd >= 0) {
             unsigned char extra;
             size_t space = sizeof output - used;
@@ -561,7 +568,10 @@ static void supervise(void)
             else if (errno != EAGAIN)
                 goto stop;
         }
-        if (streams[0].fd < 0) {
+        if (fork_mode) {
+            if (observed.root_done && streams[0].fd < 0)
+                break;
+        } else if (streams[0].fd < 0) {
             pid_t done = wait4(child, &status, WNOHANG, &usage);
             if (done < 0)
                 return;
@@ -586,6 +596,13 @@ static void supervise(void)
     goto reaped;
 
 stop:
+    // On an ambiguous process tree, retain the partial records and power off
+    // the entire diskless guest. Never signal a cached or reaped descendant.
+    if (fork_mode) {
+        drain_files();
+        partial = 1;
+        return;
+    }
     if ((kill(child, SIGKILL) && errno != ESRCH) ||
         wait4(child, &status, 0, &usage) != child)
         return;
@@ -619,13 +636,31 @@ static int inputs_ready(const char *run_id)
     }
     encoded[2 * input_size] = '\n';
     encoded[2 * input_size + 1] = '\0';
-    return send_line("CHAMELEON READY 6 blackout ") && send_line(run_id) &&
+    return send_line(fork_mode ? "CHAMELEON READY 7 blackout " : "CHAMELEON READY 6 blackout ") && send_line(run_id) &&
            send_line(" ") && send_line(encoded);
+}
+
+static int report_fork(void)
+{
+    if (!observed.pid)
+        return 1;
+    char line[128];
+    int n = snprintf(line, sizeof line, "CHAMELEON FORK %d %d %" PRId64 "\n",
+                     child, observed.pid, observed.started);
+    if (n <= 0 || (size_t)n >= sizeof line || !send_line(line))
+        return 0;
+    if (!observed.ended)
+        return 1;
+    int exited = WIFEXITED(observed.status);
+    n = snprintf(line, sizeof line, "CHAMELEON REAP %d %" PRId64 " %s %d\n",
+                 observed.pid, observed.ended, exited ? "exit" : "signal",
+                 exited ? WEXITSTATUS(observed.status) : WTERMSIG(observed.status));
+    return n > 0 && (size_t)n < sizeof line && send_line(line);
 }
 
 static void report(void)
 {
-    if (child <= 0 || finish <= 0 || finish < start)
+    if (child <= 0 || (!fork_mode && (finish <= 0 || finish < start)))
         return;
     char line[sizeof output * 2 + 80];
     int n = snprintf(line, sizeof line, "CHAMELEON START %d %" PRId64 "\n", child, start);
@@ -634,6 +669,17 @@ static void report(void)
     for (size_t i = 0; i < file_count; i++)
         if (!send_line(files[i]))
             return;
+    if (fork_mode) {
+        if (!report_fork())
+            return;
+        if (!observed.root_done || finish <= 0 || finish < start) {
+            if (send_line("CHAMELEON INCOMPLETE 7\n"))
+                tcdrain(1);
+            return;
+        }
+        if (!send_line(observed.pid ? "CHAMELEON FORKS 1\n" : "CHAMELEON FORKS 0\n"))
+            return;
+    }
     if (world && (!send_line(shared ? "CHAMELEON NETWORK shared\n" :
                              server ? "CHAMELEON NETWORK enabled\n" : "CHAMELEON NETWORK disabled\n") ||
                   !send_line(exchanges)))
@@ -665,7 +711,7 @@ static void report(void)
         line[n++] = '-';
     line[n++] = '\n';
     line[n] = '\0';
-    if (send_line(line) && send_line(input_size ? "CHAMELEON END 6\n" :
+    if (send_line(line) && send_line(fork_mode ? "CHAMELEON END 7\n" : input_size ? "CHAMELEON END 6\n" :
                                     packets_enabled ? "CHAMELEON END 5\n" : shared ? "CHAMELEON END 4\n" :
                                     world ? "CHAMELEON END 3\n" : "CHAMELEON END 2\n"))
         tcdrain(1);
@@ -695,7 +741,7 @@ int main(int argc, char **argv)
     int extended = argc == 5 && !strcmp(argv[4], "10");
     if ((argc == 4 || extended) && !strcmp(world, "blackout"))
         inputs = !strcmp(argv[2], "inputs-v1") ? 1 : !strcmp(argv[2], "inputs-v2") ? 2 :
-                 !strcmp(argv[2], "inputs-v3") ? 3 : 0;
+                 !strcmp(argv[2], "inputs-v3") ? 3 : !strcmp(argv[2], "inputs-v4") ? 4 : 0;
     if ((packets_enabled ? argc != 6 || !packet_arguments(argv) : argc > 2 && !inputs) ||
         (inputs ? !read_inputs(argv[3], inputs, extended) : !lstat("/inputs.bin", &st) || errno != ENOENT) ||
         (world && !shared && strcmp(world, "blackout") && strcmp(world, "ghost-internet") &&

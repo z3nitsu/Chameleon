@@ -15,7 +15,7 @@ from .application_console import (
 )
 from .application_packets import PACKET_COLLECTOR, SERVICE_COLLECTORS
 from .application_guest import _PIN, input_plan_pin, plan_settings, runtime_schema, scheduler_from_plan, with_world
-from .application_inputs import INPUT_COLLECTOR
+from .application_inputs import FORK_COLLECTOR, INPUT_COLLECTORS
 from .application_recovery import STAGES, lock_root
 from .application_run import _validate_receipt, read_verified_run
 from .application_services import ServicePolicy
@@ -117,8 +117,17 @@ def _events(run_id: str, raw: bytes, trace: ApplicationTrace, collector: dict) -
         else:
             request = add("http-request", ns, {"method": "GET", "host": item.host, "target": item.target}, line)
             add("http-response", ns, {"request_event_id": request, "status_code": item.status}, line)
-    add("resource-sample", trace.finish_ns, {"pid": pid, "scope": "process",
-        "cpu_time_ns": trace.cpu_ns, "memory_bytes": trace.peak_bytes}, -3)
+    if trace.forks is None:
+        add("resource-sample", trace.finish_ns, {"pid": pid, "scope": "process",
+            "cpu_time_ns": trace.cpu_ns, "memory_bytes": trace.peak_bytes}, -3)
+    else:
+        for fork in trace.forks:
+            add("process-start", fork.start_ns, {"pid": fork.pid, "parent_pid": pid, "executable": "/application"}, -7)
+            field = "exit_code" if fork.kind == "exit" else "signal"
+            add("process-exit", fork.finish_ns, {"pid": fork.pid, field: fork.code}, -6)
+        events.sort(key=lambda row: row["observed_at"]["timestamp"])
+        for index, row in enumerate(events, 1):
+            row.update(source_sequence=index, event_id=f"application-{index}")
     status = "exit_code" if trace.result["kind"] == "exit" else "signal"
     add("process-exit", trace.finish_ns, {"pid": pid, status: trace.result["code"]}, -2)
     return events
@@ -140,7 +149,8 @@ def _coverage(trace: ApplicationTrace, attempts: list[dict]) -> list[dict]:
                 records.append({**record, "status": "unavailable", "artifact_id": None,
                                 "window_start": None, "window_end": None})
             continue
-        if kind in _NETWORK and trace.network == "disabled":
+        if ((kind in _NETWORK and trace.network == "disabled")
+                or (kind == "resource-sample" and trace.forks is not None)):
             records.append({**record, "status": "unsupported", "artifact_id": None,
                             "window_start": None, "window_end": None})
             continue
@@ -208,7 +218,7 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
     service = ServicePolicy(**plan["service"]) if plan["collector"] in SERVICE_COLLECTORS else None
     packets = plan["collector"] == PACKET_COLLECTOR
     collector = {"id": _SOURCE, "version": plan["collector"][-1]}
-    if plan["collector"] == INPUT_COLLECTOR:
+    if plan["collector"] in INPUT_COLLECTORS:
         trace = parse_input_trace(raw, run_id, plan["inputs_sha256"], version=plan.get("inputs_version", 1),
                                   timeout_seconds=plan.get("timeout_seconds", 3))
     elif packets:
@@ -249,14 +259,19 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
             "snapshot_name": "diskless-initramfs", "baseline_sha256": plan["initramfs_sha256"],
         },
         "world": world.settings(), "world_sha256": world.sha256, "collectors": [collector],
-        "required_coverage": [{"collector_id": _SOURCE, "event_type": kind} for kind in _REQUIRED],
+        "required_coverage": [{"collector_id": _SOURCE, "event_type": kind} for kind in _REQUIRED
+                              if trace.forks is None or kind != "resource-sample"],
     }
     limitations = [
         "The lab UUID identifies a diskless template on one host boot. Each run starts from its pinned initramfs.",
-        "Guest times bound launch and collection. CPU time and peak resident bytes describe the single supervised child.",
+        ("Guest times bound launch and collection. CPU time and peak resident bytes describe the single supervised child."
+         if trace.forks is None else
+         "Guest lifecycle times record supervisor observations. Root wait statistics may include a reaped descendant."),
         "Top-level /tmp notifications may coalesce and lack writer PIDs. Moves count as departures or arrivals.",
     ]
-    if plan.get("inputs_version") == 3:
+    if plan["collector"] == FORK_COLLECTOR:
+        limitations.append("The child inherits the application image at fork. File notifications do not identify its writer.")
+    if "scratch_file_bytes" in plan:
         limitations.append(
             "Scratch file notifications establish neither the number of bytes written nor the file contents."
         )
@@ -276,7 +291,7 @@ def _project(run_id: str, records: dict[str, bytes]) -> tuple[dict, list[dict], 
         )
     if trace.coverage == "partial":
         limitations.append("File collection stopped early. Missing file events cannot establish absence.")
-    if explicit or plan["collector"] == INPUT_COLLECTOR:
+    if explicit or plan["collector"] in INPUT_COLLECTORS:
         limitations.append({
             "disabled": "Blackout leaves guest loopback down. DNS and HTTP collection is unsupported.",
             "enabled": "Guest service records cover supported replies sent on loopback. Delivery is unverified.",

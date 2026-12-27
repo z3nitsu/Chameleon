@@ -9,7 +9,9 @@ import stat
 import sys
 
 from .application_console import SERIAL_LIMIT, parse_console as parse_console
-from .application_inputs import EXTENDED_SECONDS, INPUT_COLLECTOR, SCRATCH_FILE_BYTES, check_inputs, encode_inputs
+from .application_inputs import (
+    EXTENDED_SECONDS, FORK_COLLECTOR, INPUT_COLLECTOR, INPUT_COLLECTORS, SCRATCH_FILE_BYTES, check_inputs, encode_inputs,
+)
 from .application_packets import PACKET_COLLECTOR, PacketScheduler, port_policy
 from .application_runtime import validate_runtime
 from .application_services import SHARED_COLLECTOR, ServicePolicy, check_certificate
@@ -57,7 +59,7 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
                   *, inputs_sha256: str | None = None, inputs_version: int = 1, timeout_seconds: int = 3) -> dict:
     if type(timeout_seconds) is not int or (timeout_seconds != 3 and inputs_sha256 is None):
         raise ConfigurationError("An extended deadline requires explicit guest inputs")
-    if (type(inputs_version) is not int or inputs_version not in (1, 2, 3)
+    if (type(inputs_version) is not int or inputs_version not in (1, 2, 3, 4)
             or (inputs_version != 1 and inputs_sha256 is None)):
         raise ConfigurationError("Invalid input mode for guest plan")
     if inputs_sha256 is not None:
@@ -69,11 +71,13 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
         extended = timeout_seconds == EXTENDED_SECONDS
         command = f"{BOOT_ARGS} -- blackout inputs-v{inputs_version} {{run_id}}"
         return {
-            **PLAN_SETTINGS, "world_sha256": policy.sha256, "collector": INPUT_COLLECTOR,
+            **PLAN_SETTINGS, "world_sha256": policy.sha256,
+            "collector": FORK_COLLECTOR if inputs_version == 4 else INPUT_COLLECTOR,
             "inputs_sha256": inputs_sha256, "kernel_arguments": command + (f" {timeout_seconds}" if extended else ""),
             **({"timeout_seconds": timeout_seconds} if extended else {}),
             **({"inputs_version": inputs_version} if inputs_version != 1 else {}),
-            **({"scratch_file_bytes": SCRATCH_FILE_BYTES} if inputs_version == 3 else {}),
+            **({"scratch_file_bytes": SCRATCH_FILE_BYTES} if inputs_version >= 3 else {}),
+            **({"fork_limit": 1} if inputs_version == 4 else {}),
         }
     if scheduler and not service:
         raise ConfigurationError("Packet shaping requires a shared application service")
@@ -125,21 +129,21 @@ def runtime_schema(plan: dict) -> int:
 
 def input_plan_pin(plan: dict) -> str | None:
     """Reject missing acknowledgements and downgrades of the input collector."""
-    if (not {"inputs_sha256", "inputs_version", "scratch_file_bytes", "timeout_seconds"}.intersection(plan)
-            and plan.get("collector") != INPUT_COLLECTOR
+    if (not {"inputs_sha256", "inputs_version", "scratch_file_bytes", "timeout_seconds", "fork_limit"}.intersection(plan)
+            and plan.get("collector") not in INPUT_COLLECTORS
             and not str(plan.get("kernel_arguments", "")).startswith(BOOT_ARGS + " -- blackout inputs-v")):
         return None
     pin = plan.get("inputs_sha256")
     if pin is None or "service" in plan or "scheduler" in plan:
         raise ConfigurationError("Invalid guest input plan")
-    if "inputs_version" in plan and plan["inputs_version"] not in (2, 3):
+    if "inputs_version" in plan and plan["inputs_version"] not in (2, 3, 4):
         raise ConfigurationError("Invalid guest input version marker")
     if "timeout_seconds" in plan and plan["timeout_seconds"] != EXTENDED_SECONDS:
         raise ConfigurationError("Invalid guest timeout marker")
     settings = plan_settings("blackout", inputs_sha256=pin, inputs_version=plan.get("inputs_version", 1),
                              timeout_seconds=plan.get("timeout_seconds", 3))
-    if ("scratch_file_bytes" in plan) != ("scratch_file_bytes" in settings):
-        raise ConfigurationError("Guest scratch allowance disagrees with input mode")
+    if any((key in plan) != (key in settings) for key in ("scratch_file_bytes", "fork_limit")):
+        raise ConfigurationError("Guest resource allowances disagree with input mode")
     settings["schema_version"] = runtime_schema(plan)
     if canonical_json({k: plan.get(k) for k in settings}) != canonical_json(settings):
         raise ConfigurationError("Guest inputs disagree with boot settings")

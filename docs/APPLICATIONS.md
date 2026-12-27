@@ -218,13 +218,13 @@ To permit file growth in one standalone Blackout guest, use the following input 
 }
 ```
 
-Version 3 sets the application's soft and hard file size limits to 16 KiB each. This is the only accepted value. The `CHI3` record places that value in four little-endian bytes after the two counts. Check the plan for the same allowance, `inputs-v3` and the reviewed digest. Other input versions retain a zero-byte file growth limit. All modes retain a private 256 KiB, 32-inode tmpfs at `/tmp` with execution, devices and set-ID disabled.
+Version 3 sets the application's soft and hard file size limits to 16 KiB each. This is the only accepted value. The `CHI3` record places that value in four little-endian bytes after the two counts. Check the plan for the same allowance, `inputs-v3` and the reviewed digest. Versions 1 and 2 retain a zero-byte file growth limit. Version 4 adds child observation with the same 16 KiB limit. All modes retain a private 256 KiB, 32-inode tmpfs at `/tmp` with execution, devices and set-ID disabled.
 
 Build the [scratch example](../fixtures/application_scratch_example.c) using the [static example build](#prepare-a-guest-profile) with the new source filename. Import it with its own digest, a static guest profile and these input settings. It checks the root and scratch permissions before writing, reads back 16 KiB, expects the next byte to fail with `EFBIG`, then removes the file and prints `bounded-scratch-ok`. The expected trace includes create, modify and delete for `/tmp/scratch.bin`. File notifications alone cannot show the number or contents of bytes written. Scratch contents disappear at guest shutdown.
 
 ### Extend the Blackout deadline
 
-For a standalone Blackout program that needs more wall time, add `"timeout_seconds": 10` inside the reviewed `inputs` object. This option works with versions 1 through 3. Omitting it preserves the three-second deadline. It leaves the four-second CPU limit, provider budget and output limits unchanged. Only 10 is accepted as an explicit value.
+For a standalone Blackout program that needs more wall time, add `"timeout_seconds": 10` inside the reviewed `inputs` object. This option works with versions 1 through 4. Omitting it preserves the three-second deadline. It leaves the four-second CPU limit, provider budget and output limits unchanged. Only 10 is accepted as an explicit value.
 
 ```json
 {
@@ -237,9 +237,31 @@ For a standalone Blackout program that needs more wall time, add `"timeout_secon
 }
 ```
 
-Review the new plan digest and world hash. The plan and supervisor must agree on the deadline. The extended record uses `CHT1`, `CHT2` or `CHT3` followed by a single byte of value 10 before the entry counts. The 768-byte total still applies. The effective timeout is part of the exported world and must match across comparison cohorts.
+Review the new plan digest and world hash. The plan and supervisor must agree on the deadline. The extended record uses `CHT1`, `CHT2`, `CHT3` or `CHT4` followed by a single byte of value 10 before the entry counts. The 768-byte total still applies. The effective timeout is part of the exported world and must match across comparison cohorts.
 
 The [wait example](../fixtures/application_wait_example.c) takes four seconds. Use the [static example build](#prepare-a-guest-profile) with its source file and enroll its own digest. Expect a guest timeout with default settings and `wait-ok` with the above inputs. Replanning with `"arguments": ["overrun"]` makes the example wait twelve seconds, beyond the extended deadline. Verify the timed-out receipts and cleanup separately. Timed-out runs cannot supply a complete comparison trace.
+
+### Observe one forked child
+
+For one reviewed native x86-64 program that forks and waits for a child, use the following `inputs` object in a standalone Blackout guest. Keep the adjacent [fork observer](../fixtures/application_fork.h) and [system call filter](../fixtures/application_fork_filter.h) alongside the supervisor source when building. The guest kernel must support ptrace lifecycle events and seccomp filters.
+
+```json
+{
+  "inputs": {
+    "version": 4,
+    "arguments": [],
+    "environment": {},
+    "scratch_file_bytes": 16384,
+    "fork_limit": 1
+  }
+}
+```
+
+The version 4 input record uses the same [scratch allowance](#allow-bounded-scratch-files), optional standard input and deadline settings as version 3. Its `CHI4` or `CHT4` header adds the single byte 1 immediately after the scratch limit. Review both limits, the input digest and collector `application-console-v7` in the plan. All earlier modes keep the single-task limit.
+
+Use the [fork example](../fixtures/application_fork_example.c) with the [static example build](#prepare-a-guest-profile) and its own digest. Expect `fork-ok`, one fork from the application, a child exit code of 7, a parent exit code of zero and create, modify and delete notifications for `/tmp/child.tmp`. The application deliberately checks that child status. With the sole argument `none`, the example exits successfully without a fork. With `repeat` or `linger`, the extra fork or a parent exiting while the child remains active prevents a complete trace.
+
+The supervisor observes the initial program exec, a maximum of one ordinary fork and terminal wait statuses. The forked process inherits the application image. The collector records supervisor observation times and retains links to the fork and reap records. It cannot assign file notifications to a process. Per-process resource summaries are unsupported in this mode because the parent's wait statistics can include a reaped child. Preserve a truncated console or `INCOMPLETE 7` marker as partial evidence. Neither can establish an absence of child activity.
 
 ## Isolated application worlds
 
@@ -1287,7 +1309,7 @@ python -m chameleon application export-trace "$private/runs/$RUN" "$private/evid
 
 Keep the returned `manifest_sha256` separately. The experiment ID equals the run ID. Each bundle includes the plan, start and lifecycle records, receipt and console. These contain sensitive host identifiers, filenames and application output. Keep them on private storage outside the repository. Export refuses to replace an existing bundle. After a storage failure preserve any incomplete directory and retry in a separate evidence root.
 
-Export requires a retired run with a version two receipt, a console trace from version two through six, a consistent controller timeline and an observed exit or signal. Versions four and five additionally require clean closure of the simulator channel. Version six requires a matching Blackout input acknowledgement. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
+Export requires a retired run with a version two receipt, a console trace from version two through seven, a consistent controller timeline and an observed exit or signal. Versions four and five additionally require clean closure of the simulator channel. Versions six and seven require a matching Blackout input acknowledgement. Version seven also requires an explicit fork inventory. A nonzero exit or signal yields a failed experiment whose observations are still available. Timeout, supervisor error, cancellation, interruption and legacy result-only records remain available through `verify-run`. They cannot establish a comparable trace.
 
 After exporting two baselines and a candidate with the same profile, application, supervisor, boot image and host boot, set `BASE1`, `BASE2` and `CANDIDATE` to the corresponding run IDs. Use a new path for the report.
 
@@ -1297,7 +1319,7 @@ python -m chameleon compare "$private/evidence" --baseline "$BASE1" "$BASE2" \
 python -m chameleon verify-report "$private/comparison.json" "$private/evidence"
 ```
 
-The report matches the supervised process across guest PID changes. It shows per-run CPU nanoseconds and peak resident bytes, plus file activity by exact path. The example should yield process start and exit, three file events and one resource sample. File coverage is optional and reported separately. Missing observations remain indeterminate because the guest monotonic clocks lack a common controller window. [Comparison rules](COMPARISON.md)
+The report matches the supervised process across guest PID changes. It shows file activity by exact path. Collectors 2 through 6 also report per-run CPU nanoseconds and peak resident bytes. Collector 7 tracks inherited child lineage and omits resource samples. The original single-process example should yield process start and exit, three file events and one resource sample. File coverage is optional and reported separately. Missing observations remain indeterminate because the guest monotonic clocks lack a common controller window. [Comparison rules](COMPARISON.md)
 
 ### Compare behavior across worlds
 

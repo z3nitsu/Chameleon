@@ -56,10 +56,10 @@ def journal(raw, *, run_id, boot_id="6840b104-2af1-4c25-8f53-bfea46f7876f", sign
     }
 
 
-def write_bundle(evidence, raw, **kwargs):
+def write_bundle(evidence, raw, *, run_id=None, **kwargs):
     from io import BytesIO
 
-    run = uuid4().hex
+    run = run_id or uuid4().hex
     records = journal(raw, run_id=run, **kwargs)
     metadata, rows, final = _project(run, records)
     writer = EvidenceWriter(evidence, metadata)
