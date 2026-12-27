@@ -2,6 +2,12 @@
 
 Use the [release gates](#release-gates) to qualify each deployment. The [five-world case study](CASE_STUDY.md) shows how to reproduce and interpret the measurements.
 
+## v0.8 Windows guest analysis
+
+Keep [offline evidence inspection](EVIDENCE.md) separate from guest qualification. Test bounded Windows process, file, registry and network observations with original byte ranges, per-operation coverage and distinct clock domains. Recheck each normalized observation against its retained source. Reject inconsistent identities and mixed cohorts without a compatible comparison contract.
+
+Qualify each Windows deployment using authorized media, an independently pinned image and a reviewed harmless application. Check isolation outside the guest, verify the powered-off baseline and snapshot, then require collector readiness before execution. Compare a repeated control and one known change. Interrupt a separate run and confirm that partial evidence survives, cleanup finishes and the original snapshot is restored before reuse. Offline fixtures and Windows host installation alone cannot qualify guest execution.
+
 ## v0.7 research workspace
 
 Use a fresh [workspace installation](INSTALL.md#install-and-verify) to guide an operator from a reviewed application and independently retained digest through a reusable [campaign design](RESEARCH.md#campaigns). Bind the actual files, deployment and execution approval in the CLI. Reopen standalone and shared schedules, keep edits on validation failure and reject inconsistent digests before displaying a verified result.
