@@ -18,6 +18,11 @@ function isIpv4(value: string): boolean {
   return octets.length === 4 && octets.every(octet => /^(0|[1-9][0-9]{0,2})$/.test(octet) && Number(octet) <= 255);
 }
 
+export function OutageWindow({ outage: { first, count } }: { outage: { first: number; count: number } }) {
+  const range = count === 1 ? `request ${first}` : `requests ${first}–${first + count - 1}`;
+  return <p className="subtle">HTTP 503 on {range}. HTTP 200 otherwise. Count accepted HTTP requests from 1.</p>;
+}
+
 function FlowDecision({ decision }: { decision: TopologyFlowInspection['decision'] }) {
   switch (decision.kind) {
     case 'denied':
@@ -30,9 +35,13 @@ function FlowDecision({ decision }: { decision: TopologyFlowInspection['decision
       return <><strong>Simulated DNS</strong><p><code>{decision.service}</code> returns {decision.response === 'nxdomain'
         ? 'NXDOMAIN' : <code>{decision.answer_address}</code>}.</p></>;
     case 'http':
-      return <><strong>Simulated HTTP</strong><p><code>{decision.service}</code> returns HTTP {decision.status_code}.</p></>;
     case 'http-proxy':
-      return <><strong>Simulated HTTP proxy</strong><p><code>{decision.service}</code> returns HTTP {decision.status_code} without forwarding.</p></>;
+      return <>
+        <strong>{decision.kind === 'http-proxy' ? 'Simulated HTTP proxy' : 'Simulated HTTP'}</strong>
+        <p><code>{decision.service}</code> returns HTTP {decision.status_code}{decision.http_outage && ' by default'}
+          {decision.kind === 'http-proxy' && ' without forwarding'}.</p>
+        {decision.http_outage && <OutageWindow outage={decision.http_outage} />}
+      </>;
   }
 }
 

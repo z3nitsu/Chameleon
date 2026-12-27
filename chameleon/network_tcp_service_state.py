@@ -90,6 +90,10 @@ class TcpServiceTransition:
     session: TcpServiceSession | None
     reply: TcpServiceReply | None
 
+    def starts_response(self, previous: TcpServiceSession | None) -> bool:
+        """A retry carries cached bytes and never consumes another request ordinal."""
+        return previous is not None and previous._response is None and self.reply is not None and bool(self.reply.payload)
+
 
 def _add(sequence: int, count: int) -> int:
     return (sequence + count) & _MASK

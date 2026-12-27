@@ -50,7 +50,7 @@ def open_local_ethernet_environments(
     # Validate disjoint instance, segment, and port identities before socket allocation.
     NetworkAttributor(tuple(environment for environment, _ in groups))
     if not complete and any(environment.plan.settings()["version"] != 1 for environment, _ in groups):
-        raise EthernetFrameStreamError("Rate limits and HTTP proxies require complete Ethernet service")
+        raise EthernetFrameStreamError("Rate limits and HTTP options require complete Ethernet service")
     with ExitStack() as owned:
         peers: _LocalPeers = {}
         runtimes = []

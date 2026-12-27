@@ -17,7 +17,7 @@ from .network_attribution import (
 )
 from .network_environment import NetworkEnvironmentPlan
 from .simulation import DNS_PORT, HTTP_PORT, HTTP_PROXY_PORT
-from .worlds import validate_world
+from .worlds import HttpOutage, validate_world
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +49,7 @@ class HttpService:
     frontend_address: str
     status_code: Literal[200, 503]
     proxy: bool = False
+    outage: HttpOutage | None = None
 
     @property
     def port(self) -> int:
@@ -134,6 +135,7 @@ def _instance(environment: NetworkEnvironmentBindings) -> _InstancePolicy:
             http = HttpService(
                 http_id, frontends[http_id, attachment.network_id], cast(Literal[200, 503], http_options["status_code"]),
                 proxy=machine.get("http_proxy") is True,
+                outage=HttpOutage.parse(machine["http_outage"]) if machine.get("http_outage") is not None else None,
             )
         dns = None
         dns_id = cast(str | None, machine["dns"])

@@ -72,6 +72,17 @@ class ConfiguredNetworkFlowTests(unittest.TestCase):
         self.assertIsNone(inspect_network_flow(self.plan, _DIRECTED_FLOW | {"port": 8444})["shaping"])
         self.assertEqual(self.inspect("workstation-b", "10.40.10.2", "udp", DNS_PORT)["shaping"], _UNSHAPED)
 
+    def test_outage_is_visible_only_on_the_enrolled_http_flow(self):
+        doc = read_json_object(_EXAMPLE.parent / "networks" / "http-outage.v4.json")
+        self.plan = validate_network_environment(doc)
+        output = self.inspect("sender", "192.0.2.80", "tcp", HTTP_PORT)
+        self.assertEqual(output["decision"], {"kind": "http", "service": "fixture-http", "status_code": 200,
+                                              "http_outage": {"first": 2, "count": 1}})
+        self.assertEqual(output["shaping"]["rate_bps"], 32_000)
+        control = self.inspect("receiver", "198.51.100.80", "tcp", HTTP_PORT)
+        self.assertEqual(control["decision"], {"kind": "http", "service": "fixture-http", "status_code": 200})
+        self.assertEqual(self.inspect("sender", "198.51.100.80", "tcp", HTTP_PORT)["decision"]["kind"], "denied")
+
     def test_proxy_replaces_only_the_selected_source_service(self):
         doc = self.plan.settings()
         doc["version"] = 3

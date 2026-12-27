@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import enterprise from '../../examples/enterprise-network.v1.json';
-import { MAX_TOPOLOGY_BYTES } from './api';
+import { canScheduleOutage, hasHttpFrontend, MAX_TOPOLOGY_BYTES } from './api';
+import { validHttpOutage } from './comparisonFindings';
 import type { NetworkTopology, ResearchClient, TopologyValidation } from './api';
 import { TopologyFlowInspector } from './TopologyFlowInspector';
-import { hasHttpFrontend, TopologyPanels, validBandwidth } from './TopologyPanels';
+import { TopologyPanels, validBandwidth } from './TopologyPanels';
 import './topology-workspace.css';
 
 const emptyTopology: NetworkTopology = {
@@ -125,12 +126,15 @@ export function TopologyWorkspace({ client }: { client: ResearchClient }) {
     invalidate();
     // Select the lowest schema that represents all remaining machine settings.
     const proxies = next.machines.map(machine => machine.http_proxy === true && hasHttpFrontend(machine, next.services));
+    const outages = next.machines.map(machine => machine.http_outage && canScheduleOutage(machine, next.services)
+      ? machine.http_outage : null);
     const capped = next.machines.some(machine => machine.network !== null && machine.rate_bps != null);
-    const version = proxies.includes(true) ? 3 : capped ? 2 : 1;
-    const machines = next.machines.map(({ rate_bps, http_proxy, ...machine }, index) => ({
+    const version = outages.some(Boolean) ? 4 : proxies.includes(true) ? 3 : capped ? 2 : 1;
+    const machines = next.machines.map(({ rate_bps, http_proxy, http_outage, ...machine }, index) => ({
       ...machine,
       ...(version >= 2 ? { rate_bps: machine.network === null ? null : rate_bps ?? null } : {}),
-      ...(version === 3 ? { http_proxy: proxies[index] } : {}),
+      ...(version >= 3 ? { http_proxy: proxies[index] } : {}),
+      ...(version === 4 ? { http_outage: outages[index] } : {}),
     }));
     setDraft({ ...next, version, machines });
   }
@@ -179,7 +183,8 @@ export function TopologyWorkspace({ client }: { client: ResearchClient }) {
           }} />
         </label>
         <button type="button" className="button primary"
-          disabled={busy || idEdits.size > 0 || draft.machines.some(machine => !validBandwidth(machine.rate_bps))}
+          disabled={busy || idEdits.size > 0 || draft.machines.some(machine => !validBandwidth(machine.rate_bps)
+            || (machine.http_outage != null && !validHttpOutage(machine.http_outage)))}
           onClick={() => void validate(JSON.stringify(draft))}>Validate topology</button>
         <button type="button" className="button" disabled={!verified || busy}
           onClick={() => { if (verified) downloadTopology(verified); }}>Download topology JSON</button>

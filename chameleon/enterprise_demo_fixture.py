@@ -177,6 +177,8 @@ def compile_enterprise_demo(plan: NetworkEnvironmentPlan, *, instances: int) -> 
     except NetworkAttributionError as exc:
         raise ConfigurationError("The enterprise demo requires a canonical environment plan") from exc
     settings = plan.settings()
+    if settings["version"] == 4:
+        raise ConfigurationError("The enterprise demo performs one HTTP request and cannot exercise scheduled outages")
     machines = {machine["id"]: machine for machine in cast(list[dict[str, object]], settings["machines"])}
     if set(planned) != set(_ROLES) or set(machines) - set(_ROLES) not in (set(), {"offline-control"}):
         raise ConfigurationError("The enterprise demo requires its two workstations and application server")

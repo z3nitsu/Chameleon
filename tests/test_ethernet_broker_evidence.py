@@ -864,19 +864,8 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
                     self.assertEqual((code, output), (1, ""))
                     self.assertIn("proxy", json.loads(error)["error"])
 
-    def test_tcp_proxy_retry_uses_partial_ack_across_sequence_rollover(self):
-        topology = self.primary.plan.settings()
-        topology["version"] = 3
-        for machine in topology["machines"]:
-            machine.update(rate_bps=None, http_proxy=machine["id"] == GHOST)
-        environment = replace(self.primary, plan=validate_network_environment(topology))
-        settings = machine_settings(environment, GHOST)
-        world = validate_world(settings["world"])
-        ports = ports_for(environment)
-        port = ports[GHOST]
+    def _tcp_recorder(self, environment, port):
         service = TcpServicePort(NetworkPolicy((environment,)), port)
-        fields = dict(source=settings["address"], target=HTTP_FRONTEND, source_mac=port.guest_mac,
-                      destination_mac=port.frontend_mac, source_port=CLIENT_PORT, destination_port=HTTP_PROXY_PORT)
         observed = []
 
         def exchange(frame):
@@ -894,6 +883,83 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
             self.assertIsNotNone(response)
             return response
 
+        return observed, exchange
+
+    def _tcp_capture(self, environment, ports, port, observed):
+        completions = tuple(_WINDOW_START + n for n in range(1, len(observed) + 1))
+        owner = EthernetPortCapture(port, tuple(observed), False, completions)
+        return EthernetServiceResult(environment.instance_id, "deadline", None, (owner, *(
+            EthernetPortCapture(other, (), False) for other in ports.values() if other != port
+        )), False, _WINDOW_START, _WINDOW_END, environment.plan.sha256)
+
+    def test_tcp_http_outage_counts_new_requests_and_preserves_cached_retries(self):
+        topology = self.primary.plan.settings()
+        topology["version"] = 4
+        for machine in topology["machines"]:
+            outage = {"first": 2, "count": 1} if machine["id"] == GHOST else None
+            machine.update(rate_bps=None, http_proxy=False, http_outage=outage)
+        environment = replace(self.primary, plan=validate_network_environment(topology))
+        settings = machine_settings(environment, GHOST)
+        world = validate_world(settings["world"])
+        ports = ports_for(environment)
+        port = ports[GHOST]
+        observed, exchange = self._tcp_recorder(environment, port)
+        request = build_http_readiness_request()
+        for index, status in enumerate((200, 503, 200)):
+            fields = dict(source=settings["address"], target=HTTP_FRONTEND, source_mac=port.guest_mac,
+                          destination_mac=port.frontend_mac, source_port=CLIENT_PORT + index, destination_port=HTTP_PORT)
+            syn_ack = exchange(tcp_peer_frame(**fields, sequence=CLIENT_ISN, acknowledgment=0, flags=SYN))
+            query = tcp_peer_frame(**fields, sequence=CLIENT_ISN + 1, acknowledgment=(syn_ack.sequence + 1) & 0xFFFFFFFF,
+                                   flags=ACK | PSH, payload=request)
+            response = exchange(query)
+            self.assertEqual(response.payload, http_response_bytes(status))
+            if index < 2:
+                self.assertEqual(exchange(query), response)
+
+        capture = self._tcp_capture(environment, ports, port, observed)
+        original = self._seal("b4" * 16, world, environment, capture)
+        code, _, error = self._cli_read(original)
+        self.assertEqual((code, error), (0, ""))
+        events = [event for event in original.verify() if event.event_type is EventType.ETHERNET_EXCHANGE]
+        self.assertEqual([event.payload.ingress_machine for event in events], [GHOST] * len(observed))
+        rows = [_read_row(original.inspect(event.raw_ref)) for event in events]
+        answers = [(event, row) for event, row in zip(events, rows, strict=True) if decode_tcp_frame(row[1]).payload]
+        self.assertEqual([decode_tcp_frame(row[2]).payload for _, row in answers],
+                         [http_response_bytes(status) for status in (200, 200, 503, 503, 200)])
+
+        cases = (
+            (2, 200, "healthy during outage"),
+            (1, 503, "early outage on retry"),
+            (3, 200, "early recovery on retry"),
+        )
+        for index, status, case in cases:
+            with self.subTest(case=case):
+                event, (metadata, ingress, egress) = answers[index]
+                reply = decode_tcp_frame(egress)
+                altered = http_response_bytes(status)
+                forged = encode_tcp_reply(decode_tcp_frame(ingress), frontend_mac=port.frontend_mac,
+                                          sequence=reply.sequence, acknowledgment=reply.acknowledgment,
+                                          flags=reply.flags, payload=altered)
+                self.assertEqual(decode_tcp_frame(forged), replace(reply, payload=altered))
+                invalid = self._reseal_exchange(original, world, f"{index:032x}", event, metadata, ingress, forged)
+                code, output, error = self._cli_read(invalid, event_id=event.event_id)
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn("HTTP", json.loads(error)["error"])
+
+    def test_tcp_proxy_retry_uses_partial_ack_across_sequence_rollover(self):
+        topology = self.primary.plan.settings()
+        topology["version"] = 3
+        for machine in topology["machines"]:
+            machine.update(rate_bps=None, http_proxy=machine["id"] == GHOST)
+        environment = replace(self.primary, plan=validate_network_environment(topology))
+        settings = machine_settings(environment, GHOST)
+        world = validate_world(settings["world"])
+        ports = ports_for(environment)
+        port = ports[GHOST]
+        observed, exchange = self._tcp_recorder(environment, port)
+        fields = dict(source=settings["address"], target=HTTP_FRONTEND, source_mac=port.guest_mac,
+                      destination_mac=port.frontend_mac, source_port=CLIENT_PORT, destination_port=HTTP_PROXY_PORT)
+
         with patch("chameleon.network_tcp_service.randbits", return_value=0xFFFFFFF8):
             syn_ack = exchange(tcp_peer_frame(**fields, sequence=CLIENT_ISN, acknowledgment=0, flags=SYN))
         request = b"GET http://fixture.test/fixture HTTP/1.1\r\nHost: fixture.test\r\nConnection: close\r\n\r\n"
@@ -910,10 +976,7 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         retry = exchange(query)  # The original request still acknowledges only the SYN.
         self.assertEqual(retry, replace(full, sequence=acknowledged, payload=expected[progress:]))
 
-        owner = EthernetPortCapture(port, tuple(observed), False, tuple(_WINDOW_START + n for n in range(1, 5)))
-        capture = EthernetServiceResult(environment.instance_id, "deadline", None, (owner, *(
-            EthernetPortCapture(other, (), False) for other in ports.values() if other != port
-        )), False, _WINDOW_START, _WINDOW_END, environment.plan.sha256)
+        capture = self._tcp_capture(environment, ports, port, observed)
         original = self._seal("b2" * 16, world, environment, capture)
         code, _, error = self._cli_read(original)
         self.assertEqual((code, error), (0, ""))

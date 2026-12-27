@@ -53,6 +53,21 @@ class NetworkCapabilityTests(unittest.TestCase):
                 require_qemu_network_scope(plan, scope=scope, peer_routing=True, source_machine_id=GHOST)
         require_qemu_network_scope(plan, scope="complete", peer_routing=True)
 
+    def test_outage_requires_stateful_adapter_even_on_direct_http(self):
+        document = enterprise()
+        document["version"] = 4
+        for machine in document["machines"]:
+            outage = {"first": 2, "count": 1} if machine["id"] == GHOST else None
+            machine.update(http_proxy=False, rate_bps=None, http_outage=outage)
+        plan = validate_network_environment(document)
+        required = NetworkRequirement(Capability.HTTP_OUTAGE, GHOST, service_id="shared-web")
+        self.assertIn(required, unsupported_qemu_network_requirements(plan, peer_routing=False))
+        self.assertIn(replace(required, capability=Capability.HTTP_TCP), network_requirements(plan))
+        require_qemu_network_scope(plan, scope="complete", peer_routing=True)
+        for scope in ("udp-qualification-v1", "tcp-peer-qualification-v1"):
+            with self.assertRaisesRegex(QemuFrameStreamError, "http-outage"):
+                require_qemu_network_scope(plan, scope=scope, peer_routing=True, source_machine_id=GHOST)
+
     def test_proxy_is_an_explicit_capability_in_place_of_direct_http(self):
         document = enterprise()
         document["version"] = 3

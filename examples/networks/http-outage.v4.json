@@ -1,0 +1,76 @@
+{
+  "version": 4,
+  "name": "scheduled-http",
+  "networks": [
+    {"id": "sender-segment", "subnet": "192.0.2.0/24"},
+    {"id": "receiver-segment", "subnet": "198.51.100.0/24"}
+  ],
+  "machines": [
+    {
+      "id": "sender",
+      "rate_bps": 32000,
+      "http_proxy": false,
+      "http_outage": {"first": 2, "count": 1},
+      "network": "sender-segment",
+      "address": "192.0.2.10",
+      "dns": "fixture-dns",
+      "http": "fixture-http",
+      "world": {
+        "version": 1,
+        "name": "custom",
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "simulated", "response": "address"},
+          "http": {"enabled": true, "status_code": 200},
+          "latency_ms": 0,
+          "packet_loss_percent": 0
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    },
+    {
+      "id": "receiver",
+      "rate_bps": null,
+      "http_proxy": false,
+      "http_outage": null,
+      "network": "receiver-segment",
+      "address": "198.51.100.10",
+      "dns": "fixture-dns",
+      "http": "fixture-http",
+      "world": {
+        "version": 1,
+        "name": "custom",
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "simulated", "response": "address"},
+          "http": {"enabled": true, "status_code": 200},
+          "latency_ms": 0,
+          "packet_loss_percent": 0
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    }
+  ],
+  "services": [
+    {
+      "id": "fixture-http",
+      "kind": "http",
+      "frontends": [
+        {"network": "sender-segment", "address": "192.0.2.80"},
+        {"network": "receiver-segment", "address": "198.51.100.80"}
+      ]
+    },
+    {
+      "id": "fixture-dns",
+      "kind": "dns",
+      "frontends": [
+        {"network": "sender-segment", "address": "192.0.2.53"},
+        {"network": "receiver-segment", "address": "198.51.100.53"}
+      ]
+    }
+  ],
+  "allow": [
+    {"source": "sender", "destination": "receiver", "protocol": "udp", "port": 40532},
+    {"source": "receiver", "destination": "sender", "protocol": "udp", "port": 40533}
+  ]
+}

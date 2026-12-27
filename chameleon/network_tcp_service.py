@@ -90,6 +90,7 @@ class TcpServicePort:
         self._apply_shaping = apply_shaping
         self._connections: dict[_FlowKey, _Connection] = {}
         self._active = Lock()
+        self._next_http = 1
 
     def arp_reply(self, request: ArpRequest) -> TcpServiceEthernetReply | None:
         """Select the stateless neighbor reply for an enrolled TCP service address."""
@@ -141,7 +142,7 @@ class TcpServicePort:
         else:
             transition = advance_service_tcp(
                 active.session, segment,
-                classify_request=lambda request: classify_tcp_service_request(decision, request),
+                classify_request=lambda request: classify_tcp_service_request(decision, request, http_ordinal=self._next_http),
                 request_limit=tcp_service_request_limit(decision),
             )
             expires = active.expires
@@ -177,6 +178,9 @@ class TcpServicePort:
                     raise
                 # The service's reply was selected but lost, so a retry must use the cached state.
                 planned_loss = error
+        if isinstance(decision.service, HttpService) and transition.starts_response(active.session if active else None):
+            # Commit after a write or planned loss. Retries replay the selected bytes.
+            self._next_http += 1
         if transition.session is None:
             self._connections.pop(key, None)
         else:

@@ -415,6 +415,7 @@ export interface TopologyMachine {
   id: string;
   rate_bps?: number | null;
   http_proxy?: boolean;
+  http_outage?: HttpOutage | null;
   network: string | null;
   address: string | null;
   dns: string | null;
@@ -436,7 +437,7 @@ export interface TopologyRule {
 }
 
 export interface NetworkTopology {
-  version: 1 | 2 | 3;
+  version: 1 | 2 | 3 | 4;
   name: string;
   networks: TopologyNetwork[];
   machines: TopologyMachine[];
@@ -461,7 +462,7 @@ type TopologyFlowDecision =
   | { kind: 'denied'; reason: 'detached-source' | 'no-matching-policy' }
   | { kind: 'peer'; destination: string; network_id: string }
   | { kind: 'dns'; service: string; response: 'address' | 'nxdomain'; answer_address: string | null }
-  | { kind: 'http' | 'http-proxy'; service: string; status_code: 200 | 503 };
+  | { kind: 'http' | 'http-proxy'; service: string; status_code: 200 | 503; http_outage?: HttpOutage };
 
 export interface TopologyFlowInspection {
   scope: 'configured-network-policy';
@@ -1301,23 +1302,40 @@ function validLinkRate(rate: unknown): rate is number {
   return typeof rate === 'number' && Number.isInteger(rate) && rate >= 8_000 && rate <= 1_000_000_000;
 }
 
-function validTopologyOptions({ version, machines }: NetworkTopology): boolean {
-  if (![1, 2, 3].includes(version)) return false;
+export function hasHttpFrontend(machine: TopologyMachine, services: readonly TopologyService[]) {
+  return !!machine.network && machine.world?.network?.http?.enabled === true && !!machine.http &&
+    Array.isArray(services) && services.some(service => service?.id === machine.http && service.kind === 'http' &&
+      Array.isArray(service.frontends) && service.frontends.some((frontend: TopologyService['frontends'][number]) =>
+        frontend?.network === machine.network));
+}
+
+export function canScheduleOutage(machine: TopologyMachine, services: readonly TopologyService[]) {
+  const http = machine.world?.network?.http;
+  return http?.enabled === true && http.status_code === 200 && hasHttpFrontend(machine, services);
+}
+
+function validTopologyOptions({ version, machines, services }: NetworkTopology): boolean {
+  if (![1, 2, 3, 4].includes(version)) return false;
   for (const machine of machines) {
     if (!machine || typeof machine !== 'object') return false;
     if (version === 1 && Object.hasOwn(machine, 'rate_bps')) return false;
     if (version >= 2 && machine.rate_bps !== null
       && (machine.network === null || !validLinkRate(machine.rate_bps))) return false;
-    if (version === 3) {
-      if (typeof machine.http_proxy !== 'boolean' || (machine.http_proxy && (!machine.http || !machine.network))) return false;
+    if (version >= 3) {
+      if (typeof machine.http_proxy !== 'boolean' || (machine.http_proxy && !hasHttpFrontend(machine, services))) return false;
     } else if (Object.hasOwn(machine, 'http_proxy')) return false;
+    if (version === 4) {
+      if (machine.http_outage !== null && (!validHttpOutage(machine.http_outage) || !canScheduleOutage(machine, services))) return false;
+    } else if (Object.hasOwn(machine, 'http_outage')) return false;
   }
+  if (version === 4) return machines.some(machine => machine.http_outage !== null);
   if (version === 3) return machines.some(machine => machine.http_proxy);
   return version === 1 || machines.some(machine => machine.rate_bps !== null);
 }
 
 function isFlowDecision(result: TopologyFlowInspection, source: TopologyMachine, settings: NetworkTopology): boolean {
   const decision = result.decision;
+  if (decision && decision.kind !== 'http' && decision.kind !== 'http-proxy' && Object.hasOwn(decision, 'http_outage')) return false;
   if (decision?.kind === 'denied') {
     return result.shaping === null
       && decision.reason === (source.network === null ? 'detached-source' : 'no-matching-policy');
@@ -1342,6 +1360,9 @@ function isFlowDecision(result: TopologyFlowInspection, source: TopologyMachine,
       return isLogicalId(decision.service) && decision.service === source.http
         && decision.kind === (source.http_proxy ? 'http-proxy' : 'http') && result.flow.protocol === 'tcp'
         && result.flow.port === (source.http_proxy ? 3128 : 8080)
+        && (source.http_outage == null ? !Object.hasOwn(decision, 'http_outage')
+          : decision.status_code === 200 && validHttpOutage(decision.http_outage)
+            && decision.http_outage?.first === source.http_outage.first && decision.http_outage.count === source.http_outage.count)
         && settings.services.some(service => service.id === decision.service && service.kind === 'http'
           && service.frontends.some(endpoint => endpoint.network === source.network
             && endpoint.address === result.flow.destination_address))
@@ -1666,7 +1687,7 @@ function matchesEnterpriseReport(
     || !Array.isArray(report.instances) || report.instances.length !== report.instance_count
     || !Array.isArray(original.instances) || original.instances.length !== report.instance_count) return false;
   const { topology } = original;
-  if (!Array.isArray(topology?.machines) || !validTopologyOptions(topology)
+  if (!Array.isArray(topology?.machines) || topology.version === 4 || !validTopologyOptions(topology)
     || (report.version === 2) !== (topology.version === 3)
     || topology.machines.some(machine => machine.http_proxy && machine.id !== 'workstation-a' && machine.id !== 'workstation-b')) return false;
   const machines = new Map(topology.machines.map(machine => [machine.id, machine]));

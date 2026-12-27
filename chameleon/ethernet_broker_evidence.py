@@ -9,7 +9,7 @@ from .ethernet_broker_format import (
     CLOCK_DOMAIN, ETHERNET_BROKER_COLLECTOR, EXCHANGE_ID_PREFIX, FRAMES_PREFIX, INVENTORY_ID, MAX_INVENTORY_BYTES,
     ROW_HEADER, ROW_MAGIC,
 )
-from .ethernet_broker_verify import _ProxyReplay, _verify_broker_loss, _verify_broker_write
+from .ethernet_broker_verify import _HttpReplay, _verify_broker_loss, _verify_broker_write
 from .events import MAX_COUNTER, SCHEMA_VERSION, ClockBasis, Event, EventType, ObservationTime, RawReference
 from .evidence import EvidenceWriter
 from .evidence_manifest import (
@@ -72,7 +72,7 @@ def _exchange_rows(
         raise EvidenceError("Invalid Ethernet broker port capture")
 
     rows = []
-    proxies = _ProxyReplay()
+    http_replay = _HttpReplay()
     last_time = result.window_start_ns
     last_attempt = 0
     for sequence, (exchange, completed) in enumerate(zip(capture.exchanges, capture.completed_ns, strict=True), 1):
@@ -105,7 +105,7 @@ def _exchange_rows(
                 raise EvidenceError("Ethernet delivery is outside its recorded enrollment")
             if delivery.kind in ("udp", "tcp") and delivery.decision.destination != delivery.egress.attachment:
                 raise EvidenceError("Ethernet peer delivery has a different authorized destination")
-            _verify_broker_write(port, delivery.egress, delivery.kind, exchange.ingress_frame, delivery.frame, policy, proxies)
+            _verify_broker_write(port, delivery.egress, delivery.kind, exchange.ingress_frame, delivery.frame, policy, http_replay)
             target, frame = delivery.egress, delivery.frame
             payload.update(disposition="written", delivery_kind=delivery.kind)
         if observation is not None:
@@ -121,7 +121,7 @@ def _exchange_rows(
                 if observation.outcome != "loss" or not profile.packet_loss_percent or observation.wait_ns:
                     raise EvidenceError("Simulated Ethernet loss contradicts its configured impairment")
                 target, frame = observation.egress, observation.frame
-                _verify_broker_loss(port, target, exchange.ingress_frame, frame, policy, proxies)
+                _verify_broker_loss(port, target, exchange.ingress_frame, frame, policy, http_replay)
                 payload["disposition"] = "simulated-loss"
             elif (
                 observation.outcome != "written" or (observation.egress, observation.frame) != (target, frame)
@@ -137,7 +137,7 @@ def _exchange_rows(
         if target is not None:
             payload.update(egress_machine=target.attachment.machine_id, egress_network=target.attachment.network_id)
         else:
-            proxies.silent(port, exchange.ingress_frame)
+            http_replay.silent(port, exchange.ingress_frame)
         rows.append(_Row(completed, sequence, payload, exchange.ingress_frame, frame))
     return rows
 

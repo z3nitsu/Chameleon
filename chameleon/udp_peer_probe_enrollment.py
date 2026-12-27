@@ -140,6 +140,8 @@ def compile_udp_peer_probe(
     for machine in (first, second):
         world = cast(dict[str, dict[str, object]], machine["world"])
         network = world["network"]
+        if machine.get("http_outage") is not None:
+            raise UdpPeerProbeEnrollmentError("The UDP probe does not exercise HTTP outages")
         if machine.get("http_proxy"):
             raise UdpPeerProbeEnrollmentError("The UDP probe does not exercise HTTP proxies")
         if network["latency_ms"] or network["packet_loss_percent"] or machine.get("rate_bps") is not None:

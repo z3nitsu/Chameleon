@@ -2960,6 +2960,74 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   const proxy = proxyToggle('workstation-b');
   assert.equal(await proxyToggle('offline-control').count(), 0);
   assert.equal(await proxy.isChecked(), false);
+  const scheduleToggle = id => page.getByRole('group', { name: id, exact: true })
+    .getByRole('checkbox', { name: 'Schedule HTTP outage', exact: true });
+  assert.equal(await scheduleToggle('offline-control').count(), 0);
+  assert.equal(await scheduleToggle('workstation-b').count(), 0);
+  assert.equal(await scheduleToggle('application-server').count(), 1);
+  const scheduledMachine = page.getByRole('group', { name: 'workstation-a', exact: true });
+  const schedule = scheduleToggle('workstation-a');
+  const firstFailed = scheduledMachine.getByLabel('First failed request', { exact: true });
+  const failureCount = scheduledMachine.getByLabel('Failed request count', { exact: true });
+  await schedule.check();
+  await firstFailed.fill('7');
+  await failureCount.fill('2');
+  assert.equal(await validateTopologyButton.isDisabled(), true);
+  assert.equal(await exportTopology.isDisabled(), true);
+  await firstFailed.fill('3');
+  const outageText = 'HTTP 503 on requests 3–4. HTTP 200 otherwise. Count accepted HTTP requests from 1.';
+  await scheduledMachine.getByText(outageText, { exact: true }).waitFor();
+  const outageWindow = { first: 3, count: 2 };
+  const scheduledTopology = async viaProxy => {
+    const path = join(temporary, viaProxy ? 'proxy-outage.json' : 'direct-outage.json');
+    await writeFile(path, JSON.stringify({
+      ...capped.environment, version: 4,
+      machines: capped.environment.machines.map(machine => ({
+        ...machine, http_proxy: viaProxy && machine.id === 'workstation-a',
+        http_outage: machine.id === 'workstation-a' ? outageWindow : null,
+      })),
+    }), { flag: 'wx' });
+    return validateTopologyFile(path);
+  };
+  const directOutage = await scheduledTopology(false);
+  const scheduledFlow = { source: 'workstation-a', destination_address: '10.40.10.3', protocol: 'tcp', port: 8080 };
+  const scheduledDecision = { kind: 'http', service: 'offline-http', status_code: 200, http_outage: outageWindow };
+  await assertValidatedTopology(directOutage);
+  assert.deepEqual((await inspectFlow(directOutage, scheduledFlow)).decision, scheduledDecision);
+  await flowPolicy.getByText(outageText, { exact: true }).waitFor();
+  await page.route(matchesFlowInspection, async route => {
+    const response = await route.fetch();
+    const altered = await response.json();
+    altered.decision.http_outage.first = 4;
+    await route.fulfill({ response, json: altered });
+  }, { times: 1 });
+  await checkFlowButton.click();
+  await flowPolicy.getByRole('alert').filter({ hasText: 'The flow policy response does not match' }).waitFor();
+  assert.equal(await flowPolicy.getByText(outageText, { exact: true }).count(), 0);
+  const proxyA = proxyToggle('workstation-a');
+  await proxyA.check();
+  const proxyOutage = await scheduledTopology(true);
+  await assertValidatedTopology(proxyOutage);
+  assert.deepEqual((await inspectFlow(proxyOutage, { ...scheduledFlow, port: 3128 })).decision,
+    { ...scheduledDecision, kind: 'http-proxy' });
+  await flowPolicy.getByText(outageText, { exact: true }).waitFor();
+  const outagePending = page.waitForEvent('download');
+  await exportTopology.click();
+  const outageFile = await outagePending;
+  const outageBytes = await readFile(await outageFile.path());
+  assert.equal(outageFile.suggestedFilename(), `${proxyOutage.environment.name}.v4.${proxyOutage.environment_sha256}.json`);
+  assert.equal(createHash('sha256').update(outageBytes).digest('hex'), proxyOutage.environment_sha256);
+  assert.deepEqual(JSON.parse(outageBytes.toString('utf8')), proxyOutage.environment);
+  await schedule.uncheck();
+  await assertValidatedTopology(proxyOutage, () => topologyImport.setInputFiles({
+    name: outageFile.suggestedFilename(), mimeType: 'application/json', buffer: outageBytes,
+  }));
+  assert.equal(await firstFailed.inputValue(), '3');
+  assert.equal(await failureCount.inputValue(), '2');
+  assert.equal(await proxyA.isChecked(), true);
+  await proxyA.uncheck();
+  await schedule.uncheck();
+  await assertValidatedTopology(capped);
   const proxyPath = join(temporary, 'proxy-topology.json');
   await writeFile(proxyPath, JSON.stringify({
     ...capped.environment, version: 3,
@@ -2968,6 +3036,8 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   const proxied = validateTopologyFile(proxyPath);
   await proxy.check();
   assert.equal(await exportTopology.isDisabled(), true);
+  await schedule.check();
+  await schedule.uncheck();
   await assertValidatedTopology(proxied);
   const proxyFlow = { source: 'workstation-b', destination_address: '10.40.10.3', protocol: 'tcp', port: 3128 };
   assert.deepEqual((await inspectFlow(proxied, proxyFlow)).decision,

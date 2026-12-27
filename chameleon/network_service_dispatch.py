@@ -26,17 +26,25 @@ class NetworkServiceExchange:
     reply: bytes
 
 
-def _respond(decision: NetworkDecision, payload: bytes) -> NetworkServiceExchange | None:
+def _respond(
+    decision: NetworkDecision, payload: bytes, *, http_ordinal: int | None = None,
+) -> NetworkServiceExchange | None:
     service = decision.service
     if isinstance(service, DnsService):
         reply = dns_reply(payload, response=service.response, answer_address=service.answer_address)
     elif isinstance(service, HttpService):
+        status = service.status_code
+        if service.outage is not None:
+            if type(http_ordinal) is not int or http_ordinal < 1:
+                return None
+            if service.outage.covers(http_ordinal):
+                status = 503
         if service.proxy:
             if type(payload) is not bytes or payload != PROXY_REQUEST:
                 return None
-            reply = proxy_response_bytes(service.status_code)
+            reply = proxy_response_bytes(status)
         else:
-            reply = http_reply(payload, status_code=service.status_code, frontend_address=service.frontend_address)
+            reply = http_reply(payload, status_code=status, frontend_address=service.frontend_address)
     else:
         return None
     return None if reply is None else NetworkServiceExchange(decision, reply)
@@ -58,7 +66,9 @@ def tcp_service_request_limit(decision: NetworkDecision) -> int:
     return 2 + MAX_DNS_REQUEST_BYTES if isinstance(decision.service, DnsService) else MAX_HTTP_REQUEST_BYTES
 
 
-def classify_tcp_service_request(decision: NetworkDecision, wire: bytes) -> tuple[_TcpRequestStatus, bytes | None]:
+def classify_tcp_service_request(
+    decision: NetworkDecision, wire: bytes, *, http_ordinal: int | None = None,
+) -> tuple[_TcpRequestStatus, bytes | None]:
     """Classify accumulated TCP bytes and render one complete local request."""
     service = decision.service
     if type(wire) is not bytes or len(wire) > tcp_service_request_limit(decision):
@@ -72,12 +82,14 @@ def classify_tcp_service_request(decision: NetworkDecision, wire: bytes) -> tupl
             return "more", None
         request = wire[2:]
     elif isinstance(service, HttpService):
+        if service.outage is not None and http_ordinal is None:
+            return "invalid", None
         if b"\r\n\r\n" not in wire:
             return ("more", None) if len(wire) < MAX_HTTP_REQUEST_BYTES else ("invalid", None)
         request = wire
     else:
         return "invalid", None
-    exchange = _respond(decision, request)
+    exchange = _respond(decision, request, http_ordinal=http_ordinal)
     if exchange is None:
         return "invalid", None
     if isinstance(service, DnsService):
@@ -162,6 +174,8 @@ def serve_network_service(
     decision = policy.decide(ingress)
     if decision is None or decision.service is None:
         return None
+    if isinstance(decision.service, HttpService) and decision.service.outage is not None:
+        return None  # A stateless adapter cannot supply a verified per-attachment ordinal.
     packet = ingress.protocol == "udp"
     _prepare_channel(channel, socket.SOCK_DGRAM if packet else socket.SOCK_STREAM)
     previous_timeout = channel.gettimeout()

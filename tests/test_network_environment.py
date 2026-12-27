@@ -144,6 +144,33 @@ class NetworkEnvironmentTests(unittest.TestCase):
         self.assertTrue(plan.allows_machine_flow("sender", "receiver", "udp", 40532))
         self.assertFalse(plan.allows_machine_flow("receiver", "sender", "udp", 40532))
 
+    def test_outage_requires_a_bounded_window_on_an_attached_healthy_frontend(self):
+        doc = enterprise()
+        doc["version"] = 4
+        for host in doc["machines"]:
+            host.update(rate_bps=None, http_proxy=False, http_outage=None)
+        selected = doc["machines"][2]
+        for invalid in (None, [], False, {}, {"first": 1}, {"first": True, "count": 1},
+                        {"first": 0, "count": 1}, {"first": 7, "count": 2}, {"first": 1, "count": 0},
+                        {"first": 1, "count": 2, "repeat": True}):
+            selected["http_outage"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                validate_network_environment(doc)
+        selected["http_outage"] = {"first": 7, "count": 1}
+        selected.update(http_proxy=True, rate_bps=32_000)
+        plan = validate_network_environment(doc)
+        self.assertEqual(plan, validate_network_environment(reverse_collections(doc)))
+        for invalid in (0, 1):  # Blackout and permanent HTTP 503
+            doc["machines"][invalid]["http_outage"] = selected["http_outage"]
+            with self.assertRaisesRegex(ConfigurationError, "http_outage"):
+                validate_network_environment(doc)
+            doc["machines"][invalid]["http_outage"] = None
+        with self.assertRaises(ConfigurationError):
+            validate_network_environment(dict(doc, version=3))
+        del doc["machines"][1]["http_outage"]
+        with self.assertRaises(ConfigurationError):
+            validate_network_environment(doc)
+
     def test_proxy_requires_explicit_v3_selection_and_an_attached_http_service(self):
         doc = enterprise()
         doc["version"] = 3

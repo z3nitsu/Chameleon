@@ -8,6 +8,9 @@ import custom from '../../examples/custom.v1.json';
 import ghost from '../../examples/ghost-internet.v1.json';
 import slow from '../../examples/slow-internet.v1.json';
 import type { NetworkTopology, TopologyMachine, TopologyRule, TopologyService, WorldConfig } from './api';
+import { canScheduleOutage, hasHttpFrontend } from './api';
+import { validHttpOutage } from './comparisonFindings';
+import { OutageWindow } from './TopologyFlowInspector';
 
 type WorldName = WorldConfig['name'];
 
@@ -175,18 +178,13 @@ function BandwidthField({ machine, update }: { machine: TopologyMachine; update:
   );
 }
 
-export function hasHttpFrontend(machine: TopologyMachine, services: readonly TopologyService[]) {
-  return machine.network !== null && machine.world.network.http.enabled && machine.http !== null &&
-    services.some(service => service.id === machine.http && service.kind === 'http' &&
-      service.frontends.some(frontend => frontend.network === machine.network));
-}
-
 function MachineFields({ machine, networks, services, referenced, update }: {
   machine: TopologyMachine; networks: readonly string[]; services: readonly TopologyService[];
   referenced: boolean; update: (next: TopologyMachine) => void;
 }) {
   const { world } = machine;
   const proxyHint = useId();
+  const outage = machine.http_outage;
   const connected = world.name !== 'blackout';
   const shaping = world.name === 'custom' || world.name === 'slow-internet';
   const options = world.network;
@@ -264,6 +262,23 @@ function MachineFields({ machine, networks, services, referenced, update }: {
           <span className="subtle" id={proxyHint}>Replaces TCP 8080 with 3128 for this machine. No forwarding.</span>
         </div>
       )}
+      {canScheduleOutage(machine, services) && <>
+        <div className="field">
+          <label>
+            <input type="checkbox" checked={outage != null}
+              onChange={event => update({ ...machine, http_outage: event.currentTarget.checked ? { first: 1, count: 1 } : null })} />
+            {' '}Schedule HTTP outage
+          </label>
+          {outage && (validHttpOutage(outage) ? <OutageWindow outage={outage} /> :
+            <span className="error" role="alert">Use whole numbers starting at 1. The last failed request must be 7 or earlier.</span>)}
+        </div>
+        {outage && <>
+          <NumberField label="First failed request" min={1} max={7} value={outage.first}
+            change={first => update({ ...machine, http_outage: { ...outage, first } })} />
+          <NumberField label="Failed request count" min={1} max={7} value={outage.count}
+            change={count => update({ ...machine, http_outage: { ...outage, count } })} />
+        </>}
+      </>}
       {shaping && (
         <>
           <NumberField label="Delay (ms)" value={options.latency_ms ?? 0} min={0} max={2000}

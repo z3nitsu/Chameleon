@@ -54,7 +54,7 @@ The Ethernet qualification worker answers ARP and unshaped UDP DNS for the enrol
 
 ### Per-machine bandwidth limits
 
-In the topology editor, enter a bandwidth cap for a connected machine. Use a whole number from 8,000 to 1,000,000,000 bits per second. Leave it blank to remove the cap. With a cap and no proxy the editor exports a version 2 topology. Each machine then requires `rate_bps`, set to `null` on uncapped and detached machines. Removing the last cap from version 2 restores version 1 and its original format. Individual world profiles stay at version 1. Recheck the topology digest after any rate change.
+In the topology editor, enter a bandwidth cap for a connected machine. Use a whole number from 8,000 to 1,000,000,000 bits per second. Leave it blank to remove the cap. With a cap and no proxy or outage the editor exports a version 2 topology. Each machine then requires `rate_bps`, set to `null` on uncapped and detached machines. Removing the last cap from version 2 restores version 1 and its original format. Individual world profiles stay at version 1. Recheck the topology digest after any rate change.
 
 The [rate-limited example](../examples/networks/rate-limited.v2.json) gives the sender a 32,000 bit/s cap across its approved outputs. The receiver remains uncapped. The forward data and reverse control rules grant separate UDP destination ports.
 
@@ -67,7 +67,7 @@ Only the complete Ethernet adapter path supports this cap. The fixed DNS and UDP
 
 ### Simulated HTTP proxy
 
-Select **Simulated HTTP proxy** on a connected machine with an HTTP frontend. For that machine the same frontend now accepts proxy requests on TCP 3128 and refuses direct HTTP on TCP 8080. Other machines keep their own selections. The topology editor selects version 3 when any machine uses a proxy. Each machine in version 3 requires a boolean `http_proxy` and a `rate_bps` value or `null`. Keep `http_proxy` false on machines without HTTP. The complete Ethernet path supports this mode.
+Select **Simulated HTTP proxy** on a connected machine with an HTTP frontend. For that machine the same frontend now accepts proxy requests on TCP 3128 and refuses direct HTTP on TCP 8080. Other machines keep their own selections. The topology editor selects version 3 when a machine uses a proxy and none has a scheduled outage. Each machine in version 3 requires a boolean `http_proxy` and a `rate_bps` value or `null`. Keep `http_proxy` false on machines without HTTP. The complete Ethernet path supports this mode.
 
 The simulated proxy accepts one exact HTTP/1.1 message. Each line ends with CRLF and a final empty line terminates the request.
 
@@ -79,6 +79,19 @@ Connection: close
 ```
 
 The fixture returns the source machine's configured 200 or 503 status with `Via: 1.1 chameleon`. It never resolves a URL or opens an upstream connection. Tunnels, authentication, alternate hosts, other paths, additional headers and request bodies are unsupported. Flow inspection checks the enrolled port before the request is read. Check the retained frames for the actual request and response.
+
+### Scheduled HTTP outages
+
+Select **Schedule HTTP outage** on a machine with a healthy HTTP frontend. Set **First failed request** and **Failed request count** to positive integers with a sum of at most eight. For example, the [scheduled outage topology](../examples/networks/http-outage.v4.json) returns HTTP 200, 503, then 200 on the sender's first three valid requests. Its receiver continues to receive HTTP 200. The sender's 32,000 bit/s cap still applies.
+
+```sh
+chameleon network validate examples/networks/http-outage.v4.json
+chameleon network check-adapter examples/networks/http-outage.v4.json --adapter qemu-ethernet
+```
+
+Version 4 requires `rate_bps`, `http_proxy` and `http_outage` on every machine. Set `http_outage` to `null` except on scheduled machines, where it holds the one-based `first` and the `count`. At least one schedule is required. Direct and proxy services both support outages. Flow inspection shows the baseline and window, without advancing the schedule.
+
+The full Ethernet service counts the first response to each valid request in the order selected on that attachment. A simulated drop counts once. Retries reuse the same bytes, including after a window ends. DNS, rejected messages and incomplete requests never advance the counter. Each environment and port starts independently at one. Starting a new broker resets the counts. The single-exchange enterprise demo, stateless channels and fixed guest probes cannot run this schedule.
 
 ### Local broker demonstration
 

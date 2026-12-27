@@ -35,6 +35,20 @@ def proxy_policy(primary, separate):
     return NetworkPolicy((primary, separate)), primary
 
 
+def outage_policy(primary, separate, *, proxy, shaped=False):
+    document = primary.plan.settings()
+    document["version"] = 4
+    for machine in document["machines"]:
+        selected = machine["id"] == (SLOW if shaped else GHOST)
+        machine.update(rate_bps=None, http_proxy=selected and proxy,
+                       http_outage={"first": 2, "count": 1} if selected else None)
+        if selected and shaped:
+            # This seed drops only the second of the first seven dev-worker writes.
+            machine["world"]["network"].update(latency_ms=0, loss_seed=52)
+    primary = replace(primary, plan=validate_network_environment(document))
+    return NetworkPolicy((primary, separate)), primary
+
+
 def proxy_reply(status):
     line = {200: b"200 OK", 503: b"503 Service Unavailable"}[status]
     return (b"HTTP/1.1 " + line + b"\r\nVia: 1.1 chameleon\r\nContent-Type: text/plain\r\n"
@@ -124,6 +138,34 @@ class NetworkServiceDispatchTests(unittest.TestCase):
             with self.subTest(request=request[:100]):
                 self.assertIsNone(respond_to_network_service(policy, ingress, request))
                 self.assertEqual(classify_tcp_service_request(decision, request), ("invalid", None))
+
+    def test_stateless_dispatch_cannot_bypass_an_http_outage(self):
+        for proxy, port, request in ((False, HTTP_PORT, HTTP_REQUEST), (True, HTTP_PROXY_PORT, PROXY_REQUEST)):
+            with self.subTest(proxy=proxy):
+                policy, primary = outage_policy(self.primary, self.separate, proxy=proxy)
+                ingress = ingress_for(primary, GHOST, HTTP_FRONTEND, "tcp", port)
+                decision = policy.decide(ingress)
+                self.assertIsNotNone(decision)
+                self.assertIsNone(respond_to_network_service(policy, ingress, request))
+                self.assertEqual(classify_tcp_service_request(decision, request), ("invalid", None))
+                self.assertEqual(classify_tcp_service_request(decision, request[:-1]), ("invalid", None))
+                for ordinal in (True, 0, -1, 2.0, "2"):
+                    self.assertEqual(classify_tcp_service_request(decision, request, http_ordinal=ordinal),
+                                     ("invalid", None))
+                client, adapter = socket.socketpair()
+                with client, adapter:
+                    client.settimeout(2)
+                    adapter.settimeout(2)
+                    client.sendall(request)
+                    self.assertIsNone(serve_network_service(policy, ingress, adapter))
+                    self.assertEqual(receive_exact(adapter, len(request)), request)
+                    adapter.shutdown(socket.SHUT_WR)
+                    self.assertEqual(client.recv(1), b"")
+                dns = ingress_for(primary, GHOST, DNS_FRONTEND, "udp", DNS_PORT)
+                self._assert_dns_a(respond_to_network_service(policy, dns, DNS_QUERY).reply, HTTP_FRONTEND)
+                direct = ingress_for(self.separate, GHOST, HTTP_FRONTEND, "tcp", HTTP_PORT)
+                verify_http_readiness_reply(respond_to_network_service(policy, direct, HTTP_REQUEST).reply,
+                                            expected_status=200)
 
     def test_denies_untrusted_ingress_peer_payload_and_out_of_profile_application_messages(self):
         http = self._http_ingress(GHOST)

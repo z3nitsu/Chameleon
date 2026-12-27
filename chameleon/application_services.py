@@ -61,7 +61,7 @@ class ServicePolicy:
         if protocol == "dns":
             return 3 if self.broken else 0
         outage = self.http_outage
-        if protocol == "http" and outage and outage.first <= http_ordinal < outage.first + outage.count:
+        if protocol == "http" and outage and outage.covers(http_ordinal):
             return 503
         return 503 if self.broken else 200
 

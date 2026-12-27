@@ -69,6 +69,10 @@ class HttpOutage:
         fields = _object(value, "HTTP outage", {"first", "count"})
         return cls(fields["first"], fields["count"])
 
+    def covers(self, ordinal: int) -> bool:
+        """Count the first completed HTTP request on a port as one."""
+        return self.first <= ordinal < self.first + self.count
+
     def world(self) -> WorldPlan:
         data = {
             "version": 2, "name": "custom",

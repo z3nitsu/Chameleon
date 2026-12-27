@@ -20,7 +20,7 @@ from chameleon.simulator_http import build_http_readiness_request, verify_http_r
 from test_network_dns_port import OTHER_MAC, QUESTION, arp_request, checksum, packed
 from test_network_peer_port import ports_for
 from test_network_policy import BROKEN, DNS_FRONTEND, DNS_ONLY, GHOST, HTTP_FRONTEND, SLOW, machine_settings, policy_fixture
-from test_network_service_dispatch import PROXY_REQUEST, proxy_policy, proxy_reply
+from test_network_service_dispatch import PROXY_REQUEST, outage_policy, proxy_policy, proxy_reply
 from test_network_tcp_peer import ACK, CLIENT_ISN, CLIENT_PORT, PSH, RST, SYN, _pseudo_header, tcp_peer_frame
 from test_qemu_dns_environment import without_shaping
 
@@ -175,6 +175,68 @@ class NetworkTcpServiceTests(unittest.TestCase):
                 reset = self.inspect(rejected, GHOST, **proxy)
                 self.assertEqual((reset.flags, reset.payload), (RST | ACK, b""))
                 self.write.assert_called_once()
+
+    def test_outage_counts_completed_http_requests_in_order_across_connections(self):
+        for proxy, port, request in ((False, HTTP_PORT, HTTP_REQUEST), (True, HTTP_PROXY_PORT, PROXY_REQUEST)):
+            with self.subTest(proxy=proxy):
+                policy, self.environment = outage_policy(self.environment, self.independent, proxy=proxy)
+                endpoint = TcpServicePort(policy, self.ports[GHOST])
+                route = dict(http=True, http_port=port)
+                dns_ack = self.handshake(endpoint, GHOST)
+                dns = self.request(endpoint, GHOST, DNS_REQUEST, acknowledgment=dns_ack)
+                self.assertTrue(self.inspect(dns, GHOST).payload)
+                bad_ack = self.handshake(endpoint, GHOST, **route)
+                bad = self.request(endpoint, GHOST, request.replace(b"GET ", b"PUT "), acknowledgment=bad_ack, **route)
+                self.assertEqual(self.inspect(bad, GHOST, **route).flags, RST | ACK)
+
+                # The first connection to start a valid request will finish second.
+                pending = self.handshake(endpoint, GHOST, **route)
+                for _ in range(2):
+                    part = self.request(endpoint, GHOST, request[:-1], acknowledgment=pending, **route)
+                    observed = self.inspect(part, GHOST, **route)
+                    self.assertEqual((observed.flags, observed.payload), (ACK, b""))
+                for client_port, status in ((CLIENT_PORT + 1, 200), (CLIENT_PORT, 503), (CLIENT_PORT + 2, 200)):
+                    with self.subTest(client_port=client_port, status=status):
+                        if client_port == CLIENT_PORT:
+                            ack, position = pending, len(request) - 1
+                        else:
+                            ack = self.handshake(endpoint, GHOST, client_port=client_port, **route)
+                            position = 0
+                        options = dict(**route, acknowledgment=ack, source_port=client_port, position=position)
+                        reply = self.request(endpoint, GHOST, request[position:], **options)
+                        result = self.inspect(reply, GHOST, client_port=client_port, **route)
+                        self.assertEqual(result.flags, PSH | ACK | FIN)
+                        if proxy:
+                            self.assertEqual(result.payload, proxy_reply(status))
+                        else:
+                            verify_http_readiness_reply(result.payload, expected_status=status)
+                        replay = self.request(endpoint, GHOST, request[position:], **options)
+                        self.assertEqual(replay.frame, reply.frame)
+
+    def test_lost_http_response_consumes_one_ordinal_and_replays_the_cached_frame(self):
+        policy, self.environment = outage_policy(self.environment, self.independent, proxy=True, shaped=True)
+        endpoint = TcpServicePort(policy, self.ports[SLOW], apply_shaping=True)
+        route = dict(http=True, http_port=HTTP_PROXY_PORT)
+        shaper = EthernetEgressShaper(SLOW, NetworkImpairment(0, 5, 52))
+        transport, revoked = Mock(), Event()
+        self.write.side_effect = lambda port, frame, deadline: shaper.transmit(
+            port, frame, deadline=deadline, revoked=revoked, write=transport,
+        )
+        for index, status in enumerate((200, 503, 200)):
+            client_port = CLIENT_PORT + index
+            ack = self.handshake(endpoint, SLOW, client_port=client_port, **route)
+            options = dict(**route, acknowledgment=ack, source_port=client_port)
+            if index == 0:
+                with self.assertRaises(SimulatedPacketLoss) as lost:
+                    self.request(endpoint, SLOW, PROXY_REQUEST, **options)
+                self.assertEqual(lost.exception.observation.attempt, 2)
+                transport.assert_called_once()
+            reply = self.request(endpoint, SLOW, PROXY_REQUEST, **options)
+            if index == 0:
+                self.assertEqual(reply.frame, lost.exception.observation.frame)
+            result = self.inspect(reply, SLOW, client_port=client_port, **route)
+            self.assertEqual(result.payload, proxy_reply(status))
+        self.assertEqual(transport.call_count, 6)
 
     def test_does_not_answer_disabled_foreign_spoofed_peer_or_unauthorized_destinations(self):
         endpoint = TcpServicePort(self.policy, self.ports[GHOST])

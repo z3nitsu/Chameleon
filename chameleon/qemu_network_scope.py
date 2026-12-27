@@ -19,8 +19,8 @@ def unsupported_qemu_network_requirements(
     supported = {NetworkCapability.DNS_UDP}
     if peer_routing:
         supported.update((NetworkCapability.PEER_UDP, NetworkCapability.PEER_TCP, NetworkCapability.DNS_TCP,
-                          NetworkCapability.HTTP_TCP, NetworkCapability.HTTP_PROXY, NetworkCapability.LATENCY,
-                          NetworkCapability.SEEDED_LOSS, NetworkCapability.RATE_LIMIT))
+                          NetworkCapability.HTTP_TCP, NetworkCapability.HTTP_PROXY, NetworkCapability.HTTP_OUTAGE,
+                          NetworkCapability.LATENCY, NetworkCapability.SEEDED_LOSS, NetworkCapability.RATE_LIMIT))
     return tuple(requirement for requirement in network_requirements(plan) if requirement.capability not in supported)
 
 
@@ -40,7 +40,7 @@ def require_qemu_network_scope(
                 requirement for requirement in network_requirements(plan)
                 if requirement.capability in (
                     NetworkCapability.LATENCY, NetworkCapability.SEEDED_LOSS, NetworkCapability.RATE_LIMIT,
-                    NetworkCapability.HTTP_PROXY,
+                    NetworkCapability.HTTP_PROXY, NetworkCapability.HTTP_OUTAGE,
                 )
                 and (source_machine_id is None or requirement.machine_id == source_machine_id)
             )
