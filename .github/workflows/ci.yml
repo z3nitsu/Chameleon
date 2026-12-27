@@ -35,6 +35,26 @@ jobs:
           python-version: '3.14'
       - run: python -B -m unittest discover -s tests
 
+  windows-evidence:
+    name: Offline evidence on Windows
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Check local input handling, trace integrity and comparisons
+        env:
+          PYTHONPATH: tests
+        run: >-
+          python -B -m unittest
+          test_application_format test_events test_registry_events
+          test_windows_trace test_windows_trace_cli test_evidence
+          test_normalization test_comparison test_research_api
+
   packages:
     name: Wheels and browser workspace
     runs-on: ubuntu-24.04
