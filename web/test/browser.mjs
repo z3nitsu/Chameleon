@@ -2307,24 +2307,42 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
 
   // Returning to a draft after an inventory reload must not select a replacement revision by ID.
   await compareMode.selectOption('strict');
-  await page.route(url => url.origin === session.origin && url.pathname === '/api/v1/runs'
-    && url.searchParams.get('source') === 'candidate', async route => {
+  const candidateInventoryUrl = url => url.origin === session.origin && url.pathname === '/api/v1/runs'
+    && url.searchParams.get('source') === 'candidate';
+  const compareButton = comparison.getByRole('button', { name: 'Compare', exact: true });
+  const missingRevision = comparison.getByRole('status').filter({ hasText: 'A selected revision is missing' });
+  const refresh = Promise.withResolvers();
+  await page.route(candidateInventoryUrl, async route => {
     const upstream = await route.fetch();
     const inventory = await upstream.json();
     const changed = inventory.runs.find(run => run.experiment_id === candidateRunId);
     assert.equal(changed.manifest_sha256, profileReport.candidate.runs[0].manifest_sha256);
     changed.manifest_sha256 = '0'.repeat(64);
+    await refresh.promise;
     await route.fulfill({ response: upstream, json: inventory });
   }, { times: 1 });
-  await compareMode.selectOption('fixture-profiles');
+  const changedInventory = page.waitForResponse(response => candidateInventoryUrl(new URL(response.url())));
+  try {
+    await compareMode.selectOption('fixture-profiles');
+    await candidate.getByRole('status').filter({ hasText: 'Loading candidate runs' }).waitFor();
+    assert.equal(await candidateProfile.count(), 0);
+    assert.equal(await compareButton.isEnabled(), false);
+  } finally {
+    refresh.resolve();
+  }
+  assert.equal((await changedInventory).status(), 200);
   await candidateProfile.waitFor();
   assert.equal(await candidateProfile.isChecked(), false);
-  assert.equal(await comparison.getByRole('button', { name: 'Compare', exact: true }).isEnabled(), false);
-  await comparison.getByRole('status').filter({ hasText: 'A selected revision is missing' }).waitFor();
+  assert.equal(await compareButton.isEnabled(), false);
+  await missingRevision.waitFor();
   await compareMode.selectOption('strict');
+  const restoredInventory = page.waitForResponse(response => candidateInventoryUrl(new URL(response.url())));
   await compareMode.selectOption('fixture-profiles');
+  assert.equal((await restoredInventory).status(), 200);
   await candidateProfile.waitFor();
+  await missingRevision.waitFor({ state: 'hidden' });
   assert.equal(await candidateProfile.isChecked(), true);
+  assert.equal(await compareButton.isEnabled(), true);
 
   const savedReportInput = comparison.getByLabel('Saved report', { exact: true });
   const savedReportSource = comparison.getByLabel('Candidate evidence source', { exact: true });

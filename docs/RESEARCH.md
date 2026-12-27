@@ -236,6 +236,8 @@ Give `--isolation-study-root /path/to/private/isolation-packets` a separate dire
 
 To see experiment status before sealed evidence is available, add `--controller-state /path/to/private-state` when starting the research service. The **Controller** view reads the pending record, the last phase in the journal, and the sampled lease from that one operator-selected state directory. It refreshes every five seconds while visible and on **Refresh status**. Keep the state and its ancestors under trusted local operator control. Use the enrolled preflight to check actual VM state and the controller CLI to recover pending work. [Managed run status](#managed-run-status)
 
+Returning to **Fixture profiles** reloads both inventories. The workspace remembers the selected run IDs and manifest digests. **Compare** stays disabled until the loaded revisions match the entire selection. If a revision is missing, load more pages or review and select the intended revision. A replacement with the same run ID needs a new selection.
+
 Use **Open recorded world** from a sealed run or from a row in the fixture profile comparison. The editor loads the world from that run's evidence root, checks the experiment ID and canonical SHA-256, and shows its origin. Export produces the standalone world JSON. Changing a field clears the recorded-world reference and requires validation again before export.
 
 For strict comparisons, the workspace checks the collector inventory, run coverage, per-run counts, classifications and retained evidence references before displaying or exporting a result. These checks apply to both new and reopened reports. The workspace can only check the scope details retained in the report.

@@ -152,7 +152,11 @@ function useProfileInventory(client: ResearchClient, source: EvidenceSource, ena
   }, [client, source]);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      // Keep the draft's manifest pins, but never offer an old inventory on re-entry.
+      setInventory(null);
+      return;
+    }
     void requestPage(null);
     return () => {
       pending.current?.abort();
