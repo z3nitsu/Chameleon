@@ -11,7 +11,7 @@ from enum import StrEnum
 from hashlib import sha256
 from uuid import UUID
 
-from .config import ConfigurationError
+from .config import MAX_CONFIG_BYTES, ConfigurationError
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .events import Collector, EventType, ObservationTime
 from .worlds import validate_recorded_world
@@ -36,6 +36,17 @@ WINDOWS_NOTICE = (
     "Offline Windows observations. Guest identity, execution, containment and cleanup are unverified. "
     "Missing observations cannot establish absence."
 )
+
+MAX_WINDOWS_TRACE_BYTES = 4 * 1024 * 1024
+MAX_WINDOWS_TRACE_EVENTS = 4096
+WINDOWS_KINDS = (
+    EventType.PROCESS_START, EventType.PROCESS_EXIT,
+    EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE,
+    EventType.REGISTRY_KEY_CREATE, EventType.REGISTRY_KEY_DELETE,
+    EventType.REGISTRY_VALUE_SET, EventType.REGISTRY_VALUE_DELETE,
+    EventType.CONNECTION_ATTEMPT, EventType.CONNECTION_OUTCOME,
+)
+_WINDOWS_LIMITS = {WINDOWS_CONTEXT: MAX_CONFIG_BYTES, WINDOWS_TRACE: MAX_WINDOWS_TRACE_BYTES}
 
 SYNTHETIC_COMPARISON_NOTICE = (
     "Synthetic teaching data. All observations, timestamps, identities and cleanup results are examples. "
@@ -376,9 +387,7 @@ class EvidenceManifest:
             tuple(coverage[key] for key in sorted(coverage)), events, count
         )
         if run.fixture_id == WINDOWS_FIXTURE:
-            from .windows_bundle import validate_windows_manifest
-
-            validate_windows_manifest(manifest)
+            _validate_windows_manifest(manifest)
         elif {WINDOWS_CONTEXT, WINDOWS_TRACE}.intersection(artifacts):
             raise EvidenceError("Windows trace artifacts require the offline Windows profile")
         if outcome is Outcome.COMPLETED and manifest.evidence_status is not EvidenceStatus.COMPLETE:
@@ -398,3 +407,24 @@ class EvidenceManifest:
             "coverage": [record.to_dict() for record in self.coverage],
             "events": {"count": self.event_count, "sha256": self.events.sha256, "size_bytes": self.events.size_bytes},
         }
+
+
+def _validate_windows_manifest(manifest: EvidenceManifest) -> None:
+    """Reject impossible claims before even a manifest-only inventory can show them."""
+    if (
+        manifest.exit_code is not None or manifest.limitations != (WINDOWS_NOTICE,)
+        or not 1 <= manifest.event_count <= MAX_WINDOWS_TRACE_EVENTS
+        or {a.artifact_id for a in manifest.artifacts} != _WINDOWS_LIMITS.keys()
+        or any(not 0 < a.size_bytes <= _WINDOWS_LIMITS[a.artifact_id] for a in manifest.artifacts)
+        or {row.event_type for row in manifest.coverage} != set(WINDOWS_KINDS)
+    ):
+        raise EvidenceError("Invalid offline Windows evidence inventory")
+    for row in manifest.coverage:
+        if row.status is CoverageStatus.UNAVAILABLE:
+            continue
+        if (
+            row.status is not CoverageStatus.PARTIAL or row.artifact_id != WINDOWS_TRACE
+            or row.window_start is None or row.window_start.basis != "utc"
+            or row.window_start.clock_domain != "windows-guest"
+        ):
+            raise EvidenceError("Offline Windows coverage must be partial or unavailable")

@@ -8,21 +8,15 @@ from io import BytesIO
 from pathlib import Path
 
 from .config import decode_json_object
-from .events import ConnectionAttempt, ConnectionOutcome, Event, EventType, ProcessExit, ProcessStart
-from .evidence_manifest import MAX_EVENT_BYTES, WINDOWS_TRACE, EvidenceError, experiment_id as validate_experiment_id
+from .events import ConnectionAttempt, ConnectionOutcome, Event, ProcessExit, ProcessStart
+from .evidence_manifest import (
+    MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES as MAX_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS as MAX_TRACE_EVENTS,
+    WINDOWS_KINDS, WINDOWS_TRACE, EvidenceError, experiment_id as validate_experiment_id,
+)
 from .local_input import read_local_input
 
 
-MAX_TRACE_BYTES = 4 * 1024 * 1024
-MAX_TRACE_EVENTS = 4096
 _FIELDS = {"schema_version", "experiment_id", "source_sequence", "timestamp", "event_type", "payload"}
-WINDOWS_KINDS = (
-    EventType.PROCESS_START, EventType.PROCESS_EXIT,
-    EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE,
-    EventType.REGISTRY_KEY_CREATE, EventType.REGISTRY_KEY_DELETE,
-    EventType.REGISTRY_VALUE_SET, EventType.REGISTRY_VALUE_DELETE,
-    EventType.CONNECTION_ATTEMPT, EventType.CONNECTION_OUTCOME,
-)
 
 
 def _observation(line: bytes, offset: int, experiment_id: str) -> Event:
