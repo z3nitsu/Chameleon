@@ -100,12 +100,15 @@ async function checkShared(page, button, text, output, pin, kind) {
   const selected = sessions[2].machines.beta;
   const member = page.locator('.campaign-session').nth(2).locator('.campaign-member')
     .filter({ has: page.getByText('beta', { exact: true }) });
-  await member.locator('summary').click();
+  await member.locator('summary').press('Enter');
+  await page.keyboard.press('Tab');
   await member.getByText(selected.run_id, { exact: true }).waitFor();
   await member.getByText(selected.manifest_sha256, { exact: true }).waitFor();
   const evidence = page.getByRole('region', { name: 'Run evidence', exact: true });
   const eventPath = `/api/v1/runs/${selected.run_id}/events`;
   const open = member.getByRole('button', { name: 'Open run evidence', exact: true });
+  assert.ok(await open.evaluate(button => button === document.activeElement));
+  const heading = evidence.getByRole('heading', { name: 'Run evidence', exact: true });
   if (kind === 'shared') {
     await page.route(url => url.pathname === eventPath, async route => {
       const wrong = new URL(route.request().url());
@@ -115,16 +118,17 @@ async function checkShared(page, button, text, output, pin, kind) {
     }, { times: 1 });
     const [stale] = await Promise.all([
       page.waitForResponse(reply => new URL(reply.url()).pathname === eventPath),
-      open.click(),
+      page.keyboard.press('Enter'),
     ]);
     assert.equal(stale.status(), 409);
     await evidence.getByRole('alert').waitFor();
+    assert.ok(await heading.evaluate(element => element === document.activeElement));
     assert.equal(await button('Prepare replay').count(), 0);
   }
   const [events] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === eventPath
       && response.request().method() === 'GET'),
-    (kind === 'shared' ? button('Retry') : open).click(),
+    kind === 'shared' ? button('Retry').press('Enter') : page.keyboard.press('Enter'),
   ]);
   assert.equal(events.status(), 200);
   const query = new URL(events.url()).searchParams;
@@ -135,6 +139,11 @@ async function checkShared(page, button, text, output, pin, kind) {
   await evidence.getByText(selected.manifest_sha256, { exact: true }).waitFor();
   await evidence.getByText('Session 3 · beta', { exact: true }).waitFor();
   await evidence.getByText('Required coverage', { exact: true }).waitFor();
+  if (kind === 'roster') {
+    assert.ok(await heading.evaluate(element => element === document.activeElement));
+    await page.keyboard.press('Tab');
+    assert.ok(await button('Prepare replay').evaluate(element => element === document.activeElement));
+  }
   const [plan] = await Promise.all([
     page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/v1/replay/prepare'),
     evidence.getByRole('button', { name: 'Prepare replay', exact: true }).click(),

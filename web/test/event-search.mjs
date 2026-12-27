@@ -68,7 +68,7 @@ export async function checkEventSearch(page, session, primaryRoot) {
   assert.equal(await rows.count(), 1);
   const [raw] = await Promise.all([
     page.waitForResponse(reply => new URL(reply.url()).pathname === `${path}/${eventId}/raw`),
-    anchor.click(),
+    anchor.press('Enter'),
   ]);
   assert.equal(raw.status(), 200);
   assert.equal(new URL(raw.url()).searchParams.get('manifest_sha256'), digest);
@@ -82,9 +82,11 @@ export async function checkEventSearch(page, session, primaryRoot) {
   assert.equal(span.toString('utf8'), `${eventId} original timeline bytes\n`);
   assert.deepEqual(Buffer.from(observation.data, 'base64'), span);
   const inspector = workspace.getByRole('region', { name: 'Selected evidence' });
+  assert.ok(await inspector.evaluate(element => element === document.activeElement));
   await inspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
   assert.equal(await inspector.locator('pre.run-preview-text:visible').textContent(), span.toString('utf8'));
-  await inspector.getByRole('button', { name: 'Close', exact: true }).click();
+  await inspector.getByRole('button', { name: 'Close', exact: true }).press('Enter');
+  assert.ok(await anchor.evaluate(element => element === document.activeElement));
   await button('Clear search').click();
   await defaultPage();
 

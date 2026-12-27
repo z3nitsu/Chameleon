@@ -365,8 +365,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
     ? selection.event : undefined;
 
   useEffect(() => {
-    if (reportCapture) heading.current?.focus();
-  }, [reportCapture]);
+    if (pin && !('eventId' in pin)) heading.current?.focus();
+  }, [pin]);
 
   useEffect(() => {
     if (!selectedId) return;
