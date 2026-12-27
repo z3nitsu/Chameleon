@@ -7,6 +7,7 @@ from errno import EMSGSIZE
 from io import BytesIO
 from itertools import count
 import json
+import select
 import socket
 from time import monotonic_ns
 import unittest
@@ -69,6 +70,34 @@ class LiveLoopbackProbeTests(unittest.TestCase):
         self.assertEqual(cutoff - sent, fixture.ATTEMPT_WINDOW_NS)
         self.assertEqual(row[8:], ["datagram", b64encode(reply).decode("ascii")])
 
+    def test_elapsed_retry_polls_the_real_queue_after_an_early_timeout(self):
+        cutoff = fixture.ATTEMPT_WINDOW_NS
+        for queued in (True, False):
+            for expired_before_rearm in (True, False):
+                with self.subTest(queued=queued, before_rearm=expired_before_rearm), ExitStack() as stack:
+                    client, server = self.owned_udp_pair(stack)
+                    channel = MagicMock(wraps=client)
+                    clock = [0]
+
+                    def receive(limit):
+                        if channel.recvfrom.call_count == 1:
+                            if queued:
+                                server.sendto(b"late", client.getsockname())
+                                self.assertTrue(select.select([client], [], [], 2)[0])
+                            clock[:] = [cutoff - 2, cutoff if expired_before_rearm else cutoff - 1, cutoff]
+                            raise TimeoutError
+                        self.assertEqual(client.gettimeout(), 0)
+                        return client.recvfrom(limit)
+
+                    def now():
+                        return _ORIGIN + (clock.pop(0) if len(clock) > 1 else clock[0])
+
+                    channel.recvfrom.side_effect = receive
+                    with patch.object(fixture, "monotonic_ns", side_effect=now):
+                        result = fixture._receive(channel, server.getsockname(), _ORIGIN, cutoff)
+                    self.assertEqual(channel.recvfrom.call_count, 2)
+                    self.assertEqual(result, (0, cutoff, "late", "bGF0ZQ==") if queued else (0, cutoff, "deadline", None))
+
     def test_actual_silence_requires_elapsed_receive_cutoff_and_sends_once(self):
         _, transaction = fixture.attempt_identity(1)
         with ExitStack() as stack:
@@ -114,6 +143,19 @@ class PairedDnsMeasurementFixtureTests(unittest.TestCase):
                                     "error": None, "exit_code": 0})
         self.assertGreaterEqual(terminal["end_ns"], rows[-1][7])
         self.assertEqual(output.getvalue(), b"".join(fixture.encode_line(value) for value in [header, *rows, terminal]))
+
+    def test_missing_first_receive_window_or_socket_error_is_not_silence(self):
+        channel, _, _ = _bound_client(0)
+        with patch.object(fixture, "monotonic_ns", return_value=_ORIGIN + 10):
+            with self.assertRaisesRegex(fixture._MeasurementFailure, "receive"):
+                fixture._receive(channel, _PEER, _ORIGIN, 10)
+        channel.recvfrom.assert_not_called()
+        channel.recvfrom.side_effect = [TimeoutError(), ConnectionRefusedError()]
+        ticks = [_ORIGIN + n for n in (0, 0, 9, 10, 10)]
+        with patch.object(fixture, "monotonic_ns", side_effect=ticks):
+            with self.assertRaisesRegex(fixture._MeasurementFailure, "receive"):
+                fixture._receive(channel, _PEER, _ORIGIN, 10)
+        self.assertEqual(channel.recvfrom.call_count, 2)
 
     def test_early_socket_timeout_does_not_end_the_absolute_receive_window(self):
         self._clock_case(first_timeout=True, return_late=False)

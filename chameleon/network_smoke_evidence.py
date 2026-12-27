@@ -15,7 +15,7 @@ from .events import Collector, Event, EventType, ObservationTime, RawReference
 from .fixture_receipts import FixtureId, FixtureReceiptReport, decode_fixture_receipts
 from .network_smoke_enrollment import (
     NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256,
-    NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256,
+    NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PREVIOUS_MEASUREMENT_FIXTURE_SHA256,
 )
 from .network_smoke_trace import (
     COLLECTOR_ID, COLLECTOR_VERSION, DNS_QDISC_COLLECTOR_VERSION, FILES_COLLECTOR_VERSION, MEASUREMENT_COLLECTOR_VERSION,
@@ -87,7 +87,7 @@ def network_smoke_collection_profile(fixture_sha256: str) -> NetworkSmokeCollect
         return _NETWORK_PROFILE
     if fixture_sha256 == NETWORK_SMOKE_FILES_FIXTURE_SHA256:
         return _FILES_PROFILE
-    if fixture_sha256 == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256:
+    if fixture_sha256 in (NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PREVIOUS_MEASUREMENT_FIXTURE_SHA256):
         return _MEASUREMENT_PROFILE
     if fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256:
         return _DNS_QDISC_PROFILE

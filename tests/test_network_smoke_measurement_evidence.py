@@ -87,6 +87,12 @@ class NetworkSmokeMeasurementEvidenceTests(unittest.TestCase):
         failed = _assessment(failed_terminal, fixture_sha256=NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256).observation
         self.assertEqual((failed.exit_code, failed.exit_event, failed.evidence), (None, None, EvidenceStatus.PARTIAL))
 
+    def test_original_measurement_digest_still_decodes_the_reviewed_console(self):
+        original = "d24db2fce2d2de9c6702eac7a9524b9379402672b4b2393e2d59a619711b89d8"
+        self.assertNotEqual(original, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256)
+        raw = _console(_encode(_records()), _trace(0))
+        self.assertEqual(_assessment(raw, fixture_sha256=original), _assessment(raw))
+
     def test_sealed_measurement_retains_exact_artifacts_and_agreed_exit(self):
         stdout, trace = _encode(_records()), _trace(0)
         raw = _console(stdout, trace)

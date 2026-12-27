@@ -2,7 +2,7 @@
 """Record bounded DNS attempts against the enrolled paired simulator."""
 
 from base64 import b64encode
-from errno import EMSGSIZE
+from errno import EAGAIN, EMSGSIZE, EWOULDBLOCK
 import socket
 import sys
 from time import monotonic_ns
@@ -15,6 +15,7 @@ from chameleon.paired_dns_measurement_protocol import (
 
 
 _NS_PER_SECOND = 1_000_000_000
+_WSAEWOULDBLOCK = 10035
 _WSAEMSGSIZE = 10040
 
 
@@ -39,20 +40,31 @@ def _receive(
     receive_started_ns: int | None = None
     while True:
         try:
-            channel.settimeout(_remaining_ns(origin_ns, cutoff_ns, "receive") / _NS_PER_SECOND)
+            remaining = cutoff_ns - (monotonic_ns() - origin_ns)
+            if remaining > 0:
+                channel.settimeout(remaining / _NS_PER_SECOND)
+            before_ns = monotonic_ns() - origin_ns
+            if before_ns >= cutoff_ns:
+                if receive_started_ns is None:
+                    raise _MeasurementFailure("receive")
+                # A short socket timeout can expire just before the cutoff.
+                # Check for a queued late datagram without extending the wait.
+                channel.setblocking(False)
+            elif receive_started_ns is None:
+                receive_started_ns = before_ns
         except OSError as exc:
             raise _MeasurementFailure("receive") from exc
-        before_ns = monotonic_ns() - origin_ns
-        if before_ns >= cutoff_ns:
-            raise _MeasurementFailure("receive")
-        if receive_started_ns is None:
-            receive_started_ns = before_ns
         try:
             reply, source = channel.recvfrom(MAX_REPLY_BYTES + 1)
         except TimeoutError:
             observed_ns = monotonic_ns() - origin_ns
             if observed_ns >= cutoff_ns:
                 return receive_started_ns, observed_ns, "deadline", None
+        except BlockingIOError as exc:
+            empty = exc.errno in (EAGAIN, EWOULDBLOCK, _WSAEWOULDBLOCK) or getattr(exc, "winerror", None) == _WSAEWOULDBLOCK
+            if before_ns >= cutoff_ns and empty:
+                return receive_started_ns, monotonic_ns() - origin_ns, "deadline", None
+            raise _MeasurementFailure("receive") from exc
         except OSError as exc:
             oversize = exc.errno in (EMSGSIZE, _WSAEMSGSIZE) or getattr(exc, "winerror", None) == _WSAEMSGSIZE
             raise _MeasurementFailure("reply-size" if oversize else "receive") from exc

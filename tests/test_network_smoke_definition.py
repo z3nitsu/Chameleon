@@ -12,7 +12,8 @@ from chameleon.boot_artifacts import BootArtifactReceipt, BootArtifactsReceipt
 from chameleon.console_capture import LogIdentity
 from chameleon.network_smoke_enrollment import (
     NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_SHA256,
-    NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS, NetworkSmokeBuildReceipt,
+    NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS, PREVIOUS_MEASUREMENT_FIXTURE_SHA256,
+    NetworkSmokeBuildReceipt,
     enroll_analysis_peer,
 )
 from chameleon.probe_profile import (
@@ -82,7 +83,10 @@ def inspected_boot():
 
 class NetworkSmokeDefinitionTests(unittest.TestCase):
     def test_measurement_image_uses_the_original_paired_boot_definition(self):
-        measurements = {NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256}
+        measurements = {
+            NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PREVIOUS_MEASUREMENT_FIXTURE_SHA256, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256,
+        }
+        self.assertEqual(len(measurements), 3)
         self.assertTrue(measurements.isdisjoint(NETWORK_SMOKE_FIXTURE_DIGESTS))
         self.assertEqual(PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_DIGESTS | measurements)
         for measurement in measurements:
