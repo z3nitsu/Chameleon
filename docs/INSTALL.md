@@ -173,6 +173,14 @@ An existing destination is never replaced. If storage fails, preserve any privat
 
 This step prepares storage only. The receipt reports `tpm_initialized: false`, `guest_started: false` and `execution_allowed: false`. The directory cannot serve as a cold snapshot. Initializing a private software TPM, installing Windows, checking live isolation and qualifying guest collection remain separate operations.
 
+### Windows Setup provider
+
+The Python provider has a dedicated first-boot profile. `InstallerProfile.from_deployment` reads a pinned plan and binds six distinct, already verified descriptors for firmware code, writable variables, the raw disk, the installation ISO, QMP and the software TPM. The ISO must contain complete 2,048-byte sectors. The firmware files must be multiples of 512 bytes. The Setup profile temporarily attaches the ISO as a read-only SATA optical drive. The planned post-install machine still has no optical drive.
+
+The provider builds paused QEMU arguments with no NIC, host display, serial console or shared folders. A controller must establish the [host controls](THREAT_MODEL.md#assets-and-trust-boundaries) separately. On the exclusively held QMP stream, `open_installer_monitor` checks the VM identity, KVM, vCPU and memory configuration, PCI functions, receive filters, TPM, character devices and every raw block node. `resume_paused` repeats the inspection and requires the final synchronous host preflight callback to return `True`. A mismatch, pending event or failed check closes the stream. The controller remains responsible for stopping and reaping both processes.
+
+This is a provider interface. The offline CLI does not launch Setup, install Windows or authorize an application run.
+
 ### Capture and restore a powered-off Windows guest
 
 Use the Linux CLI as an unprivileged operator. Confirm independently that the VM is powered off, its software TPM has shut down cleanly and no process can change its storage. A paused or suspended machine does not meet this requirement. Keep the original files, snapshot, restored state and receipts private. The commands never boot a machine.
