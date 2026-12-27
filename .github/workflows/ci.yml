@@ -3,7 +3,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'development/v*']
+    branches: [main, develop]
   pull_request:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   # Keep a result for each development revision, including release candidates.
-  group: ci-${{ github.ref }}-${{ startsWith(github.ref, 'refs/heads/development/v') && github.sha || 'latest' }}
+  group: ci-${{ github.ref }}-${{ github.ref == 'refs/heads/develop' && github.sha || 'latest' }}
   cancel-in-progress: true
 
 jobs:
