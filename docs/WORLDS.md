@@ -54,7 +54,7 @@ The Ethernet qualification worker answers ARP and unshaped UDP DNS for the enrol
 
 ### Per-machine bandwidth limits
 
-In the topology editor, enter a bandwidth cap for a connected machine. Use a whole number from 8,000 to 1,000,000,000 bits per second. Leave it blank to remove the cap. With at least one cap the editor exports a version 2 topology. Each machine then requires `rate_bps`, set to `null` on uncapped and detached machines. Removing the last cap restores version 1 and its original format. Individual world profiles stay at version 1. Recheck the topology digest after any rate change.
+In the topology editor, enter a bandwidth cap for a connected machine. Use a whole number from 8,000 to 1,000,000,000 bits per second. Leave it blank to remove the cap. With a cap and no proxy the editor exports a version 2 topology. Each machine then requires `rate_bps`, set to `null` on uncapped and detached machines. Removing the last cap from version 2 restores version 1 and its original format. Individual world profiles stay at version 1. Recheck the topology digest after any rate change.
 
 The [rate-limited example](../examples/networks/rate-limited.v2.json) gives the sender a 32,000 bit/s cap across its approved outputs. The receiver remains uncapped. The forward data and reverse control rules grant separate UDP destination ports.
 
@@ -64,6 +64,21 @@ chameleon network check-adapter examples/networks/rate-limited.v2.json --adapter
 ```
 
 Only the complete Ethernet adapter path supports this cap. The fixed DNS and UDP guest probes require unshaped participants. A rate limit grants no additional access. Broker evidence binds the cap to the environment and ingress machine. Verification checks each retained output length against its recorded wait and rejects overlapping waits on one ingress. Two independent ports may wait concurrently. A completed write records the broker's action. Check receiver evidence separately for delivery.
+
+### Simulated HTTP proxy
+
+Select **Simulated HTTP proxy** on a connected machine with an HTTP frontend. For that machine the same frontend now accepts proxy requests on TCP 3128 and refuses direct HTTP on TCP 8080. Other machines keep their own selections. The topology editor selects version 3 when any machine uses a proxy. Each machine in version 3 requires a boolean `http_proxy` and a `rate_bps` value or `null`. Keep `http_proxy` false on machines without HTTP. The complete Ethernet path supports this mode.
+
+The simulated proxy accepts one exact HTTP/1.1 message. Each line ends with CRLF and a final empty line terminates the request.
+
+```http
+GET http://fixture.test/fixture HTTP/1.1
+Host: fixture.test
+Connection: close
+
+```
+
+The fixture returns the source machine's configured 200 or 503 status with `Via: 1.1 chameleon`. It never resolves a URL or opens an upstream connection. Tunnels, authentication, alternate hosts, other paths, additional headers and request bodies are unsupported. Flow inspection checks the enrolled port before the request is read. Check the retained frames for the actual request and response.
 
 ### Local broker demonstration
 

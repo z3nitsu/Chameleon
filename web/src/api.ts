@@ -414,6 +414,7 @@ export interface TopologyNetwork {
 export interface TopologyMachine {
   id: string;
   rate_bps?: number | null;
+  http_proxy?: boolean;
   network: string | null;
   address: string | null;
   dns: string | null;
@@ -435,7 +436,7 @@ export interface TopologyRule {
 }
 
 export interface NetworkTopology {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   name: string;
   networks: TopologyNetwork[];
   machines: TopologyMachine[];
@@ -460,7 +461,7 @@ type TopologyFlowDecision =
   | { kind: 'denied'; reason: 'detached-source' | 'no-matching-policy' }
   | { kind: 'peer'; destination: string; network_id: string }
   | { kind: 'dns'; service: string; response: 'address' | 'nxdomain'; answer_address: string | null }
-  | { kind: 'http'; service: string; status_code: 200 | 503 };
+  | { kind: 'http' | 'http-proxy'; service: string; status_code: 200 | 503 };
 
 export interface TopologyFlowInspection {
   scope: 'configured-network-policy';
@@ -1297,11 +1298,19 @@ function validLinkRate(rate: unknown): rate is number {
   return typeof rate === 'number' && Number.isInteger(rate) && rate >= 8_000 && rate <= 1_000_000_000;
 }
 
-function validTopologyRates(environment: NetworkTopology): boolean {
-  if (environment.version === 1) return environment.machines.every(machine => machine && !Object.hasOwn(machine, 'rate_bps'));
-  return environment.version === 2 && environment.machines.every(machine => machine && (
-    machine.rate_bps === null || (machine.network !== null && validLinkRate(machine.rate_bps))
-  )) && environment.machines.some(machine => machine.rate_bps !== null);
+function validTopologyOptions({ version, machines }: NetworkTopology): boolean {
+  if (![1, 2, 3].includes(version)) return false;
+  for (const machine of machines) {
+    if (!machine || typeof machine !== 'object') return false;
+    if (version === 1 && Object.hasOwn(machine, 'rate_bps')) return false;
+    if (version >= 2 && machine.rate_bps !== null
+      && (machine.network === null || !validLinkRate(machine.rate_bps))) return false;
+    if (version === 3) {
+      if (typeof machine.http_proxy !== 'boolean' || (machine.http_proxy && (!machine.http || !machine.network))) return false;
+    } else if (Object.hasOwn(machine, 'http_proxy')) return false;
+  }
+  if (version === 3) return machines.some(machine => machine.http_proxy);
+  return version === 1 || machines.some(machine => machine.rate_bps !== null);
 }
 
 function isFlowDecision(result: TopologyFlowInspection, source: TopologyMachine, settings: NetworkTopology): boolean {
@@ -1326,8 +1335,14 @@ function isFlowDecision(result: TopologyFlowInspection, source: TopologyMachine,
         && ((decision.response === 'address' && isIpv4Address(decision.answer_address))
           || (decision.response === 'nxdomain' && decision.answer_address === null));
     case 'http':
+    case 'http-proxy':
       return isLogicalId(decision.service) && decision.service === source.http
-        && (decision.status_code === 200 || decision.status_code === 503);
+        && decision.kind === (source.http_proxy ? 'http-proxy' : 'http') && result.flow.protocol === 'tcp'
+        && result.flow.port === (source.http_proxy ? 3128 : 8080)
+        && settings.services.some(service => service.id === decision.service && service.kind === 'http'
+          && service.frontends.some(endpoint => endpoint.network === source.network
+            && endpoint.address === result.flow.destination_address))
+        && source.world.network.http.enabled && decision.status_code === source.world.network.http.status_code;
     default:
       return false;
   }
@@ -2422,7 +2437,7 @@ export class ResearchClient {
     const environment = validation?.environment;
     if (!isDigest(validation?.environment_sha256) || !environment
       || !isLogicalId(environment.name) || !Array.isArray(environment.networks) || !Array.isArray(environment.machines)
-      || !Array.isArray(environment.services) || !Array.isArray(environment.allow) || !validTopologyRates(environment)) {
+      || !Array.isArray(environment.services) || !Array.isArray(environment.allow) || !validTopologyOptions(environment)) {
       throw new ResearchError('response', 'The topology validation response is incomplete.');
     }
     const bytes = encoder.encode(canonicalConfigJson(environment));

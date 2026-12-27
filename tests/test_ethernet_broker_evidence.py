@@ -33,12 +33,12 @@ from chameleon.network_frames import (
 )
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkPolicy
-from chameleon.network_service_wire import dns_reply
+from chameleon.network_service_wire import dns_reply, http_response_bytes
 from chameleon.network_tcp_service import TcpServicePort
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
-from chameleon.simulation import DNS_PORT, HTTP_PORT
+from chameleon.simulation import DNS_PORT, HTTP_PORT, HTTP_PROXY_PORT
 from chameleon.simulator_http import build_http_readiness_request, verify_http_readiness_reply
 from chameleon.worlds import load_world, validate_world
 from test_network_dns_port import QUESTION, arp_request, checksum, udp_query
@@ -797,6 +797,72 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
                 self.assertIs(inspection.exception.problem, ResearchProblem.UNAVAILABLE)
                 with self.assertRaises(ComparisonError):
                     compare_bundles([original], [invalid])
+
+    def test_tcp_proxy_write_requires_exact_enrolled_response_after_resealing(self):
+        expected = {GHOST: 200, BROKEN: 503}
+        topology = self.primary.plan.settings()
+        topology["version"] = 3
+        for machine in topology["machines"]:
+            machine.update(rate_bps=None, http_proxy=machine["id"] in expected)
+        environment = replace(self.primary, plan=validate_network_environment(topology))
+        world = validate_world(machine_settings(environment, GHOST)["world"])
+        policy = NetworkPolicy((environment,))
+        request = b"GET http://fixture.test/fixture HTTP/1.1\r\nHost: fixture.test\r\nConnection: close\r\n\r\n"
+        via = b"Via: 1.1 chameleon\r\n"
+
+        def proxy_response(status):
+            return http_response_bytes(status).replace(b"\r\n", b"\r\n" + via, 1)
+
+        captures = []
+        for name, port in ports_for(environment).items():
+            if name not in expected:
+                captures.append(EthernetPortCapture(port, (), False))
+                continue
+            service = TcpServicePort(policy, port)
+            fields = dict(source=machine_settings(environment, name)["address"], target=HTTP_FRONTEND,
+                          source_mac=port.guest_mac, destination_mac=port.frontend_mac,
+                          source_port=CLIENT_PORT, destination_port=HTTP_PROXY_PORT)
+            exchanges = []
+            acknowledgment = 0
+            for sequence, flags, payload in ((CLIENT_ISN, SYN, b""), (CLIENT_ISN + 1, ACK | PSH, request)):
+                frame = tcp_peer_frame(**fields, sequence=sequence, acknowledgment=acknowledgment,
+                                       flags=flags, payload=payload)
+                write = Mock()
+                reply = service.forward(frame, deadline=monotonic() + 8, write=write)
+                self.assertIsNotNone(reply)
+                write.assert_called_once()
+                self.assertEqual(write.call_args.args[:2], (port, reply.frame))
+                delivery = EthernetDelivery(port, port, reply.decision, reply.kind, reply.frame)
+                exchanges.append(EthernetExchange(port, frame, delivery))
+                response = decode_tcp_frame(reply.frame)
+                self.assertIsNotNone(response)
+                acknowledgment = (response.sequence + 1) & 0xFFFFFFFF
+            self.assertEqual(response.payload, proxy_response(expected[name]))
+            captures.append(EthernetPortCapture(port, tuple(exchanges), False, (_WINDOW_START + 1, _WINDOW_START + 2)))
+        capture = EthernetServiceResult(environment.instance_id, "deadline", None, tuple(captures), False,
+                                        _WINDOW_START, _WINDOW_END, environment.plan.sha256)
+        original = self._seal("b0" * 16, world, environment, capture)
+        code, _, error = self._cli_read(original)
+        self.assertEqual((code, error), (0, ""))
+        events = [event for event in original.verify() if event.event_type is EventType.ETHERNET_EXCHANGE]
+        self.assertEqual([event.payload.delivery_kind for event in events], ["tcp-service"] * 4)
+        for index, (name, status) in enumerate(expected.items()):
+            event = [item for item in events if item.payload.ingress_machine == name][-1]
+            metadata, ingress, egress = _read_row(original.inspect(event.raw_ref))
+            query, reply = decode_tcp_frame(ingress), decode_tcp_frame(egress)
+            self.assertEqual((query.destination_port, query.payload), (3128, request))
+            self.assertEqual(reply.payload, proxy_response(status))
+            for case, altered in enumerate((reply.payload.replace(via, b"Via: 1.1 different\r\n"),
+                                            proxy_response(503 if status == 200 else 200))):
+                with self.subTest(machine=name, change=("via", "other machine response")[case]):
+                    forged = encode_tcp_reply(query, frontend_mac=query.destination_mac, sequence=reply.sequence,
+                                              acknowledgment=reply.acknowledgment, flags=reply.flags, payload=altered)
+                    self.assertEqual(decode_tcp_frame(forged), replace(reply, payload=altered))
+                    run_id = f"{index * 2 + case + 1:032x}"
+                    invalid = self._reseal_exchange(original, world, run_id, event, metadata, ingress, forged)
+                    code, output, error = self._cli_read(invalid, event_id=event.event_id)
+                    self.assertEqual((code, output), (1, ""))
+                    self.assertIn("proxy", json.loads(error)["error"])
 
     def test_tcp_service_write_requires_exact_enrolled_frontend_return(self):
         environment = self.primary

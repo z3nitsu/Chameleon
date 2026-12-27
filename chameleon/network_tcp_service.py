@@ -17,7 +17,7 @@ from .network_frames import (
 from .network_policy import DnsService, HttpService, NetworkDecision, NetworkPolicy
 from .network_service_dispatch import classify_tcp_service_request, tcp_service_request_limit
 from .network_tcp_service_state import TcpServiceSession, advance_service_tcp, start_service_tcp
-from .simulation import DNS_PORT, HTTP_PORT
+from .simulation import DNS_PORT, HTTP_PORT, HTTP_PROXY_PORT
 from .worlds import MAX_TIMEOUT_SECONDS
 
 
@@ -55,7 +55,7 @@ def respond_to_tcp_service_neighbor(
     """Select the stateless neighbor reply for an enrolled TCP service address."""
     if request.source_mac != port.guest_mac or not port.accepts_arp_target(request):
         return None
-    for number in (DNS_PORT, HTTP_PORT):
+    for number in (DNS_PORT, HTTP_PORT, HTTP_PROXY_PORT):
         decision = _service_decision(
             policy, port, request.source_address, request.target_address, number, apply_shaping=apply_shaping,
         )

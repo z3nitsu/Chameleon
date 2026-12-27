@@ -144,6 +144,38 @@ class NetworkEnvironmentTests(unittest.TestCase):
         self.assertTrue(plan.allows_machine_flow("sender", "receiver", "udp", 40532))
         self.assertFalse(plan.allows_machine_flow("receiver", "sender", "udp", 40532))
 
+    def test_proxy_requires_explicit_v3_selection_and_an_attached_http_service(self):
+        doc = enterprise()
+        doc["version"] = 3
+        for machine in doc["machines"]:
+            machine.update(http_proxy=False, rate_bps=None)
+        with self.assertRaises(ConfigurationError):
+            validate_network_environment(doc)
+        proxy = doc["machines"][2]
+        proxy["http_proxy"] = True
+        for rate in (None, 128_000):
+            proxy["rate_bps"] = rate
+            plan = validate_network_environment(doc)
+            self.assertEqual(validate_network_environment(plan.settings()), plan)
+            self.assertEqual(plan, validate_network_environment(reverse_collections(doc)))
+        for version in (1, 2):
+            with self.assertRaises(ConfigurationError):
+                validate_network_environment(dict(doc, version=version))
+        for value in ("true", None, 0, 1, True):
+            doc["machines"][0]["http_proxy"] = value
+            with self.subTest(detached=value), self.assertRaises(ConfigurationError):
+                validate_network_environment(doc)
+        del doc["machines"][0]["http_proxy"]
+        with self.assertRaises(ConfigurationError):
+            validate_network_environment(doc)
+        doc["machines"][0]["http_proxy"] = False
+        proxy["world"] = world("custom")
+        proxy["world"]["network"]["http"] = {"enabled": False}
+        proxy["world"]["network"]["dns"] = {"mode": "simulated", "response": "address"}
+        proxy["http"] = None
+        with self.assertRaisesRegex(ConfigurationError, "HTTP frontend"):
+            validate_network_environment(doc)
+
     def test_rule_list_only_grants_explicit_direction_protocol_and_port(self):
         data = enterprise()
         plan = validate_network_environment(data)

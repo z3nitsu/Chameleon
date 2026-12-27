@@ -53,6 +53,19 @@ class NetworkCapabilityTests(unittest.TestCase):
                 require_qemu_network_scope(plan, scope=scope, peer_routing=True, source_machine_id=GHOST)
         require_qemu_network_scope(plan, scope="complete", peer_routing=True)
 
+    def test_proxy_is_an_explicit_capability_in_place_of_direct_http(self):
+        document = enterprise()
+        document["version"] = 3
+        for machine in document["machines"]:
+            machine.update(http_proxy=machine["id"] == GHOST, rate_bps=None)
+        plan = validate_network_environment(document)
+        proxy = NetworkRequirement(Capability.HTTP_PROXY, GHOST, service_id="shared-web")
+        self.assertNotIn(replace(proxy, capability=Capability.HTTP_TCP), network_requirements(plan))
+        self.assertIn(proxy, unsupported_qemu_network_requirements(plan, peer_routing=False))
+        require_qemu_network_scope(plan, scope="complete", peer_routing=True)
+        with self.assertRaisesRegex(QemuFrameStreamError, "http-proxy"):
+            require_qemu_network_scope(plan, scope="udp-qualification-v1", peer_routing=True, source_machine_id=GHOST)
+
     def test_blackout_without_attached_services_needs_no_network_capability(self):
         document = enterprise()
         document["machines"] = [machine for machine in document["machines"] if machine["id"] == "vault"]

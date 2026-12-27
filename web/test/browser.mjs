@@ -2923,7 +2923,60 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   assert.equal(await validateTopologyButton.isEnabled(), true);
   await bandwidth('workstation-b').fill('');
   await assertValidatedTopology(capped);
+
+  const proxyToggle = id => page.getByRole('group', { name: id, exact: true })
+    .getByRole('checkbox', { name: 'Simulated HTTP proxy', exact: true });
+  const proxy = proxyToggle('workstation-b');
+  assert.equal(await proxyToggle('offline-control').count(), 0);
+  assert.equal(await proxy.isChecked(), false);
+  const proxyPath = join(temporary, 'proxy-topology.json');
+  await writeFile(proxyPath, JSON.stringify({
+    ...capped.environment, version: 3,
+    machines: capped.environment.machines.map(machine => ({ ...machine, http_proxy: machine.id === 'workstation-b' })),
+  }), { flag: 'wx' });
+  const proxied = validateTopologyFile(proxyPath);
+  await proxy.check();
+  assert.equal(await exportTopology.isDisabled(), true);
+  await assertValidatedTopology(proxied);
+  const proxyFlow = { source: 'workstation-b', destination_address: '10.40.10.3', protocol: 'tcp', port: 3128 };
+  assert.deepEqual((await inspectFlow(proxied, proxyFlow)).decision,
+    { kind: 'http-proxy', service: 'offline-http', status_code: 503 });
+  await flowPolicy.getByText('Simulated HTTP proxy', { exact: true }).waitFor();
+  assert.deepEqual((await inspectFlow(proxied, { ...proxyFlow, port: 8080 })).decision, deniedFlow);
+  await deniedMatch.waitFor();
+  assert.deepEqual((await inspectFlow(proxied, { ...proxyFlow, source: 'workstation-a', port: 8080 })).decision,
+    { kind: 'http', service: 'offline-http', status_code: 200 });
+  const proxyPending = page.waitForEvent('download');
+  await exportTopology.click();
+  const proxyFile = await proxyPending;
+  const proxyBytes = await readFile(await proxyFile.path());
+  assert.equal(proxyFile.suggestedFilename(), `${proxied.environment.name}.v3.${proxied.environment_sha256}.json`);
+  assert.equal(createHash('sha256').update(proxyBytes).digest('hex'), proxied.environment_sha256);
+  assert.deepEqual(JSON.parse(proxyBytes.toString('utf8')), proxied.environment);
+  await proxy.uncheck();
+  await assertValidatedTopology(capped);
+  assert.deepEqual((await inspectFlow(capped, { ...proxyFlow, port: 8080 })).decision, http.decision);
   await rate.fill('');
+  await assertValidatedTopology(proxied, () => topologyImport.setInputFiles({
+    name: proxyFile.suggestedFilename(), mimeType: 'application/json', buffer: proxyBytes,
+  }));
+  assert.equal(await proxy.isChecked(), true);
+  assert.equal(await rate.inputValue(), '8000');
+  const proxyService = page.getByRole('group', { name: 'workstation-b', exact: true })
+    .getByLabel('HTTP service', { exact: true });
+  await proxyService.selectOption('');
+  assert.equal(await proxy.count(), 0);
+  await proxyService.selectOption('offline-http');
+  assert.equal(await proxy.isChecked(), false);
+  await assertValidatedTopology(capped);
+  await rate.fill('');
+  const uncappedProxyPath = join(temporary, 'uncapped-proxy-topology.json');
+  await writeFile(uncappedProxyPath, JSON.stringify({
+    ...proxied.environment, machines: proxied.environment.machines.map(machine => ({ ...machine, rate_bps: null })),
+  }), { flag: 'wx' });
+  await proxy.check();
+  await assertValidatedTopology(validateTopologyFile(uncappedProxyPath));
+  await proxy.uncheck();
   await assertValidatedTopology(enterprise);
 
   const renamed = 'application-api';

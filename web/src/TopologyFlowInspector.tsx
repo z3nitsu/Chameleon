@@ -31,6 +31,8 @@ function FlowDecision({ decision }: { decision: TopologyFlowInspection['decision
         ? 'NXDOMAIN' : <code>{decision.answer_address}</code>}.</p></>;
     case 'http':
       return <><strong>Simulated HTTP</strong><p><code>{decision.service}</code> returns HTTP {decision.status_code}.</p></>;
+    case 'http-proxy':
+      return <><strong>Simulated HTTP proxy</strong><p><code>{decision.service}</code> returns HTTP {decision.status_code} without forwarding.</p></>;
   }
 }
 

@@ -181,10 +181,15 @@ def _machines(
 ) -> dict[str, dict[str, object]]:
     machines: dict[str, dict[str, object]] = {}
     fields = {"id", "network", "address", "world", "dns", "http"}
-    if version == 2:
+    if version >= 2:
         fields.add("rate_bps")
+    if version == 3:
+        fields.add("http_proxy")
     for item in items:
         data = _fields(item, fields, "Machine")
+        proxy = data.get("http_proxy", False)
+        if type(proxy) is not bool or (proxy and data["http"] is None):
+            raise ConfigurationError("Machine http_proxy must be boolean and requires an HTTP frontend when enabled")
         rate = data.get("rate_bps")
         if rate is not None and (type(rate) is not int or not MIN_RATE_BPS <= rate <= MAX_RATE_BPS):
             raise ConfigurationError(f"Machine rate_bps must be null or an integer from {MIN_RATE_BPS} to {MAX_RATE_BPS}")
@@ -206,8 +211,12 @@ def _machines(
         dns = _service_selection(data["dns"], "dns", dns_options["mode"] == "simulated", network, services)
         http = _service_selection(data["http"], "http", http_options["enabled"] is True, network, services)
         machines[name] = {"id": name, "network": network, "address": address, "world": world, "dns": dns, "http": http}
-        if version == 2:
+        if version >= 2:
             machines[name]["rate_bps"] = rate
+        if version == 3:
+            machines[name]["http_proxy"] = proxy
+    if version == 3 and not any(m["http_proxy"] for m in machines.values()):
+        raise ConfigurationError("Network environment version 3 requires an HTTP proxy selection")
     if version == 2 and all(m["rate_bps"] is None for m in machines.values()):
         raise ConfigurationError("Network environment version 2 requires at least one capped link")
     return machines
@@ -238,8 +247,8 @@ def validate_network_environment(value: object) -> NetworkEnvironmentPlan:
     """Compile the bounded network environment into canonical settings."""
     data = _fields(value, {"version", "name", "networks", "machines", "services", "allow"}, "Network environment")
     version = data["version"]
-    if type(version) is not int or version not in (1, 2):
-        raise ConfigurationError("Expected network environment version 1 or 2")
+    if type(version) is not int or version not in (1, 2, 3):
+        raise ConfigurationError("Expected network environment version 1, 2 or 3")
     name = _identifier(data["name"], "Environment name")
     networks = _networks(_items(data["networks"], MAX_NETWORKS, "Networks"))
     used: set[IPv4Address] = set()

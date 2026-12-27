@@ -5,7 +5,7 @@ import enterprise from '../../examples/enterprise-network.v1.json';
 import { MAX_TOPOLOGY_BYTES } from './api';
 import type { NetworkTopology, ResearchClient, TopologyValidation } from './api';
 import { TopologyFlowInspector } from './TopologyFlowInspector';
-import { TopologyPanels, validBandwidth } from './TopologyPanels';
+import { hasHttpFrontend, TopologyPanels, validBandwidth } from './TopologyPanels';
 import './topology-workspace.css';
 
 const emptyTopology: NetworkTopology = {
@@ -123,12 +123,16 @@ export function TopologyWorkspace({ client }: { client: ResearchClient }) {
 
   function edit(next: NetworkTopology) {
     invalidate();
-    // Only capped topologies use v2. Its rate field is required even on detached machines.
+    // Select the lowest schema that represents all remaining machine settings.
+    const proxies = next.machines.map(machine => machine.http_proxy === true && hasHttpFrontend(machine, next.services));
     const capped = next.machines.some(machine => machine.network !== null && machine.rate_bps != null);
-    const machines = next.machines.map(({ rate_bps, ...machine }) => capped
-      ? { ...machine, rate_bps: machine.network === null ? null : rate_bps ?? null }
-      : machine);
-    setDraft({ ...next, version: capped ? 2 : 1, machines });
+    const version = proxies.includes(true) ? 3 : capped ? 2 : 1;
+    const machines = next.machines.map(({ rate_bps, http_proxy, ...machine }, index) => ({
+      ...machine,
+      ...(version >= 2 ? { rate_bps: machine.network === null ? null : rate_bps ?? null } : {}),
+      ...(version === 3 ? { http_proxy: proxies[index] } : {}),
+    }));
+    setDraft({ ...next, version, machines });
   }
 
   function replaceDraft(next: NetworkTopology) {

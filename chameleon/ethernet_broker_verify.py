@@ -19,7 +19,8 @@ from .network_frames import (
     UdpFrame, decode_network_frame, decode_tcp_frame, encode_arp_reply, encode_tcp_reply, route_tcp_frame, route_udp_frame,
 )
 from .network_peer_port import peer_neighbor_decision
-from .network_policy import NetworkPolicy
+from .network_policy import HttpService, NetworkPolicy
+from .network_service_wire import proxy_response_bytes
 from .network_tcp_service import _service_decision, respond_to_tcp_service_neighbor
 from .network_tcp_service_state import MAX_TCP_SERVICE_REPLY_BYTES, start_service_tcp
 
@@ -152,9 +153,14 @@ def _verify_tcp_service_reply(ingress: EthernetPort, frame: bytes, reply: bytes,
         raise EvidenceError("Ethernet broker TCP service requires valid TCP ingress and egress")
     if (request.source_mac, request.destination_mac) != (ingress.guest_mac, ingress.frontend_mac):
         raise EvidenceError("Ethernet broker TCP service ingress MACs differ from the enrolled port")
-    if _service_decision(policy, ingress, request.source_address, request.destination_address,
-                         request.destination_port, apply_shaping=True) is None:
+    decision = _service_decision(policy, ingress, request.source_address, request.destination_address,
+                                 request.destination_port, apply_shaping=True)
+    if decision is None:
         raise EvidenceError("Ethernet broker TCP service write lacks an enrolled source and frontend")
+    service = decision.service
+    if isinstance(service, HttpService) and service.proxy and response.payload:
+        if response.payload != proxy_response_bytes(service.status_code):
+            raise EvidenceError("Ethernet broker proxy payload differs from its enrolled response")
 
     if response.flags == (TCP_SYN | TCP_ACK):
         started = start_service_tcp(request, server_isn=response.sequence)

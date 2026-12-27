@@ -13,6 +13,7 @@ class NetworkCapability(StrEnum):
     DNS_UDP = "dns-udp"
     DNS_TCP = "dns-tcp"
     HTTP_TCP = "http-tcp"
+    HTTP_PROXY = "http-proxy"
     PEER_UDP = "peer-udp"
     PEER_TCP = "peer-tcp"
     LATENCY = "latency"
@@ -61,7 +62,8 @@ def network_requirements(plan: NetworkEnvironmentPlan) -> tuple[NetworkRequireme
             ))
         http = cast(str | None, machine["http"])
         if http is not None:
-            requirements.append(NetworkRequirement(NetworkCapability.HTTP_TCP, machine_id, service_id=http))
+            mode = NetworkCapability.HTTP_PROXY if machine.get("http_proxy") else NetworkCapability.HTTP_TCP
+            requirements.append(NetworkRequirement(mode, machine_id, service_id=http))
 
         world = cast(dict[str, object], machine["world"])
         network = cast(dict[str, object], world["network"])

@@ -72,6 +72,21 @@ class ConfiguredNetworkFlowTests(unittest.TestCase):
         self.assertIsNone(inspect_network_flow(self.plan, _DIRECTED_FLOW | {"port": 8444})["shaping"])
         self.assertEqual(self.inspect("workstation-b", "10.40.10.2", "udp", DNS_PORT)["shaping"], _UNSHAPED)
 
+    def test_proxy_replaces_only_the_selected_source_service(self):
+        doc = self.plan.settings()
+        doc["version"] = 3
+        for machine in doc["machines"]:
+            machine.update(http_proxy=machine["id"] == "workstation-a", rate_bps=None)
+        self.plan = validate_network_environment(doc)
+        for machine, allowed, denied, mode, status in (
+            ("workstation-a", 3128, HTTP_PORT, "http-proxy", 200),
+            ("workstation-b", HTTP_PORT, 3128, "http", 503),
+        ):
+            self.assertEqual(self.inspect(machine, "10.40.10.3", "tcp", allowed)["decision"],
+                             {"kind": mode, "service": "offline-http", "status_code": status})
+            self.assertIsNone(self.inspect(machine, "10.40.10.3", "tcp", denied)["shaping"])
+            self.assertIsNone(self.inspect(machine, "10.40.10.3", "udp", allowed)["shaping"])
+
     def test_other_segment_frontends_and_outside_topology_are_denied(self):
         for destination, protocol, port in (
             ("10.40.20.2", "udp", DNS_PORT), ("10.40.20.3", "tcp", HTTP_PORT),

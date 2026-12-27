@@ -16,7 +16,7 @@ from .network_attribution import (
     NetworkEnvironmentBindings,
 )
 from .network_environment import NetworkEnvironmentPlan
-from .simulation import DNS_PORT, HTTP_PORT
+from .simulation import DNS_PORT, HTTP_PORT, HTTP_PROXY_PORT
 from .worlds import validate_world
 
 
@@ -48,6 +48,11 @@ class HttpService:
     service_id: str
     frontend_address: str
     status_code: Literal[200, 503]
+    proxy: bool = False
+
+    @property
+    def port(self) -> int:
+        return HTTP_PROXY_PORT if self.proxy else HTTP_PORT
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +133,7 @@ def _instance(environment: NetworkEnvironmentBindings) -> _InstancePolicy:
             http_options = cast(dict[str, object], network["http"])
             http = HttpService(
                 http_id, frontends[http_id, attachment.network_id], cast(Literal[200, 503], http_options["status_code"]),
+                proxy=machine.get("http_proxy") is True,
             )
         dns = None
         dns_id = cast(str | None, machine["dns"])
@@ -219,7 +225,7 @@ class NetworkPolicy:
             service = policy.dns
         elif policy.http is not None and (
             ingress.destination_address, ingress.protocol, ingress.destination_port,
-        ) == (policy.http.frontend_address, "tcp", HTTP_PORT):
+        ) == (policy.http.frontend_address, "tcp", policy.http.port):
             service = policy.http
         else:
             return None

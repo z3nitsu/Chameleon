@@ -21,7 +21,8 @@ def _permitted_decision(actual: NetworkDecision) -> dict[str, object]:
     if isinstance(service, DnsService):
         return {"kind": "dns", "service": service.service_id, "response": service.response, "answer_address": service.answer_address}
     if isinstance(service, HttpService):
-        return {"kind": "http", "service": service.service_id, "status_code": service.status_code}
+        return {"kind": "http-proxy" if service.proxy else "http", "service": service.service_id,
+                "status_code": service.status_code}
     raise ConfigurationError("The configured network policy returned an unsupported flow decision")
 
 

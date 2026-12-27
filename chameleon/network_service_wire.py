@@ -38,6 +38,16 @@ def http_response_bytes(status_code: int) -> bytes:
     return _HTTP_REPLIES[status_code]
 
 
+# This proxy has one local origin. Never parse an arbitrary URI or resolve a supplied host.
+PROXY_REQUEST = (
+    f"GET http://{FIXTURE_ZONE}{HTTP_TARGET} HTTP/1.1\r\nHost: {FIXTURE_ZONE}\r\nConnection: close\r\n\r\n"
+).encode("ascii")
+
+
+def proxy_response_bytes(status_code: int) -> bytes:
+    return http_response_bytes(status_code).replace(b"\r\n", b"\r\nVia: 1.1 chameleon\r\n", 1)
+
+
 def _canonical_ipv4(value: str | None) -> IPv4Address | None:
     if type(value) is not str or not 7 <= len(value) <= 15:
         return None

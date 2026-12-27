@@ -12,6 +12,7 @@ SIMULATOR_ADDRESS = "192.0.2.2"
 FIXTURE_ZONE = "fixture.test"
 DNS_PORT = 53
 HTTP_PORT = 8080
+HTTP_PROXY_PORT = 3128
 HTTP_BODY = "Chameleon fixture\n"
 HTTP_TARGET = "/fixture"
 HTTP_LOG_FORMAT = "chameleon_http_v1"

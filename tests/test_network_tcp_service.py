@@ -11,14 +11,16 @@ from unittest.mock import Mock, patch
 from chameleon import network_tcp_service
 from chameleon.network_ethernet_shaping import EthernetEgressShaper, EthernetShapingTimeout, ImpairmentObservation, SimulatedPacketLoss
 from chameleon.network_policy import NetworkImpairment
+from chameleon.network_service_wire import MAX_HTTP_REQUEST_BYTES
 from chameleon.network_tcp_service import TcpServicePort
 from chameleon.qemu_network_scope import require_qemu_network_scope
 from chameleon.qemu_stream_network import QemuFrameStreamError
-from chameleon.simulation import DNS_PORT, HTTP_PORT
+from chameleon.simulation import DNS_PORT, HTTP_PORT, HTTP_PROXY_PORT
 from chameleon.simulator_http import build_http_readiness_request, verify_http_readiness_reply
 from test_network_dns_port import OTHER_MAC, QUESTION, arp_request, checksum, packed
 from test_network_peer_port import ports_for
 from test_network_policy import BROKEN, DNS_FRONTEND, DNS_ONLY, GHOST, HTTP_FRONTEND, SLOW, machine_settings, policy_fixture
+from test_network_service_dispatch import PROXY_REQUEST, proxy_policy, proxy_reply
 from test_network_tcp_peer import ACK, CLIENT_ISN, CLIENT_PORT, PSH, RST, SYN, _pseudo_header, tcp_peer_frame
 from test_qemu_dns_environment import without_shaping
 
@@ -46,18 +48,18 @@ class NetworkTcpServiceTests(unittest.TestCase):
     def address(self, machine):
         return machine_settings(self.environment, machine)["address"]
 
-    def frame(self, machine, *, http=False, **overrides):
+    def frame(self, machine, *, http=False, http_port=HTTP_PORT, **overrides):
         port = self.ports[machine]
         options = dict(source=self.address(machine), target=HTTP_FRONTEND if http else DNS_FRONTEND,
                        source_mac=port.guest_mac, destination_mac=port.frontend_mac, source_port=CLIENT_PORT,
-                       destination_port=HTTP_PORT if http else DNS_PORT, sequence=CLIENT_ISN,
+                       destination_port=http_port if http else DNS_PORT, sequence=CLIENT_ISN,
                        acknowledgment=0, flags=SYN)
         return tcp_peer_frame(**(options | overrides))
 
     def forward(self, endpoint, machine, *, http=False, **overrides):
         return endpoint.forward(self.frame(machine, http=http, **overrides), deadline=self.deadline, write=self.write)
 
-    def inspect(self, reply, machine, *, http=False, client_port=CLIENT_PORT):
+    def inspect(self, reply, machine, *, http=False, http_port=HTTP_PORT, client_port=CLIENT_PORT):
         self.assertIsNotNone(reply)
         self.assertEqual(reply.kind, "tcp-service")
         self.assertEqual(reply.decision.source.machine_id, machine)
@@ -78,15 +80,15 @@ class NetworkTcpServiceTests(unittest.TestCase):
         tcp = wire[34:34 + tcp_length]
         self.assertEqual(checksum(_pseudo_header(source, target, tcp_length) + tcp), 0)
         source_port, destination_port, sequence, acknowledgment, offset, flags = unpack_from("!HHIIBB", tcp)
-        self.assertEqual((source_port, destination_port), (HTTP_PORT if http else DNS_PORT, client_port))
+        self.assertEqual((source_port, destination_port), (http_port if http else DNS_PORT, client_port))
         return SentSegment(sequence, acknowledgment, flags, tcp[(offset >> 4) * 4:])
 
-    def handshake(self, endpoint, machine, *, http=False, client_port=CLIENT_PORT):
-        syn = self.forward(endpoint, machine, http=http, source_port=client_port)
-        observed = self.inspect(syn, machine, http=http, client_port=client_port)
+    def handshake(self, endpoint, machine, *, http=False, http_port=HTTP_PORT, client_port=CLIENT_PORT):
+        syn = self.forward(endpoint, machine, http=http, http_port=http_port, source_port=client_port)
+        observed = self.inspect(syn, machine, http=http, http_port=http_port, client_port=client_port)
         self.assertEqual((observed.flags, observed.acknowledgment, observed.payload), (SYN | ACK, CLIENT_ISN + 1, b""))
         next_sequence = (observed.sequence + 1) % 2**32
-        self.assertIsNone(self.forward(endpoint, machine, http=http, source_port=client_port,
+        self.assertIsNone(self.forward(endpoint, machine, http=http, http_port=http_port, source_port=client_port,
                                        sequence=CLIENT_ISN + 1, acknowledgment=next_sequence, flags=ACK))
         return next_sequence
 
@@ -132,6 +134,47 @@ class NetworkTcpServiceTests(unittest.TestCase):
                 self.assertEqual(complete.flags & (ACK | FIN), ACK | FIN)
                 self.assertEqual(complete.acknowledgment, CLIENT_ISN + 1 + len(HTTP_REQUEST))
                 verify_http_readiness_reply(complete.payload, expected_status=status)
+
+    def test_proxy_answers_arp_and_split_requests_only_on_the_enrolled_port(self):
+        self.policy, self.environment = proxy_policy(self.environment, self.independent)
+        proxy = dict(http=True, http_port=HTTP_PROXY_PORT)
+        for machine, status in ((GHOST, 200), (BROKEN, 503)):
+            with self.subTest(machine=machine):
+                port = self.ports[machine]
+                endpoint = TcpServicePort(self.policy, port, max_connections=1)
+                arp = arp_request(source=self.address(machine), target=HTTP_FRONTEND,
+                                  source_mac=port.guest_mac, sender_mac=port.guest_mac)
+                answer = endpoint.forward(arp, deadline=self.deadline, write=self.write)
+                self.assertEqual(answer.kind, "arp")
+                self.write.assert_called_with(port, answer.frame, self.deadline)
+                self.write.reset_mock()
+                self.assertIsNone(self.forward(endpoint, machine, http=True))
+                self.write.assert_not_called()
+                ack = self.handshake(endpoint, machine, **proxy)
+                position = 0
+                for end in (10, len(PROXY_REQUEST) - 1, len(PROXY_REQUEST)):
+                    reply = self.request(endpoint, machine, PROXY_REQUEST[position:end],
+                                         acknowledgment=ack, position=position, **proxy)
+                    observed = self.inspect(reply, machine, **proxy)
+                    self.assertEqual((observed.sequence, observed.acknowledgment), (ack, CLIENT_ISN + 1 + end))
+                    if end < len(PROXY_REQUEST):
+                        self.assertEqual((observed.flags, observed.payload), (ACK, b""))
+                    else:
+                        self.assertEqual((observed.flags, observed.payload), (PSH | ACK | FIN, proxy_reply(status)))
+                    position = end
+
+    def test_proxy_resets_invalid_requests_without_using_the_direct_service(self):
+        self.policy, self.environment = proxy_policy(self.environment, self.independent)
+        proxy = dict(http=True, http_port=HTTP_PROXY_PORT)
+        endpoint = TcpServicePort(self.policy, self.ports[GHOST], max_connections=1)
+        for request in (HTTP_REQUEST, PROXY_REQUEST * 2, b"x" * (MAX_HTTP_REQUEST_BYTES + 1)):
+            with self.subTest(length=len(request)):
+                ack = self.handshake(endpoint, GHOST, **proxy)
+                self.write.reset_mock()
+                rejected = self.request(endpoint, GHOST, request, acknowledgment=ack, **proxy)
+                reset = self.inspect(rejected, GHOST, **proxy)
+                self.assertEqual((reset.flags, reset.payload), (RST | ACK, b""))
+                self.write.assert_called_once()
 
     def test_does_not_answer_disabled_foreign_spoofed_peer_or_unauthorized_destinations(self):
         endpoint = TcpServicePort(self.policy, self.ports[GHOST])

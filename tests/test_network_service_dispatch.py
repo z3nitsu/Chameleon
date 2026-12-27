@@ -10,9 +10,11 @@ from struct import unpack_from
 from threading import Barrier
 import unittest
 
-from chameleon.network_service_dispatch import respond_to_network_service, serve_network_service
-from chameleon.network_service_wire import MAX_DNS_REQUEST_BYTES
-from chameleon.simulation import DNS_PORT, HTTP_PORT
+from chameleon.network_environment import validate_network_environment
+from chameleon.network_policy import NetworkPolicy
+from chameleon.network_service_dispatch import classify_tcp_service_request, respond_to_network_service, serve_network_service
+from chameleon.network_service_wire import MAX_DNS_REQUEST_BYTES, MAX_HTTP_REQUEST_BYTES
+from chameleon.simulation import DNS_PORT, HTTP_PORT, HTTP_PROXY_PORT
 from chameleon.simulator_dns import build_dns_readiness_query
 from chameleon.simulator_http import build_http_readiness_request, verify_http_readiness_reply
 from test_network_policy import BROKEN, DNS_FRONTEND, DNS_ONLY, FINANCE, GHOST, HTTP_FRONTEND, SLOW, ingress_for, policy_fixture
@@ -21,6 +23,22 @@ from test_network_policy import BROKEN, DNS_FRONTEND, DNS_ONLY, FINANCE, GHOST, 
 TRANSACTION = 0xA257
 DNS_QUERY = build_dns_readiness_query(TRANSACTION)
 HTTP_REQUEST = build_http_readiness_request()
+PROXY_REQUEST = b"GET http://fixture.test/fixture HTTP/1.1\r\nHost: fixture.test\r\nConnection: close\r\n\r\n"
+
+
+def proxy_policy(primary, separate):
+    document = primary.plan.settings()
+    document["version"] = 3
+    for machine in document["machines"]:
+        machine.update(rate_bps=None, http_proxy=machine["id"] in (GHOST, BROKEN))
+    primary = replace(primary, plan=validate_network_environment(document))
+    return NetworkPolicy((primary, separate)), primary
+
+
+def proxy_reply(status):
+    line = {200: b"200 OK", 503: b"503 Service Unavailable"}[status]
+    return (b"HTTP/1.1 " + line + b"\r\nVia: 1.1 chameleon\r\nContent-Type: text/plain\r\n"
+            b"Content-Length: 18\r\nConnection: close\r\n\r\nChameleon fixture\n")
 
 
 def receive_exact(channel, size):
@@ -60,6 +78,52 @@ class NetworkServiceDispatchTests(unittest.TestCase):
         self.assertEqual(unpack_from("!6H", broken.reply), (TRANSACTION, 0x8403, 1, 0, 0, 0))
         self.assertEqual(broken.reply[12:], DNS_QUERY[12:])
         self.assertNotEqual(broken.decision.world_sha256, ghost.decision.world_sha256)
+
+    def test_proxy_is_selected_by_machine_and_group_before_reading_the_request(self):
+        policy, primary = proxy_policy(self.primary, self.separate)
+        self.assertEqual((HTTP_PORT, HTTP_PROXY_PORT), (8080, 3128))
+        for machine, status in ((GHOST, 200), (BROKEN, 503)):
+            with self.subTest(machine=machine):
+                proxy = ingress_for(primary, machine, HTTP_FRONTEND, "tcp", HTTP_PROXY_PORT)
+                exchange = respond_to_network_service(policy, proxy, PROXY_REQUEST)
+                self.assertEqual(exchange.reply, proxy_reply(status))
+                self.assertEqual(exchange.decision.source.instance_id, primary.instance_id)
+                self.assertEqual(exchange.decision.environment_sha256, primary.plan.sha256)
+                self.assertIsNone(policy.decide(replace(proxy, destination_port=HTTP_PORT)))
+                self.assertIsNone(policy.decide(replace(proxy, protocol="udp")))
+                direct = ingress_for(self.separate, machine, HTTP_FRONTEND, "tcp", HTTP_PORT)
+                self.assertEqual(direct.source_address, proxy.source_address)
+                self.assertIsNone(policy.decide(replace(direct, destination_port=HTTP_PROXY_PORT)))
+                self.assertIsNone(respond_to_network_service(policy, direct, PROXY_REQUEST))
+                ordinary = respond_to_network_service(policy, direct, HTTP_REQUEST)
+                verify_http_readiness_reply(ordinary.reply, expected_status=status)
+                self.assertNotIn(b"Via:", ordinary.reply)
+        # A different machine on the same segment still uses direct HTTP.
+        direct = ingress_for(primary, SLOW, HTTP_FRONTEND, "tcp", HTTP_PORT)
+        self.assertIsNone(policy.decide(replace(direct, destination_port=HTTP_PROXY_PORT)))
+        verify_http_readiness_reply(respond_to_network_service(policy, direct, HTTP_REQUEST).reply, expected_status=200)
+
+    def test_proxy_accepts_only_the_exact_absolute_fixture_request(self):
+        policy, primary = proxy_policy(self.primary, self.separate)
+        ingress = ingress_for(primary, GHOST, HTTP_FRONTEND, "tcp", HTTP_PROXY_PORT)
+        decision = policy.decide(ingress)
+        for boundary in (1, 10, len(PROXY_REQUEST) - 1):
+            self.assertEqual(classify_tcp_service_request(decision, PROXY_REQUEST[:boundary]), ("more", None))
+        self.assertEqual(classify_tcp_service_request(decision, PROXY_REQUEST), ("complete", proxy_reply(200)))
+        for request in (
+            HTTP_REQUEST, b"CONNECT fixture.test:443 HTTP/1.1\r\nHost: fixture.test\r\n\r\n",
+            PROXY_REQUEST.replace(b"http://", b"https://"),
+            PROXY_REQUEST.replace(b"//fixture.test", b"//other.invalid"),
+            PROXY_REQUEST.replace(b"//fixture.test", b"//fixture.test:80"),
+            PROXY_REQUEST.replace(b"Host: fixture.test", b"Host: other.invalid"),
+            PROXY_REQUEST.replace(b"Host:", b"host:"),
+            PROXY_REQUEST.replace(b"/fixture HTTP", b"/fixture?x HTTP"),
+            PROXY_REQUEST.replace(b"Connection:", b"X-Test: 1\r\nConnection:"),
+            PROXY_REQUEST + b"x", PROXY_REQUEST * 2, b"x" * (MAX_HTTP_REQUEST_BYTES + 1),
+        ):
+            with self.subTest(request=request[:100]):
+                self.assertIsNone(respond_to_network_service(policy, ingress, request))
+                self.assertEqual(classify_tcp_service_request(decision, request), ("invalid", None))
 
     def test_denies_untrusted_ingress_peer_payload_and_out_of_profile_application_messages(self):
         http = self._http_ingress(GHOST)

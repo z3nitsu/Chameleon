@@ -175,11 +175,18 @@ function BandwidthField({ machine, update }: { machine: TopologyMachine; update:
   );
 }
 
+export function hasHttpFrontend(machine: TopologyMachine, services: readonly TopologyService[]) {
+  return machine.network !== null && machine.world.network.http.enabled && machine.http !== null &&
+    services.some(service => service.id === machine.http && service.kind === 'http' &&
+      service.frontends.some(frontend => frontend.network === machine.network));
+}
+
 function MachineFields({ machine, networks, services, referenced, update }: {
   machine: TopologyMachine; networks: readonly string[]; services: readonly TopologyService[];
   referenced: boolean; update: (next: TopologyMachine) => void;
 }) {
   const { world } = machine;
+  const proxyHint = useId();
   const connected = world.name !== 'blackout';
   const shaping = world.name === 'custom' || world.name === 'slow-internet';
   const options = world.network;
@@ -247,6 +254,16 @@ function MachineFields({ machine, networks, services, referenced, update }: {
       <ReferenceField label="HTTP service" selection={machine.http} choices={choices('http')}
         disabled={!options.http.enabled}
         placeholder={options.http.enabled ? 'Choose an HTTP service' : 'Disabled'} choose={http => update({ ...machine, http: http || null })} />
+      {hasHttpFrontend(machine, services) && (
+        <div className="field">
+          <label>
+            <input type="checkbox" checked={machine.http_proxy === true} aria-describedby={proxyHint}
+              onChange={event => update({ ...machine, http_proxy: event.currentTarget.checked })} />
+            {' '}Simulated HTTP proxy
+          </label>
+          <span className="subtle" id={proxyHint}>Replaces TCP 8080 with 3128 for this machine. No forwarding.</span>
+        </div>
+      )}
       {shaping && (
         <>
           <NumberField label="Delay (ms)" value={options.latency_ms ?? 0} min={0} max={2000}

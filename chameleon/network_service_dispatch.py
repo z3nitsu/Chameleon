@@ -10,7 +10,9 @@ from time import monotonic
 from typing import Literal
 
 from .network_policy import DnsService, HttpService, NetworkDecision, NetworkIngress, NetworkPolicy
-from .network_service_wire import MAX_DNS_REQUEST_BYTES, MAX_HTTP_REQUEST_BYTES, dns_reply, http_reply
+from .network_service_wire import (
+    MAX_DNS_REQUEST_BYTES, MAX_HTTP_REQUEST_BYTES, PROXY_REQUEST, dns_reply, http_reply, proxy_response_bytes,
+)
 
 
 _OVERSIZED_DATAGRAM = {errno.EMSGSIZE, getattr(errno, "WSAEMSGSIZE", errno.EMSGSIZE)}
@@ -29,7 +31,12 @@ def _respond(decision: NetworkDecision, payload: bytes) -> NetworkServiceExchang
     if isinstance(service, DnsService):
         reply = dns_reply(payload, response=service.response, answer_address=service.answer_address)
     elif isinstance(service, HttpService):
-        reply = http_reply(payload, status_code=service.status_code, frontend_address=service.frontend_address)
+        if service.proxy:
+            if type(payload) is not bytes or payload != PROXY_REQUEST:
+                return None
+            reply = proxy_response_bytes(service.status_code)
+        else:
+            reply = http_reply(payload, status_code=service.status_code, frontend_address=service.frontend_address)
     else:
         return None
     return None if reply is None else NetworkServiceExchange(decision, reply)
