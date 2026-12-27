@@ -26,7 +26,7 @@ from test_application_worlds import world_console
 import test_shared_campaign
 
 
-def standalone_fixture(primary: Path, output: Path) -> tuple[str, str]:
+def standalone_fixture(primary: Path, output: Path, *, reverse_ids: bool = False) -> tuple[str, str]:
     """Populate empty test roots without dispatch or Linux publication locks. Return plan and index pins."""
     def publish(name, data):
         with (output / name).open("xb") as stream:
@@ -41,10 +41,15 @@ def standalone_fixture(primary: Path, output: Path) -> tuple[str, str]:
     runs, cohorts = [], []
     for world in worlds:
         settings = plan_settings(world)
-        raw = world_console(world)
         cohort = []
-        for _ in range(plan["repeat"]):
-            bundle = write_bundle(primary, raw, **settings)
+        for repetition in range(plan["repeat"]):
+            raw = world_console(world)
+            run_id = None
+            if reverse_ids:
+                # Keep each finding stable but make its source bytes distinguishable across repeats.
+                run_id = "dcba"[len(runs)] * 32
+                raw = raw.replace(b"DNS 12 ", f"DNS {11 + repetition} ".encode("ascii"))
+            bundle = write_bundle(primary, raw, run_id=run_id, **settings)
             cohort.append(bundle)
             run = bundle.manifest.run.experiment_id
             receipt = journal(raw, run_id=run, **settings)["receipt.json"]
@@ -127,6 +132,22 @@ class CampaignResearchTests(unittest.TestCase):
 
     def api(self, pin):
         return ResearchAPI(self.primary, campaign_root=self.output, campaign_plan_sha256=pin)
+
+    def test_verified_session_order_can_differ_from_finding_order(self):
+        pin, digest = standalone_fixture(self.primary, self.output, reverse_ids=True)
+        sessions = self.api(pin).verify_campaign(digest)["sessions"]
+        report = json.loads((self.output / "comparison-broken-internet.json").read_bytes())
+        finding = next(row for row in report["findings"] if row["event_type"] == "dns-query")
+        for side, pair in (("baseline", sessions[:2]), ("candidate", sessions[2:])):
+            members = [session["members"][0] for session in pair]
+            rows = finding[side]["runs"]
+            self.assertEqual([m["run_id"] for m in members], [row["experiment_id"] for row in reversed(rows)])
+            spans = []
+            for row in rows:
+                raw = (self.primary / row["experiment_id"] / "artifact-application-console.raw").read_bytes()
+                ref = row["references"][0]["raw_ref"]
+                spans.append(raw[ref["offset"]:ref["offset"] + ref["length"]])
+            self.assertNotEqual(*spans)
 
     def test_optional_enrollment_requires_separate_root_and_plan_pin(self):
         api = ResearchAPI(self.primary)
@@ -252,6 +273,8 @@ class CampaignResearchTests(unittest.TestCase):
                 with self.subTest(pin=invalid), self.assertRaises(ResearchAPIError):
                     api.verify_campaign(invalid)
             verified = api.verify_campaign(digest)
+            self.assertNotIn("index_json", status)
+            self.assertEqual(verified["index_json"].encode("ascii"), (self.output / "campaign.json").read_bytes())
             self.assertTrue(verified["configured"])
             self.assertEqual(verified["phase"], "verified")
             self.assertEqual(len(verified["comparisons"]), 1)
@@ -305,6 +328,7 @@ class CampaignResearchTests(unittest.TestCase):
             for member in session["members"]:
                 self.assertNotIn("observations", member)
         result = api.verify_campaign(digest)
+        self.assertEqual(result["index_json"].encode("ascii"), (self.output / "campaign.json").read_bytes())
         self.assertEqual(result["layer"], "packet")
         self.assertEqual(len(result["comparisons"]), 2)
         for session in result["sessions"]:

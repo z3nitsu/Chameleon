@@ -42,9 +42,49 @@ async function checkPicker(page, button, comparisons) {
   }
 }
 
+async function checkCampaignBinding(page, button, text, pin, shared) {
+  const digest = page.getByLabel('Campaign SHA-256', { exact: true });
+  const rejection = text('Campaign order or evidence differs from the pinned index.');
+  for (const change of shared ? ['sessions', 'counter'] : ['manifest', 'members', 'whitespace']) {
+    await page.route('**/api/v1/campaign/verify', async route => {
+      const response = await route.fetch();
+      const record = await response.json();
+      assert.equal(createHash('sha256').update(record.index_json).digest('hex'), pin);
+      const [first, second] = record.sessions;
+      assert.equal(first.group, second.group);
+      if (change === 'sessions') {
+        assert.notEqual(first.session, second.session);
+        [first.session, second.session] = [second.session, first.session];
+      } else if (change === 'members') {
+        [first.members, second.members] = [second.members, first.members];
+      } else if (change === 'counter') {
+        first.members[0].observations.responses_written++;
+      } else if (change === 'manifest') {
+        const [a, b] = [first.members[0], second.members[0]];
+        assert.notEqual(a.manifest_sha256, b.manifest_sha256);
+        [a.manifest_sha256, b.manifest_sha256] = [b.manifest_sha256, a.manifest_sha256];
+      } else {
+        record.index_json += ' ';
+      }
+      await route.fulfill({ response, json: record });
+    }, { times: 1 });
+    await digest.fill('');
+    await rejection.waitFor({ state: 'hidden' });
+    await digest.fill(pin);
+    await button('Verify campaign').click();
+    await rejection.waitFor();
+    await text('Published · unverified').waitFor();
+    assert.equal(await text('Verified snapshot').count(), 0, change);
+    assert.equal(await page.locator('.campaign-monitor .campaign-comparisons, .campaign-monitor .compare-observations').count(), 0, change);
+    assert.equal(await button('Export report JSON').count(), 0, change);
+    assert.equal(await page.getByRole('region', { name: 'Selected evidence' }).count(), 0, change);
+  }
+}
+
 async function checkShared(page, button, text, output, pin, kind) {
   await text('Published · unverified').waitFor();
   assert.equal(await text('Requests 1 · TLS starts 1').count(), 0);
+  if (kind === 'shared') await checkCampaignBinding(page, button, text, pin, true);
   await page.getByLabel('Campaign SHA-256', { exact: true }).fill(pin);
   await button('Verify campaign').click();
   await text('Verified snapshot').waitFor();
@@ -87,6 +127,8 @@ sys.path.insert(0, 'tests')
 from test_campaign_research import standalone_fixture, shared_fixture
 build = standalone_fixture if sys.argv[3] == 'standalone' else shared_fixture
 options = dict(machines=("alpha", "beta", "delta", "gamma"), group_count=3) if sys.argv[3] == 'roster' else {}
+if sys.argv[3] == 'standalone':
+    options['reverse_ids'] = True
 print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
 `, evidence, kind === 'standalone' ? pending : output, kind], { ...pythonOptions, encoding: 'utf8', timeout: 15000 });
   assert.equal(fixture.status, 0, fixture.error?.message ?? fixture.stderr);
@@ -151,6 +193,7 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     await verify.click();
     await page.locator('.campaign-monitor [role=alert]').waitFor();
     assert.equal(await text('Cross-world comparisons').count(), 0);
+    await checkCampaignBinding(page, button, text, pin, false);
     await digest.fill(pin);
     await verify.click();
     await text('Verified snapshot').waitFor();
@@ -171,7 +214,32 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     const [download] = await Promise.all([page.waitForEvent('download'), button('Export report JSON').click()]);
     const exported = await readFile(await download.path());
     assert.equal(createHash('sha256').update(exported).digest('hex'), expected);
-    const reference = JSON.parse(exported).findings[0].baseline.runs[0].references[0];
+    const { findings } = JSON.parse(exported);
+    const findingIndex = findings.findIndex(item => item.event_type === 'dns-query');
+    assert.ok(findingIndex >= 0);
+    const finding = findings[findingIndex];
+    const runs = JSON.parse(await readFile(join(output, 'campaign.json'), 'utf8')).runs;
+    const monitor = page.locator('.campaign-monitor');
+    await monitor.locator('.compare-finding-list button').nth(findingIndex).click();
+    const observations = monitor.locator('.compare-finding-detail .compare-observations > li');
+    assert.equal(await observations.count(), 4);
+    for (const [index, member] of runs.entries()) {
+      const cohort = index < 2 ? finding.baseline : finding.candidate;
+      const expectedRow = cohort.runs.find(row => row.experiment_id === member.run_id);
+      assert.ok(expectedRow);
+      assert.notEqual(cohort.runs[index % 2].experiment_id, member.run_id);
+      const row = observations.nth(index);
+      const label = `Session ${index + 1} · Repetition ${index % 2 + 1} · application`;
+      await row.getByText(label, { exact: true }).waitFor();
+      await row.getByText(member.run_id, { exact: true }).waitFor();
+      const status = expectedRow.status.replaceAll('-', ' ');
+      const count = expectedRow.observed_count === null ? 'count unknown'
+        : `${expectedRow.observed_count} recorded${expectedRow.count_complete ? '' : ' · incomplete count'}`;
+      await row.getByText(`${status} · ${count}`, { exact: true }).waitFor();
+    }
+    // Session 3 is the second run in the report's candidate cohort.
+    const run = runs[2];
+    const reference = finding.candidate.runs.find(row => row.experiment_id === run.run_id).references[0];
     if (process.env.CHAMELEON_CAMPAIGN_SCREENSHOT) {
       await page.screenshot({ path: process.env.CHAMELEON_CAMPAIGN_SCREENSHOT });
     }
@@ -179,12 +247,10 @@ print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))
     await page.locator('.campaign-member summary').first().click();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     const raw = page.waitForResponse(response => /\/events\/[^/]+\/raw$/.test(new URL(response.url()).pathname));
-    await page.locator('.campaign-monitor .compare-finding-detail button[title]').first().click();
+    await observations.nth(2).locator('button[title]').first().click();
     const response = await raw;
     assert.equal(response.status(), 200);
     const url = new URL(response.url());
-    const runs = JSON.parse(await readFile(join(output, 'campaign.json'), 'utf8')).runs;
-    const run = runs.find(item => item.run_id === reference.experiment_id);
     assert.equal(url.pathname, `/api/v1/runs/${reference.experiment_id}/events/${reference.event_id}/raw`);
     assert.equal(url.searchParams.get('manifest_sha256'), run.manifest_sha256);
     assert.equal(url.searchParams.get('source'), 'primary');

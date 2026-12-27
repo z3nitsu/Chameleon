@@ -116,6 +116,9 @@ class CampaignReader:
                 comparisons.append({"machine": item.get("machine", "application"), "baseline_group": 1,
                                     "candidate_group": candidate, "report_sha256": item["report_sha256"]})
             header["campaign_sha256"] = digest
+            # Send only the recreated, byte-verified, path-free index. Comparison
+            # cohorts are ID-sorted and cannot prove the original repetition order.
+            header["index_json"] = frozen.decode("ascii")
         records = (read_checkpoints(output, shared, len(plans) * repeat) if index is None
                    else index["sessions" if shared else "runs"])
         sessions = sessions_for_plan(plans, repeat, shared, records, verified=index is not None)

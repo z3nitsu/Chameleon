@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { isDigest, type CampaignMember, type CampaignStatus, type CampaignSummary,
   type ComparisonReport, type ReportDocument, type ResearchClient } from './api';
 import { CampaignEditor } from './CampaignEditor';
-import { ComparisonResults } from './CompareWorkspace';
+import { ComparisonResults, type CampaignPosition } from './CompareWorkspace';
 import { downloadReport } from './downloadReport';
 import type { PinnedEvidenceSelection } from './RunWorkspace';
 import './campaign-workspace.css';
@@ -180,14 +180,18 @@ function ComparisonPicker({ record, reset, inspect }: {
 
 function Comparisons({ client, record, onEvidence }: Pick<Props, 'client' | 'onEvidence'> & { record: CampaignSummary }) {
   const [pair, setPair] = useState<Pair | null>(null);
-  const [document, setDocument] = useState<ReportDocument<ComparisonReport>>();
+  const [verified, setVerified] = useState<{
+    document: ReportDocument<ComparisonReport>;
+    positions: ReadonlyMap<string, CampaignPosition>;
+  }>();
+  const document = verified?.document;
   const [error, setError] = useState('');
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
 
   function reset() {
     request.current?.abort();
-    setDocument(undefined);
+    setVerified(undefined);
     setPair(null);
     setError('');
   }
@@ -197,21 +201,32 @@ function Comparisons({ client, record, onEvidence }: Pick<Props, 'client' | 'onE
     const controller = new AbortController();
     request.current = controller;
     setPair(selection);
-    const members = (group: number) => record.sessions.filter(s => s.group === group)
-      .flatMap(s => s.members.filter(m => m.machine === selection.machine));
-    const baseline = members(1);
-    const candidate = members(selection.candidate_group);
-    const ids = (cohort: CampaignMember[]) => cohort.map(m => m.run_id!);
-    const matches = (cohort: CampaignMember[], rows: ComparisonReport['baseline']['runs']) =>
-      rows.length === record.repeat && cohort.length === rows.length && cohort.every(member =>
-        rows.some(row => row.experiment_id === member.run_id && row.manifest_sha256 === member.manifest_sha256));
+    const cohort = (group: number) => record.sessions.filter(s => s.group === group)
+      .map(s => ({ session: s, member: s.members.find(m => m.machine === selection.machine)! }));
+    const baseline = cohort(selection.baseline_group);
+    const candidate = cohort(selection.candidate_group);
+    const ids = (rows: typeof baseline) => rows.map(({ member }) => member.run_id!);
     try {
       const result = await client.compare(ids(baseline), ids(candidate), controller.signal);
+      const positions = new Map<string, CampaignPosition>();
+      const network = result.report.application_network;
+      const matches = (scheduled: typeof baseline, runs: ComparisonReport['baseline']['runs']) =>
+        runs.length === record.repeat && scheduled.length === runs.length && scheduled.every(({ session, member }, index) => {
+          const run = runs.find(row => row.experiment_id === member.run_id);
+          if (!run || run.manifest_sha256 !== member.manifest_sha256 || positions.has(run.experiment_id)) return false;
+          if (network) {
+            const row = network.runs.find(row => row.experiment_id === run.experiment_id);
+            if (record.kind !== 'shared' || network.machine !== member.machine || network.layer !== record.layer
+              || !row || row.session !== session.session || row.group_sha256 !== record.groups[session.group - 1].plan_sha256) return false;
+          }
+          positions.set(run.experiment_id, { session: session.number, repetition: index + 1, machine: member.machine });
+          return true;
+        });
       if (result.sha256 !== selection.report_sha256 || !matches(baseline, result.report.baseline.runs)
         || !matches(candidate, result.report.candidate.runs)) {
         throw new Error('The recomputed report differs from the verified campaign.');
       }
-      if (!controller.signal.aborted) setDocument(result);
+      if (!controller.signal.aborted) setVerified({ document: result, positions });
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Comparison failed.');
     }
@@ -244,7 +259,7 @@ function Comparisons({ client, record, onEvidence }: Pick<Props, 'client' | 'onE
       {document && <p>Verified report <code>{document.sha256}</code></p>}
     </section>
     {document && <ComparisonResults key={document.sha256} client={client} report={document.report}
-      candidateSource="primary" onEvidence={openEvidence} onExport={() => downloadReport(document, 'comparison')} />}
+      positions={verified.positions} candidateSource="primary" onEvidence={openEvidence} onExport={() => downloadReport(document, 'comparison')} />}
   </div>;
 }
 

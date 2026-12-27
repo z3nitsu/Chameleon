@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { startupReport, type StartupReport } from './startupEvidence';
+import { matchesCampaignIndex } from './campaignIndex';
 import { validComparisonFindings, validHttpOutage, validOutageWorld } from './comparisonFindings';
 import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
 import { appendFilePage, FILE_PAGE_SIZE, type FileActivity, type FileActivityPage } from './fileActivity';
@@ -2303,8 +2304,19 @@ export class ResearchClient {
 
   async verifyCampaign(pin: string, signal?: AbortSignal): Promise<CampaignSummary> {
     if (!isDigest(pin)) throw new ResearchError('invalid_request', 'Use a lowercase campaign SHA-256.');
-    const result = await this.request<CampaignSummary>('/campaign/verify', signal, JSON.stringify({ campaign_sha256: pin }));
+    const response = await this.send('/campaign/verify', signal, JSON.stringify({ campaign_sha256: pin }));
+    // Reserve space for the summary and a quoted, at most 2 MiB canonical index.
+    const bytes = await readResponseBytes(response, 6 * 1024 * 1024, 'campaign verification', signal);
+    const data = decodeJsonBytes(bytes);
+    if (!response.ok) throw responseError(response, data);
+    if (!data || typeof data !== 'object') throw new ResearchError('response', 'Invalid campaign verification response.');
+    const { index_json: raw, ...result } = data as CampaignSummary & { index_json?: string };
     if (!validCampaign(result, pin)) throw new ResearchError('response', 'Invalid campaign verification response.');
+    if (typeof raw !== 'string' || raw.length > 2 * 1024 * 1024
+      || await sha256Hex(new TextEncoder().encode(raw), 'This browser cannot hash the campaign index.', signal) !== pin
+      || !matchesCampaignIndex(result, decode(raw))) {
+      throw new ResearchError('response', 'Campaign order or evidence differs from the pinned index.');
+    }
     return result;
   }
 

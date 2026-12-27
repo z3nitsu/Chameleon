@@ -19,6 +19,12 @@ interface CompareWorkspaceProps {
   onOpenWorld: (selection: RecordedWorldSelection) => void;
 }
 
+export interface CampaignPosition {
+  session: number;
+  repetition: number;
+  machine: string;
+}
+
 type Finding = ComparisonReport["findings"][number];
 type Scope = ComparisonReport["scopes"][number];
 type ResultRun = ComparisonReport["baseline"]["runs"][number];
@@ -282,11 +288,14 @@ function References({ references, omitted, onEvidence }: {
   );
 }
 
-function CohortFinding({ role, cohort, onEvidence }: {
+function CohortFinding({ role, cohort, onEvidence, positions }: {
+  positions?: ReadonlyMap<string, CampaignPosition>;
   role: Role;
   cohort: Finding["baseline"];
   onEvidence: EvidenceHandler;
 }) {
+  const observations = cohort.runs.map(run => ({ run, position: positions?.get(run.experiment_id) }));
+  if (positions) observations.sort((a, b) => a.position!.session - b.position!.session);
   const segments = [
     { name: "Observed", count: cohort.observed_runs, style: "observed" },
     { name: "Observed absence", count: cohort.observed_absence_runs, style: "absent" },
@@ -311,8 +320,9 @@ function CohortFinding({ role, cohort, onEvidence }: {
           ` · ${cohort.observed_count_variability ? "complete counts varied" : "complete counts matched"}`}
       </p>
       <ul className="compare-observations">
-        {cohort.runs.map((run) => (
+        {observations.map(({ run, position }) => (
           <li key={run.experiment_id}>
+            {position && <p><strong>Session {position.session} · Repetition {position.repetition} · {position.machine}</strong></p>}
             <code className="mono">{run.experiment_id}</code>
             <p>{readable(run.status)}
               {run.observed_count === null ? " · count unknown" : ` · ${run.observed_count} recorded`}
@@ -531,7 +541,8 @@ function matchesStrictMetadata(report: ComparisonReport, selected: Record<Role, 
   });
 }
 
-export function ComparisonResults({ client, report, candidateSource, onEvidence: openEvidence, onExport }: {
+export function ComparisonResults({ client, report, candidateSource, onEvidence: openEvidence, onExport, positions }: {
+  positions?: ReadonlyMap<string, CampaignPosition>;
   client: ResearchClient;
   report: ComparisonReport;
   candidateSource: EvidenceSource;
@@ -645,7 +656,7 @@ export function ComparisonResults({ client, report, candidateSource, onEvidence:
                   onEvidence={evidenceFor(active.finding)} onTimeline={showTimeline} reasonText={reasonText} />
               ) : (
                 <div className="compare-two-columns">
-                  {ROLES.map((role) => <CohortFinding key={role} role={role} cohort={active.finding[role]} onEvidence={evidenceFor(active.finding)} />)}
+                  {ROLES.map((role) => <CohortFinding key={role} role={role} cohort={active.finding[role]} positions={positions} onEvidence={evidenceFor(active.finding)} />)}
                 </div>
               )}
             </div>
