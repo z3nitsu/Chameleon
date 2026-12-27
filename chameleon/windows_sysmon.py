@@ -9,7 +9,7 @@ import re
 from xml.etree.ElementTree import Element, TreeBuilder
 from xml.parsers import expat
 
-from .events import MAX_PID, Event, EventType
+from .events import MAX_PID, Event, EventType, ProcessStart
 from .evidence_manifest import (
     MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS, SYSMON_COLLECTOR, WINDOWS_TRACE, EvidenceError,
 )
@@ -123,6 +123,36 @@ def parse_sysmon(
     return events
 
 
+def _check_invocation(fields: dict[str, str], invocation: dict[str, str]) -> None:
+    if any(fields.get(name) != invocation[name] for name in ("Image", "CommandLine", "CurrentDirectory")):
+        raise EvidenceError("The selected Sysmon start does not match the reviewed Windows invocation")
+
+
+def check_start_record(raw: bytes, start: Event, context: dict, invocation: dict[str, str]) -> None:
+    """Read only the start element located by an already verified, single-process timeline."""
+    computer, guid = validate_selection_context(context)
+    if (
+        start.event_type != EventType.PROCESS_START or not isinstance(start.payload, ProcessStart)
+        or start.collector != SYSMON_COLLECTOR or start.event_id != f"windows-{start.source_sequence}"
+        or len(raw) != start.raw_ref.length or len(raw) > MAX_EVENT_BYTES
+    ):
+        raise EvidenceError("Invalid retained Sysmon process start")
+
+    def check(record: _Record) -> None:
+        if (
+            record.kind != 1 or record.sequence != start.source_sequence or record.process != guid
+            or record.pid != start.payload.pid or record.fields["Image"] != start.payload.executable
+            or record.length != len(raw) or _application_hash(record.fields["Hashes"]) != context["application_sha256"]
+        ):
+            raise ValueError
+        _check_invocation(record.fields, invocation)
+
+    # The bundle reader captured this element during digest verification.
+    # Restore the outer framing expected by the bounded XML parser.
+    if _walk_xml(b"<Events>" + raw + b"</Events>", computer, check) != 1:
+        raise EvidenceError("Expected one retained Sysmon process start")
+
+
 def select_process(raw: bytes, context: dict) -> tuple[bytes, dict[int, tuple[int, int]], int]:
     """Keep the exact selected elements and their coordinates in the pinned source."""
     events, total = _parse(raw, context, mixed=True)
@@ -179,6 +209,10 @@ def _walk(raw: bytes, computer: str, trace_sha256: str, visit: Callable[[_Record
         raise EvidenceError("Invalid Sysmon selection size")
     if sha256(raw).hexdigest() != trace_sha256:
         raise EvidenceError("Windows trace does not match the expected SHA-256")
+    return _walk_xml(raw, computer, visit)
+
+
+def _walk_xml(raw: bytes, computer: str, visit: Callable[[_Record], None]) -> int:
     # No declarations, entity definitions, processing instructions or alternate encodings.
     if any(token in raw for token in (b"\0", b"<!", b"<?")):
         raise EvidenceError("Unsupported Sysmon XML framing")
@@ -276,10 +310,8 @@ def _parse(
             digest = _application_hash(fields["Hashes"])
             if digest is None or digest != context["application_sha256"]:
                 raise ValueError
-            if invocation is not None and any(
-                fields.get(name) != invocation[name] for name in ("Image", "CommandLine", "CurrentDirectory")
-            ):
-                raise EvidenceError("The selected Sysmon start does not match the reviewed Windows invocation")
+            if invocation is not None:
+                _check_invocation(fields, invocation)
             identity = pid, fields["Image"]
         elif kind == 1 or identity != (pid, fields["Image"]) or events[-1].event_type == EventType.PROCESS_EXIT:
             raise ValueError

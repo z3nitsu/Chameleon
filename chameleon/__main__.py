@@ -1217,7 +1217,7 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
     from .config import MAX_CONFIG_BYTES
     from .evidence_manifest import EvidenceError
     from .local_input import read_local_input
-    from .windows_bundle import import_windows_trace, preview_windows_import, select_source
+    from .windows_bundle import preview_windows_import, seal_windows_import, select_source
     from .windows_trace import MAX_TRACE_BYTES
 
     if args.windows_invocation and not args.windows_application:
@@ -1241,15 +1241,17 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
             selection["trace_sha256"] = sha256(trace).hexdigest()
         else:
             trace = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
+        invocation = None
         if args.windows_invocation is not None:
-            from .windows_bundle import check_sysmon_invocation
-
             path, expected = args.windows_invocation
-            selection["invocation_check"] = check_sysmon_invocation(context, trace, pin, Path(path), expected)
+            invocation = Path(path), expected
         if args.action == "preview-windows-import":
-            preview = preview_windows_import(context, trace, context_sha256=pin, sequence=args.sequence)
+            preview = preview_windows_import(
+                context, trace, context_sha256=pin, sequence=args.sequence, invocation=invocation,
+            )
             return {"ok": True, **preview, **selection}
-        manifest = import_windows_trace(args.root, context, trace, context_sha256=pin)
+        manifest, checks = seal_windows_import(args.root, context, trace, context_sha256=pin, invocation=invocation)
+        selection.update(checks)
     except EvidenceError as exc:
         raise ConfigurationError(str(exc)) from exc
     return {
@@ -1300,7 +1302,9 @@ def _check_evidence(
                 from .windows_bundle import check_retained_invocation
 
                 path, expected = windows_invocation
-                result["invocation_check"] = check_retained_invocation(bundle, Path(path), expected)
+                result["invocation_check"] = check_retained_invocation(
+                    bundle, Path(path), expected, verified_start=events[0],
+                )
             if windows_source is not None:
                 from .windows_bundle import check_sysmon_source
 

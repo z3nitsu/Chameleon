@@ -178,7 +178,9 @@ chameleon evidence verify "$ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
   --windows-invocation invocation.json "$INVOCATION_SHA256"
 ```
 
-The same two options work with `preview-windows-import` and `import-windows-trace`. Import checks the invocation before creating the run directory. For a mixed export or saved archive, only the selected process can supply the match. The reader compares `Image`, `CommandLine` and `CurrentDirectory` from that process's Sysmon ID 1 record after XML decoding. Case, quoting, spaces and trailing separators must match exactly. Missing fields, blank values and the `-` placeholder fail the check.
+The same two options work with `preview-windows-import` and `import-windows-trace`. Both check the launch while reading the selected trace. A matching start still requires every later record to pass validation before import creates a run directory. For a mixed export or saved archive, only the selected process can supply the match. The reader compares `Image`, `CommandLine` and `CurrentDirectory` from that process's Sysmon ID 1 record after XML decoding. Case, quoting, spaces and trailing separators must match exactly. Missing fields, blank values and the `-` placeholder fail the check.
+
+For a sealed bundle, `verify` first reproduces the complete timeline. It then checks the launch fields in the original start element using the verified event's byte range. The reader verifies the whole artifact digest while retrieving that element.
 
 On success `invocation_check` contains the record digest, `start_event_id` and `raw_ref` within the retained XML. Keep the launch record and digest separately for repeat verification. An existing version 2 bundle can be checked without changing its manifest. The check does not add arguments to comparison keys or establish how the application interpreted them. Coverage stays partial. Use [source verification](#select-one-process-from-a-mixed-sysmon-export) to check the original selection as well.
 

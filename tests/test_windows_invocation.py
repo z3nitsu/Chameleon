@@ -10,8 +10,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from chameleon import windows_sysmon
 from chameleon.__main__ import main
-from chameleon.evidence import EvidenceBundle
+from chameleon.evidence import EvidenceBundle, EvidenceError
+from chameleon.windows_bundle import check_retained_invocation, check_sysmon_invocation
 from test_windows_application import pe_image
 from test_windows_bundle import context_for, digest
 from test_windows_sysmon import GUID, sysmon_context, sysmon_event, sysmon_trace
@@ -119,6 +121,56 @@ class WindowsInvocationTests(unittest.TestCase):
         result = self.invoke(*self.verify, "--manifest-sha256", receipt["manifest_sha256"],
                              *self.application, *self.check)
         self.assertEqual(result["invocation_check"]["invocation_sha256"], self.check[-1])
+
+    def test_matching_invocation_still_rejects_an_invalid_later_event(self):
+        tail = sysmon_event(3, 18, Image=IMAGE, DestinationPort="private-invalid-port")
+        self.prepare(sysmon_trace(self.start(), tail))
+        self.reject(*self.check)
+
+    def test_standalone_and_retained_checks_preserve_the_same_receipt(self):
+        trace = sysmon_trace(self.start(), sysmon_event(5, 21, Image=IMAGE))
+        self.prepare(trace)
+        context = Path(self.preview[1]).read_bytes()
+        expected = check_sysmon_invocation(context, trace, digest(context), self.path, self.check[-1])
+        receipt = self.invoke(*self.seal, *self.application, *self.check)
+        self.assertEqual(receipt["invocation_check"], expected)
+        bundle = EvidenceBundle.open(self.root, RUN)
+        self.assertEqual(check_retained_invocation(bundle, self.path, self.check[-1]), expected)
+        start, end = bundle.verify()
+        with self.assertRaises(EvidenceError):
+            check_retained_invocation(bundle, self.path, self.check[-1], verified_start=end)
+        # Reusing a verified start must still check the bytes outside its range.
+        raw = self.root / RUN / "artifact-windows-trace.raw"
+        raw.write_bytes(trace.replace(b"<EventID>5<", b"<EventID>3<"))
+        with self.assertRaisesRegex(EvidenceError, "integrity"):
+            check_retained_invocation(bundle, self.path, self.check[-1], verified_start=start)
+
+    def test_invocation_adds_no_full_trace_parses(self):
+        trace = sysmon_trace(self.start(), sysmon_event(3, 18, Image=IMAGE), sysmon_event(5, 19, Image=IMAGE))
+        self.prepare(trace)
+
+        def measure(root, *check):
+            root.mkdir(mode=0o700)
+            counts = {}
+
+            def run(*operation):
+                with patch.object(windows_sysmon, "_walk_xml", wraps=windows_sysmon._walk_xml) as walk:
+                    result = self.invoke(*operation, *self.application, *check)
+                self.assertEqual("invocation_check" in result, bool(check))
+                counts[operation[0]] = sum(call.args[0] == trace for call in walk.call_args_list)
+                return result
+
+            run(*self.preview)
+            receipt = run("import-windows-trace", str(root), *self.preview[1:])
+            run("verify", str(root), RUN, "--manifest-sha256", receipt["manifest_sha256"])
+            return counts
+
+        ordinary = measure(self.root / "ordinary")
+        checked = measure(self.root / "checked", *self.check)
+        for action in ordinary:
+            with self.subTest(action=action):
+                self.assertGreater(ordinary[action], 0)
+                self.assertEqual(checked[action], ordinary[action])
 
     def test_only_the_selected_guid_can_supply_the_invocation(self):
         other = GUID.replace("0123", "2345")

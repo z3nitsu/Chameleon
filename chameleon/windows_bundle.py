@@ -108,13 +108,8 @@ def check_import_application(
     return check_sysmon_application(run, path, expected_sha256)
 
 
-def check_sysmon_invocation(
-    context: bytes, trace: bytes, context_sha256: str, path: Path, expected_sha256: str,
-) -> dict[str, object]:
-    """Compare the selected process start with a private, independently pinned launch record."""
-    from .windows_sysmon import parse_sysmon
-
-    data, _, _ = _context(context, context_sha256)
+def _read_invocation(data: dict, path: Path, expected_sha256: str) -> dict[str, str]:
+    """Load the private launch fields for this application without retaining them in a receipt."""
     if data["schema_version"] != 2:
         raise EvidenceError("Invocation checks require a Sysmon version 2 trace")
     raw = read_local_input(path, limit=MAX_CONFIG_BYTES, label="Windows invocation")
@@ -133,20 +128,49 @@ def check_sysmon_invocation(
         or any(not isinstance(record[k], str) or record[k].strip() in ("", "-") for k in fields.values())
     ):
         raise EvidenceError("Invalid Windows invocation or mismatched application digest")
-    required = {name: record[key] for name, key in fields.items()}
-    start = parse_sysmon(trace, data, invocation=required)[0]
+    return {name: record[key] for name, key in fields.items()}
+
+
+def _invocation_receipt(start: Event, expected_sha256: str) -> dict[str, object]:
     return {
         "invocation_sha256": expected_sha256, "start_event_id": start.event_id, "raw_ref": start.raw_ref.to_dict(),
     }
 
 
-def check_retained_invocation(bundle: EvidenceBundle, path: Path, expected_sha256: str) -> dict[str, object]:
-    """Recheck launch fields that are intentionally absent from normalized events."""
+def _import_checks(start: Event, invocation: tuple[Path, str] | None) -> dict[str, object]:
+    if invocation is None:
+        return {}
+    return {"invocation_check": _invocation_receipt(start, invocation[1])}
+
+
+def check_sysmon_invocation(
+    context: bytes, trace: bytes, context_sha256: str, path: Path, expected_sha256: str,
+) -> dict[str, object]:
+    """Check a standalone selection and its start before any evidence is written."""
+    _, _, events, _ = _project(context, trace, context_sha256, (path, expected_sha256))
+    return _invocation_receipt(events[0], expected_sha256)
+
+
+def check_retained_invocation(
+    bundle: EvidenceBundle, path: Path, expected_sha256: str, *, verified_start: Event | None = None,
+) -> dict[str, object]:
+    """Check the raw start located by the verified timeline, including fields omitted from comparison."""
+    from .windows_sysmon import check_start_record
+
+    if bundle.manifest.run.fixture_id != WINDOWS_FIXTURE or bundle.manifest.run.collectors != ((WINDOWS_TRACE, "2"),):
+        raise EvidenceError("Invocation checks require a Sysmon version 2 trace")
+    start = bundle.verify()[0] if verified_start is None else verified_start
     pins = {a.artifact_id: a.sha256 for a in bundle.manifest.artifacts}
-    with bundle.open_artifact(WINDOWS_CONTEXT) as context, bundle.open_artifact(WINDOWS_TRACE) as trace:
-        return check_sysmon_invocation(
-            context.read(MAX_CONFIG_BYTES + 1), trace.read(MAX_TRACE_BYTES + 1), pins[WINDOWS_CONTEXT], path, expected_sha256,
-        )
+    with bundle.open_artifact(WINDOWS_CONTEXT) as context:
+        data, run, _ = _context(context.read(MAX_CONFIG_BYTES + 1), pins[WINDOWS_CONTEXT])
+    if (
+        run != bundle.manifest.run or start.experiment_id != run.experiment_id
+        or start.raw_ref.artifact_id != WINDOWS_TRACE or data["trace_sha256"] != pins[WINDOWS_TRACE]
+    ):
+        raise EvidenceError("Sysmon start does not belong to the selected experiment")
+    required = _read_invocation(data, path, expected_sha256)
+    check_start_record(bundle.inspect(start.raw_ref), start, data, required)
+    return _invocation_receipt(start, expected_sha256)
 
 
 @dataclass(frozen=True)
@@ -248,13 +272,14 @@ def check_sysmon_source(
 
 
 def _project(
-    context: bytes, trace: bytes, context_sha256: str,
+    context: bytes, trace: bytes, context_sha256: str, invocation: tuple[Path, str] | None = None,
 ) -> tuple[RunMetadata, str, tuple[Event, ...], tuple[CoverageRecord, ...]]:
     data, run, ended = _context(context, context_sha256)
+    required = _read_invocation(data, *invocation) if invocation is not None else None
     if data["schema_version"] == 2:
         from .windows_sysmon import parse_sysmon
 
-        events = parse_sysmon(trace, data)
+        events = parse_sysmon(trace, data, invocation=required)
     else:
         events = parse_windows_trace(trace, sha256_pin=data["trace_sha256"], experiment_id=run.experiment_id)
     sizes = [len(event.canonical_json()) + 1 for event in events]
@@ -278,9 +303,10 @@ def verify_windows_records(
 
 def preview_windows_import(
     context: bytes, trace: bytes, *, context_sha256: str, sequence: int | None = None,
+    invocation: tuple[Path, str] | None = None,
 ) -> dict[str, object]:
     """Validate a complete import without allocating evidence or inferring missing activity."""
-    run, _, events, coverage = _project(context, trace, context_sha256)
+    run, _, events, coverage = _project(context, trace, context_sha256, invocation)
     counts = Counter(event.event_type for event in events)
     first, last = events[0].source_sequence, events[-1].source_sequence
     return {
@@ -294,6 +320,7 @@ def preview_windows_import(
         },
         "limitations": [WINDOWS_NOTICE, "Gaps count intervening sequence numbers. They cannot establish event loss."],
         **selected_record(trace, events, sequence),
+        **_import_checks(events[0], invocation),
     }
 
 
@@ -301,14 +328,23 @@ def import_windows_trace(
     root: Path, context: bytes, trace: bytes, *, context_sha256: str,
 ) -> EvidenceManifest:
     """Validate both sources before allocating a new evidence directory."""
-    run, ended, events, coverage = _project(context, trace, context_sha256)
+    manifest, _ = seal_windows_import(root, context, trace, context_sha256=context_sha256)
+    return manifest
+
+
+def seal_windows_import(
+    root: Path, context: bytes, trace: bytes, *, context_sha256: str, invocation: tuple[Path, str] | None = None,
+) -> tuple[EvidenceManifest, dict[str, object]]:
+    """Return optional checks separately so private launch inputs never enter the manifest."""
+    run, ended, events, coverage = _project(context, trace, context_sha256, invocation)
     with local_evidence_root(root) as directory:
         writer = EvidenceWriter(directory, run.to_dict())
         writer.add_artifact(WINDOWS_CONTEXT, WINDOWS_TRACE, BytesIO(context))
         writer.add_artifact(WINDOWS_TRACE, WINDOWS_TRACE, BytesIO(trace))
         for event in events:
             writer.add_event(event.to_dict())
-        return writer.seal(
+        manifest = writer.seal(
             ended_at=ended, outcome=ImportStatus.UNVERIFIED, cleanup=ImportStatus.UNVERIFIED, exit_code=None,
             coverage=[row.to_dict() for row in coverage], limitations=[WINDOWS_NOTICE],
         )
+    return manifest, _import_checks(events[0], invocation)
