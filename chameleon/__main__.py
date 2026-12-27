@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
                 from .windows_snapshot import windows_snapshot
 
                 output = windows_snapshot(
-                    args.action, args.source, deployment_sha256=args.deployment_sha256,
+                    args.action, args.source, deployment=args.deployment, deployment_sha256=args.deployment_sha256,
                     destination=getattr(args, "destination", None), snapshot_sha256=getattr(args, "snapshot_sha256", None),
                     restored=getattr(args, "restored", None) is True,
                 )

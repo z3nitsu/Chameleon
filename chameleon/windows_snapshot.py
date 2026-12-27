@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import stat
 from time import monotonic
 from typing import Literal
@@ -17,9 +17,11 @@ from .config import ConfigurationError
 from .controller import Budget
 from .evidence_manifest import canonical_json
 from .linux_file_publication import rename_noreplace
+from .windows_deployment import MAX_DISK_BYTES, read_deployment, require_operator
+from .windows_inputs import INPUT_LIMITS
 
 
-_LIMITS = {"disk.raw": 256 * 1024**3, "uefi-vars.fd": 16 * 1024**2, "tpm2-00.permall": 16 * 1024**2}
+_LIMITS = {"disk.raw": MAX_DISK_BYTES, "uefi-vars.fd": INPUT_LIMITS["uefi_vars"], "tpm2-00.permall": 16 * 1024**2}
 _STAGING = ".chameleon-cold-"
 _CHUNK = 1024**2
 
@@ -198,7 +200,8 @@ def _publish(
 
 def windows_snapshot(
     action: Literal["capture-snapshot", "restore-snapshot", "verify-snapshot"], source: str, *,
-    deployment_sha256: str, destination: str | None = None, snapshot_sha256: str | None = None, restored: bool = False,
+    deployment_sha256: str, deployment: Path | None = None, destination: str | None = None,
+    snapshot_sha256: str | None = None, restored: bool = False,
 ) -> dict[str, object]:
     """Bind one cold state to a reviewed deployment. No guest admission is implied."""
     capture, verify = action == "capture-snapshot", action == "verify-snapshot"
@@ -215,20 +218,26 @@ def windows_snapshot(
     if target is not None:
         _require(not target.is_relative_to(path) and not path.is_relative_to(target))
 
+    require_operator()
+    plan = read_deployment(deployment, deployment_sha256)["deployment"] if deployment is not None else None
     budget = Budget(uuid4().hex, monotonic() + 7200)
     try:
         dirs, flags = boot._linux_flags()
         uid = os.geteuid()
-        if not uid or os.getresuid() != (uid,) * 3:
-            raise ConfigurationError("Windows snapshots require an unprivileged Linux account")
         with ExitStack() as stack:
             chain = boot._directory_chain(str(path), uid, dirs, stack)
             root = chain[-1]
             _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
             files = _open_state(stack, root.fd, flags, 0o600 if capture or restored else 0o400, capture=capture)
+            if plan is not None and (
+                files["disk.raw"].info.st_size != plan["disk_bytes"]
+                or files["uefi-vars.fd"].info.st_size != plan["inputs"]["uefi_vars"]["bytes"]
+            ):
+                raise ConfigurationError("Windows disk or variable store size differs from the pinned deployment")
             hashes = {name: files[name].digest(budget) for name in _LIMITS}
             inventory = {name: {"bytes": files[name].info.st_size, "sha256": hashes[name]} for name in _LIMITS}
-            manifest = {"schema_version": 1, "kind": "windows-cold-snapshot",
+            # Include the binding mode in the digest so a restore cannot drop the plan check.
+            manifest = {"schema_version": 2 if plan is not None else 1, "kind": "windows-cold-snapshot",
                         "deployment_sha256": deployment_sha256, "files": inventory}
             digest = sha256(canonical_json(manifest)).hexdigest()
             _check_set(root.fd, files)

@@ -171,25 +171,29 @@ Use a dedicated mode `0700` directory with exactly these operator-owned, single-
 
 Capture accepts an additional empty, unlocked `.lock` file in mode `0600` left by the TPM. It omits that file from the snapshot. Do not discard unexpected files to fit this layout. A deployment that needs volatile state, separate keys or other state files requires separate support.
 
-Set `DEPLOYMENT_SHA256` to the independently retained digest of the reviewed machine configuration. Bind the VM UUID, machine type, immutable firmware, disk format, TPM configuration and device topology. Keep the exact configuration bytes with the receipt. The CLI accepts the binding as an input and cannot confirm the actual VM configuration. Use canonical absolute paths and a new destination under an existing private `0700` parent for each copy.
+For a version 2 snapshot, supply the saved [deployment plan](#plan-a-disconnected-windows-deployment) and its independently retained `DEPLOYMENT_SHA256` for every operation. Use canonical absolute paths and a new destination under an existing private `0700` parent for each copy. Keep the plan outside the machine state directory.
+
+The snapshot commands check the plan, the raw disk's logical length and the UEFI variable store length before hashing the machine state or creating a copy. Mutable variable contents can differ from the installation template. The snapshot binds their actual bytes along with the disk and TPM state. Run `verify-deployment` separately to recheck the staged installation inputs.
 
 ```sh
 chameleon windows capture-snapshot "$STOPPED_STATE" "$SNAPSHOT" \
-  --deployment-sha256 "$DEPLOYMENT_SHA256"
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256"
 ```
 
 Review the file sizes and digests against the intended baseline. Retain the returned `snapshot_sha256` separately as `SNAPSHOT_SHA256`. The digest covers compact, key-sorted JSON containing only `schema_version`, `kind`, `deployment_sha256` and `files`, without a line terminator. The snapshot files have mode `0400`. A restore creates independent `0600` files for a single trial.
 
 ```sh
 chameleon windows verify-snapshot "$SNAPSHOT" \
-  --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
 chameleon windows restore-snapshot "$SNAPSHOT" "$NEW_STATE" \
-  --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
 chameleon windows verify-snapshot "$NEW_STATE" --restored \
-  --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" --snapshot-sha256 "$SNAPSHOT_SHA256"
 ```
 
 The last command checks writable permissions and the original bytes before first use. It cannot establish how the files were created. Treat each restored copy as sensitive state with the same machine identity. Keep copies isolated and never reuse a modified copy as a clean baseline.
+
+For version 1 compatibility, omit `--deployment` and retain the original `--deployment-sha256` and `--snapshot-sha256` pins. Version 1 treats the configuration digest as an opaque operator assertion. Capturing without a plan still creates version 1. The snapshot digest covers the schema version, so a version 2 pin cannot verify or restore in version 1 mode, even for identical files. Never change a pin to resolve a mismatch.
 
 The copy requires free capacity for the full logical contents even when the disk is sparse. Each command checks a two-hour deadline between operations. A blocked filesystem call can take longer. A failed or interrupted copy can leave private `.chameleon-cold-*` staging directories. Preserve them for inspection. If publication is unconfirmed, preserve the destination too. Verification checks current bytes only. Resolve storage failures before retrying from a verified source into a fresh destination. [Storage and identity limits](THREAT_MODEL.md)
 

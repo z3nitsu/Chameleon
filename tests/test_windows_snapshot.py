@@ -14,6 +14,8 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.__main__ import main
+from chameleon.evidence_manifest import canonical_json
+from test_windows_deployment import VARS, invoke, plan_args
 
 
 DEPLOY = ("--deployment-sha256", "a" * 64)
@@ -70,10 +72,96 @@ class SnapshotParserTests(SnapshotCLI):
                     self.invoke(*base, *options, *options[i:i + 2], expected=2)
                     self.invoke(*base, *options[:i], options[i][:-1], *options[i + 1:], expected=2)
                 self.invoke(*base, *options, "private-extra", expected=2)
+                self.invoke(*base, *options, "--deployment", "/private-plan", "--deployment", "/private-other", expected=2)
+                self.invoke(*base, *options, "--deploy", "/private-plan", expected=2)
                 flags = ["--restored"] * (2 if action == "verify-snapshot" else 1)
                 self.invoke(*base, *options, *flags, expected=2)
                 with patch.object(sys, "platform", "win32"):
                     self.reject(*base, *options)
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
+class DeploymentSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-bound-"))).resolve()
+        self.state, self.cold, self.copy = (self.root / name for name in ("state", "cold", "copy"))
+        self.state.mkdir(mode=0o700)
+        self.size = 1024 * 1024
+        self.plan = self.root / "private-plan.json"
+        self.receipt = invoke(*plan_args(self.root, self.size))
+        self.plan.write_bytes(canonical_json(self.receipt))
+        self.plan.chmod(0o600)
+        self.pin = self.receipt["deployment_sha256"]
+        self.binding = ["--deployment", self.plan, "--deployment-sha256", self.pin]
+        for name, raw in FILES.items():
+            path = self.state / name
+            path.write_bytes(b"z" * len(VARS) if name == "uefi-vars.fd" else raw)
+            path.chmod(0o600)
+        os.truncate(self.state / "disk.raw", self.size)
+        self.capture = ["capture-snapshot", self.state, self.cold, *self.binding]
+
+    def test_plan_checked_capture_restore_and_independent_manifest_digest(self):
+        sealed = invoke(*self.capture)
+        self.assertEqual(sealed["schema_version"], 2)
+        expected = {"schema_version": 2, "kind": "windows-cold-snapshot", "deployment_sha256": self.pin,
+                    "files": {name: {"bytes": (self.state / name).stat().st_size,
+                                     "sha256": sha256((self.state / name).read_bytes()).hexdigest()} for name in FILES}}
+        digest = sha256(canonical_json(expected)).hexdigest()
+        self.assertEqual(sealed["snapshot_sha256"], digest)
+        args = [*self.binding, SNAP, digest]
+        invoke("verify-snapshot", self.cold, *args)
+        invoke("restore-snapshot", self.cold, self.copy, *args)
+        invoke("verify-snapshot", self.copy, "--restored", *args)
+        for name in FILES:
+            self.assertEqual((self.copy / name).read_bytes(), (self.state / name).read_bytes())
+        self.assertNotEqual((self.copy / "uefi-vars.fd").read_bytes(), VARS)
+        (self.copy / "uefi-vars.fd").write_bytes(VARS)
+        invoke("verify-snapshot", self.copy, "--restored", *args, expected=1)
+        invoke("verify-snapshot", self.cold, *args)
+
+    def test_legacy_and_plan_checked_snapshots_are_not_interchangeable(self):
+        pin = invoke(*self.capture)["snapshot_sha256"]
+        legacy = self.root / "legacy"
+        opaque = self.binding[2:]
+        old = invoke("capture-snapshot", self.state, legacy, *opaque)
+        self.assertEqual(old["schema_version"], 1)
+        self.assertNotEqual(old["snapshot_sha256"], pin)
+        for directory, binding, wrong_mode in ((self.cold, opaque, pin), (legacy, self.binding, old["snapshot_sha256"])):
+            with self.subTest(directory=directory.name):
+                invoke("verify-snapshot", directory, *binding, SNAP, wrong_mode, expected=1)
+                invoke("restore-snapshot", directory, self.copy, *binding, SNAP, wrong_mode, expected=1)
+                self.assertFalse(self.copy.exists())
+        invoke("verify-snapshot", legacy, *opaque, SNAP, old["snapshot_sha256"])
+
+    def test_wrong_geometry_refused_before_disk_read_or_staging(self):
+        for name, length in (("disk.raw", self.size - 512), ("disk.raw", self.size + 512),
+                             ("uefi-vars.fd", len(VARS) + 1)):
+            path = self.state / name
+            old_size = path.stat().st_size
+            with self.subTest(name=name, length=length), patch("chameleon.windows_snapshot._File.digest") as read:
+                os.truncate(path, length)
+                invoke(*self.capture, expected=1)
+                read.assert_not_called()
+                self.assertFalse(self.cold.exists())
+                self.assertEqual(list(self.root.glob(".chameleon-cold-*")), [])
+            os.truncate(path, old_size)
+
+    def test_rejects_changed_identity_and_invalid_restored_dimensions(self):
+        digest = invoke(*self.capture)["snapshot_sha256"]
+        args = [*self.binding, SNAP, digest]
+        invoke("restore-snapshot", self.cold, self.copy, *args)
+        os.truncate(self.copy / "disk.raw", self.size + 512)
+        with patch("chameleon.windows_snapshot._File.digest") as read:
+            invoke("verify-snapshot", self.copy, "--restored", *args, expected=1)
+            read.assert_not_called()
+        changed = self.receipt["deployment"] | {"vm_uuid": "12345678-1234-4234-8234-123456789ade"}
+        other = sha256(canonical_json(changed)).hexdigest()
+        self.plan.write_bytes(canonical_json(self.receipt | {"deployment": changed, "deployment_sha256": other}))
+        for pin in (self.pin, other):
+            target = self.root / "another"
+            invoke("restore-snapshot", self.cold, target, "--deployment", self.plan,
+                   "--deployment-sha256", pin, SNAP, digest, expected=1)
+            self.assertFalse(target.exists())
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")

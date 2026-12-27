@@ -166,6 +166,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             snapshot.add_argument("destination", help="New directory under a private parent")
         else:
             snapshot.add_argument("--restored", action=_Once, nargs=0, help="Expect a fresh writable restore")
+        snapshot.add_argument("--deployment", type=Path, action=_Once, help="Pinned plan-deployment receipt for version 2 snapshots")
         snapshot.add_argument("--deployment-sha256", action=_Once, required=True, help="Reviewed machine binding")
         if action != "capture-snapshot":
             snapshot.add_argument("--snapshot-sha256", action=_Once, required=True, help="Independently retained snapshot digest")
