@@ -38,6 +38,25 @@ Both report types include `manifest_sha256` for each run. The digest covers the 
 
 In the workspace, **Export report JSON** saves the exact successful response. The filename contains the SHA-256 of those bytes. The file preserves full integer precision, cohort provenance, and the report's recorded limits regardless of the displayed filter. Treat reports as private research data because they contain run metadata and observations. [Workspace and service](RESEARCH.md#browser-workspace)
 
+## Summarize repeated observations
+
+Run `summarize-report` on a saved strict comparison. Use the SHA-256 of the exact report file from the original export. A CLI envelope or trailing newline changes this digest. For the [offline example](#try-a-comparison-without-a-vm), set `REPORT_SHA256` to the `report_sha256` printed by `demo comparison`.
+
+```sh
+python -m chameleon summarize-report comparison-demo/comparison.json \
+  comparison-demo/evidence --report-sha256 "$REPORT_SHA256"
+```
+
+Add `--candidate-root` for a separate candidate evidence directory. The reader checks the report digest, verifies each manifest and recomputes the full comparison before returning statistics. Keep both files private. Fixture profile reports require their own interpretation.
+
+Each entry in `variability.findings` summarizes one retained normalized key. Its `source` is a JSON Pointer into the saved comparison. Follow the pointer, select `baseline.runs` or `candidate.runs` and use the zero-based indexes from the summary to find the original observations, coverage and raw byte locators. Report order follows run IDs. Check `omitted_findings` and each run's omitted references before drawing conclusions.
+
+- **Frequency** uses all runs in that cohort as the denominator. A positive but incomplete count still establishes presence. An indeterminate run might have contained the event.
+- **Counts** group only complete measurements, including verified zeros. Check `complete_count_runs` and inspect `limited_run_indexes` separately. Equal presence can hide different numbers of occurrences.
+- **Presence change** subtracts the baseline fraction from the candidate fraction. Divide both bounds by `denominator`, the product of the cohort sizes. The lower bound assigns all unknown baseline runs to presence and all unknown candidate runs to absence. The upper bound reverses those assignments. An interval that includes zero and another value leaves the direction unresolved.
+
+In the example, all three baselines and both candidates create `/demo/request.tmp`. The change for creation is zero. All three baselines record deletion. One candidate has a verified absence and the other lacks sufficient coverage. The deletion change therefore ranges from −6/6 to −3/6. Neither endpoint identifies what happened in the incomplete run. These bounds describe missing observations in the supplied records. They do not quantify sampling error, establish comparable exposure times or identify a cause.
+
 ## Application network measurements
 
 For shared application traces with pre-dispatch session records, the workspace and HTML report show **Application network**. The JSON section `application_network` (version 1) names the machine, environment and shaping layer. Its rows follow the baseline runs, then the candidate runs. Each row identifies the session and reviewed group digest. The verifier reconstructs these values from the retained plan and receipt. A session cannot count twice in this comparison. Distinct sessions can still share workload or host conditions.

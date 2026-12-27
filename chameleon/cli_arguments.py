@@ -895,6 +895,13 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     verify_report.add_argument("root", type=Path, help="Private evidence root for baseline runs and, by default, candidate runs")
     verify_report.add_argument("--candidate-root", type=Path, help="Private evidence root for candidate runs")
 
+    summarize = commands.add_parser("summarize-report", allow_abbrev=False,
+                                    help="Summarize variation and missing observations in a pinned strict comparison")
+    summarize.add_argument("report", type=Path, help="Saved comparison JSON")
+    summarize.add_argument("root", type=Path, help="Private evidence root")
+    summarize.add_argument("--report-sha256", action=_Once, required=True, help="Digest of the exact saved report bytes")
+    summarize.add_argument("--candidate-root", type=Path, action=_Once, help="Separate evidence root for candidate runs")
+
     html = commands.add_parser("export-html", help="Recompute a strict comparison and write private offline HTML",
                                allow_abbrev=False)
     html.add_argument("report", type=Path, help="Saved strict comparison JSON")

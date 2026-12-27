@@ -989,14 +989,18 @@ def main(argv: list[str] | None = None) -> int:
                 args.report, args.root, args.destination,
                 candidate_root=args.candidate_root[0] if args.candidate_root else None,
             )
-        elif args.command == "verify-report":
-            from .comparison_verification import ReportVerificationError, verify_comparison_report
+        elif args.command in ("verify-report", "summarize-report"):
+            from .comparison_verification import ReportVerificationError, summarize_report, verify_comparison_report
 
             try:
-                verified = verify_comparison_report(args.report, args.root, candidate_root=args.candidate_root)
+                if args.command == "summarize-report":
+                    result = summarize_report(args.report, args.root, report_sha256=args.report_sha256,
+                                              candidate_root=args.candidate_root)
+                else:
+                    result = verify_comparison_report(args.report, args.root, candidate_root=args.candidate_root).to_dict()
             except ReportVerificationError as exc:
                 raise ConfigurationError(str(exc)) from exc
-            output = {"ok": True, **verified.to_dict()}
+            output = {"ok": True, **result}
         elif args.command == "status":
             from .controller_status import ControllerStatusError, inspect_controller_status
 
@@ -1045,7 +1049,7 @@ def main(argv: list[str] | None = None) -> int:
                                publication="unconfirmed" if isinstance(exc, WriteTimeout) else "not_authorized")
         print(json.dumps(failure), file=sys.stderr)
         return 1
-    if args.command == "compare" or (
+    if args.command in ("compare", "summarize-report") or (
         args.command == "network" and args.action in ("demo-broker", "demo-broker-isolation", "demo-enterprise")
     ):
         print(json.dumps(output, separators=(",", ":"), sort_keys=True))

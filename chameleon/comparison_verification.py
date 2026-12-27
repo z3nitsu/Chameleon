@@ -183,15 +183,41 @@ def _recompute_saved_report(
     return expected
 
 
-def verify_comparison_report(path: Path, root: Path, *, candidate_root: Path | None = None) -> ReportVerification:
-    """Confirm the pinned manifests and recompute a supported saved comparison."""
+def _reproduce(saved: _SavedComparison, root: Path, candidate_root: Path | None) -> dict[str, object]:
     from .research_api import ResearchAPIError, _EvidenceRoot
 
-    saved = _parse_saved_report(_read_report(path))
     try:
         primary = _EvidenceRoot(root)
         secondary = primary if candidate_root is None else _EvidenceRoot(candidate_root)
     except ResearchAPIError as exc:
         raise ReportVerificationError(str(exc), reason="evidence") from None
-    _recompute_saved_report(saved, primary, secondary)
+    return _recompute_saved_report(saved, primary, secondary)
+
+
+def verify_comparison_report(path: Path, root: Path, *, candidate_root: Path | None = None) -> ReportVerification:
+    """Confirm the pinned manifests and recompute a supported saved comparison."""
+    saved = _parse_saved_report(_read_report(path))
+    _reproduce(saved, root, candidate_root)
     return saved.verification
+
+
+def summarize_report(path: Path, root: Path, *, report_sha256: str, candidate_root: Path | None = None) -> dict:
+    """Derive repetition statistics only from the verified comparison selected by the operator."""
+    from .finding_variability import finding_variability
+
+    if type(report_sha256) is not str or not _SHA256.fullmatch(report_sha256):
+        raise ReportVerificationError("Supply the report SHA-256 as 64 lowercase hexadecimal characters.")
+    saved = _parse_saved_report(_read_report(path))
+    if saved.verification.report_sha256 != report_sha256:
+        raise ReportVerificationError("The saved report differs from the supplied SHA-256.")
+    if saved.verification.kind != "strict":
+        raise ReportVerificationError("Finding summaries require a strict comparison.")
+    report = _reproduce(saved, root, candidate_root)
+    return {
+        **saved.verification.to_dict(),
+        "baseline_world_sha256": cast(dict, report["baseline"])["world_sha256"],
+        "candidate_world_sha256": cast(dict, report["candidate"])["world_sha256"],
+        "normalization_version": report["normalization_version"],
+        "limitations": report["limitations"],
+        "variability": finding_variability(report),
+    }
