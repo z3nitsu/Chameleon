@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { checkPairedPackets, checkReportPackets } from './paired-packets.mjs';
+import { checkEventSearch } from './event-search.mjs';
 import { checkFileActivity } from './file-activity.mjs';
 import { checkOfflineReport } from './offline-report.mjs';
 import { checkProcessTree } from './process-tree.mjs';
@@ -1823,6 +1824,7 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   assert.deepEqual(await readFile(successorManifestPath), successorManifest);
 
   await page.getByRole('button', { name: `Ghost Internet run ${'b'.repeat(32)}`, exact: true }).click();
+  await checkEventSearch(page, session, primaryRoot);
   const views = page.getByRole('navigation', { name: 'Evidence views' });
   await views.getByRole('button', { name: 'Processes' }).click();
   const processes = page.getByRole('table', { name: 'Processes observations' });

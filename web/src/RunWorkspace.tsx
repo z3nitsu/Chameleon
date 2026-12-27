@@ -341,6 +341,9 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const [eventType, setEventType] = useState<EventKind | ''>('');
   const [collector, setCollector] = useState('');
   const [search, setSearch] = useState('');
+  const [queryDraft, setQueryDraft] = useState('');
+  const [query, setQuery] = useState('');
+  const fullTimeline = view === 'Timeline' && !!manifestSha256;
   const [history, setHistory] = useState([0]);
   const [retry, setRetry] = useState(0);
   const [rawRetry, setRawRetry] = useState(0);
@@ -356,7 +359,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const worldSha256 = run?.availability === 'sealed' ? run.world_sha256 : null;
   const after = history.at(-1) ?? 0;
   const selectedId = selection.client === client ? selection.id : focusEventId;
-  const linkedEvent = (view === 'Process tree' || view === 'Filesystem') && selection.client === client
+  const linkedEvent = (view === 'Process tree' || view === 'Filesystem' || !!query) && selection.client === client
     ? selection.event : undefined;
 
   useEffect(() => {
@@ -371,14 +374,15 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
 
   const showEvents = canReadEvidence && !(reportCapture && packets);
   const fetchPage = useMemo<Request<Page> | null>(() => showEvents ? async signal => {
-    const page = await client.events(runId, {
+    const filters = {
       event_type: eventType || undefined, collector_id: collector || undefined, after, limit: 32, manifest_sha256: manifestSha256,
       source,
-    }, signal);
+    };
+    const page = query ? await client.searchEvents(runId, filters, query, signal) : await client.events(runId, filters, signal);
     if (page.experiment_id !== runId) throw new Error('The service returned observations for a different run.');
     checkFileAbsence(page, eventType, collector);
     return page;
-  } : null, [client, runId, showEvents, eventType, collector, after, retry, manifestSha256, source]);
+  } : null, [client, runId, showEvents, eventType, collector, after, retry, manifestSha256, source, query]);
   const fetchRaw = useMemo<Request<InspectedEvidence> | null>(() => canReadEvidence && selectedId ? async signal => {
     let observation: Observation | undefined;
     if (pin || linkedEvent) {
@@ -390,7 +394,13 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
             (!sameLocator(anchor.raw_ref, pin.rawRef) || (pin.anchor && !matchesAnchor(anchor, pin.anchor))))) {
         throw new Error('The selected observation does not match its report reference.');
       }
-      if (linkedEvent && fileKinds.some(kind => kind === linkedEvent.event_type)) {
+      if (linkedEvent && query) {
+        if (!matchesAnchor(anchor, { ...linkedEvent, collector_id: linkedEvent.collector.id,
+          collector_version: linkedEvent.collector.version }) || linkedEvent.source_sequence !== anchor.source_sequence
+          || JSON.stringify(linkedEvent.payload) !== JSON.stringify(anchor.payload)) {
+          throw new Error('The search result does not match its original event.');
+        }
+      } else if (linkedEvent && fileKinds.some(kind => kind === linkedEvent.event_type)) {
         if (!matchesFileEvent(linkedEvent, anchor)) throw new Error('The file observation does not match its recorded event.');
       } else if (linkedEvent && !matchesProcessEvent(linkedEvent, anchor)) {
         throw new Error('The process observation does not match its recorded event.');
@@ -403,7 +413,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
       throw new Error('The service returned a different raw evidence reference.');
     }
     return { raw, observation };
-  } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin, linkedEvent]);
+  } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin, linkedEvent, query]);
   const replaySource = !syntheticDemo && (pin
     ? pin.source === 'primary' && pin.campaignReplayEligible && 'eventId' in pin
     : run?.availability === 'sealed' && run.exit_code != null);
@@ -443,7 +453,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
     && (!pin || (selectedId === focusEventId && rawResult.phase === 'ready'));
   const kinds: readonly EventKind[] = views[view];
   const processRelations = view === 'Processes' && page ? observedProcesses(page.events, !eventType) : undefined;
-  const term = search.trim().toLowerCase();
+  const term = fullTimeline ? '' : search.trim().toLowerCase();
   const rows = page?.events.filter(event => (view === 'Timeline' || kinds.includes(event.event_type as EventKind)) && (!term ||
     `${event.event_id} ${event.event_type} ${event.collector.id} ${JSON.stringify(event.payload)}`.toLowerCase().includes(term))) ?? [];
   const showAbsence = view === 'Filesystem' && Boolean(page?.observed_absence?.length);
@@ -457,7 +467,14 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const conflictingLocator = rawRef && eventRef && !sameLocator(rawRef, eventRef);
   function changeFilter() {
     setHistory([0]);
-    if (view === 'Filesystem') setSelection({ client, id: undefined });
+    if (view === 'Filesystem' || query) setSelection({ client, id: undefined });
+  }
+
+  function applySearch(text: string) {
+    setHistory([0]);
+    setSelection({ client, id: undefined });
+    setQuery(text);
+    setQueryDraft(text);
   }
 
   function focusFiles(focus?: FileFocus) {
@@ -545,6 +562,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
         {(Object.keys(views) as View[]).map(label => <button key={label} type="button" aria-pressed={!showStartup && !showPackets && view === label} onClick={() => {
           setStartup(false);
           setPackets(undefined);
+          if (view !== label && (query || queryDraft)) applySearch('');
           if (label === 'Process tree' || view === 'Process tree' || label === 'Filesystem' || view === 'Filesystem') {
             setFileFocus(undefined);
             setSelection({ client, id: undefined });
@@ -573,11 +591,24 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
           {collector && !page && <option value={collector}>{collector}</option>}
           {page?.collectors.map(source => <option key={source.id} value={source.id}>{source.id} · {source.version}</option>)}
         </select></label>
-        <label className="field run-search">{view === 'Filesystem' ? 'Search loaded files' : 'Search this page'}
+        {fullTimeline ? <form className="run-search run-search-form" role="search" onSubmit={event => {
+          event.preventDefault();
+          if (queryDraft.trim()) applySearch(queryDraft);
+        }}>
+          <label className="field">Search full timeline
+            <input type="search" maxLength={256} value={queryDraft} autoComplete="off" onChange={event => {
+              const value = event.target.value;
+              if (query) applySearch('');
+              setQueryDraft(value);
+            }} />
+          </label>
+          <button type="submit" className="button" disabled={!queryDraft.trim() || query === queryDraft}>Search run</button>
+          {queryDraft && <button className="button" type="button" onClick={() => applySearch('')}>Clear search</button>}
+        </form> : <label className="field run-search">{view === 'Filesystem' ? 'Search loaded files' : 'Search this page'}
           <input type="search" value={search} maxLength={256} onChange={event => {
             setSearch(event.target.value);
             if (view === 'Filesystem') setSelection({ client, id: undefined });
-          }} /></label>
+          }} /></label>}
       </div>}
       <div className="run-body" data-inspecting={Boolean(selectedId)}>
         <div className="run-events">
@@ -600,7 +631,15 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
                 onSelect={selectObservation} />}
             {showAbsence && <FileAbsence page={page} />}
             {view !== 'Process tree' && view !== 'Filesystem' && <>
-              <Timeline rows={rows} selectedId={selectedId} relations={processRelations} view={view} onSelect={selectObservation} />
+              {query && <p className="subtle" role="status">
+                {page.matching_count ? `${page.matching_count} matching ${page.matching_count === 1 ? 'event' : 'events'}` : 'No matching events'}.
+                {' '}Search covers recorded fields only.
+                {page.coverage.length === 0 ? ' No coverage records for these filters.'
+                  : page.coverage.some(scope => scope.status !== 'complete')
+                    ? ' Coverage is incomplete for some selected scopes.' : ''}
+              </p>}
+              {(!query || rows.length > 0) &&
+                <Timeline rows={rows} selectedId={selectedId} relations={processRelations} view={view} onSelect={selectObservation} />}
               <div className="run-pagination">
                 <p className="subtle">{page.events.length > 0 ? `${after + 1}–${after + page.events.length} of ${page.matching_count} verified events` : '0 events on this page'}
                   {rows.length !== page.events.length && ` · ${rows.length} shown`}</p>

@@ -2177,6 +2177,33 @@ export class ResearchClient {
     return this.request(`/runs/${encodeURIComponent(runId)}/events${query({ ...filters })}`, signal);
   }
 
+  async searchEvents(runId: string, filters: EventFilters, text: string, signal?: AbortSignal): Promise<EventPage> {
+    const { manifest_sha256: pin, source = 'primary', after = 0, limit = 32 } = filters;
+    if (!isRunId(runId) || !isDigest(pin) || (source !== 'primary' && source !== 'candidate')
+      || !text.trim() || [...text].length > 256) {
+      throw new ResearchError('invalid_request', 'Select a pinned run and enter up to 256 characters.');
+    }
+    const body = JSON.stringify({ ...filters, source, text });
+    const response = await this.send(`/runs/${runId}/events/search`, signal, body);
+    const bytes = await readResponseBytes(response, 4 * 1024 * 1024, 'timeline search', signal);
+    if (!response.ok) throw responseError(response, decodeJsonBytes(bytes));
+    const page = decodeJsonBytes(bytes) as EventPage & { source: EvidenceSource; manifest_sha256: string };
+    const count = page?.matching_count;
+    if (page?.experiment_id !== runId || page.source !== source || page.manifest_sha256 !== pin
+      || !Number.isSafeInteger(count) || count < 0 || count > 25_000
+      || !Array.isArray(page.events) || page.events.length !== Math.max(0, Math.min(count - after, limit))
+      || page.next_cursor !== (after + limit < count ? after + limit : null)
+      || !Array.isArray(page.collectors) || !Array.isArray(page.coverage) || !Array.isArray(page.observed_absence)
+      || !page.events.every(event => event?.experiment_id === runId && isLogicalId(event.event_id)
+        && (!filters.event_type || event.event_type === filters.event_type)
+        && (!filters.collector_id || event.collector?.id === filters.collector_id)
+        && page.collectors.some(item => item.id === event.collector?.id && item.version === event.collector.version))
+      || new Set(page.events.map(event => event.event_id)).size !== page.events.length) {
+      throw new ResearchError('response', 'Search results do not match the selected evidence or page.');
+    }
+    return page;
+  }
+
   async fileActivity(runId: string, manifest: string, source: EvidenceSource, previous?: FileActivity, signal?: AbortSignal): Promise<FileActivity> {
     const parameters = pinnedEvidenceQuery(runId, manifest, source);
     const after = previous?.records.length ?? 0;

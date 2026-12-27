@@ -85,6 +85,17 @@
   flex: 1 1 12rem;
 }
 
+.run-toolbar .run-search-form {
+  display: flex;
+  align-items: end;
+  flex: 2 1 25rem;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.run-search-form .field { flex: 1 1 11rem; }
+
 .run-toolbar input,
 .run-toolbar select {
   inline-size: 100%;
