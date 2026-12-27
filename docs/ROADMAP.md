@@ -2,6 +2,12 @@
 
 Use the [release gates](#release-gates) to qualify each deployment. The [five-world case study](CASE_STUDY.md) shows how to reproduce and interpret the measurements.
 
+## v0.7 research workspace
+
+Use a fresh [workspace installation](INSTALL.md#install-and-verify) to guide an operator from a reviewed application and independently retained digest through a reusable [campaign design](RESEARCH.md#campaigns). Bind the actual files, deployment and execution approval in the CLI. Reopen standalone and shared schedules, keep edits on validation failure and reject inconsistent digests before displaying a verified result.
+
+Monitor a campaign and open its pinned members, including a run with incomplete collection. Search beyond one page of timeline observations. Verify a result against its original bytes and compare the two timeline windows on their recorded clocks. Check that partial coverage stays visible, even when a search returns no matches. Export and reopen the comparison, prepare replay and independently verify the selected source. Exercise desktop and narrow mobile layouts, keyboard navigation, cancellation and stale selections. The browser must never start a guest or authorize execution.
+
 ## v0.6 differential analysis
 
 Use [campaigns](APPLICATIONS.md#run-a-comparison-campaign) to compare each machine against its own baseline. Repeat an unchanged control and a known service change at least three times each. Include an incomplete observation. Inspect process, file, DNS and HTTP findings in repetition order. Require run identities, original byte ranges, observed counts, complete denominators, missing coverage and the rules used to normalize each comparison.
