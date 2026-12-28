@@ -95,6 +95,36 @@ jobs:
           test_windows_observation_review test_windows_invocation test_windows_source_link
           test_windows_inbound test_windows_sysmon test_windows_comparison
 
+  upgrade:
+    name: Side-by-side upgrade on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Install the locked build dependency
+        run: >-
+          python -m pip install --only-binary=:all: --no-deps --require-hashes -r .github/build-requirements.txt
+      - name: Fetch the public 0.7.0 workspace for the digest-pinned test
+        shell: bash
+        run: |
+          curl --fail --location --proto '=https' --retry 2 --max-time 90 \
+            https://github.com/z3nitsu/Chameleon/releases/download/v0.7.0/chameleon_research-0.7.0-py3-none-any.whl \
+            --output "$RUNNER_TEMP/previous.whl"
+      - name: Verify upgrade, rollback and evidence preservation offline
+        env:
+          CHAMELEON_V070_WHEEL: ${{ runner.temp }}/previous.whl
+          PIP_NO_INDEX: '1'
+        run: python -B -m unittest discover -s tests -p test_package_transition.py -v
+
   packages:
     name: Wheels and browser workspace
     runs-on: ubuntu-24.04
@@ -112,9 +142,7 @@ jobs:
           package-manager-cache: false
       - name: Install locked build dependencies
         run: |
-          python -m pip install --only-binary=:all: --no-deps --require-hashes -r /dev/stdin <<'EOF'
-          setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
-          EOF
+          python -m pip install --only-binary=:all: --no-deps --require-hashes -r .github/build-requirements.txt
           npm --prefix web ci --ignore-scripts --no-audit --no-fund
       - name: Type-check and build workspace
         run: npm --prefix web run build

@@ -117,6 +117,33 @@ Require exit code 0, `ok: true`, scope `installed-runtime`, and the expected ver
 
 This check runs already installed code. Use it only on a trusted installation. It detects a wrong environment or inconsistent installation record and cannot detect arbitrary modifications to a running package. For fresh verification use the matching reviewed sources and a new destination. An editable install or a package installed from an index falls outside this check.
 
+### Upgrade and roll back side by side
+
+Keep the working environment at its original path. Stop the workspace and wait for active runs and cleanup to finish before switching installations. Preserve independent copies of the evidence, report digests and controller state. Avoid opening a pending recovery journal with another version.
+
+1. Verify the old installation with its original release instructions. Keep its exact executable path and wheel digest. The v0.7.0 release predates `check-install`.
+2. Use [a new verified environment](#keep-a-verified-installation) for the new wheel. Select the workspace variant if you need browser access. Check its runtime and version before switching any commands.
+3. Create a demonstration with the old executable and verify it from both installations. Set `OLD` and `NEW` to the absolute paths of the respective console executables. Choose a new directory for `STUDY`.
+
+   ```sh
+   set -eu
+   "$OLD" demo comparison "$STUDY"
+   for cli in "$OLD" "$NEW" "$OLD" "$NEW"; do
+       "$cli" verify-report "$STUDY/comparison.json" "$STUDY/evidence"
+   done
+   ```
+
+4. Require identical report digests and run identities at every step. Check a private copy of each compatible study before directing new work to the new executable. To roll back, stop new work, finish cleanup with the version that owns it and select the original executable again. Preserve any evidence the older version cannot read. Never rewrite it for compatibility.
+
+To reproduce the automated trial, use a reviewed Git checkout with the [build dependencies](#build-a-local-wheel). Set `CHAMELEON_V070_WHEEL` to the local path of the original [v0.7.0 workspace wheel](https://github.com/z3nitsu/Chameleon/releases/tag/v0.7.0). The test checks its exact published SHA-256 before installation and builds the current core wheel offline.
+
+```sh
+export CHAMELEON_V070_WHEEL="/path/to/chameleon_research-0.7.0-py3-none-any.whl"
+python -B -m unittest discover -s tests -p test_package_transition.py -v
+```
+
+Require one executed test with no skips. The trial checks the synthetic study, rejects an altered finding, exercises incorrect environment and wheel selections, and compares every saved file after each switch. It uses two temporary environments. In-place replacement, live guests, controller state migration and compatibility with newer report types remain outside this trial.
+
 ## Live Linux operations
 
 Use [`--measure-controller`](COLLECTION.md#measure-the-controller-process) on a managed run or replay to record Linux process CPU time, elapsed time and lifetime peak RSS. Preserve stdout privately for [offline verification](COLLECTION.md#verify-a-controller-measurement). Select QEMU collection separately.
