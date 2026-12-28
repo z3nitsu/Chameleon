@@ -57,11 +57,11 @@ The receipt reports `wheel_sha256_pinned` as true when the independent digest wa
 
 The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata and licenses. It accepts a single [core metadata version](https://packaging.python.org/en/latest/specifications/core-metadata/) of 2.4, 2.5 or 2.6. It requires the GPL license expression and rejects a second license declaration in the legacy `License` field, runtime dependency declarations and optional extras. For a workspace wheel it matches the HTML, CSS and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh virtual environment outside the checkout. By default the environment is temporary.
 
-Before importing Chameleon, the verifier checks the installed package directories and each file against the reviewed inventory and digests. An isolated interpreter confirms the import location. For workspace builds it also loads all three browser routes and checks their bytes.
+Before importing Chameleon, the verifier checks the installed package directories and each file against the reviewed inventory and digests. An isolated interpreter confirms the import location. For workspace builds it also loads all three browser routes and checks their bytes. The verifier then runs [`check-install`](#check-the-running-installation) through the generated console launcher. A copied launcher can start a different interpreter even if both installations produce identical world and application results.
 
 For both variants the installed console launcher must validate the canonical Blackout configuration, [inspect](APPLICATIONS.md#inspect-a-file) a synthetic header-only ELF file and reject a copy with invalid ELF magic. The verifier checks the exact identity, `execution_allowed: false` and the expected refusal on stderr with exit code 1. It never runs the fixture or starts a guest.
 
-The receipt includes `application_inspection`, `invalid_application_rejected`, the wheel and world digests, `installed_module_count` and the digest of each selected workspace asset. Run the [installed browser suite](RESEARCH.md#browser-workspace) to exercise the interactive features.
+The receipt includes `runtime_verified`, `application_inspection`, `invalid_application_rejected`, the wheel and world digests, `installed_module_count` and the digest of each selected workspace asset. Run the [installed browser suite](RESEARCH.md#browser-workspace) to exercise the interactive features.
 
 On Windows, use `TMPDIR` to select a short private temporary directory outside the checkout if the default path exceeds pip's path limits or contains `#!`. Pip's Windows console launcher embeds the virtual environment's interpreter path, and `#!` in that path can prevent it from starting.
 
@@ -96,6 +96,26 @@ chameleon-venv/bin/chameleon network verify-broker-isolation isolation.json
 ```
 
 For a workspace wheel, launch the authenticated loopback server with `chameleon-venv/bin/chameleon research serve /path/to/private/evidence --workspace`. On Windows, use `chameleon-venv\Scripts\chameleon.exe` with the same arguments. Open the reported workspace URL and enter the private bearer token. [Research API and workspace](RESEARCH.md)
+
+### Check the running installation
+
+Use this check when selecting between trusted installations. Start outside the checkout and supply the intended virtual environment and the complete wheel digest from its original verification. Keep the core and workspace pins separate even when their filenames and versions match.
+
+```sh
+venv="$install_dir/chameleon-venv"
+"$venv/bin/chameleon" check-install --venv "$venv" --wheel-sha256 "$EXPECTED_WHEEL_SHA256"
+```
+
+On Windows, set `$venv` and `$ExpectedWheelSha256` in PowerShell and use the console executable directly.
+
+```powershell
+& "$venv\Scripts\chameleon.exe" check-install --venv $venv --wheel-sha256 $ExpectedWheelSha256
+if ($LASTEXITCODE -ne 0) { throw "Chameleon installation check failed" }
+```
+
+Require exit code 0, `ok: true`, scope `installed-runtime`, and the expected version and digest. The running interpreter must belong to the selected environment. The package and CLI must load from its package directory. The check requires a single Chameleon distribution with a matching local wheel name and SHA-256 in pip's `direct_url.json`. It does not reopen the original wheel or contact its recorded URL. No local paths appear in the receipt.
+
+This check runs already installed code. Use it only on a trusted installation. It detects a wrong environment or inconsistent installation record and cannot detect arbitrary modifications to a running package. For fresh verification use the matching reviewed sources and a new destination. An editable install or a package installed from an index falls outside this check.
 
 ## Live Linux operations
 

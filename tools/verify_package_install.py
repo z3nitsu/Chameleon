@@ -193,6 +193,8 @@ def _run_installed_cli(
         message = "The installed Chameleon console launcher failed"
         if isinstance(exc, OSError) and getattr(exc, "winerror", None) == 4551:
             message += ". Windows Application Control blocked the console launcher (WinError 4551)"
+        elif isinstance(exc, subprocess.CalledProcessError) and args[0] == "check-install":
+            message += ". Check the selected environment and pip's local wheel record"
         elif os.name == "nt" and "#!" in str(launcher):
             message += ". Set TMPDIR to a private Windows temporary directory outside the checkout without '#!' in its path"
         raise PackageVerificationError(message) from exc
@@ -388,6 +390,13 @@ def verify_package_install(
             package = _package_root(virtualenv)
             _check_installed_files(package, modules, workspace_assets)
             _check_installed_import(python, package, workspace_assets, directory, environment)
+            # A copied console script can start another venv with identical CLI behaviour.
+            runtime = json.loads(_run_installed_cli(
+                launcher, ("check-install", "--venv", str(virtualenv), "--wheel-sha256", digest), directory, environment,
+            ))
+            expected_runtime = {"ok": True, "scope": "installed-runtime", "version": version, "wheel_sha256": digest}
+            if json.dumps(runtime, sort_keys=True) != json.dumps(expected_runtime, sort_keys=True):
+                raise PackageVerificationError("Installed console returned a different runtime or wheel identity")
             verified = json.loads(_run_installed_cli(launcher, ("world", "validate", str(config)), directory, environment))
             expected = {"ok": True, "world_sha256": world.sha256, "world": world.settings()}
             if json.dumps(verified, sort_keys=True) != json.dumps(expected, sort_keys=True):
@@ -398,6 +407,7 @@ def verify_package_install(
             "ok": True, "scope": "verified-local-wheel-install", "variant": "workspace" if workspace else "core",
             "distribution": distribution, "version": version, "wheel_sha256": digest,
             "wheel_sha256_pinned": wheel_sha256 is not None,
+            "runtime_verified": True,
             "installed_module_count": len(modules),
             "world_sha256": world.sha256,
             "application_inspection": inspection, "invalid_application_rejected": True,

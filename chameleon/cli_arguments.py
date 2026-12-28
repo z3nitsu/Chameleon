@@ -20,7 +20,7 @@ _PRIVATE_IDENTITIES = {
     "--vm-uuid", "--run-id",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
-    "--user-sid-sha256",
+    "--user-sid-sha256", "--venv", "--wheel-sha256",
 }
 
 
@@ -126,7 +126,8 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
 def parse_arguments(argv: list[str]) -> argparse.Namespace:
     # argparse can report unknown options at the root and invalid values in
     # subparsers. Use the same diagnostic policy throughout this invocation.
-    private = "windows" in argv or argv[:1] in (["application"], ["campaign"], ["export-html"]) or tuple(argv[:2]) in {
+    private = "windows" in argv or argv[:1] in (["application"], ["campaign"], ["export-html"], ["check-install"])
+    private = private or tuple(argv[:2]) in {
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
         ("evidence", "find-windows-processes"), ("evidence", "review-windows-observation"),
@@ -138,6 +139,9 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     parser_type = _PrivateArgumentParser if private else argparse.ArgumentParser
     parser = parser_type(prog="python -m chameleon")
     commands = parser.add_subparsers(dest="command", required=True)
+    install = commands.add_parser("check-install", help="Check this runtime against a local wheel installation", allow_abbrev=False)
+    install.add_argument("--venv", action=_Once, type=Path, required=True, help="Expected virtual environment directory")
+    install.add_argument("--wheel-sha256", action=_Once, required=True, help="Expected digest of the installed local wheel")
     _campaign_options(commands.add_parser("campaign", help="Compare standalone worlds or shared service groups", allow_abbrev=False))
 
     windows = commands.add_parser("windows", help="Verify Windows inputs and manage powered-off state", allow_abbrev=False)

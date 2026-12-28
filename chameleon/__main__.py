@@ -146,7 +146,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             print(json.dumps(output, indent=2, sort_keys=True))
             return exit_code
-        if args.command == "blackout" and args.action == "measure-storage":
+        if args.command == "check-install":
+            from .installation import check_installation
+
+            output = check_installation(args.venv, args.wheel_sha256, entry_point=Path(__file__))
+        elif args.command == "blackout" and args.action == "measure-storage":
             output = _blackout_storage(args.lab)
         elif args.command == "campaign":
             output = _campaign(args)

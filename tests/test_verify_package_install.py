@@ -413,6 +413,12 @@ class VerifyPackageInstallTests(unittest.TestCase):
             self.assertEqual((env["PYTHONSAFEPATH"], env["PYTHONNOUSERSITE"]), ("1", "1"))
             self.assertNotIn("PYTHONPATH", env)
             self.assertEqual(argv[0], str(launcher))
+            if argv[1] == "check-install":
+                digest = sha256(original).hexdigest()
+                self.assertEqual(argv[2:], ("--venv", str(launcher.parent.parent), "--wheel-sha256", digest))
+                self.assertTrue(check)
+                identity = {"ok": True, "scope": "installed-runtime", "version": _VERSION, "wheel_sha256": digest}
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(identity).encode(), stderr=b"")
             if argv[1:3] == ("application", "inspect"):
                 source = Path(argv[3])
                 self.assertEqual(source.parent, cwd)
@@ -439,12 +445,17 @@ class VerifyPackageInstallTests(unittest.TestCase):
             self.assertIs(report["wheel_sha256_pinned"], True)
             self.assertEqual(len(calls), 3)
             self.assertEqual(report["installed_module_count"], len(_MODULES))
-            self.assertEqual(launch.call_count, 3)
+            self.assertEqual(launch.call_count, 4)
+            self.assertIs(report["runtime_verified"], True)
             self.assertIs(report["invalid_application_rejected"], True)
             self.assertIs(report["application_inspection"]["execution_allowed"], False)
             self.assertEqual(report["application_inspection"]["application_sha256"], sha256(verify._STATIC_ELF).hexdigest())
             self.assertNotIn("chameleon-install-", json.dumps(report))
             self.assertNotIn("venv_retained", report)
+            launch.side_effect = None
+            launch.return_value = subprocess.CompletedProcess((), 0, stdout=b'{"ok":true}', stderr=b"")
+            with self.assertRaisesRegex(verify.PackageVerificationError, "runtime or wheel identity"):
+                verify.verify_package_install(path)
             launch.side_effect = OSError("The installed launcher exists but cannot execute")
             with self.assertRaisesRegex(verify.PackageVerificationError, "console launcher failed"):
                 verify.verify_package_install(path)
