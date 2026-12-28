@@ -99,7 +99,8 @@ class SmokeEvidenceTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        # Keep fault injection paths identical to the store's even with a Windows short TEMP path.
+        self.root = Path(directory.name).resolve(strict=True)
         self.store = SmokeEvidenceStore(self.root)
         self.world = load_world(WORLD)
         self.spec = RunSpec(FIXTURE, FIXTURE_SHA256, self.world.sha256, self.world.timeout_seconds)

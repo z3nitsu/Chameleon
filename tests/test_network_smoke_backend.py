@@ -27,7 +27,7 @@ _EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 class NetworkSmokeBackendTests(unittest.TestCase):
     def setUp(self):
-        directory = Path(self.enterContext(TemporaryDirectory()))
+        directory = Path(self.enterContext(TemporaryDirectory())).resolve(strict=True)
         self.journal = directory / "controller.sqlite3"
         self.root = directory / "evidence"
         self.root.mkdir()

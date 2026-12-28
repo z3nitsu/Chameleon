@@ -35,7 +35,7 @@ PROCESS = ProcessGeneration(QEMU.active_id, QEMU.pid, QEMU.start_ticks)
 
 class SmokeBackendTests(unittest.TestCase):
     def setUp(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve(strict=True)
         evidence_root = directory / "evidence"
         evidence_root.mkdir()
         self.evidence_root = evidence_root
