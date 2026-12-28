@@ -96,13 +96,19 @@ jobs:
           test_windows_inbound test_windows_sysmon test_windows_comparison
 
   upgrade:
-    name: Side-by-side upgrade on ${{ matrix.os }}
+    name: ${{ matrix.check }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        include:
+          - os: ubuntu-24.04
+            check: Side-by-side upgrade on ubuntu-24.04
+            pattern: test_package_transition.py
+          - os: windows-2025
+            check: Full Windows suite with side-by-side upgrade
+            pattern: 'test*.py'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,7 +129,8 @@ jobs:
         env:
           CHAMELEON_V070_WHEEL: ${{ runner.temp }}/previous.whl
           PIP_NO_INDEX: '1'
-        run: python -B -m unittest discover -s tests -p test_package_transition.py -v
+        # Keep the Windows trial in the same process as tests that restore the environment.
+        run: python -B -m unittest discover -s tests -p "${{ matrix.pattern }}"
 
   packages:
     name: Wheels and browser workspace
