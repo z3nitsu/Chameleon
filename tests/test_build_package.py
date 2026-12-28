@@ -29,6 +29,15 @@ def _git_rows(names: tuple[str, ...], *, mode: str = "100644", stage: str = "0")
     return b"".join(f"{mode} {'a' * 40} {stage}\t{name}\0".encode("ascii") for name in names)
 
 
+class PackageIndexTests(unittest.TestCase):
+    def test_empty_git_settings_survive_environment_restoration(self):
+        settings = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "example.value", "GIT_CONFIG_VALUE_0": ""}
+        with patch.object(package.os, "environ", settings.copy()), patch.object(package.subprocess, "run") as run:
+            run.return_value.stdout = _git_rows(_TRACKED)
+            self.assertEqual(package._index(package._ROOT), _git_rows(_TRACKED))
+            self.assertEqual(run.call_args.kwargs.get("env"), settings)
+
+
 class PackageBuildTests(unittest.TestCase):
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

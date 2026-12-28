@@ -39,9 +39,12 @@ class PackageBuildError(ValueError):
 
 def _index(source: Path) -> bytes:
     try:
+        # Windows can drop empty values from the native environment on restoration.
+        # Git requires a value for every numbered configuration key, even an empty one.
         result = subprocess.run(
             ("git", "ls-files", "--stage", "-z", "--", *_METADATA, "chameleon"), cwd=source,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=True,
+            env=os.environ.copy(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=20, check=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise PackageBuildError("Could not list the tracked package inputs with Git") from exc
