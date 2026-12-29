@@ -55,6 +55,21 @@ python -B -m tools.verify_package_install "$wheel" --workspace --wheel-sha256 "$
 
 The receipt reports `wheel_sha256_pinned` as true when the independent digest was supplied and matched. A digest calculated only from a newly received file cannot establish its origin.
 
+### Verify a wheel without installing it
+
+To inspect a wheel before approving installation, use the matching reviewed checkout and an independently retained digest. Omit `--workspace` for a core wheel.
+
+```sh
+python -B -m tools.verify_package_install "$wheel" --archive-only --workspace \
+  --wheel-sha256 "$EXPECTED_WHEEL_SHA256"
+```
+
+This checks the same archive contents and checkout files as the first stage of installation. It uses Git to list tracked files. It creates no virtual environment and runs neither pip nor the packaged code. The receipt gives the number of checked modules in `module_count` and reports `scope: verified-local-wheel-archive` and `runtime_verified: false`. You cannot combine this option with `--install-venv`.
+
+### Verify the installed runtime
+
+For release qualification, run the full check without `--archive-only` on an approved system. An archive receipt cannot clear a blocked launcher check.
+
 The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata and licenses. It accepts a single [core metadata version](https://packaging.python.org/en/latest/specifications/core-metadata/) of 2.4, 2.5 or 2.6. It requires the GPL license expression and rejects a second license declaration in the legacy `License` field, runtime dependency declarations and optional extras. For a workspace wheel it matches the HTML, CSS and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh virtual environment outside the checkout. By default the environment is temporary.
 
 Before importing Chameleon, the verifier checks the installed package directories and each file against the reviewed inventory and digests. An isolated interpreter confirms the import location. For workspace builds it also loads all three browser routes and checks their bytes. The verifier then runs [`check-install`](#check-the-running-installation) through the generated console launcher. A copied launcher can start a different interpreter even if both installations produce identical world and application results.

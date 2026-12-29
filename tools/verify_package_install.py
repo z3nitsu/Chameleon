@@ -334,8 +334,13 @@ def _reserve_venv(destination: Path) -> tuple[int, int]:
 
 def verify_package_install(
     wheel: Path, *, workspace: bool = False, wheel_sha256: str | None = None, install_venv: Path | None = None,
+    archive_only: bool = False,
 ) -> dict[str, object]:
-    """Install one verified snapshot in a fresh environment, disposable by default."""
+    """Verify one wheel snapshot and, by default, test it in a fresh environment."""
+    if type(archive_only) is not bool:
+        raise PackageVerificationError("Archive-only verification requires an explicit boolean")
+    if archive_only and install_venv is not None:
+        raise PackageVerificationError("Cannot combine --archive-only with --install-venv")
     if install_venv is not None and wheel_sha256 is None:
         raise PackageVerificationError("A retained installation requires --wheel-sha256")
     if wheel_sha256 is not None and (type(wheel_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", wheel_sha256)):
@@ -354,6 +359,16 @@ def verify_package_install(
         modules = _checkout_modules()
         _verify_archive(raw, distribution=distribution, version=version, workspace_assets=workspace_assets,
                         license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=modules)
+        report: dict[str, object] = {
+            "ok": True, "variant": "workspace" if workspace else "core", "distribution": distribution,
+            "version": version, "wheel_sha256": digest, "wheel_sha256_pinned": wheel_sha256 is not None,
+        }
+        if workspace_assets is not None:
+            report["workspace_assets_sha256"] = {key: value.hex() for key, value in workspace_assets.items()}
+        if archive_only:
+            return report | {
+                "scope": "verified-local-wheel-archive", "runtime_verified": False, "module_count": len(modules),
+            }
         world = load_world(_ROOT / _WORLD_PATH)
         temporary_parent = Path(gettempdir()).resolve(strict=True)
         if temporary_parent.is_relative_to(_ROOT):
@@ -403,17 +418,11 @@ def verify_package_install(
                 raise PackageVerificationError("Installed Chameleon returned a different Blackout configuration or digest")
             inspection = _check_application_inspection(launcher, directory, environment)
             check_destination()
-        report: dict[str, object] = {
-            "ok": True, "scope": "verified-local-wheel-install", "variant": "workspace" if workspace else "core",
-            "distribution": distribution, "version": version, "wheel_sha256": digest,
-            "wheel_sha256_pinned": wheel_sha256 is not None,
-            "runtime_verified": True,
-            "installed_module_count": len(modules),
-            "world_sha256": world.sha256,
+        report.update({
+            "scope": "verified-local-wheel-install", "runtime_verified": True,
+            "installed_module_count": len(modules), "world_sha256": world.sha256,
             "application_inspection": inspection, "invalid_application_rejected": True,
-        }
-        if workspace_assets is not None:
-            report["workspace_assets_sha256"] = {name: digest.hex() for name, digest in workspace_assets.items()}
+        })
         if install_venv is not None:
             report["venv_retained"] = True
         return report
@@ -426,15 +435,19 @@ def verify_package_install(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("wheel", type=Path, help="Operator-reviewed local wheel built with tools.build_package")
+    parser.add_argument("--archive-only", action="count", default=0,
+                        help="Check the archive against the checkout without installing it or testing its runtime")
     parser.add_argument("--wheel-sha256", action="append", help="Require the independently recorded SHA-256 of the complete wheel")
     parser.add_argument("--install-venv", type=Path, action="append",
                         help="Retain the verified installation at a new path outside the checkout (requires --wheel-sha256)")
     parser.add_argument("--workspace", action="store_true", help="Match the three built workspace assets in web/dist")
     args = parser.parse_args(argv)
     try:
+        if args.archive_only > 1:
+            raise PackageVerificationError("Supply --archive-only at most once")
         if any(values and len(values) != 1 for values in (args.install_venv, args.wheel_sha256)):
             raise PackageVerificationError("Supply the wheel digest and installation destination at most once")
-        result = verify_package_install(args.wheel, workspace=args.workspace,
+        result = verify_package_install(args.wheel, workspace=args.workspace, archive_only=bool(args.archive_only),
                                         wheel_sha256=args.wheel_sha256[0] if args.wheel_sha256 else None,
                                         install_venv=args.install_venv[0] if args.install_venv else None)
     except PackageVerificationError as exc:

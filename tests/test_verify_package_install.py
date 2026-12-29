@@ -273,6 +273,84 @@ class VerifyPackageInstallTests(unittest.TestCase):
             checkout.assert_not_called()
             run.assert_not_called()
 
+    def archive_fixture(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        assets = {
+            name: sha256(raw).digest() for name, raw in _members(workspace=True).items()
+            if name.startswith("chameleon/_workspace/")
+        }
+        self.enterContext(patch.object(verify, "_checkout_modules", return_value=_MODULES))
+        self.enterContext(patch.object(verify, "_checkout_workspace_assets", return_value=assets))
+        for name in ("load_world", "gettempdir", "TemporaryDirectory", "_reserve_venv", "_run_step", "_run_installed_cli"):
+            self.enterContext(patch.object(verify, name, side_effect=AssertionError(f"Archive verification called {name}")))
+        self.enterContext(patch.object(verify.subprocess, "run", side_effect=AssertionError("Unexpected subprocess")))
+        return root / _WHEEL, assets
+
+    def test_archive_only_reports_verified_bytes_without_installing(self):
+        wheel, assets = self.archive_fixture()
+        for workspace in (False, True):
+            with self.subTest(workspace=workspace):
+                raw = _wheel(_members(workspace=workspace))
+                wheel.write_bytes(raw)
+                digest = sha256(raw).hexdigest()
+                expected = {
+                    "ok": True, "scope": "verified-local-wheel-archive", "variant": "workspace" if workspace else "core",
+                    "distribution": "chameleon-research", "version": _VERSION, "wheel_sha256": digest,
+                    "wheel_sha256_pinned": False, "runtime_verified": False, "module_count": len(_MODULES),
+                }
+                options = [str(wheel), "--archive-only", "--wheel-sha256", digest]
+                if workspace:
+                    expected["workspace_assets_sha256"] = {name: value.hex() for name, value in assets.items()}
+                    options.append("--workspace")
+                report = verify.verify_package_install(wheel, archive_only=True, workspace=workspace)
+                self.assertEqual(report, expected)
+                with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    self.assertEqual(verify.main(options), 0)
+                self.assertEqual(err.getvalue(), "")
+                self.assertEqual(json.loads(out.getvalue()), expected | {"wheel_sha256_pinned": True})
+                self.assertEqual(list(wheel.parent.iterdir()), [wheel])
+
+    def test_archive_only_checks_record_checkout_and_variant_even_with_matching_pin(self):
+        wheel, _ = self.archive_fixture()
+        core = _members()
+        workspace = _members(workspace=True)
+        for raw, selected, error in (
+            (_wheel(core, record=b""), False, "RECORD"),
+            (_wheel(core | {"chameleon/__main__.py": b"# changed"}), False, "tracked checkout"),
+            (_wheel(workspace | {"chameleon/_workspace/workspace.css": b"changed"}), True, "built checkout"),
+            (_wheel(core), True, "missing"),
+            (_wheel(workspace), False, "unexpected"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(verify.PackageVerificationError, error):
+                wheel.write_bytes(raw)
+                verify.verify_package_install(
+                    wheel, archive_only=True, workspace=selected, wheel_sha256=sha256(raw).hexdigest(),
+                )
+
+    def test_archive_only_refuses_invalid_pins_repetition_and_retained_install(self):
+        wheel, _ = self.archive_fixture()
+        raw = _wheel(_members())
+        wheel.write_bytes(raw)
+        pin = sha256(raw).hexdigest()
+        target = wheel.parent / "private-marker"
+        for value in (0, 1, None, "false"):
+            with self.subTest(value=value), self.assertRaises(verify.PackageVerificationError):
+                verify.verify_package_install(wheel, archive_only=value)
+        with self.assertRaises(verify.PackageVerificationError):
+            verify.verify_package_install(wheel, archive_only=True, wheel_sha256=pin, install_venv=target)
+        for options in (
+            ["--wheel-sha256", "invalid"],
+            ["--wheel-sha256", "0" * 64],
+            ["--archive-only"],
+            ["--wheel-sha256", pin, "--install-venv", str(target)],
+        ):
+            with self.subTest(options=options), redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                self.assertEqual(verify.main([str(wheel), "--archive-only", *options]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertTrue(err.getvalue().strip())
+                self.assertNotIn(str(wheel.parent), err.getvalue())
+                self.assertFalse(target.exists())
+
     def test_application_control_refusal_keeps_launcher_check_mandatory_and_hides_paths(self):
         directory = Path("private-marker#!")
         denied = OSError("private-marker")
