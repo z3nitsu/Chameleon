@@ -205,6 +205,29 @@ For a sealed bundle, `verify` first reproduces the complete timeline. It then ch
 
 On success `invocation_check` contains the record digest, `start_event_id` and `raw_ref` within the retained XML. Keep the launch record and digest separately for repeat verification. An existing version 2 bundle can be checked without changing its manifest. The check does not add arguments to comparison keys or establish how the application interpreted them. Coverage stays partial. Use [source verification](#select-one-process-from-a-mixed-sysmon-export) to check the original selection as well.
 
+### Plan a Windows observation study
+
+Before collection, use an unprivileged Linux account with the [verified cold snapshot](INSTALL.md#capture-and-restore-a-powered-off-windows-guest) for the disconnected guest. Keep both [invocation files](#verify-a-windows-invocation) and the reviewed console executable outside that directory. The two launches must differ only in the final argument. Choose two to eight control IDs and one to eight changed IDs. Use a fresh 32-character lowercase hexadecimal experiment ID for each trial.
+
+Record the [provider digest](INSTALL.md#check-windows-inspection-executables), the SHA-256 of the reviewed Sysmon executable and its configuration file, the expected guest computer name and the SHA-256 of the disposable account SID in ASCII without a line ending. Use your independent deployment records for these values. Save the output in a new file in private storage.
+
+```sh
+chameleon windows plan-observation-study "$COLD" \
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --snapshot-name "$SNAPSHOT_NAME" --snapshot-sha256 "$SNAPSHOT_SHA256" \
+  --provider-sha256 "$PROVIDER_SHA256" --world "$BLACKOUT_WORLD" \
+  --collector-sha256 "$SYSMON_SHA256" --collector-config-sha256 "$CONFIG_SHA256" \
+  --computer "$COMPUTER" --user-sid-sha256 "$USER_SID_SHA256" \
+  --windows-application "$APPLICATION" "$APPLICATION_SHA256" \
+  --control-invocation control.json "$CONTROL_SHA256" \
+  --changed-invocation changed.json "$CHANGED_SHA256" \
+  --control-ids "$CONTROL_1" "$CONTROL_2" --changed-ids "$CHANGED_1" > study.json
+```
+
+Use the [Blackout world](../examples/blackout.v1.json). The command checks the deployment, application and invocation files, hashes the read-only disk, UEFI variables and TPM state against the version 2 snapshot pin, and checks both GPT copies for EFI and Microsoft Basic Data partitions. It starts no guest. Provider, collector, computer and account inputs are declarations. Independently verify the actual runtime, isolation and collector readiness for each trial.
+
+Retain `plan_sha256` separately before collection. It covers the canonical JSON of `plan`, including the sorted IDs for each condition. ID order carries no timing information. Use the exact `plan.lab` and `plan.world` objects in every [Sysmon context](#import-selected-sysmon-xml-records). The baseline digest covers the whole cold snapshot. The shared binding includes the deployment, provider, collector, account, application and both invocation digests. It also includes the digest of the UTF-8 computer name, lowercased only for all-ASCII names. Keep the receipt private.
+
 ### Review a Windows observation trial
 
 Use this offline review after importing the [Windows observation fixture](../fixtures/README.md#windows-observation-control) as a version 2 Sysmon bundle. Keep a separate manifest digest and [invocation record](#verify-a-windows-invocation) for each trial. Use the independently reviewed console executable. Obtain the disposable account's SID from the guest provisioning record. Set `USER_SID_SHA256` to the SHA-256 of the exact ASCII SID without whitespace, a byte order mark or a line ending. Do not take the expected SID from the trace being checked.

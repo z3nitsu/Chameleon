@@ -20,6 +20,7 @@ _PRIVATE_IDENTITIES = {
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment",
     "--comparison", "--control-invocation", "--changed-invocation",
+    "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
     "--user-sid-sha256", "--venv", "--wheel-sha256",
@@ -63,6 +64,12 @@ class _Once(argparse.Action):
         if getattr(namespace, self.dest, None) is not None:
             parser.error(f"Supply {option_string} only once")
         setattr(namespace, self.dest, True if self.nargs == 0 else values)
+
+
+def _study_invocations(parser: argparse.ArgumentParser) -> None:
+    for condition in ("control", "changed"):
+        parser.add_argument(f"--{condition}-invocation", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
+                            help=f"Private launch record shared by all {condition} trials")
 
 
 def _campaign_options(parser: argparse.ArgumentParser) -> None:
@@ -155,6 +162,25 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     )
     scope.add_argument("--include-enrollment", action=_Once, nargs=0,
                        help="Include private scope identifiers only after all scope checks pass")
+    observation = operations.add_parser(
+        "plan-observation-study", help="Bind Sysmon trial IDs and reviewed inputs to a verified Linux-hosted cold snapshot",
+        allow_abbrev=False,
+    )
+    observation.add_argument("source", help="Private read-only Windows snapshot directory")
+    observation.add_argument("--world", type=Path, action=_Once, required=True, help="Blackout world file")
+    observation.add_argument("--snapshot-name", action=_Once, required=True, help="Recorded snapshot label")
+    observation.add_argument("--computer", action=_Once, required=True, help="Expected Sysmon computer name")
+    for option, label in (
+        ("snapshot", "v2 cold snapshot"), ("provider", "inspection provider"),
+        ("collector", "Sysmon executable"), ("collector-config", "Sysmon configuration"),
+        ("user-sid", "guest account SID in ASCII without a line ending"),
+    ):
+        observation.add_argument(f"--{option}-sha256", action=_Once, required=True, help=f"Independent digest of the {label}")
+    observation.add_argument("--windows-application", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
+                             help="Reviewed observation executable and independent digest")
+    _study_invocations(observation)
+    observation.add_argument("--control-ids", action=_Once, nargs="+", required=True, help="Two to eight control IDs")
+    observation.add_argument("--changed-ids", action=_Once, nargs="+", required=True, help="One to eight changed IDs")
     provider = operations.add_parser(
         "verify-inspection-provider", help="Verify QEMU and swtpm executables on Linux without starting them",
         allow_abbrev=False,
@@ -217,7 +243,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     for command in (claimed, retire, review, diagnosis):
         command.add_argument("--run-id", action=_Once, required=True, help="Independently recorded claim run ID")
         command.add_argument("--snapshot-sha256", action=_Once, required=True, help="Independently retained v2 snapshot digest")
-    for command in (verify, prepare, claimed, retire, review, diagnosis):
+    for command in (verify, prepare, claimed, retire, review, diagnosis, observation):
         command.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private plan-deployment receipt")
         command.add_argument("--deployment-sha256", action=_Once, required=True, help="Independently retained deployment digest")
     for option, description in _WINDOWS_INPUTS.items():
@@ -856,9 +882,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     study.add_argument("root", type=Path, help="Private evidence root for both cohorts")
     study.add_argument("--comparison", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
                        help="Saved strict comparison with at least two controls and one changed trial")
-    for condition in ("control", "changed"):
-        study.add_argument(f"--{condition}-invocation", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
-                           help=f"Private launch record shared by all {condition} trials")
+    _study_invocations(study)
     for operation in (review, study):
         operation.add_argument("--user-sid-sha256", action=_Once, required=True,
                                help="SHA-256 of the guest account SID in ASCII without a line ending")

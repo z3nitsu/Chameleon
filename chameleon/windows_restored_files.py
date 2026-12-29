@@ -17,7 +17,7 @@ from .config import ConfigurationError
 from .controller import Budget
 from .evidence_manifest import canonical_json
 from .windows_deployment import read_deployment
-from .windows_gpt import inspect_gpt
+from .windows_gpt import has_windows_partitions, inspect_gpt
 from .windows_inspection_capacity import InspectionResources
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget, _file_states, _verify_bytes
@@ -25,8 +25,6 @@ from .windows_machine import MachineClaim, MachineSlot
 
 
 _TPM = "tpm2-00.permall"
-_EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
-_BASIC_DATA = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
 _ERROR = "Windows restore is unsafe, already claimed or inconsistent with the pinned state"
 
 
@@ -155,7 +153,7 @@ def _claim_record(
 
 def _check_layout(disk: cold._File) -> None:
     layout = inspect_gpt(disk.fd, disk.info.st_size)
-    _require({_EFI, _BASIC_DATA} <= {part["type_guid"] for part in layout})
+    _require(has_windows_partitions(layout))
 
 
 def verify_claimed_restore(

@@ -163,7 +163,24 @@ def main(argv: list[str] | None = None) -> int:
                 output = check_inspection_scope(include_enrollment=args.include_enrollment is True)
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stdout if output["ok"] else sys.stderr)
                 return 0 if output["ok"] else 1
-            if args.action == "verify-inspection-provider":
+            if args.action == "plan-observation-study":
+                from .evidence_manifest import EvidenceError
+                from .windows_observation_plan import plan_observation_study
+
+                try:
+                    output = plan_observation_study(
+                        args.source, deployment=args.deployment, deployment_sha256=args.deployment_sha256,
+                        snapshot_name=args.snapshot_name, snapshot_sha256=args.snapshot_sha256,
+                        provider_sha256=args.provider_sha256, collector_sha256=args.collector_sha256,
+                        collector_config_sha256=args.collector_config_sha256, computer=args.computer,
+                        user_sid_sha256=args.user_sid_sha256, world=args.world,
+                        application=_pinned_input(args.windows_application),
+                        control=_pinned_input(args.control_invocation), changed=_pinned_input(args.changed_invocation),
+                        control_ids=args.control_ids, changed_ids=args.changed_ids,
+                    )
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+            elif args.action == "verify-inspection-provider":
                 from .windows_provider import verify_inspection_provider
 
                 output = verify_inspection_provider(qemu=tuple(args.qemu), swtpm=tuple(args.swtpm))

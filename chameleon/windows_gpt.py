@@ -15,6 +15,13 @@ _SLOTS = 128
 _WIDTH = 128
 _TABLE_SECTORS = _SLOTS * _WIDTH // SECTOR_BYTES
 _ZERO_GUID = bytes(16)
+_EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+_BASIC_DATA = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+
+
+def has_windows_partitions(layout: list[dict[str, int | str]]) -> bool:
+    """Apply the same minimum partition policy to cold and writable copies."""
+    return {_EFI, _BASIC_DATA} <= {part["type_guid"] for part in layout}
 
 
 def _require(condition: bool) -> None:

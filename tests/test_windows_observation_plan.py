@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Plan offline Windows observation trials against a synthetic cold snapshot."""
+
+import json
+import os
+import sys
+import unittest
+
+from chameleon.evidence_manifest import canonical_json
+from chameleon.worlds import load_world
+from test_windows_application import pe_image
+from test_windows_bundle import digest
+from test_windows_deployment import VM_UUID, invoke, replace
+from test_windows_gpt import disk, entries
+from test_windows_observation import FOLDER, SID
+from test_windows_observation_review import IMAGE
+from test_windows_observation_study import CHANGE, FIRST, ROOT, SECOND, SID_PIN
+import test_windows_restored_files as restored
+from test_windows_trace import line
+
+
+WORLD = ROOT / "examples/blackout.v1.json"
+PROVIDER, COLLECTOR, CONFIG = "ab" * 32, "cd" * 32, "ef" * 32
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
+class WindowsObservationPlanTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = f = restored.WindowsRestoredFileTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.base = [
+            "plan-observation-study", f.cold, *f.binding, "--snapshot-sha256", f.snapshot,
+            "--snapshot-name", "windows-control", "--provider-sha256", PROVIDER,
+            "--collector-sha256", COLLECTOR, "--collector-config-sha256", CONFIG,
+            "--computer", "LAB.example", "--user-sid-sha256", SID_PIN, "--world", WORLD,
+        ]
+        self.ids = ["--control-ids", SECOND, FIRST, "--changed-ids", CHANGE]
+        self.launch = self.invocations()
+
+    def invocations(self, *, subsystem=3, reverse=False, quoted=True, drive="C"):
+        image = restored.write(self.fixture.root / "private-app.exe", pe_image(subsystem))
+        pin = digest(image.read_bytes())
+        args = ["--windows-application", image, pin]
+        for condition in ("control", "changed"):
+            changed = condition == "changed"
+            path = drive + IMAGE[1:] if changed else IMAGE
+            flag = "changed" if changed != reverse else "control"
+            command = f'"{path}" --{flag}' if quoted or not changed else f"{path} --{flag}"
+            raw = line(dict(schema_version=1, application_sha256=pin, image=path, command_line=command,
+                            current_directory=path.rsplit("\\", 1)[0] + "\\"))
+            file = restored.write(self.fixture.root / f"private-{condition}.json", raw)
+            args.extend([f"--{condition}-invocation", file, digest(raw)])
+        return args
+
+    def snapshot(self):
+        return {p: (p.stat().st_ino, p.stat().st_mode, p.stat().st_mtime_ns,
+                    digest(p.read_bytes()) if p.is_file() else None)
+                for p in self.fixture.root.rglob("*")}
+
+    def test_reproducible_sorted_plan_binds_verified_inputs_without_disclosing_paths(self):
+        before = self.snapshot()
+        result = invoke(*self.base, *self.launch, *self.ids)
+        ordered = ["--control-ids", FIRST, SECOND, "--changed-ids", CHANGE]
+        self.assertEqual(result, invoke(*self.base, *self.launch, *ordered))
+        self.assertEqual(before, self.snapshot())
+        plan = result["plan"]
+        self.assertEqual(result["plan_sha256"], digest(canonical_json(plan)))
+        self.assertEqual((plan["control_ids"], plan["changed_ids"]), ([FIRST, SECOND], [CHANGE]))
+        world = load_world(WORLD)
+        self.assertEqual((plan["world"], plan["world_sha256"]), (world.settings(), world.sha256))
+        lab, inputs = plan["lab"], plan["inputs"]
+        self.assertEqual((lab["vm_uuid"], lab["snapshot_name"], lab["baseline_sha256"]),
+                         (VM_UUID, "windows-control", self.fixture.snapshot))
+        self.assertEqual((inputs["provider_sha256"], inputs["collector_config_sha256"]), (PROVIDER, CONFIG))
+        self.assertEqual((inputs["deployment_sha256"], inputs["application_sha256"]), (self.fixture.pin, self.launch[2]))
+        self.assertRegex(inputs["computer_sha256"], r"^[0-9a-f]{64}$")
+        for private in ("LAB.example", FOLDER, SID, "windows_observation.exe", "--control", "--changed"):
+            self.assertNotIn(json.dumps(private)[1:-1].casefold(), json.dumps(result).casefold())
+
+    def test_independent_enrollment_changes_alter_the_binding(self):
+        original = invoke(*self.base, *self.launch, *self.ids)["plan"]["lab"]["binding_sha256"]
+        for flag in ("--provider-sha256", "--collector-sha256", "--collector-config-sha256", "--user-sid-sha256",
+                     "--computer"):
+            with self.subTest(flag=flag):
+                value = "OTHER.example" if flag == "--computer" else "f1" * 32
+                result = invoke(*replace(self.base, flag, value), *self.launch, *self.ids)
+                self.assertNotEqual(result["plan"]["lab"]["binding_sha256"], original)
+
+    def test_cohort_cardinality_and_ids_are_checked_across_both_conditions(self):
+        args = self.base + self.launch
+        for controls, changed in (
+            ([FIRST], [CHANGE]), ([FIRST, FIRST], [CHANGE]), ([FIRST, SECOND], [FIRST]),
+            ([FIRST, SECOND], [CHANGE, CHANGE]), ([FIRST, SECOND], ["A" * 32]),
+            ([FIRST, SECOND], [CHANGE[:-1]]), ([f"{n:032x}" for n in range(1, 10)], [CHANGE]),
+        ):
+            with self.subTest(controls=controls, changed=changed):
+                invoke(*args, "--control-ids", *controls, "--changed-ids", *changed, expected=1)
+        invoke(*args, "--control-ids", FIRST, SECOND, expected=2)
+        invoke(*args, *self.ids, "--control-ids", FIRST, SECOND, expected=2)
+
+    def test_both_pinned_launches_must_use_the_same_console_fixture_and_blackout(self):
+        invoke(*self.base, *self.launch[:-3], *self.ids, expected=2)
+        for index in (2, 5, 8):
+            changed = self.launch.copy()
+            changed[index] = "0" * 64
+            invoke(*self.base, *changed, *self.ids, expected=1)
+        other = replace(self.base, "--world", ROOT / "examples/ghost-internet.v1.json")
+        invoke(*other, *self.launch, *self.ids, expected=1)
+        for options in ({"subsystem": 2}, {"reverse": True}, {"quoted": False}, {"drive": "D"}):
+            with self.subTest(options=options):
+                invoke(*self.base, *self.invocations(**options), *self.ids, expected=1)
+
+    def test_valid_snapshot_digest_does_not_replace_required_partition_types(self):
+        f = self.fixture
+        for slot in (0, 127):
+            with self.subTest(slot=slot):
+                table = entries()
+                table[slot * 128:(slot + 1) * 128] = bytes(128)
+                source, cold = f.root / "source", f.root / f"missing-{slot}"
+                restored.write(source / "disk.raw", disk(table))
+                pin = invoke("capture-snapshot", source, cold, *f.binding)["snapshot_sha256"]
+                args = replace(self.base, "--snapshot-sha256", pin)
+                args[1] = cold
+                invoke(*args, *self.launch, *self.ids, expected=1)
+
+    def test_wrong_pins_writable_restore_and_corrupt_cold_state_are_never_repaired(self):
+        args = self.base + self.launch + self.ids
+        before = self.snapshot()
+        for flag in ("--deployment-sha256", "--snapshot-sha256"):
+            invoke(*replace(args, flag, "0" * 64), expected=1)
+        invoke(args[0], self.fixture.state, *args[2:], expected=1)
+        self.assertEqual(before, self.snapshot())
+        tpm = self.fixture.cold / "tpm2-00.permall"
+        tpm.chmod(0o600)
+        writable = self.snapshot()
+        invoke(*args, expected=1)
+        self.assertEqual(writable, self.snapshot())
+        tpm.write_bytes(b"x" * tpm.stat().st_size)
+        tpm.chmod(0o400)
+        damaged = self.snapshot()
+        invoke(*args, expected=1)
+        self.assertEqual(damaged, self.snapshot())

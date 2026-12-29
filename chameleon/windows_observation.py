@@ -41,6 +41,12 @@ def _directory(launch: dict[str, str], condition: str) -> str:
     return directory
 
 
+def _setting(computer: str, launch: dict[str, str], condition: str) -> tuple[str, str, str]:
+    # Unicode case folding can collapse distinct recorded machine names.
+    name = computer.lower() if computer.isascii() else computer
+    return name, _directory(launch, condition), launch["CommandLine"].removesuffix(" --" + condition)
+
+
 def _registry_matches(payload: RegistryActivity, sid_pin: str) -> bool:
     parts = payload.key_path.split("\\")
     if (
@@ -129,7 +135,8 @@ def _review_trial(
     events = read_verified_timeline(bundle).events
     _, context, launch = retained_invocation_inputs(bundle, invocation, invocation_sha256, verified_start=events[0])
     identity = validate_selection_context(context)
-    directory = _directory(launch, condition)
+    setting = _setting(identity[0], launch, condition)
+    directory = setting[1]
     required = _BASE + (_CHANGE if condition == "changed" else ()) + ("process-exit",)
     allowed = {*required, "loopback-inbound", "unresolved-attempt"}
     seen: set[str] = set()
@@ -166,7 +173,4 @@ def _review_trial(
         "profile_status": "divergent" if unexpected else "incomplete" if missing else "matching",
         "missing": missing, "unexpected": unexpected, "observations": observations,
     }
-    # Unicode case folding can collapse distinct recorded machine names.
-    computer = identity[0].lower() if identity[0].isascii() else identity[0]
-    setting = computer, directory, launch["CommandLine"].removesuffix(" --" + condition)
     return _Trial(receipt, frozenset(seen), setting)

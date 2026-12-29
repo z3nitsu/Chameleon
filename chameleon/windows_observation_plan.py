@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Bind planned Sysmon trials to a verified, disconnected Windows cold snapshot."""
+
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID
+
+from .comparison import MAX_RUNS_PER_COHORT
+from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
+from .evidence_manifest import EvidenceError, _SHA256, _SNAPSHOT, canonical_json, experiment_id
+from .local_input import read_local_input
+from .windows_observation import _setting
+from .worlds import validate_world
+
+
+_PINS = {
+    "deployment_sha256", "provider_sha256", "collector_sha256", "collector_config_sha256",
+    "application_sha256", "control_invocation_sha256", "changed_invocation_sha256",
+    "computer_sha256", "user_sid_sha256",
+}
+
+
+def _digest(data: object) -> str:
+    return sha256(canonical_json(data)).hexdigest()
+
+
+def computer_digest(normalized: str) -> str:
+    """Digest the same machine name used to compare observation settings."""
+    try:
+        return sha256(normalized.encode("utf-8")).hexdigest()
+    except UnicodeError:
+        raise EvidenceError("Invalid Windows study computer name") from None
+
+
+def _cohort(ids: list[str], minimum: int) -> list[str]:
+    if type(ids) is not list or not minimum <= len(ids) <= MAX_RUNS_PER_COHORT:
+        raise EvidenceError("Plan two to eight Windows controls and one to eight changed trials")
+    return sorted(experiment_id(value) for value in ids)
+
+
+def _receipt(
+    *, vm_uuid: str, snapshot_name: str, snapshot_sha256: str, world: dict, inputs: dict,
+    control_ids: list[str], changed_ids: list[str],
+) -> dict:
+    if (
+        type(inputs) is not dict or inputs.keys() != _PINS
+        or any(type(pin) is not str or not _SHA256.fullmatch(pin) for pin in (*inputs.values(), snapshot_sha256))
+        or inputs["control_invocation_sha256"] == inputs["changed_invocation_sha256"]
+    ):
+        raise EvidenceError("Invalid Windows study inputs or repeated invocation pin")
+    if type(snapshot_name) is not str or not _SNAPSHOT.fullmatch(snapshot_name):
+        raise EvidenceError("Invalid Windows study snapshot name")
+    try:
+        if type(vm_uuid) is not str or len(vm_uuid) != 36:
+            raise ValueError
+        identifier = UUID(vm_uuid)
+        if str(identifier) != vm_uuid or not identifier.int:
+            raise ValueError
+    except ValueError:
+        raise EvidenceError("Invalid Windows study machine identity") from None
+    controls = _cohort(control_ids, 2)
+    changed = _cohort(changed_ids, 1)
+    if len(set(controls + changed)) != len(controls) + len(changed):
+        raise EvidenceError("Use distinct experiment IDs across all planned Windows trials")
+    try:
+        effective = validate_world(world)
+    except ConfigurationError:
+        raise EvidenceError("Invalid Windows study world") from None
+    if effective.settings()["name"] != "blackout":
+        raise EvidenceError("A zero-interface Windows study requires Blackout")
+
+    # The binding describes the shared deployment. Trial assignments belong to the plan.
+    binding = {"schema_version": 1, "kind": "windows-observation-binding", "inputs": inputs}
+    plan = {
+        "schema_version": 1, "kind": "windows-observation-study", "inputs": inputs,
+        "lab": {"binding_sha256": _digest(binding), "vm_uuid": vm_uuid,
+                "snapshot_name": snapshot_name, "baseline_sha256": snapshot_sha256},
+        "world": effective.settings(), "world_sha256": effective.sha256,
+        "control_ids": controls, "changed_ids": changed,
+    }
+    return {
+        "ok": True, "action": "plan-observation-study", "plan": plan, "plan_sha256": _digest(plan),
+        "live_verified": False, "guest_started": False, "execution_allowed": False,
+    }
+
+
+def plan_observation_study(
+    cold: str, *, deployment: Path, deployment_sha256: str, snapshot_name: str, snapshot_sha256: str,
+    provider_sha256: str, collector_sha256: str, collector_config_sha256: str, computer: str,
+    user_sid_sha256: str, world: Path, application: tuple[Path, str], control: tuple[Path, str],
+    changed: tuple[Path, str], control_ids: list[str], changed_ids: list[str],
+) -> dict:
+    """Check local files as data. Provider, collector and account pins come from the operator."""
+    from .windows_application import inspect_application
+    from .windows_deployment import read_deployment
+    from .windows_gpt import has_windows_partitions
+    from .windows_snapshot import windows_snapshot
+    from .windows_sysmon import validate_computer
+    from .windows_trace import read_windows_invocation
+
+    machine = read_deployment(deployment, deployment_sha256)["deployment"]
+    validate_computer(computer)
+    control_setting = _setting(computer, read_windows_invocation(application[1], *control), "control")
+    changed_setting = _setting(computer, read_windows_invocation(application[1], *changed), "changed")
+    if control_setting != changed_setting:
+        raise EvidenceError("Use the same Windows directory and command quoting in both conditions")
+    raw = read_local_input(world, limit=MAX_CONFIG_BYTES, label="Windows study world")
+    try:
+        settings = decode_json_object(raw)
+    except ConfigurationError:
+        raise EvidenceError("Invalid Windows study world") from None
+    receipt = _receipt(
+        vm_uuid=machine["vm_uuid"], snapshot_name=snapshot_name, snapshot_sha256=snapshot_sha256,
+        world=settings, control_ids=control_ids, changed_ids=changed_ids,
+        inputs={
+            "deployment_sha256": deployment_sha256, "provider_sha256": provider_sha256,
+            "collector_sha256": collector_sha256, "collector_config_sha256": collector_config_sha256,
+            "application_sha256": application[1], "control_invocation_sha256": control[1],
+            "changed_invocation_sha256": changed[1], "user_sid_sha256": user_sid_sha256,
+            "computer_sha256": computer_digest(control_setting[0]),
+        },
+    )
+    # Check small inputs before hashing a potentially large disk.
+    executable = inspect_application(application[0], sha256_pin=application[1])
+    if executable["application"]["subsystem"] != "console":
+        raise EvidenceError("The Windows observation fixture requires a console application")
+    snapshot = windows_snapshot(
+        "verify-snapshot", cold, deployment=deployment, deployment_sha256=deployment_sha256,
+        snapshot_sha256=snapshot_sha256, inspect_gpt=True,
+    )
+    if not has_windows_partitions(snapshot["gpt"]["partitions"]):
+        raise EvidenceError("The Windows study disk requires EFI and Microsoft Basic Data partitions")
+    return receipt
