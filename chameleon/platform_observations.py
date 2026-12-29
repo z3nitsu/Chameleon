@@ -3,12 +3,13 @@
 
 from collections.abc import Sequence
 
-from .comparison import MAX_REPORT_BYTES, ComparisonError, ComparisonLimitError, _check_cohort_limits, _event_ref
+from .comparison import (
+    MAX_REPORT_BYTES, ComparisonError, ComparisonLimitError, RepeatedSysmonSelection,
+    _check_cohort_limits, _event_ref, _repeated_sysmon_selection,
+)
 from .events import Event, EventType, ProcessExit, ProcessStart
 from .evidence import EvidenceBundle
 from .evidence_manifest import SYSMON_COLLECTOR, WINDOWS_FIXTURE, WINDOWS_NOTICE, EvidenceError, canonical_json
-from .windows_bundle import retained_sysmon_context
-from .windows_sysmon import validate_selection_context
 
 
 _OPERATIONS = {
@@ -30,13 +31,6 @@ _SELECTION_NOTICE = (
     "Each Windows selection has a distinct computer and process GUID pair within this report. "
     "Distinct pairs cannot establish independent executions."
 )
-
-
-class RepeatedSysmonSelection(ComparisonError):
-    """More than one import refers to the same selected process identity."""
-
-    def __init__(self) -> None:
-        super().__init__("Choose only one Windows selection per computer and process GUID.")
 
 
 def _examples(events: tuple[Event, ...], *, linux: bool) -> dict[EventType, Event]:
@@ -123,15 +117,8 @@ def _reproduce_platform_observations(
     windows = _cohort(candidate, linux=False)
     limitations = list(_LIMITATIONS)
     if schema_version == 2:
-        # A process can be selected from multiple overlapping exports. Neither
-        # the experiment ID nor the trace digest distinguishes those launches.
-        seen = set()
-        for bundle in candidate:
-            computer, guid = validate_selection_context(retained_sysmon_context(bundle))
-            key = computer.casefold(), guid.casefold()
-            if key in seen:
-                raise RepeatedSysmonSelection()
-            seen.add(key)
+        if _repeated_sysmon_selection(candidate):
+            raise RepeatedSysmonSelection()
         limitations.append(_SELECTION_NOTICE)
     report = {
         "schema_version": schema_version, "scope": "descriptive-platform-observations",

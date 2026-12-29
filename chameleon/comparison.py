@@ -83,6 +83,29 @@ class ComparisonLimitError(ComparisonError):
     """The comparison or its summary exceeds a supported budget."""
 
 
+class RepeatedSysmonSelection(ComparisonError):
+    """More than one import refers to the same selected process identity."""
+
+    def __init__(self) -> None:
+        super().__init__("Choose only one Windows selection per computer and process GUID.")
+
+
+def _repeated_sysmon_selection(bundles: Iterable[EvidenceBundle]) -> bool:
+    from .windows_bundle import retained_sysmon_context
+    from .windows_sysmon import validate_selection_context
+
+    # Overlapping exports of the same process can have different run IDs,
+    # XML digests and event counts. Read each verified selection's own context.
+    seen = set()
+    for bundle in bundles:
+        computer, guid = validate_selection_context(retained_sysmon_context(bundle))
+        key = computer.casefold(), guid.casefold()
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class ComparisonReport:
     _canonical: bytes
@@ -599,6 +622,19 @@ def compare_bundles(
     normalization_version: int | None = None,
 ) -> ComparisonReport:
     """Produce a reproducible description from sealed local evidence."""
+    report, repeated = _reproduce_strict(
+        baseline, candidate, report_schema_version=report_schema_version, normalization_version=normalization_version,
+    )
+    if repeated:
+        raise RepeatedSysmonSelection()
+    return report
+
+
+def _reproduce_strict(
+    baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle], *, report_schema_version: int | None,
+    normalization_version: int | None,
+) -> tuple[ComparisonReport, bool]:
+    """Preserve historical bytes for verification while flagging repeated process selections."""
     if report_schema_version is not None and (type(report_schema_version) is not int or report_schema_version not in (1, 2)):
         raise ComparisonError("Unsupported strict comparison schema version")
     identity, baseline_world, candidate_world = _check_compatibility(baseline, candidate)
@@ -624,6 +660,7 @@ def compare_bundles(
     broker_measurement_count = sum(len(run.broker_measurements) for run in runs)
     version = report_schema_version if report_schema_version is not None else (2 if broker_measurement_count else 1)
     limitations = list(_REPORT_LIMITATIONS)
+    repeated = False
     if baseline[0].manifest.run.fixture_id == "application-guest":
         if baseline[0].manifest.run.collectors == (("application-trace", "7"),):
             limitations.append("Fork observation omits per-process resources. File notifications have no writer identity.")
@@ -633,6 +670,10 @@ def compare_bundles(
     elif baseline[0].manifest.run.fixture_id == WINDOWS_FIXTURE:
         limitations.insert(0, WINDOWS_NOTICE)
         if baseline[0].manifest.run.collectors == ((WINDOWS_TRACE, "2"),):
+            try:
+                repeated = _repeated_sysmon_selection(run.bundle for run in runs)
+            except EvidenceError as exc:
+                raise ComparisonError("Could not verify the Windows process selections") from exc
             limitations.append(
                 "Sysmon selections match the recorded application image, without its parent lineage. "
                 "Record IDs can skip unselected activity. Registry views come from the pinned context."
@@ -718,4 +759,4 @@ def compare_bundles(
     encoded = canonical_json(report)
     if len(encoded) > MAX_REPORT_BYTES:
         raise ComparisonLimitError("Comparison summary exceeds the report budget")
-    return ComparisonReport(encoded)
+    return ComparisonReport(encoded), repeated

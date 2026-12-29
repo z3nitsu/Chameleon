@@ -139,13 +139,14 @@ class WindowsComparisonTests(unittest.TestCase):
 
     def test_sysmon_11_retains_ambiguous_file_operation_and_source_link_across_gaps(self):
         path = r"C:\Fixture\Résumé & notes.txt"
-        observation = sysmon_event(11, 266, TargetFilename=path)
-        for run_id in (BEFORE, AFTER):
-            rows = [sysmon_event(1, 244)]
+        candidate_guid = GUID.replace("0123", "abcd")
+        observation = sysmon_event(11, 266, TargetFilename=path, ProcessGuid=candidate_guid)
+        for run_id, guid in ((BEFORE, GUID), (AFTER, candidate_guid)):
+            rows = [sysmon_event(1, 244, ProcessGuid=guid)]
             if run_id == AFTER:
                 rows.append(observation)
-            trace = sysmon_trace(*rows, sysmon_event(5, 271))
-            context = line(sysmon_context(trace, experiment_id=run_id))
+            trace = sysmon_trace(*rows, sysmon_event(5, 271, ProcessGuid=guid))
+            context = line(sysmon_context(trace, experiment_id=run_id, root_process_guid=guid))
             manifest = import_windows_trace(self.root, context, trace, context_sha256=digest(context))
 
         report = self.api.compare([BEFORE], [AFTER]).to_dict()

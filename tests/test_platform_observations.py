@@ -157,7 +157,10 @@ class PlatformObservationTests(unittest.TestCase):
         self.assertEqual(digest(raw), "fb41dfed9091f19b6907582d6590458400b892642ce4c2f9bb96a24d0ff47de6")
         path = self.directory / "legacy.json"
         path.write_bytes(raw)
-        self.assertEqual(verify_comparison_report(path, self.root).report_sha256, digest(raw))
+        verified = verify_comparison_report(path, self.root)
+        self.assertEqual(verified.report_sha256, digest(raw))
+        self.assertIs(verified.repeated_sysmon_selection, True)
+        self.assertIn("more than once", verified.to_dict()["warning"])
         self.assertEqual(api.verify_saved_report(raw)["report"], legacy)
         upgraded = dict(legacy, schema_version=2, limitations=second["limitations"])
         with self.assertRaises(ResearchAPIError):

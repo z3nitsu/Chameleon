@@ -3434,19 +3434,19 @@ sys.path.insert(0, 'tests')
 from chameleon.evidence_manifest import canonical_json
 from chameleon.research_api import ResearchAPI
 from chameleon.windows_bundle import import_windows_trace
-from test_windows_sysmon import FILE, digest, line, sysmon_context, sysmon_event, sysmon_trace
+from test_windows_sysmon import FILE, GUID, digest, line, sysmon_context, sysmon_event, sysmon_trace
 root = Path(sys.argv[1])
 before, after = "ae" * 16, "be" * 16
 inbound = sysmon_event(3, 230, Initiated="false", Protocol="udp", SourceIp="2001:db8::A",
                        SourcePort="53000", DestinationIp="2001:db8::b", DestinationPort="53")
 write = sysmon_event(11, 240, TargetFilename=FILE)
 deletion = sysmon_event(26, 250)
-for run_id in (before, after):
-    rows = [sysmon_event(1, 205), sysmon_event(12, 224)]
+for run_id, guid in ((before, GUID.replace("0123", "abcd")), (after, GUID)):
+    rows = [sysmon_event(1, 205, ProcessGuid=guid), sysmon_event(12, 224, ProcessGuid=guid)]
     if run_id == after:
         rows.extend((inbound, write, deletion))
-    trace = sysmon_trace(*rows, sysmon_event(5, 277))
-    context = line(sysmon_context(trace, experiment_id=run_id, registry_views={"224": "64-bit"}))
+    trace = sysmon_trace(*rows, sysmon_event(5, 277, ProcessGuid=guid))
+    context = line(sysmon_context(trace, experiment_id=run_id, root_process_guid=guid, registry_views={"224": "64-bit"}))
     import_windows_trace(root, context, trace, context_sha256=digest(context))
 report = ResearchAPI(root).compare([before], [after]).to_dict()
 sys.stdout.buffer.write(canonical_json({"report": b64encode(canonical_json(report)).decode("ascii"),

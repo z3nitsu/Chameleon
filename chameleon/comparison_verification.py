@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Recompute saved comparison reports against explicitly supplied evidence roots."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
-from .comparison import MAX_REPORT_BYTES, MAX_RUNS_PER_COHORT, ComparisonError, ComparisonLimitError, compare_bundles
+from .comparison import (
+    MAX_REPORT_BYTES, MAX_RUNS_PER_COHORT, ComparisonError, ComparisonLimitError,
+    _repeated_sysmon_selection, _reproduce_strict,
+)
 from .config import ConfigurationError, decode_json_object
 from .events import EventValidationError
 from .evidence import EvidenceBundle
@@ -20,6 +23,7 @@ if TYPE_CHECKING:
 
 MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + len(b',"ok":true\r\n')
 ReportKind = Literal["strict", "fixture-profiles", "platform-observations"]
+_REPEATED = "This report counts a Windows computer and process GUID pair more than once. Rebuild it with distinct selections."
 
 
 class ReportVerificationError(ValueError):
@@ -42,6 +46,7 @@ class ReportVerification:
     kind: ReportKind
     baseline: tuple[ReportRunPin, ...]
     candidate: tuple[ReportRunPin, ...]
+    repeated_sysmon_selection: bool | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -49,6 +54,7 @@ class ReportVerification:
             "kind": self.kind,
             "baseline": [asdict(run) for run in self.baseline],
             "candidate": [asdict(run) for run in self.candidate],
+            **({"repeated_sysmon_selection": True, "warning": _REPEATED} if self.repeated_sysmon_selection else {}),
         }
 
 
@@ -158,8 +164,16 @@ def _open_pinned(root: "_EvidenceRoot", runs: tuple[ReportRunPin, ...]) -> tuple
 
 @dataclass(frozen=True, slots=True)
 class _Reproduction:
-    report: dict[str, object]
+    _report: dict[str, object]
     service_sequences: dict | None = None
+    repeated_sysmon_selection: bool = False
+
+    def for_analysis(self) -> dict[str, object]:
+        # Historical descriptive platform reports remain viewable with their
+        # v1 warning. Strict reports feed statistics and exports.
+        if self.repeated_sysmon_selection and "normalization_version" in self._report:
+            raise ReportVerificationError(_REPEATED, reason="evidence")
+        return self._report
 
 
 def _recompute_saved_report(
@@ -171,12 +185,16 @@ def _recompute_saved_report(
     try:
         before = _open_pinned(primary, selection.baseline)
         after = _open_pinned(secondary, selection.candidate)
+        repeated = False
         if selection.kind == "strict":
-            expected = compare_bundles(
+            strict, repeated = _reproduce_strict(
                 before, after, report_schema_version=saved.schema_version, normalization_version=saved.normalization_version,
-            ).to_dict()
+            )
+            expected = strict.to_dict()
         elif selection.kind == "platform-observations":
             expected = _reproduce_platform_observations(before, after, schema_version=saved.schema_version)
+            if saved.schema_version == 1:
+                repeated = _repeated_sysmon_selection(after)
         else:
             expected = report_fixture_profiles(before, after)
         if saved.canonical != canonical_json(expected):
@@ -198,7 +216,7 @@ def _recompute_saved_report(
         if isinstance(exc.__cause__, (EvidenceError, EventValidationError, NormalizationError)):
             raise ReportVerificationError("Evidence required by the report failed verification.", reason="evidence") from None
         raise ReportVerificationError("The supplied evidence is incompatible with the saved comparison.", reason="evidence") from None
-    return _Reproduction(expected, sequences)
+    return _Reproduction(expected, sequences, repeated)
 
 
 def _reproduce(saved: _SavedComparison, root: Path, candidate_root: Path | None, *,
@@ -216,8 +234,8 @@ def _reproduce(saved: _SavedComparison, root: Path, candidate_root: Path | None,
 def verify_comparison_report(path: Path, root: Path, *, candidate_root: Path | None = None) -> ReportVerification:
     """Confirm the pinned manifests and recompute a supported saved comparison."""
     saved = _parse_saved_report(_read_report(path))
-    _reproduce(saved, root, candidate_root)
-    return saved.verification
+    verified = _reproduce(saved, root, candidate_root)
+    return replace(saved.verification, repeated_sysmon_selection=verified.repeated_sysmon_selection)
 
 
 def summarize_report(path: Path, root: Path, *, report_sha256: str, candidate_root: Path | None = None) -> dict:
@@ -232,7 +250,7 @@ def summarize_report(path: Path, root: Path, *, report_sha256: str, candidate_ro
     if saved.verification.kind != "strict":
         raise ReportVerificationError("Finding summaries require a strict comparison.")
     verified = _reproduce(saved, root, candidate_root, include_sequences=True)
-    report = verified.report
+    report = verified.for_analysis()
     return {
         **saved.verification.to_dict(),
         "baseline_world_sha256": cast(dict, report["baseline"])["world_sha256"],

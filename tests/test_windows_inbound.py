@@ -31,8 +31,9 @@ class WindowsInboundTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
 
     def seal(self, *rows, run=RUN):
-        trace = sysmon_trace(*rows)
-        context = line(sysmon_context(trace, experiment_id=run))
+        guid = {BEFORE: GUID.replace("0123", "abcd"), AFTER: GUID.replace("0123", "bcde")}.get(run, GUID)
+        trace = sysmon_trace(*rows).replace(GUID.encode(), guid.encode())
+        context = line(sysmon_context(trace, experiment_id=run, root_process_guid=guid))
         return import_windows_trace(self.root, context, trace, context_sha256=digest(context))
 
     def test_mixed_export_rechecks_source_and_retains_the_selected_element(self):

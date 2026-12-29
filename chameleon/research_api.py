@@ -19,6 +19,7 @@ from .comparison import (
     ComparisonError,
     ComparisonLimitError,
     ComparisonReport,
+    RepeatedSysmonSelection,
     compare_bundles,
 )
 from .comparison_verification import ReportVerificationError, _parse_saved_report, _recompute_saved_report
@@ -41,7 +42,7 @@ from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT, verify_paired_raw_coll
 from .normalization import NormalizationError
 from .observation_verification import VerifiedTimeline, read_verified_timeline
 from .packet_capture_pcap import MAX_MANAGED_PCAP_RECORDS
-from .platform_observations import RepeatedSysmonSelection, report_platform_observations
+from .platform_observations import report_platform_observations
 from .paired_packet_inspection import PacketRecordNotFound, inspect_paired_packets
 from .process_tree import MAX_PROCESS_PAGE, file_activity_page, process_tree_page
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
@@ -1009,6 +1010,8 @@ class ResearchAPI:
             report = compare_bundles(before_bundles, after_bundles)
         except ComparisonLimitError:
             raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Comparison exceeds its supported budget.") from None
+        except RepeatedSysmonSelection as exc:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, str(exc)) from None
         except ComparisonError as exc:
             if isinstance(exc.__cause__, (EvidenceError, NormalizationError)):
                 raise ResearchAPIError(
@@ -1104,7 +1107,7 @@ class ResearchAPI:
             selection = saved.verification
             if candidate_source is None:
                 candidate_source = "primary" if selection.kind == "strict" else "candidate"
-            report = _recompute_saved_report(saved, self._primary, self._source(candidate_source)).report
+            report = _recompute_saved_report(saved, self._primary, self._source(candidate_source)).for_analysis()
         except ReportVerificationError as exc:
             problem = {
                 "format": ResearchProblem.INVALID_REQUEST,
