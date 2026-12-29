@@ -17,6 +17,7 @@ from typing import Literal, Protocol
 from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .host_link_identity import _boot_id, _identity, _open_directory, _read_entry, _require_procfs, pin_network_namespace
+from .link_topology import NetworkNamespaceIdentity
 from .qemu_console_attachment import _FD_NAME, _FDINFO, _MAX_FDS, _MAX_FDINFO
 from .qemu_executable import PinnedQemuExecutable, _recheck_qemu_executable
 from .qemu_guard_identity import _WAIT_SAME_THREAD
@@ -27,6 +28,7 @@ from .tap_descriptor import _native_abi
 from .windows_deployment import require_operator
 from .windows_inspection_channels import InspectionChannels, OriginalChannels, inspect_windows_channels
 from .windows_inspection_journal import InspectionJournal
+from .windows_inspection_threads import require_inspection_groups
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget
 from .windows_provider import PinnedWindowsProvider, WindowsProviderPins, open_windows_provider
@@ -304,6 +306,7 @@ def _inspect(
                     controller=controller, qemu_pid=qemu.pid, tpm_pid=tpm.pid,
                     monitor_fd=plan.profile.monitor_fd, link_fd=plan.profile.tpm_fd, control_fd=plan.tpm.pass_fds[0],
                     expected_inodes=plan.channel_inodes, namespace=original.namespace, budget=budget, operator_authorized=True,
+                    verify_threads=plan.qemu.executable is not None,
                 )
                 original.check(current, previous)
                 previous = current
@@ -334,7 +337,8 @@ def inspect_paused_restore(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, *,
     registry: Path, journal: Path, code_fd: int, expected_version: tuple[int, int, int],
     budget: Budget, host: InspectionHost, operator_authorized: bool,
-    provider_pins: WindowsProviderPins | None = None, verify_scripted_channels: bool = False,
+    provider_pins: WindowsProviderPins | None = None, expected_namespace: NetworkNamespaceIdentity | None = None,
+    verify_scripted_channels: bool = False,
 ) -> dict[str, object]:
     """Consume one restore for a prelaunch inspection. Never continue the CPU or retire the UUID."""
     require_operator()
@@ -350,8 +354,11 @@ def inspect_paused_restore(
         callable(getattr(host, name, None)) for name in ("preflight", "start_guarded", "verify_live", "verify_retired")
     ))
     _require(type(verify_scripted_channels) is bool)
-    _require((kind == "supervised" and type(provider_pins) is WindowsProviderPins)
-             or (kind == "scripted" and provider_pins is None))
+    _require((kind == "supervised" and type(provider_pins) is WindowsProviderPins
+              and type(expected_namespace) is NetworkNamespaceIdentity)
+             or (kind == "scripted" and provider_pins is None and expected_namespace is None))
+    if kind == "supervised":
+        require_inspection_groups()
     with ExitStack() as stack:
         proc = _open_directory(stack, "/proc")
         _require_procfs(proc)
@@ -367,7 +374,8 @@ def inspect_paused_restore(
         original = None
         if kind == "supervised" or verify_scripted_channels:
             original = OriginalChannels.observe(
-                stack.enter_context(pin_network_namespace()), controller, monitor, link, control, budget,
+                stack.enter_context(pin_network_namespace(expected=expected_namespace)),
+                controller, monitor, link, control, budget,
                 operator_authorized=operator_authorized,
             )
         claim = stack.enter_context(claim_restored_files(

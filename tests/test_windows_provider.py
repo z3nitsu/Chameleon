@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from chameleon.controller import Budget, ContainmentRejected
 from chameleon.evidence_manifest import canonical_json
-from chameleon.host_link_identity import _open_directory, _read_entry
+from chameleon.host_link_identity import HostLinkIdentityError, _open_directory, _read_entry, pin_network_namespace
 from chameleon.qemu_executable import (
     PinnedQemuExecutable, QemuExecutableError, QemuExecutableFacts, open_qemu_launch_executable,
 )
@@ -142,10 +142,21 @@ class WindowsProviderTests(unittest.TestCase):
         case.host.kind = "supervised"
         with self.assertRaises(ContainmentRejected):
             case.inspect()
+        with self.assertRaises(ContainmentRejected):
+            case.inspect(provider_pins=pins)
+        ns = self.enterContext(pin_network_namespace()).identity
+        for call, result in (("getegid", 0), ("getgroups", [0]), ("getresgid", (os.getegid(),) * 2 + (0,))):
+            with self.subTest(call=call), patch.object(os, call, return_value=result), self.assertRaises(ContainmentRejected):
+                case.inspect(provider_pins=pins, expected_namespace=ns)
         self.opener.assert_not_called()
+        with self.assertRaises(HostLinkIdentityError):
+            case.inspect(provider_pins=pins, expected_namespace=replace(ns, inode=ns.inode + 1))
+        self.assert_released()
+        self.assertFalse(case.active.exists())
+        self.assertFalse(list(case.journal.iterdir()))
         self.fault = "second-open"
         with self.assertRaises(ValueError):
-            case.inspect(provider_pins=pins)
+            case.inspect(provider_pins=pins, expected_namespace=ns)
         self.assert_released()
         self.assertFalse(case.active.exists())
         self.assertFalse(list(case.journal.iterdir()))
@@ -156,9 +167,10 @@ class WindowsProviderTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         case.prepare("missing-executable")
         case.host.kind = "supervised"
+        ns = self.enterContext(pin_network_namespace()).identity
         with patch("chameleon.windows_paused_inspection.OriginalChannels.observe"):
             with self.assertRaises((ContainmentRejected, OSError)):
-                case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM))
+                case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
         case.assert_stopped_and_reserved()
         self.assertEqual(case.host.starts, ["swtpm"])
         self.assert_released()
@@ -170,6 +182,7 @@ class WindowsProviderTests(unittest.TestCase):
         })).hexdigest())
 
     def test_either_pin_changing_before_a_release_blocks_that_launch(self):
+        ns = self.enterContext(pin_network_namespace()).identity
         for stage in ("preflight", "swtpm", "qemu"):
             with self.subTest(stage=stage):
                 self.fault = ""
@@ -194,7 +207,7 @@ class WindowsProviderTests(unittest.TestCase):
                 with patch("chameleon.windows_paused_inspection.OriginalChannels.observe"), patch(
                     "os.write", wraps=os.write,
                 ) as writes, self.assertRaises(QemuExecutableError):
-                    case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM))
+                    case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
                 self.assertEqual([c.args[1] for c in writes.call_args_list if c.args[1] == b"1"],
                                  [b"1"] if stage == "qemu" else [])
                 self.assertEqual(case.host.starts, {"preflight": [], "swtpm": ["swtpm"],

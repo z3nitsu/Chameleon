@@ -4,6 +4,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 import os
+import select
 import sys
 from time import monotonic
 import unittest
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.host_link_identity import pin_network_namespace
-from chameleon.windows_inspection_channels import OriginalChannels, inspect_windows_channels
+from chameleon.windows_inspection_channels import OriginalChannels, _Child, inspect_windows_channels
 from test_windows_inspection_channels import held_channels, _sockets
 import test_windows_paused_inspection as paused
 
@@ -26,7 +27,7 @@ class WindowsChannelBindingTests(unittest.TestCase):
                 self.original = OriginalChannels.observe(ns, *sockets, budget, operator_authorized=True)
 
             with held_channels(self, fault, before_handoff=observe if enroll else None) as held:
-                yield dict(held, namespace=ns, budget=budget, operator_authorized=True)
+                yield dict(held, namespace=ns, budget=budget, operator_authorized=True, verify_threads=False)
 
     def test_extra_sockets_and_aliases_rejected_before_sampling(self):
         for fault in ("extra", "duplicate"):
@@ -39,7 +40,7 @@ class WindowsChannelBindingTests(unittest.TestCase):
     def test_identity_and_authority_checks_precede_descriptor_duplication(self):
         with self.hold() as held, patch("chameleon.windows_inspection_channels._syscall") as sample:
             for change in (
-                {"operator_authorized": 1}, {"qemu_pid": os.getpid()}, {"tpm_pid": held["qemu_pid"]},
+                {"operator_authorized": 1}, {"verify_threads": 0}, {"qemu_pid": os.getpid()}, {"tpm_pid": held["qemu_pid"]},
                 {"control_fd": held["link_fd"]}, {"monitor_fd": True},
                 {"monitor_fd": held["link_fd"], "link_fd": held["monitor_fd"]},
                 {"expected_inodes": held["expected_inodes"][::-1]},
@@ -99,6 +100,48 @@ class WindowsChannelBindingTests(unittest.TestCase):
                     self.assertTrue(all(child.returncode == 0 for child in case.host.children.values()))
                 self.assertFalse((case.journal / "result.json").exists())
                 case.assert_stopped_and_reserved()
+
+    @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
+    def test_thread_tables_must_be_shared_even_with_identical_socket_inventories(self):
+        for fault in ("threads", "split-qemu", "split-swtpm"):
+            with self.subTest(fault=fault), self.hold(fault, enroll=True) as held:
+                before = set(os.listdir("/proc/self/fd"))
+                sockets = inspect_windows_channels(**held)
+                self.assertEqual(sockets.threads, ((), ()))
+                held["verify_threads"] = True
+                if fault == "threads":
+                    proof = inspect_windows_channels(**held)
+                    self.assertEqual(tuple(map(len, proof.threads)), (2, 2))
+                    self.original.check(inspect_windows_channels(**held), proof)
+                    with self.assertRaises(ContainmentRejected):
+                        self.original.check(replace(proof, threads=proof.threads[::-1]), proof)
+                else:
+                    pid = held["qemu_pid" if fault == "split-qemu" else "tpm_pid"]
+                    worker, = set(os.listdir(f"/proc/{pid}/task")) - {str(pid)}
+                    self.assertEqual(_sockets(pid), _sockets(f"{pid}/task/{worker}"))
+                    with self.assertRaises(ContainmentRejected):
+                        inspect_windows_channels(**held)
+                self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
+    def test_worker_splitting_after_peer_sampling_blocks_success_and_releases_descriptors(self):
+        with self.hold("late-split", enroll=True) as held:
+            held["verify_threads"] = True
+            before = set(os.listdir("/proc/self/fd"))
+            original, ack = _Child.recheck, []
+
+            def split(child, *args):
+                self.assertEqual(child.pid, held["qemu_pid"])
+                controller = held["controller"]
+                controller.sendall(b"S")
+                self.assertTrue(select.select([controller], [], [], 3)[0])
+                ack.append(controller.recv(1))
+                original(child, *args)
+
+            with patch.object(_Child, "recheck", split), self.assertRaises(ContainmentRejected):
+                inspect_windows_channels(**held)
+            self.assertEqual(ack, [b"S"])
+            self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
     @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
     def test_kernel_proof_across_tpm_descriptor_transfer_and_unrelated_live_peers(self):

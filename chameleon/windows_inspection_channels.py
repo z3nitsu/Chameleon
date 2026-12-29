@@ -21,6 +21,7 @@ from .qemu_transport_preflight import _syscall
 from .tap_descriptor import _SYS_PIDFD_GETFD, _native_abi
 from .unix_stream_peer import UnixStreamPair, inspect_unix_stream_pair
 from .windows_deployment import require_operator
+from .windows_inspection_threads import InspectionThreads, ThreadGenerations
 from .windows_installer_files import _check_budget
 
 
@@ -40,6 +41,7 @@ class InspectionChannels:
     data: UnixStreamPair
     data_slots: tuple[int, int]
     generations: tuple[tuple[int, int], tuple[int, int]]
+    threads: tuple[ThreadGenerations, ThreadGenerations]
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,10 +98,13 @@ class _Child:
     directory: int
     ticks: int
     sockets: dict[int, int]
+    threads: InspectionThreads | None
+    generations: ThreadGenerations
 
     @classmethod
     def hold(
         cls, stack: ExitStack, pid: int, expected: dict[int, int], ns: PinnedNetworkNamespace, budget: Budget,
+        *, verify_threads: bool,
     ) -> "_Child":
         pidfd = os.pidfd_open(pid, 0)
         stack.callback(os.close, pidfd)
@@ -107,11 +112,14 @@ class _Child:
         process = _open_directory(stack, str(pid), parent=ns._proc_fd)
         _require_guest_namespace(process, ns)
         ticks = _start_ticks(_read_entry(process, "stat", _MAX_STAT), pid)
+        threads = InspectionThreads.hold(stack, process, pid, budget) if verify_threads else None
+        generations = () if threads is None else threads.observe(ns, budget)
+        _require(threads is None or (pid, ticks) in generations)
         directory = _open_directory(stack, "fd", parent=process)
         sockets = _inventory(directory, budget)
         # Exactly one additional socket is negotiated via the TPM control pair.
         _require(len(sockets) == len(expected) + 1 and expected.items() <= sockets.items())
-        return cls(pid, pidfd, process, directory, ticks, sockets)
+        return cls(pid, pidfd, process, directory, ticks, sockets, threads, generations)
 
     def match(self, slot: int, sample: socket.socket) -> None:
         watcher = select.poll()
@@ -139,21 +147,25 @@ class _Child:
         _require(_inventory(self.directory, budget) == self.sockets)
         for slot, sample in samples.items():
             self.match(slot, sample)
+        if self.threads is not None:
+            _require(self.threads.observe(ns, budget) == self.generations)
 
 
 def inspect_windows_channels(
     *, controller: socket.socket, qemu_pid: int, tpm_pid: int, monitor_fd: int, link_fd: int, control_fd: int,
     expected_inodes: tuple[int, int, int, int], namespace: PinnedNetworkNamespace,
-    budget: Budget, operator_authorized: bool,
+    budget: Budget, operator_authorized: bool, verify_threads: bool = True,
 ) -> InspectionChannels:
     """Inspect only the calling thread's live children without reading protocol bytes.
 
     The controller holds its original pidfds, leases and endpoint across the
-    entire bracket. The returned value owns no descriptors.
+    entire bracket. Only scripted peers may omit thread confinement checks.
+    The returned value owns no descriptors.
     """
     require_operator()
     _check_budget(budget)
     _require(operator_authorized is True and _native_abi() and type(namespace) is PinnedNetworkNamespace)
+    _require(type(verify_threads) is bool)
     _require(isinstance(controller, socket.socket) and controller.family == socket.AF_UNIX)
     _require(all(type(pid) is int and 1 < pid <= _MAX_NUMBER for pid in (qemu_pid, tpm_pid)) and qemu_pid != tpm_pid)
     slots = monitor_fd, link_fd, control_fd
@@ -170,8 +182,9 @@ def inspect_windows_channels(
         _require_caller_pid_namespace(namespace._proc_fd)
         _require(os.fstat(controller.fileno()).st_ino == local and controller.getsockname() == controller.getpeername() == "")
         with ExitStack() as stack:
-            qemu = _Child.hold(stack, qemu_pid, {monitor_fd: monitor, link_fd: link}, namespace, budget)
-            tpm = _Child.hold(stack, tpm_pid, {control_fd: control}, namespace, budget)
+            qemu = _Child.hold(stack, qemu_pid, {monitor_fd: monitor, link_fd: link}, namespace, budget,
+                               verify_threads=verify_threads)
+            tpm = _Child.hold(stack, tpm_pid, {control_fd: control}, namespace, budget, verify_threads=verify_threads)
             _require(len({local, *qemu.sockets.values(), *tpm.sockets.values()}) == 6)
             qdata, = qemu.sockets.keys() - {monitor_fd, link_fd}
             tdata, = tpm.sockets.keys() - {control_fd}
@@ -180,6 +193,7 @@ def inspect_windows_channels(
             proof = InspectionChannels(
                 pair(controller, q[monitor_fd]), pair(q[link_fd], t[control_fd]), pair(q[qdata], t[tdata]),
                 (qdata, tdata), ((qemu.pid, qemu.ticks), (tpm.pid, tpm.ticks)),
+                (qemu.generations, tpm.generations),
             )
             qemu.recheck(q, namespace, budget)
             tpm.recheck(t, namespace, budget)

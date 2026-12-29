@@ -36,10 +36,48 @@ else:
 if fault == "unrelated":
     data.close()
     data = socket.socket(fileno=int(alternate))
+if fault in ("threads", "split-qemu", "split-swtpm", "late-split"):
+    import ctypes, errno, select, threading
+    libc = ctypes.CDLL(None)
+    if libc.prctl(38, 1, 0, 0, 0):  # PR_SET_NO_NEW_PRIVS
+        sys.exit(14)
+    lib = ctypes.CDLL("libseccomp.so.2")
+    lib.seccomp_init.restype = ctypes.c_void_p
+    lib.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+    lib.seccomp_load.argtypes = [ctypes.c_void_p]
+    lib.seccomp_release.argtypes = [ctypes.c_void_p]
+    lib.seccomp_release.restype = None
+    ctx = lib.seccomp_init(0x7fff0000)
+    nr = lib.seccomp_syscall_resolve_name(b"socket")
+    if not ctx or nr < 0 or lib.seccomp_rule_add(ctx, 0x00050000 | errno.EPERM, nr, 0) or lib.seccomp_load(ctx):
+        sys.exit(15)
+    lib.seccomp_release(ctx)
+    started, finish = threading.Event(), threading.Event()
+    late = fault == "late-split" and role == "qemu"
+    def worker():
+        if late:
+            started.set()
+            if not select.select([int(alternate)], [], [], 2)[0] or os.read(int(alternate), 1) != b"S":
+                os._exit(17)
+        if late or fault == "split-" + role:
+            # Mark only the worker's release pipe close-on-exec in a new
+            # descriptor table, leaving all sockets in the same slots.
+            if libc.close_range(int(release), int(release), 2 | 4):  # UNSHARE | CLOEXEC
+                os._exit(16)
+        if late:
+            os.write(int(alternate), b"S")
+        started.set()
+        finish.wait()
+    thread = threading.Thread(target=worker)
+    thread.start()
+    started.wait()
 os.write(int(ready), b"1")
 os.close(int(ready))
 if os.read(int(release), 1) != b"":
     sys.exit(13)
+if "thread" in globals():
+    finish.set()
+    thread.join()
 """
 
 
@@ -56,7 +94,7 @@ def _stop(child, release):
 @contextmanager
 def held_channels(test, fault="", before_handoff=None):
     """Keep both false peers connected for the unrelated-data negative control."""
-    test.assertIn(fault, ("", "duplicate", "extra", "unrelated"))
+    test.assertIn(fault, ("", "duplicate", "extra", "unrelated", "threads", "split-qemu", "split-swtpm", "late-split"))
     with ExitStack() as stack:
         controller, monitor = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         stack.enter_context(controller)
@@ -71,6 +109,8 @@ def held_channels(test, fault="", before_handoff=None):
 
         def spawn(role, fd, *others):
             alternate = -1
+            if fault == "late-split" and role == "qemu":
+                alternate = monitor_fd
             if fault == "unrelated":
                 endpoint, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
                 stack.enter_context(endpoint)
@@ -90,7 +130,7 @@ def held_channels(test, fault="", before_handoff=None):
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
                     stack.callback(_stop, child, writer)
-            if alternate != -1:
+            if fault == "unrelated":
                 endpoint.close()
             return child, reader
 
