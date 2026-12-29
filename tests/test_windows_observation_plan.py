@@ -78,6 +78,24 @@ class WindowsObservationPlanTests(unittest.TestCase):
         for private in ("LAB.example", FOLDER, SID, "windows_observation.exe", "--control", "--changed"):
             self.assertNotIn(json.dumps(private)[1:-1].casefold(), json.dumps(result).casefold())
 
+    def test_check_staged_collector_against_the_cold_snapshot_plan(self):
+        root = self.fixture.root
+        binary = pe_image(3) + b"collector"
+        profile = (ROOT / "fixtures/windows_observation_sysmon.xml").read_bytes()
+        collector = restored.write(root / "private-collector.exe", binary)
+        config = restored.write(root / "private-config.xml", profile)
+        base = replace(self.base, "--collector-sha256", digest(binary))
+        receipt = invoke(*replace(base, "--collector-config-sha256", digest(profile)), *self.launch, *self.ids)
+        plan = restored.write(root / "private-plan.json", canonical_json(receipt))
+        args = ["verify-study-collector", "--study-plan", plan, receipt["plan_sha256"],
+                "--collector", collector, "--collector-config", config, *self.launch[3:]]
+        before = self.snapshot()
+        self.assertEqual(invoke(*args)["plan_sha256"], receipt["plan_sha256"])
+        self.assertEqual(before, self.snapshot())
+        alias = root / "private-alias"
+        alias.hardlink_to(config)
+        invoke(*args, expected=1)
+
     def test_independent_enrollment_changes_alter_the_binding(self):
         original = invoke(*self.base, *self.launch, *self.ids)["plan"]["lab"]["binding_sha256"]
         for flag in ("--provider-sha256", "--collector-sha256", "--collector-config-sha256", "--user-sid-sha256",

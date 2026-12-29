@@ -180,6 +180,18 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action == "verify-study-collector":
+                from .evidence_manifest import EvidenceError
+                from .windows_study_collector import verify_study_collector
+
+                try:
+                    output = verify_study_collector(
+                        study_plan=_pinned_input(args.study_plan), collector=args.collector,
+                        collector_config=args.collector_config, control=_pinned_input(args.control_invocation),
+                        changed=_pinned_input(args.changed_invocation),
+                    )
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-inspection-provider":
                 from .windows_provider import verify_inspection_provider
 

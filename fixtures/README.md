@@ -20,6 +20,8 @@ certutil -hashfile windows_observation.exe SHA256
 
 Use only inside an authorized guest after external containment and collector readiness checks. Use a fresh restore per trial and a dedicated, unprivileged account. The working directory must be a private `ChameleonFixture` directory directly under a fixed drive root, without links, shares or concurrent writers. Require a hard controller deadline. The program accepts exactly one argument.
 
+The [Sysmon profile](windows_observation_sysmon.xml) targets this fixture on drive C. Review the profile and [check the staged files](../docs/EVIDENCE.md#check-the-staged-sysmon-files) against your study plan. This template is for an isolated disposable guest. Actual event delivery requires separate verification.
+
 Keep a separate [pinned invocation record](../docs/EVIDENCE.md#verify-a-windows-invocation) for each condition. The two conditions have the same executable digest. Use the [offline trial review](../docs/EVIDENCE.md#review-a-windows-observation-trial) to check the expected argument, working directory and recorded operations. Keep the disposable user's SID digest independently of the Sysmon export. [Review repeated trials](../docs/EVIDENCE.md#review-repeated-windows-observation-trials) to check a saved comparison against both invocation records.
 
 | Condition | Expected observations |

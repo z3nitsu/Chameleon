@@ -20,7 +20,7 @@ _PRIVATE_IDENTITIES = {
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan",
-    "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256",
+    "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
     "--user-sid-sha256", "--venv", "--wheel-sha256",
@@ -181,6 +181,15 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     _study_invocations(observation)
     observation.add_argument("--control-ids", action=_Once, nargs="+", required=True, help="Two to eight control IDs")
     observation.add_argument("--changed-ids", action=_Once, nargs="+", required=True, help="One to eight changed IDs")
+    collector = operations.add_parser(
+        "verify-study-collector", help="Check staged Sysmon files against a pinned observation plan without running them",
+        allow_abbrev=False,
+    )
+    collector.add_argument("--study-plan", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
+                           help="Saved study receipt and its independent plan_sha256")
+    collector.add_argument("--collector", type=Path, action=_Once, required=True, help="Reviewed x64 console executable")
+    collector.add_argument("--collector-config", type=Path, action=_Once, required=True, help="Fixture Sysmon XML profile")
+    _study_invocations(collector)
     provider = operations.add_parser(
         "verify-inspection-provider", help="Verify QEMU and swtpm executables on Linux without starting them",
         allow_abbrev=False,

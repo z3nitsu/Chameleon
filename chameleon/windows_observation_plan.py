@@ -9,7 +9,7 @@ from .comparison import MAX_RUNS_PER_COHORT
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, _SHA256, _SNAPSHOT, canonical_json, experiment_id
 from .local_input import read_local_input
-from .windows_observation import _setting
+from .windows_observation import launch_setting, study_computer
 from .worlds import validate_world
 
 
@@ -84,6 +84,17 @@ def _receipt(
     }
 
 
+def study_image(application_sha256: str, control: tuple[Path, str], changed: tuple[Path, str]) -> str:
+    """Require a single fixture image and launch convention across both pinned records."""
+    from .windows_trace import read_windows_invocation
+
+    baseline = read_windows_invocation(application_sha256, *control)
+    candidate = read_windows_invocation(application_sha256, *changed)
+    if launch_setting(baseline, "control") != launch_setting(candidate, "changed"):
+        raise EvidenceError("Use the same Windows directory and command quoting in both conditions")
+    return baseline["Image"]
+
+
 def plan_observation_study(
     cold: str, *, deployment: Path, deployment_sha256: str, snapshot_name: str, snapshot_sha256: str,
     provider_sha256: str, collector_sha256: str, collector_config_sha256: str, computer: str,
@@ -96,14 +107,10 @@ def plan_observation_study(
     from .windows_gpt import has_windows_partitions
     from .windows_snapshot import windows_snapshot
     from .windows_sysmon import validate_computer
-    from .windows_trace import read_windows_invocation
 
     machine = read_deployment(deployment, deployment_sha256)["deployment"]
     validate_computer(computer)
-    control_setting = _setting(computer, read_windows_invocation(application[1], *control), "control")
-    changed_setting = _setting(computer, read_windows_invocation(application[1], *changed), "changed")
-    if control_setting != changed_setting:
-        raise EvidenceError("Use the same Windows directory and command quoting in both conditions")
+    study_image(application[1], control, changed)
     raw = read_local_input(world, limit=MAX_CONFIG_BYTES, label="Windows study world")
     try:
         settings = decode_json_object(raw)
@@ -117,7 +124,7 @@ def plan_observation_study(
             "collector_sha256": collector_sha256, "collector_config_sha256": collector_config_sha256,
             "application_sha256": application[1], "control_invocation_sha256": control[1],
             "changed_invocation_sha256": changed[1], "user_sid_sha256": user_sid_sha256,
-            "computer_sha256": computer_digest(control_setting[0]),
+            "computer_sha256": computer_digest(study_computer(computer)),
         },
     )
     # Check small inputs before hashing a potentially large disk.
@@ -180,7 +187,8 @@ def check_planned_import(
         raise EvidenceError("Windows trial environment or launch differs from the study plan")
     computer, _ = validate_selection_context(data)
     launch = read_windows_invocation(application[1], *invocation)
-    if computer_digest(_setting(computer, launch, condition)[0]) != inputs["computer_sha256"]:
+    launch_setting(launch, condition)
+    if computer_digest(study_computer(computer)) != inputs["computer_sha256"]:
         raise EvidenceError("Recorded computer differs from the Windows study plan")
     check = check_sysmon_application(run, *application)
     if check["application"]["subsystem"] != "console":

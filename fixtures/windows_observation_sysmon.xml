@@ -1,0 +1,12 @@
+<Sysmon schemaversion="4.90">
+  <HashAlgorithms>SHA256</HashAlgorithms>
+  <DnsLookup>false</DnsLookup>
+  <EventFiltering>
+    <ProcessCreate onmatch="include"><Image condition="is">C:\ChameleonFixture\windows_observation.exe</Image></ProcessCreate>
+    <NetworkConnect onmatch="include"><Image condition="is">C:\ChameleonFixture\windows_observation.exe</Image></NetworkConnect>
+    <ProcessTerminate onmatch="include"><Image condition="is">C:\ChameleonFixture\windows_observation.exe</Image></ProcessTerminate>
+    <FileCreate onmatch="include"><Image condition="is">C:\ChameleonFixture\windows_observation.exe</Image></FileCreate>
+    <RegistryEvent onmatch="include"><Image condition="is">C:\ChameleonFixture\windows_observation.exe</Image></RegistryEvent>
+    <FileDeleteDetected onmatch="include"><Image condition="is">C:\ChameleonFixture\windows_observation.exe</Image></FileDeleteDetected>
+  </EventFiltering>
+</Sysmon>

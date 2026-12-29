@@ -225,7 +225,7 @@ On success `invocation_check` contains the record digest, `start_event_id` and `
 
 Before collection, use an unprivileged Linux account with the [verified cold snapshot](INSTALL.md#capture-and-restore-a-powered-off-windows-guest) for the disconnected guest. Keep both [invocation files](#verify-a-windows-invocation) and the reviewed console executable outside that directory. The two launches must differ only in the final argument. Choose two to eight control IDs and one to eight changed IDs. Use a fresh 32-character lowercase hexadecimal experiment ID for each trial.
 
-Record the [provider digest](INSTALL.md#check-windows-inspection-executables), the SHA-256 of the reviewed Sysmon executable and its configuration file, the expected guest computer name and the SHA-256 of the disposable account SID in ASCII without a line ending. Use your independent deployment records for these values. Save the output in a new file in private storage.
+Record the [provider digest](INSTALL.md#check-windows-inspection-executables), the SHA-256 of the reviewed Sysmon executable and its configuration file, the expected guest computer name and the SHA-256 of the disposable account SID in ASCII without a line ending. To [check the staged collector files](#check-the-staged-sysmon-files), review the exact fixture profile before recording its digest. Use your independent deployment records for these values. Save the output in a new file in private storage.
 
 ```sh
 chameleon windows plan-observation-study "$COLD" \
@@ -255,6 +255,23 @@ chameleon evidence preview-windows-import context.json source.xml \
 ```
 
 The experiment ID selects the expected condition. A different lab, effective world, computer, application or invocation fails before import. For a changed trial, use the corresponding changed invocation and its digest. Check `study_check.condition` and `study_check.plan_sha256` on each receipt. These checks also work with single-process XML and, on Windows, `--saved-evtx`. They leave the stored artifacts and partial coverage unchanged. Retain the plan separately for [review of the complete study](#review-repeated-windows-observation-trials).
+
+### Check the staged Sysmon files
+
+Use this offline check on Windows or Linux before collecting trials with the [observation fixture](../fixtures/README.md#windows-observation-control). It reads local copies of the collector executable, profile and both launch records against a [pinned plan](#plan-a-windows-observation-study). It never runs the files or contacts a service.
+
+```sh
+chameleon windows verify-study-collector --study-plan study.json "$PLAN_SHA256" \
+  --collector "$SYSMON_EXE" --collector-config "$SYSMON_XML" \
+  --control-invocation control.json "$CONTROL_SHA256" \
+  --changed-invocation changed.json "$CHANGED_SHA256"
+```
+
+The executable must pass the [x64 console layout check](#check-the-recorded-process-against-a-reviewed-executable) and differ from the fixture. Use the exact [version 1 profile](../fixtures/windows_observation_sysmon.xml) for the dedicated disconnected guest only. Do not replace an existing host or enterprise policy. For another fixture drive, change the drive letter in all six filters to match both launch records. Use ASCII with LF or CRLF throughout, including the final newline. Pin the exact bytes after editing. Even equivalent XML reformatted by an editor fails this check.
+
+The profile uses [Sysmon schema 4.90](https://github.com/microsoft/SysmonCommon/blob/main/manifest.xml) with SHA-256, reverse DNS lookup disabled and image filters for process creation and termination, network connections, file creation, registry activity and [non-archiving deletion events](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon). Verify compatibility with the reviewed collector version separately.
+
+Retain the receipt with the plan. Success covers file identity and profile shape only. A different console executable with its own matching pin can pass. Independently verify publisher, version, installed bytes, active rules, service health and event delivery for each trial. The receipt always leaves `live_verified`, `guest_started` and `execution_allowed` false. An offline study review can still match without this check.
 
 ### Review a Windows observation trial
 

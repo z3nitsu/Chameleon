@@ -30,7 +30,7 @@ class _Trial:
     setting: tuple[str, str, str]
 
 
-def _directory(launch: dict[str, str], condition: str) -> str:
+def launch_setting(launch: dict[str, str], condition: str) -> tuple[str, str]:
     directory = launch["CurrentDirectory"]
     image = launch["Image"]
     if (
@@ -39,13 +39,12 @@ def _directory(launch: dict[str, str], condition: str) -> str:
         or launch["CommandLine"] not in (f'"{image}" --{condition}', f"{image} --{condition}")
     ):
         raise EvidenceError("The pinned invocation does not match the requested Windows observation condition")
-    return directory
+    return directory, launch["CommandLine"].removesuffix(" --" + condition)
 
 
-def _setting(computer: str, launch: dict[str, str], condition: str) -> tuple[str, str, str]:
+def study_computer(computer: str) -> str:
     # Unicode case folding can collapse distinct recorded machine names.
-    name = computer.lower() if computer.isascii() else computer
-    return name, _directory(launch, condition), launch["CommandLine"].removesuffix(" --" + condition)
+    return computer.lower() if computer.isascii() else computer
 
 
 def _registry_matches(payload: RegistryActivity, sid_pin: str) -> bool:
@@ -136,7 +135,7 @@ def _review_trial(
     events = read_verified_timeline(bundle).events
     _, context, launch = retained_invocation_inputs(bundle, invocation, invocation_sha256, verified_start=events[0])
     identity = validate_selection_context(context)
-    setting = _setting(identity[0], launch, condition)
+    setting = (study_computer(identity[0]), *launch_setting(launch, condition))
     directory = setting[1]
     required = _BASE + (_CHANGE if condition == "changed" else ()) + ("process-exit",)
     allowed = {*required, "loopback-inbound", "unresolved-attempt"}
