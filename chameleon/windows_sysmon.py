@@ -30,6 +30,12 @@ _DATA_NAMES = {name.lower(): name for name in (
     "SourceIsIpv6", "DestinationIp", "DestinationPort", "DestinationIsIpv6", "TargetFilename",
     "EventType", "TargetObject",
 )}
+_REGISTRY_OPERATIONS = {
+    (12, "CreateKey"): EventType.REGISTRY_KEY_CREATE,
+    (12, "DeleteKey"): EventType.REGISTRY_KEY_DELETE,
+    (12, "DeleteValue"): EventType.REGISTRY_VALUE_DELETE,
+    (13, "SetValue"): EventType.REGISTRY_VALUE_SET,
+}
 
 
 def _number(value: str) -> int:
@@ -88,7 +94,7 @@ def _application_hash(hashes: str) -> str | None:
 
 
 def _operation(
-    kind: int, sequence: int, fields: dict[str, str], views: dict[str, str],
+    kind: int, sequence: int, fields: dict[str, str], views: dict[str, str], value_names: dict[str, str],
 ) -> tuple[EventType, dict[str, object]]:
     if kind == 1:
         return EventType.PROCESS_START, {"parent_pid": _number(fields["ParentProcessId"]), "executable": fields["Image"]}
@@ -113,13 +119,21 @@ def _operation(
         return EventType.FILE_CREATE_OR_OVERWRITE, {"path": fields["TargetFilename"]}
     if kind in (23, 26):
         return EventType.FILE_DELETE, {"path": fields["TargetFilename"]}
-    if kind == 12:
-        operation = {"CreateKey": EventType.REGISTRY_KEY_CREATE, "DeleteKey": EventType.REGISTRY_KEY_DELETE}
+    if kind in (12, 13):
+        operation = _REGISTRY_OPERATIONS[kind, fields["EventType"]]
         hive, subkey = fields["TargetObject"].split("\\", 1)
         resolved = {"HKLM": "HKEY_LOCAL_MACHINE", "HKU": "HKEY_USERS"}[hive]
-        return operation[fields["EventType"]], {
-            "key_path": resolved + "\\" + subkey, "view": views.pop(str(sequence)),
-        }
+        details: dict[str, object] = {"view": views.pop(str(sequence))}
+        if operation in (EventType.REGISTRY_VALUE_SET, EventType.REGISTRY_VALUE_DELETE):
+            # Value names can contain backslashes. Only the recorded name disambiguates the boundary.
+            name = value_names.pop(str(sequence))
+            suffix = "\\" + (name or "(Default)")
+            if not subkey.endswith(suffix):
+                raise ValueError
+            subkey = subkey.removesuffix(suffix)
+            details["value_name"] = name
+        details["key_path"] = resolved + "\\" + subkey
+        return operation, details
     raise ValueError
 
 
@@ -209,11 +223,14 @@ def validate_computer(computer: str) -> None:
 def validate_selection_context(context: dict) -> tuple[str, str]:
     """Reject invalid identity and registry metadata before rendering or parsing."""
     computer, guid = context["computer"], context["root_process_guid"]
+    names = context.get("registry_value_names", {})
     validate_computer(computer)
     if (
         not isinstance(guid, str) or not _GUID.fullmatch(guid) or not guid.strip("{}0-")
         or not isinstance(context["registry_views"], dict)
         or len(context["registry_views"]) > MAX_WINDOWS_TRACE_EVENTS
+        or not isinstance(names, dict) or not names.keys() <= context["registry_views"].keys()
+        or any(not isinstance(name, str) for name in names.values())
         or any(
             not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", key)
             or int(key) >= 2**53 or value not in ("32-bit", "64-bit", "shared")
@@ -236,7 +253,7 @@ class _Record:
 
     def check_identity(self) -> None:
         if (
-            self.kind not in (1, 3, 5, 11, 12, 23, 26) or not _GUID.fullmatch(self.process)
+            self.kind not in (1, 3, 5, 11, 12, 13, 23, 26) or not _GUID.fullmatch(self.process)
             or not self.process.strip("{}0-") or not 1 <= self.pid <= MAX_PID or self.fields["Image"].strip() in ("", "-")
         ):
             raise ValueError
@@ -342,6 +359,7 @@ def _parse(
 ) -> tuple[tuple[Event, ...], int]:
     computer, guid = validate_selection_context(context)
     views = context["registry_views"].copy()
+    value_names = context.get("registry_value_names", {}).copy()
     events: list[Event] = []
     identity = None
 
@@ -364,7 +382,7 @@ def _parse(
             identity = pid, fields["Image"]
         elif kind == 1 or identity != (pid, fields["Image"]) or events[-1].event_type == EventType.PROCESS_EXIT:
             raise ValueError
-        operation, details = _operation(kind, sequence, fields, views)
+        operation, details = _operation(kind, sequence, fields, views, value_names)
         events.append(Event.from_mapping({
             "schema_version": 1, "experiment_id": context["experiment_id"], "event_id": f"windows-{sequence}",
             "source_sequence": sequence, "event_type": operation.value, "payload": {"pid": pid, **details},
@@ -376,8 +394,8 @@ def _parse(
         }))
 
     records = _walk(raw, computer, context["trace_sha256"], collect)
-    if not events or views:
-        raise EvidenceError("Empty Sysmon selection or unused registry views")
+    if not events or views or value_names:
+        raise EvidenceError("Empty Sysmon selection or unused registry metadata")
     return tuple(events), records
 
 
@@ -429,7 +447,7 @@ def find_processes(
                 raise ValueError
             if record.kind == 5:
                 match.exit_sequence = record.sequence
-            elif record.kind == 12:
+            elif record.kind in (12, 13):
                 match.registry_sequences.append(record.sequence)
         seen.add(process)
 

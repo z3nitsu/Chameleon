@@ -93,7 +93,7 @@ Use context version 2 with a selection from one saved guest log. Keep the origin
 
 1. Select one reviewed process from `Microsoft-Windows-Sysmon/Operational`. If needed, [find matching starts](#find-process-starts-for-a-reviewed-application) first. Use the [Sysmon event reference](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) to check that the saved configuration captured the needed operations and the application's SHA-256. Network collection is optional.
 2. Export the selected records in increasing `EventRecordID` order as [Windows Event XML](https://learn.microsoft.com/en-us/windows/win32/wes/eventschema-event-element), for example with [EventLogRecord.ToXml()](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.eventing.reader.eventlogrecord.toxml). Place the unmodified event elements inside one unqualified `<Events>` wrapper. Write UTF-8 without XML declarations, processing instructions, comments or DTDs. Use the default Windows event namespace on each `Event` and one `System` and `EventData` per record. Keep the provider name and GUID, computer, channel and unique named data fields intact.
-3. Use the [context fields above](#import-windows-observations-for-comparison) with `schema_version` set to integer 2. The experiment ID comes from the context. Compute `trace_sha256` over the entire wrapped XML file. Add exactly these four fields, then retain the digest of the context separately.
+3. Use the [context fields above](#import-windows-observations-for-comparison) with `schema_version` set to integer 2. The experiment ID comes from the context. Compute `trace_sha256` over the entire wrapped XML file. Add these four required fields and, for registry value operations, the name map described below. Retain the digest of the context separately.
 
 | Field | Required value |
 | --- | --- |
@@ -101,6 +101,19 @@ Use context version 2 with a selection from one saved guest log. Keep the origin
 | `computer` | Exact `System/Computer` text shared by the selection |
 | `root_process_guid` | Nonzero `ProcessGuid` in lowercase, hyphenated and enclosed in braces |
 | `registry_views` | Map each selected registry record ID to its independently recorded view, for example `{"253":"64-bit"}`. Use `{}` for no registry records. Never infer a view from a path. |
+
+For XML containing selected value writes or deletions, add `registry_value_names`. Map each selected **value** record ID to its independently recorded name. Use `registry_views` for both key and value records. Both maps must cover the corresponding selected records exactly. Omit the names map for older readers when no values were observed.
+
+For example, suppose record 253 refers to the value `Suite\Item` under `HKLM\Software\Demo` and record 260 refers to that key's unnamed value. Supply these fields in the context.
+
+```json
+{
+  "registry_views": {"253": "64-bit", "260": "64-bit"},
+  "registry_value_names": {"253": "Suite\\Item", "260": ""}
+}
+```
+
+Windows permits [backslashes in value names](https://learn.microsoft.com/en-us/windows/win32/sysinfo/structure-of-the-registry). Chameleon checks the exact suffix of `TargetObject` against a separator followed by the supplied name. For an empty name it requires the literal suffix `\(Default)`. A value actually named `(Default)` must be identified explicitly. The XML alone cannot resolve either ambiguity. Stop if independent name evidence is unavailable.
 
 ```sh
 chameleon evidence import-windows-trace "$ROOT" context.json selection.xml --context-sha256 "$CONTEXT_SHA256"
@@ -118,7 +131,8 @@ A selected exit (ID 5) must be last and supplies no exit code. The importer acce
 | 3 | Outgoing TCP or UDP with `Initiated=true`. Records the destination and protocol as a connection attempt. No outcome is inferred. |
 | 3 | Inbound TCP or UDP with `Initiated=false`. Records `connection-inbound` with the PID, protocol, both IP addresses and both ports. No delivery or acceptance is inferred. |
 | 11 | `file-create-or-overwrite` at the recorded `TargetFilename`. The record cannot distinguish a new file from replacement of an existing file. |
-| 12 | `CreateKey` or `DeleteKey` under `HKLM` or `HKU`, with a view supplied in the context. |
+| 12 | `CreateKey`, `DeleteKey` or `DeleteValue` under `HKLM` or `HKU`. Value deletions also require the value name. |
+| 13 | `SetValue` under `HKLM` or `HKU`. Only the original XML retains the potentially sensitive `Details` field. |
 | 23 or 26 | File deletion at the recorded `TargetFilename`. |
 
 Inbound events require `SourceIp`, `SourcePort`, `DestinationIp` and `DestinationPort` from the [Sysmon network event](https://github.com/microsoft/SysmonCommon/blob/main/manifest.xml). The two addresses must be unscoped literals of the same IP family. If supplied, the `SourceIsIpv6` and `DestinationIsIpv6` flags must agree with them. Each port must be a decimal integer from 0 through 65535. The reader never resolves hostnames.
@@ -302,7 +316,7 @@ Read `profile_status` before interpreting counts. Any divergent trial makes the 
 
 ### Select one process from a mixed Sysmon export
 
-Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file, `root_process_guid` set to the reviewed process and registry views supplied only for its selected registry records. Keep the pinned context and the mixed source private.
+Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 13, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file and `root_process_guid` set to the reviewed process. Supply registry views and value names only for the selected process. Keep the pinned context and the mixed source private.
 
 ```sh
 chameleon evidence preview-windows-import context.json source.xml \

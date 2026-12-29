@@ -70,7 +70,10 @@ def _context(
         version = data.get("schema_version")
         if type(version) is not int or not (
             not archive and version == 1 and data.keys() == _CONTEXT_FIELDS
-            or version == 2 and data.keys() == _SYSMON_FIELDS
+            or version == 2 and (
+                data.keys() == _SYSMON_FIELDS
+                or not archive and data.keys() == _SYSMON_FIELDS | {"registry_value_names"}
+            )
             and data["source_format"] == ("sysmon-evtx" if archive else "sysmon-xml")
         ):
             raise EvidenceError("Invalid Windows context fields or version")
