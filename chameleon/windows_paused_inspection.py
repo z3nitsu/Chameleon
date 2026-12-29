@@ -10,20 +10,24 @@ import os
 from pathlib import Path
 import signal
 import socket
+import stat
 from subprocess import Popen
 from time import monotonic
 from typing import Literal, Protocol
 
-from .connected_qemu_runtime import _require_caller_pid_namespace
+from .connected_qemu_runtime import _require_caller_pid_namespace, _thread_ids
 from .controller import Budget, ContainmentRejected, RecoveryRequired
-from .host_link_identity import _boot_id, _identity, _open_directory, _read_entry, _require_procfs, pin_network_namespace
+from .host_link_identity import (
+    PinnedNetworkNamespace, _boot_id, _identity, _open_directory, _read_entry, _require_procfs, pin_network_namespace,
+)
 from .link_topology import NetworkNamespaceIdentity
 from .qemu_console_attachment import _FD_NAME, _FDINFO, _MAX_FDS, _MAX_FDINFO
 from .qemu_executable import PinnedQemuExecutable, _recheck_qemu_executable
-from .qemu_guard_identity import _WAIT_SAME_THREAD
+from .qemu_guard_identity import _WAIT_SAME_THREAD, _require_guest_namespace
 from .qemu_monitor import open_restored_monitor
 from .qemu_runtime import _MAX_STAT, _start_ticks
 from .qemu_stream_attachment import _read_generation_argv
+from .route_netlink import require_loopback_only
 from .tap_descriptor import _native_abi
 from .windows_deployment import require_operator
 from .windows_inspection_channels import InspectionChannels, OriginalChannels, inspect_windows_channels
@@ -89,6 +93,39 @@ def _require(condition: bool) -> None:
         raise ContainmentRejected("Windows paused inspection could not verify its host or child bindings")
 
 
+def _check_network(namespace: PinnedNetworkNamespace, budget: Budget) -> None:
+    """Require the enrolled namespace to contain only a plain loopback link."""
+    budget.check()
+    try:
+        namespace.recheck()
+        require_loopback_only(deadline=budget.deadline)
+        namespace.recheck()
+    except TimeoutError:
+        raise
+    except (OSError, ValueError) as exc:
+        budget.check()
+        raise ContainmentRejected("Windows inspection requires a verified loopback-only namespace") from exc
+    budget.check()
+
+
+def _check_guard_scope(
+    process: int, pid: int, namespace: PinnedNetworkNamespace, *, waiting: bool = True,
+) -> None:
+    """Pin the waiting guard or recheck the TPM threads before QEMU release."""
+    try:
+        with ExitStack() as stack:
+            tasks = _open_directory(stack, "task", parent=process)
+            tids = _thread_ids(tasks, pid)
+            _require(not waiting or tids == (pid,))
+            _require_guest_namespace(process, namespace)
+            for tid in tids:
+                if tid != pid:
+                    _require_guest_namespace(_open_directory(stack, str(tid), parent=tasks), namespace)
+            _require(_thread_ids(tasks, pid) == tids)
+    except (OSError, ValueError) as exc:
+        raise ContainmentRejected("Windows inspection could not verify the child network scope") from exc
+
+
 def _plan(
     claim: RestoredFiles, run_id: str, controller: int, tpm_control: int, version: tuple[int, int, int],
     provider: PinnedWindowsProvider | None,
@@ -114,7 +151,7 @@ class _ReleasePipe:
     writer: int
     original: os.stat_result
 
-    def check(self, process: int, slots: int) -> None:
+    def check(self, process: int, slots: int, inherited: dict[int, tuple[int, int]]) -> None:
         import fcntl
         import select
 
@@ -135,6 +172,10 @@ class _ReleasePipe:
                     # during startup. The gate itself must remain observable.
                     _require(entry.name != name)
                     continue
+                # A socket inherited from another namespace can provide
+                # connectivity that a local interface inventory cannot see.
+                if stat.S_ISSOCK(info.st_mode):
+                    _require(inherited.get(int(entry.name)) == _identity(info))
                 if os.path.samestat(self.original, info):
                     _require(entry.name == name and not seen)
                     seen = True
@@ -159,18 +200,25 @@ class _OwnedChild:
     inherited: dict[int, tuple[int, int]]
     executable: PinnedQemuExecutable | None
 
-    def check(self, proc: int, *, gate: _ReleasePipe | None = None) -> None:
+    def check(
+        self, proc: int, *, gate: _ReleasePipe | None = None, namespace: PinnedNetworkNamespace | None = None,
+    ) -> None:
         _require(self.process.pid == self.pid and self.process.returncode is None)
         with ExitStack() as stack:
             process = _open_directory(stack, str(self.pid), parent=proc)
             _require(_start_ticks(_read_entry(process, "stat", _MAX_STAT), self.pid) == self.start_ticks)
             slots = _open_directory(stack, "fd", parent=process)
             if gate is not None:
-                gate.check(process, slots)
+                gate.check(process, slots, self.inherited)
                 if self.executable is not None:
+                    if namespace is None:
+                        raise ContainmentRejected("The waiting guard requires a pinned network namespace")
+                    _check_guard_scope(process, self.pid, namespace)
                     self.executable.recheck()
                     fd = self.executable.fd
                     _require(os.path.samestat(os.fstat(fd), os.stat(str(fd), dir_fd=slots)))
+            elif self.executable is not None and namespace is not None:
+                _check_guard_scope(process, self.pid, namespace, waiting=False)
             for number, identity in self.inherited.items():
                 _require(_identity(os.stat(str(number), dir_fd=slots)) == identity)
         _require(_waitable(self.pidfd))
@@ -195,7 +243,7 @@ def _waitable(pidfd: int) -> bool:
 
 def _start(
     stack: ExitStack, proc: int, host: InspectionHost, spec: InspectionChild, journal: InspectionJournal,
-    plan: InspectionPlan, budget: Budget, before_release: Callable[[], None],
+    plan: InspectionPlan, budget: Budget, before_release: Callable[[], None], namespace: PinnedNetworkNamespace | None,
 ) -> _OwnedChild:
     from .qemu_native_launcher import _reap_owned_child, _retire_owned_child
 
@@ -227,7 +275,7 @@ def _start(
             process = _open_directory(handles, str(child.pid), parent=proc)
             ticks = _start_ticks(_read_entry(process, "stat", _MAX_STAT), child.pid)
         owned = _OwnedChild(child, pidfd, child.pid, ticks, inherited, spec.executable)
-        owned.check(proc, gate=pipe)
+        owned.check(proc, gate=pipe, namespace=namespace)
         journal.publish(spec.role + ".json", {
             "schema_version": 1, "kind": "windows-guard-intent", "role": spec.role,
             "run_id": budget.run_id, "claim_sha256": plan.claim_sha256, "boot_id": _boot_id(proc),
@@ -236,7 +284,7 @@ def _start(
         }, budget)
         before_release()
         journal.check()
-        owned.check(proc, gate=pipe)
+        owned.check(proc, gate=pipe, namespace=namespace)
         plan.recheck_executables()
         budget.check()
         _require(os.write(writer, b"1") == 1)
@@ -262,9 +310,14 @@ def _inspect(
 
     controller_id = _channel(controller.fileno())
     _require(controller_id[1] == plan.channel_inodes[0])
+    namespace = None if original is None else original.namespace
+    if plan.qemu.executable is not None:
+        _require(namespace is not None)
 
     def check_control() -> None:
         _require(_identity(os.fstat(controller.fileno())) == controller_id)
+        if plan.qemu.executable is not None and namespace is not None:
+            _check_network(namespace, budget)
 
     def before_tpm() -> None:
         claim.recheck()
@@ -274,7 +327,7 @@ def _inspect(
     with ExitStack() as guards:
         before_tpm()
         guards.callback(_verify_retired, host, plan)
-        tpm = _start(guards, proc, host, plan.tpm, journal, plan, budget, before_tpm)
+        tpm = _start(guards, proc, host, plan.tpm, journal, plan, budget, before_tpm, namespace)
         control.close()
 
         def before_qemu() -> None:
@@ -282,10 +335,10 @@ def _inspect(
             check_control()
             _require(_channel(monitor.fileno())[1] == plan.channel_inodes[1])
             _require(_channel(link.fileno())[1] == plan.channel_inodes[2])
-            tpm.check(proc)
+            tpm.check(proc, namespace=namespace)
 
         before_qemu()
-        qemu = _start(guards, proc, host, plan.qemu, journal, plan, budget, before_qemu)
+        qemu = _start(guards, proc, host, plan.qemu, journal, plan, budget, before_qemu, namespace)
         monitor.close()
         link.close()
 
@@ -373,9 +426,11 @@ def inspect_paused_restore(
         stack.enter_context(link)
         original = None
         if kind == "supervised" or verify_scripted_channels:
+            namespace = stack.enter_context(pin_network_namespace(expected=expected_namespace))
+            if kind == "supervised":
+                _check_network(namespace, budget)
             original = OriginalChannels.observe(
-                stack.enter_context(pin_network_namespace(expected=expected_namespace)),
-                controller, monitor, link, control, budget,
+                namespace, controller, monitor, link, control, budget,
                 operator_authorized=operator_authorized,
             )
         claim = stack.enter_context(claim_restored_files(
@@ -400,6 +455,9 @@ def inspect_paused_restore(
         claim.verify_stopped(deployment, deployment_sha256, snapshot_sha256)
         if provider is not None:
             provider.recheck()
+            if original is None:
+                raise ContainmentRejected("A supervised inspection requires private channels")
+            _check_network(original.namespace, budget)
         result = {
             **binding, "kind": "windows-paused-inspection", "status": "prelaunch",
             "records_sha256": log.digests.copy(),

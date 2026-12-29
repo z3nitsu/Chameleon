@@ -20,7 +20,9 @@ from chameleon.host_link_identity import HostLinkIdentityError, _open_directory,
 from chameleon.qemu_executable import (
     PinnedQemuExecutable, QemuExecutableError, QemuExecutableFacts, open_qemu_launch_executable,
 )
+from chameleon.qemu_guard_identity import _require_guest_namespace
 from chameleon.qemu_runtime import _MAX_STAT, _start_ticks
+from chameleon.route_netlink import RouteNetlinkError
 from chameleon.windows_paused_inspection import InspectionChild, _OwnedChild
 from chameleon.windows_provider import WindowsProviderPins
 from test_windows_deployment import invoke
@@ -31,6 +33,8 @@ ACTION = "verify-inspection-provider"
 QEMU = ("/usr/bin/qemu-system-x86_64", "ab" * 32)
 TPM = ("/usr/bin/swtpm", "cd" * 32)
 OPENER = "chameleon.windows_provider.open_qemu_launch_executable"
+INVENTORY = "chameleon.windows_paused_inspection.require_loopback_only"
+PEERS = "chameleon.windows_inspection_channels.inspect_unix_stream_pair"
 
 
 def arguments(qemu=QEMU, swtpm=TPM):
@@ -162,13 +166,97 @@ class WindowsProviderTests(unittest.TestCase):
         self.assertFalse(list(case.journal.iterdir()))
         self.assertEqual(case.host.starts, [])
 
+    def test_network_inventory_must_pass_before_claim_and_before_each_release(self):
+        ns = self.enterContext(pin_network_namespace()).identity
+        for stage in ("claim", "swtpm", "qemu"):
+            with self.subTest(stage=stage):
+                case = paused.WindowsPausedInspectionTests()
+                self.addCleanup(case.doCleanups)
+                case.prepare()
+                case.host.kind = "supervised"
+
+                def inventory(*, deadline):
+                    self.assertGreater(deadline, monotonic())
+                    if stage == "claim" or stage in case.host.starts:
+                        raise RouteNetlinkError("Unexpected second interface")
+
+                with patch(INVENTORY, side_effect=inventory), patch(PEERS) as observe, patch(
+                    "os.write", wraps=os.write,
+                ) as writes, self.assertRaisesRegex(ContainmentRejected, "loopback-only"):
+                    case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
+                self.assertEqual([c.args[1] for c in writes.call_args_list if c.args[1] == b"1"],
+                                 [b"1"] if stage == "qemu" else [])
+                if stage == "claim":
+                    observe.assert_not_called()
+                    self.assertFalse(case.active.exists())
+                    self.assertFalse(list(case.journal.iterdir()))
+                    self.assertFalse(case.host.checks)
+                else:
+                    case.assert_stopped_and_reserved()
+                    self.assertEqual(case.host.checks, ["preflight", "retired"])
+                    self.assertEqual(case.host.starts[-1], stage)
+                    self.assertFalse((case.journal / "result.json").exists())
+                self.assert_released()
+
+    def test_tpm_namespace_drift_while_qemu_is_waiting_prevents_second_release(self):
+        ns = self.enterContext(pin_network_namespace()).identity
+        case = paused.WindowsPausedInspectionTests()
+        self.addCleanup(case.doCleanups)
+        case.prepare()
+        case.host.kind = "supervised"
+
+        def observe(process, namespace):
+            if "qemu" in case.host.starts:
+                tpm = case.host.children["swtpm"].pid
+                if os.path.samestat(os.fstat(process), os.stat(f"/proc/{tpm}")):
+                    raise ContainmentRejected("TPM moved")
+            _require_guest_namespace(process, namespace)
+
+        with patch(INVENTORY), patch(PEERS), patch(
+            "chameleon.windows_paused_inspection._require_guest_namespace", side_effect=observe,
+        ), patch("os.write", wraps=os.write) as writes, self.assertRaisesRegex(ContainmentRejected, "TPM moved"):
+            case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
+        self.assertEqual([c.args[1] for c in writes.call_args_list if c.args[1] == b"1"], [b"1"])
+        self.assertEqual(case.host.checks, ["preflight", "retired"])
+        case.assert_stopped_and_reserved()
+        self.assert_released()
+
+    def test_late_link_inventory_failure_prevents_receipt_even_after_clean_exits(self):
+        ns = self.enterContext(pin_network_namespace()).identity
+        for stage in ("after", "retired"):
+            with self.subTest(stage=stage):
+                case = paused.WindowsPausedInspectionTests()
+                self.addCleanup(case.doCleanups)
+                case.prepare()
+                case.host.kind = "supervised"
+
+                def inventory(*, deadline):
+                    if stage in case.host.checks:
+                        raise RouteNetlinkError("Unexpected link")
+
+                with patch(INVENTORY, side_effect=inventory), patch(PEERS), patch.object(
+                    _OwnedChild, "check_image",
+                ), patch("chameleon.windows_paused_inspection.inspect_windows_channels") as live, patch(
+                    "chameleon.windows_paused_inspection.OriginalChannels.check",
+                ), self.assertRaisesRegex(ContainmentRejected, "loopback-only"):
+                    case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
+                self.assertEqual(live.call_count, 2)
+                self.assertTrue(all(c.kwargs["verify_threads"] is True for c in live.call_args_list))
+                self.assertEqual(case.host.checks, ["preflight", "before", "after", "retired"])
+                self.assertEqual("quit" in case.host.commands(), stage == "retired")
+                if stage == "retired":
+                    self.assertTrue(all(child.returncode == 0 for child in case.host.children.values()))
+                self.assertFalse((case.journal / "result.json").exists())
+                case.assert_stopped_and_reserved()
+                self.assert_released()
+
     def test_guard_missing_executable_descriptor_is_never_released(self):
         case = paused.WindowsPausedInspectionTests()
         self.addCleanup(case.doCleanups)
         case.prepare("missing-executable")
         case.host.kind = "supervised"
         ns = self.enterContext(pin_network_namespace()).identity
-        with patch("chameleon.windows_paused_inspection.OriginalChannels.observe"):
+        with patch(INVENTORY), patch(PEERS):
             with self.assertRaises((ContainmentRejected, OSError)):
                 case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
         case.assert_stopped_and_reserved()
@@ -204,7 +292,7 @@ class WindowsProviderTests(unittest.TestCase):
                     return process
 
                 case.host.preflight, case.host.start_guarded = preflight, guarded
-                with patch("chameleon.windows_paused_inspection.OriginalChannels.observe"), patch(
+                with patch(INVENTORY), patch(PEERS), patch(
                     "os.write", wraps=os.write,
                 ) as writes, self.assertRaises(QemuExecutableError):
                     case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)

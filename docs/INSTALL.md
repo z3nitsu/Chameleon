@@ -367,6 +367,10 @@ The reservation remains active on success, interruption and failure after claim 
 
 For a `supervised` inspection, use a controller with access to existing Linux Unix socket diagnostics, `pidfd_getfd`, `KCMP_FILE` and `KCMP_FILES` for its own direct children. Keep all three processes in the same isolated network namespace. Supply the independently enrolled `expected_namespace=NetworkNamespaceIdentity(boot_id, device, inode)` from [link_topology](../chameleon/link_topology.py). The controller checks the namespace before claiming the restore. Stop if the enrollment is stale or checks are unavailable. The controller does not load modules or change host permissions.
 
+Configure a dedicated namespace with exactly one plain loopback interface. Remove unrelated services from that namespace before enrollment. Even a disabled second interface blocks inspection. Keep the network configuration fixed throughout the operation. The controller reads the link inventory before consuming a restore, before each guard starts and receives its release byte, around live channel checks and before recording a successful outcome.
+
+Each waiting guard must be single-threaded, in the enrolled namespace and have only the sockets passed in its launch plan. Use a null device for standard input and output. Unlisted socket slots, including duplicates, block release. The controller checks the TPM process and its threads again before releasing QEMU.
+
 Use the same dedicated non-root account, primary group and supplementary groups for the controller and both providers. Exclude group zero. The provider must establish its reviewed seccomp filters and no-new-privileges policy before execution. Wait for thread creation to settle before returning from `verify_live`. Each child may have up to 64 threads, including its leader. The controller checks each thread's credentials, capability sets, tracer state, filter mode, namespace and shared descriptor table around each socket inspection. A changed thread generation or membership across the two checks also blocks success. Scripted socket tests omit these thread checks.
 
 Before claiming the restore the controller identifies the two anonymous socket pairs it created. The provider's first `verify_live` call must wait within the stage deadline for TPM negotiation and descriptor setup to finish. The controller then checks the monitor, the TPM control channel and one additional QEMU–TPM stream. It repeats these checks after QMP inventory and requires the same sockets, child generations and descriptor slots. Unexpected sockets, aliases or changed peers block the inspection. Each sampled descriptor table is limited to 512 entries.
@@ -375,7 +379,7 @@ To test kernel access with two inert Python children on an authorized Linux host
 
 ```sh
 CHAMELEON_TEST_WINDOWS_CHANNELS=1 PYTHONPATH=tests python -B -m unittest \
-  test_windows_inspection_channels test_windows_channel_binding
+  test_windows_inspection_channels test_windows_channel_binding test_windows_inspection_scope
 ```
 
 Passing these tests confirms access for the test processes. Repeat the checks under the actual provider's confinement before qualification.

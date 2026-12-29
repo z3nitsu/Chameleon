@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 from threading import Event
@@ -141,6 +142,15 @@ class ScriptedHost:
             fds = fds[:-1]
         with ExitStack() as temporary:
             saved_reader = None
+            if self.fault == f"{child.role}-socket-alias":
+                extra = os.dup(child.pass_fds[0])
+                temporary.callback(os.close, extra)
+                fds = (*fds, extra)
+            if self.fault == f"{child.role}-extra-socket":
+                endpoint, peer = socket.socketpair()
+                temporary.enter_context(endpoint)
+                temporary.enter_context(peer)
+                fds = (*fds, endpoint.fileno())
             if child.role == "swtpm" and self.fault in ("extra-writer", "writer-in-reader-slot", "preloaded"):
                 writer = os.open(f"/proc/self/fd/{release_fd}", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
                 temporary.callback(os.close, writer)
@@ -305,6 +315,21 @@ class WindowsPausedInspectionTests(unittest.TestCase):
                 elif fault in ("state", "retirement"):
                     self.assertIn("retired", self.host.checks)
                 self.assertFalse((self.journal / "result.json").exists())
+
+    def test_waiting_guard_cannot_inherit_an_extra_socket_or_an_alias(self):
+        for role in ("swtpm", "qemu"):
+            for fault in ("socket-alias", "extra-socket"):
+                with self.subTest(role=role, fault=fault), ExitStack() as stack:
+                    case = WindowsPausedInspectionTests()
+                    stack.callback(case.doCleanups)
+                    case.prepare(f"{role}-{fault}")
+                    with patch("os.write", wraps=os.write) as writes, self.assertRaises(ContainmentRejected):
+                        case.inspect()
+                    self.assertEqual([c.args[1] for c in writes.call_args_list if c.args[1] == b"1"],
+                                     [b"1"] if role == "qemu" else [])
+                    self.assertEqual(case.host.starts[-1], role)
+                    case.assert_stopped_and_reserved()
+                    self.assertFalse((case.journal / f"{role}.json").exists())
 
     def test_preflight_requires_explicit_approval_before_spawning(self):
         self.prepare("truthy")
