@@ -235,6 +235,18 @@ int main(void)
 #endif
     if (rcode == 0 && plain == 200 && secure == 200)
         return report("/tmp/secure.tmp", "secure\n");
+    if (rcode == 3 && plain == 200 && secure == 200)
+        return report("/tmp/dns-only.tmp", "dns-only\n");
+    if (rcode == 0 && plain == 503 && secure == 200)
+        return report("/tmp/http-only.tmp", "http-only\n");
+    if (rcode == 0 && plain == 200 && secure == 503)
+        return report("/tmp/https-only.tmp", "https-only\n");
+    if (rcode == 3 && plain == 503 && secure == 200)
+        return report("/tmp/dns-http.tmp", "dns-http\n");
+    if (rcode == 3 && plain == 200 && secure == 503)
+        return report("/tmp/dns-https.tmp", "dns-https\n");
+    if (rcode == 0 && plain == 503 && secure == 503)
+        return report("/tmp/http-https.tmp", "http-https\n");
     if (rcode == 3 && plain == 503 && secure == 503)
         return report("/tmp/unavailable.tmp", "unavailable\n");
     return 8;

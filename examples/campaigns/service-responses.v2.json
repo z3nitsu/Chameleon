@@ -1,0 +1,31 @@
+{
+  "version": 2,
+  "kind": "shared",
+  "repeat": 3,
+  "groups": [
+    {"machines": [
+      {"id": "alpha", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 200, "https_status": 200},
+      {"id": "beta", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 200, "https_status": 200}
+    ]},
+    {"machines": [
+      {"id": "alpha", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "nxdomain", "http_status": 200, "https_status": 200},
+      {"id": "beta", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 200, "https_status": 200}
+    ]},
+    {"machines": [
+      {"id": "alpha", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 503, "https_status": 200},
+      {"id": "beta", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 200, "https_status": 200}
+    ]},
+    {"machines": [
+      {"id": "alpha", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 200, "https_status": 503},
+      {"id": "beta", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 200, "https_status": 200}
+    ]},
+    {"machines": [
+      {"id": "alpha", "delay_ms": 25, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 200, "https_status": 200},
+      {"id": "beta", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 200, "https_status": 200}
+    ]},
+    {"machines": [
+      {"id": "alpha", "delay_ms": 0, "loss_percent": 20, "seed": 4, "dns_response": "address", "http_status": 200, "https_status": 200},
+      {"id": "beta", "delay_ms": 0, "loss_percent": 0, "seed": 1, "dns_response": "address", "http_status": 200, "https_status": 200}
+    ]}
+  ]
+}

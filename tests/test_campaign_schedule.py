@@ -34,6 +34,21 @@ def shared():
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_example_changes_one_service_or_shaping_condition_and_keeps_a_control(self):
+        path = Path(__file__).resolve().parents[1] / "examples" / "campaigns" / "service-responses.v2.json"
+        review = validate_schedule(json.loads(path.read_bytes()))
+        self.assertEqual((review["session_count"], review["guest_count"]), (18, 36))
+        self.assertIs(review["execution_allowed"], False)
+        groups = review["schedule"]["groups"]
+        alpha = dict(id="alpha", dns_response="address", http_status=200, https_status=200,
+                     delay_ms=0, loss_percent=0, seed=1)
+        changes = [{}, {"dns_response": "nxdomain"}, {"http_status": 503}, {"https_status": 503},
+                   {"delay_ms": 25}, {"loss_percent": 20, "seed": 4}]
+        for group, change in zip(groups, changes, strict=True):
+            self.assertEqual(group["machines"], [alpha | change, dict(alpha, id="beta")])
+            policy = ServicePolicy.from_machine("study", "a" * 64, group["machines"][0], 4)
+            self.assertIs(policy.drops(1), "loss_percent" in change)
+
     def test_standalone_schedule_cli_choices(self):
         args = ["--profile", "guest", "--sha256", "a" * 64, "--store", "store", "--schedule", "schedule"]
         with patch("chameleon.campaign_schedule.read_operator_file", return_value=canonical_json(standalone())), \

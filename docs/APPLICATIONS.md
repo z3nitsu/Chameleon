@@ -410,6 +410,8 @@ chmod 600 "$private/key.pem" "$private/cert.pem"
 sha256sum "$private/https-example" "$private/init" "$private/cert.pem"
 ```
 
+If the linker cannot find a static archive, check `pkg-config --libs --static openssl`. For example, some builds require `libjitterentropy.a`. Use the matching development package from your trusted distribution. For a verified private copy, pass `-L"$library_directory"` before the library flags. Keep static linking enabled.
+
 Use new filenames for each key pair. Keep the private key on the controller. Use only a disposable test certificate, never production credentials. Ensure the guest clock is within the certificate validity period. The image contains the exact pinned public certificate at `/etc/chameleon.pem`. The example verifies the TLS 1.3 peer, hostname and leaf certificate and requires an authenticated end to the reply.
 
 Review the static example and set `PIN` to its digest. Create `alpha.json` and `beta.json` from the [guest profile](#prepare-a-guest-profile) with the updated supervisor and application digests. Set each profile's `runs` to the corresponding private directory above. Keep profiles and the group file at mode 0600. Substitute absolute paths and actual lowercase SHA-256 digests in `group.json`.
@@ -911,13 +913,17 @@ Use the [shared campaign](#run-a-shared-service-campaign) to isolate a change in
 
 The DNS choice applies to both simulated names. HTTPS applies to the fixture and supported JSON routes, including `/health` and `/version`. A 503 is an application response over an established TLS connection. No setting enables an upstream resolver, new destination or external network.
 
-In **Campaigns → Design**, select **Shared**, enable **Independent services** and choose three repetitions. Start with both machines healthy, zero delay and loss, and seed 1. Keep beta healthy in every group. Use these separate changes on alpha, starting from the baseline each time.
+Import the [example schedule](../examples/campaigns/service-responses.v2.json) in **Campaigns → Design**. It uses **Shared** with **Independent services** and three repetitions per condition. Plan for 18 sequential sessions with two guests per session. Both machines start healthy with zero delay and loss, and seed 1. Beta stays healthy in every group. Each candidate changes alpha relative to the baseline.
 
-| Candidate | Single change | Expected simulator writes for the expanded example |
-| --- | --- | --- |
-| DNS | `dns_response` set to `"nxdomain"` | NXDOMAIN, HTTP 200, HTTPS 200 |
-| HTTP | `http_status` set to `503` | DNS address, HTTP 503, HTTPS 200 |
-| HTTPS | `https_status` set to `503` | DNS address, HTTP 200, HTTPS 503 |
+| Candidate | Single change | Expected simulator writes | Expected guest file |
+| --- | --- | --- | --- |
+| DNS | `dns_response` set to `"nxdomain"` | NXDOMAIN, HTTP 200, HTTPS 200 | `dns-only.tmp` |
+| HTTP | `http_status` set to `503` | DNS address, HTTP 503, HTTPS 200 | `http-only.tmp` |
+| HTTPS | `https_status` set to `503` | DNS address, HTTP 200, HTTPS 503 | `https-only.tmp` |
+| Delay | `delay_ms` set to `25` | Healthy replies delayed by at least 25 ms each | `secure.tmp` |
+| Loss | 20% loss, seed 4 | First DNS reply dropped, no further requests expected | `dns-timeout.tmp` |
+
+Rebuild and inspect the [HTTPS example](../fixtures/application_https_example.c) and pin the same binary across all conditions. Older builds return exit 8 for mixed responses. Both example variants create and remove the indicated file under `/tmp` after checking the replies. The file names identify which services returned NXDOMAIN or 503. Two failures yield `dns-http.tmp`, `dns-https.tmp` or `http-https.tmp`. Expect `secure.tmp` when all are healthy and `unavailable.tmp` when all three fail. A DNS timeout has its own `dns-timeout.tmp` result. An unauthenticated TLS response cannot produce a success marker.
 
 Download the [schedule](#use-a-workspace-schedule) and review the bound plan before launch. Alternatively use explicit version 4 files for all groups. Keep packet shaping and scheduled outages in separate campaigns. Vary response delay and seeded loss in their own candidates. A dropped reply has no observed response code.
 
