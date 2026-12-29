@@ -233,6 +233,32 @@ Exit code zero and `ok: true` mean the review completed. Check `profile_status` 
 
 `missing` lists the unresolved operations. `unexpected` identifies conflicting or extra event IDs. Each entry in `observations` gives the event ID and its exact byte range in the retained XML. Use [source verification](#select-one-process-from-a-mixed-sysmon-export) to locate a record in the original export. The review preserves record order and checks operation counts without inferring execution order. It cannot prove absence, file contents, successful datagram delivery, exit status, containment or cleanup. Coverage remains partial even on a match.
 
+### Review repeated Windows observation trials
+
+Use one private evidence root for both conditions of the [Windows observation control](../fixtures/README.md#windows-observation-control). Keep the same deployment, world, computer, executable, working directory, command quoting and account. Change only the final argument from `--control` to `--changed`. Retain a pinned invocation record for each condition. Import each distinct launch separately and check the manifest digests against your original records.
+
+Create a [strict comparison](COMPARISON.md) with at least two controls as the baseline and one or more changed trials as the candidate. For example, in a private directory with a new output filename, run the following.
+
+```sh
+chameleon compare "$ROOT" --baseline "$CONTROL_1" "$CONTROL_2" \
+  --candidate "$CHANGED_1" > comparison.json
+```
+
+Check the selected run IDs and manifest digests before pinning the whole comparison file. Supply its SHA-256 and the independent application, invocation and account pins from the [individual trial review](#review-a-windows-observation-trial).
+
+```sh
+chameleon evidence review-windows-study "$ROOT" \
+  --comparison comparison.json "$REPORT_SHA256" \
+  --windows-application "$APPLICATION" "$APPLICATION_SHA256" \
+  --control-invocation control.json "$CONTROL_SHA256" \
+  --changed-invocation changed.json "$CHANGED_SHA256" \
+  --user-sid-sha256 "$USER_SID_SHA256"
+```
+
+The command reproduces the comparison and checks every launch against its condition. A changed comparison, reused process selection, different world or mismatched launch fails the review. Recorded computer names must match exactly, allowing case differences for ASCII names. A matching name alone cannot identify a physical machine. The SID pin checks the observed registry target. It cannot identify the user that launched the program. A missing registry record leaves a gap and an unexpected target creates a conflict. On success the canonical JSON receipt includes the comparison digest and both cohorts. The receipt is limited to 2 MiB including its final LF.
+
+Read `profile_status` before interpreting counts. Any divergent trial makes the study `divergent`. Otherwise a gap makes it `incomplete`. Only a study with every expected profile is `matching`. In each cohort, `observed_runs` counts trials containing each operation once, including trials with conflicting records. Inspect `trials` for missing operations, unexpected events and original XML byte ranges. For example, a changed file deletion in one of two changed trials gives `changed-delete: 1`. The other trial might have lost that record. All coverage remains partial. This offline review cannot establish absence, causality, guest isolation or successful cleanup.
+
 ### Select one process from a mixed Sysmon export
 
 Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file, `root_process_guid` set to the reviewed process and registry views supplied only for its selected registry records. Keep the pinned context and the mixed source private.

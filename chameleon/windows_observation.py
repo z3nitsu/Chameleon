@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compare one sealed Sysmon timeline with the reviewed Windows observation fixture."""
 
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -18,6 +19,14 @@ _BASE = ("process-start", "control-create-or-overwrite", "control-delete", "regi
 _CHANGE = ("changed-create-or-overwrite", "changed-delete")
 _LOOPBACK = "127.0.0.1"
 _PORT = 43172
+
+
+@dataclass(frozen=True, slots=True)
+class _Trial:
+    receipt: dict[str, object]
+    operations: frozenset[str]
+    # Keep the computer and invocation out of the public receipt.
+    setting: tuple[str, str, str]
 
 
 def _directory(launch: dict[str, str], condition: str) -> str:
@@ -94,6 +103,17 @@ def review_observation(
     invocation: Path, invocation_sha256: str, condition: str, user_sid_sha256: str,
 ) -> dict[str, object]:
     """Report observations and gaps without inferring execution success or collector completeness."""
+    return _review_trial(
+        root, experiment_id, manifest_sha256=manifest_sha256, application=application,
+        application_sha256=application_sha256, invocation=invocation, invocation_sha256=invocation_sha256,
+        condition=condition, user_sid_sha256=user_sid_sha256,
+    ).receipt
+
+
+def _review_trial(
+    root: Path, experiment_id: str, *, manifest_sha256: str, application: Path, application_sha256: str,
+    invocation: Path, invocation_sha256: str, condition: str, user_sid_sha256: str,
+) -> _Trial:
     if condition not in ("control", "changed") or any(
         not isinstance(pin, str) or not _SHA256.fullmatch(pin)
         for pin in (manifest_sha256, application_sha256, invocation_sha256, user_sid_sha256)
@@ -137,7 +157,7 @@ def review_observation(
     if {"loopback-attempt", "unresolved-attempt"} <= seen:
         conflicts.update(row["event_id"] for row in observations if row["operation"] == "unresolved-attempt")
     unexpected = [event.event_id for event in events if event.event_id in conflicts]
-    return {
+    receipt: dict[str, object] = {
         "schema_version": 1, "mode": "offline-windows-observation", "condition": condition,
         "experiment_id": experiment_id, "manifest_sha256": manifest_sha256, "application_sha256": application_sha256,
         "invocation_sha256": invocation_sha256, "user_sid_sha256": user_sid_sha256,
@@ -146,3 +166,7 @@ def review_observation(
         "profile_status": "divergent" if unexpected else "incomplete" if missing else "matching",
         "missing": missing, "unexpected": unexpected, "observations": observations,
     }
+    # Unicode case folding can collapse distinct recorded machine names.
+    computer = identity[0].lower() if identity[0].isascii() else identity[0]
+    setting = computer, directory, launch["CommandLine"].removesuffix(" --" + condition)
+    return _Trial(receipt, frozenset(seen), setting)

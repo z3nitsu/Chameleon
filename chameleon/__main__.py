@@ -851,6 +851,19 @@ def main(argv: list[str] | None = None) -> int:
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
             elif args.action in ("import-windows-trace", "preview-windows-import"):
                 output = _windows_import(args)
+            elif args.action == "review-windows-study":
+                from .evidence_manifest import EvidenceError
+                from .windows_observation_study import review_study
+
+                try:
+                    output = {"ok": True, **review_study(
+                        args.root, comparison=_pinned_input(args.comparison),
+                        application=_pinned_input(args.windows_application),
+                        control=_pinned_input(args.control_invocation), changed=_pinned_input(args.changed_invocation),
+                        user_sid_sha256=args.user_sid_sha256,
+                    )}
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "review-windows-observation":
                 from .evidence_manifest import EvidenceError
                 from .windows_observation import review_observation
@@ -1154,7 +1167,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(failure), file=sys.stderr)
         return 1
     if args.command in ("compare", "summarize-report") or (
-        args.command == "evidence" and args.action == "review-windows-observation"
+        args.command == "evidence" and args.action in ("review-windows-observation", "review-windows-study")
     ):
         _write_canonical_json(output)
     elif args.command == "network" and args.action in ("demo-broker", "demo-broker-isolation", "demo-enterprise"):
@@ -1242,11 +1255,13 @@ def _check_lab(path: Path, *, paused: bool, storage_policy: Path | None) -> dict
     return output
 
 
-def _invocation_input(option: list[str] | None) -> tuple[Path, str] | None:
-    if option is None:
-        return None
+def _pinned_input(option: list[str]) -> tuple[Path, str]:
     path, expected = option
     return Path(path), expected
+
+
+def _invocation_input(option: list[str] | None) -> tuple[Path, str] | None:
+    return None if option is None else _pinned_input(option)
 
 
 def _windows_import(args: argparse.Namespace) -> dict[str, object]:

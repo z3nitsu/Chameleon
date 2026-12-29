@@ -18,6 +18,7 @@ _WINDOWS_INPUTS = {
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id", "--claim-sha256", "--registry", "--confirm-processes-retired",
+    "--comparison", "--control-invocation", "--changed-invocation",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
     "--user-sid-sha256", "--venv", "--wheel-sha256",
@@ -131,6 +132,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
         ("evidence", "find-windows-processes"), ("evidence", "review-windows-observation"),
+        ("evidence", "review-windows-study"),
         ("evidence", "verify-device-refusals"), ("evidence", "preview-windows-import"),
         ("evidence", "import-windows-trace"), ("evidence", "inspect-windows-trace"), ("evidence", "verify"),
     }
@@ -816,16 +818,28 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     review.add_argument("experiment_id", help="Sealed Sysmon experiment ID")
     review.add_argument("--manifest-sha256", action=_Once, required=True, help="Independent digest of the sealed manifest")
     review.add_argument("--condition", action=_Once, required=True, choices=("control", "changed"))
-    review.add_argument("--user-sid-sha256", action=_Once, required=True,
-                        help="SHA-256 of the guest account SID in ASCII without a line ending")
+    study = operations.add_parser(
+        "review-windows-study", allow_abbrev=False,
+        help="Check repeated controls and changed trials in one pinned Windows comparison",
+    )
+    study.add_argument("root", type=Path, help="Private evidence root for both cohorts")
+    study.add_argument("--comparison", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
+                       help="Saved strict comparison with at least two controls and one changed trial")
+    for condition in ("control", "changed"):
+        study.add_argument(f"--{condition}-invocation", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
+                           help=f"Private launch record shared by all {condition} trials")
+    for operation in (review, study):
+        operation.add_argument("--user-sid-sha256", action=_Once, required=True,
+                               help="SHA-256 of the guest account SID in ASCII without a line ending")
     for operation in (preview, ingest, verify, lookup, review):
         operation.add_argument(
             "--windows-invocation", action=_Once, nargs=2, required=operation is review, metavar=("PATH", "SHA256"),
             help="Check the exact Sysmon start against a private launch record (requires --windows-application)",
         )
-    for operation in (preview, ingest, verify, lookup, review):
+    for operation in (preview, ingest, verify, lookup, review, study):
         operation.add_argument(
-            "--windows-application", action=_Once, nargs=2, required=operation in (lookup, review), metavar=("PATH", "SHA256"),
+            "--windows-application", action=_Once, nargs=2, required=operation in (lookup, review, study),
+            metavar=("PATH", "SHA256"),
             help="Match Sysmon process creation to a pinned local x64 application (verify also needs --manifest-sha256)",
         )
     for command, label, description in (
