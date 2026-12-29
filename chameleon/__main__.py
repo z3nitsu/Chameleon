@@ -1073,7 +1073,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
         elif args.command == "compare":
             output = _compare(
-                args.root, args.baseline, args.candidate, candidate_root=args.candidate_root, fixture_profiles=args.fixture_profiles,
+                args.root, args.baseline, args.candidate, candidate_root=args.candidate_root,
+                fixture_profiles=args.fixture_profiles, platform_observations=args.platform_observations,
             )
         elif args.command == "export-html":
             from .html_report import export_html_report
@@ -1545,7 +1546,8 @@ def _verify_world_repeatability(
 
 
 def _compare(
-    root: Path, baseline: list[str], candidate: list[str], *, candidate_root: Path | None = None, fixture_profiles: bool = False,
+    root: Path, baseline: list[str], candidate: list[str], *, candidate_root: Path | None = None,
+    fixture_profiles: bool = False, platform_observations: bool = False,
 ) -> dict[str, object]:
     from .comparison import MAX_RUNS_PER_COHORT, ComparisonError, compare_bundles
     from .evidence import EvidenceBundle, EvidenceError
@@ -1555,6 +1557,10 @@ def _compare(
     try:
         baseline_bundles = [EvidenceBundle.open(root, run_id) for run_id in baseline]
         candidate_bundles = [EvidenceBundle.open(candidate_root or root, run_id) for run_id in candidate]
+        if platform_observations:
+            from .platform_observations import report_platform_observations
+
+            return {"ok": True, **report_platform_observations(baseline_bundles, candidate_bundles)}
         if fixture_profiles:
             from .fixture_profile_report import report_fixture_profiles
 

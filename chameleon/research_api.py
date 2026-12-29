@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import stat
 from base64 import b64encode
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
@@ -40,6 +41,7 @@ from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT, verify_paired_raw_coll
 from .normalization import NormalizationError
 from .observation_verification import VerifiedTimeline, read_verified_timeline
 from .packet_capture_pcap import MAX_MANAGED_PCAP_RECORDS
+from .platform_observations import report_platform_observations
 from .paired_packet_inspection import PacketRecordNotFound, inspect_paired_packets
 from .process_tree import MAX_PROCESS_PAGE, file_activity_page, process_tree_page
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
@@ -1017,17 +1019,31 @@ class ResearchAPI:
         self, baseline: list[str] | tuple[str, ...], candidate: list[str] | tuple[str, ...],
     ) -> dict[str, object]:
         """Describe recorded observations in the enrolled baseline and candidate sources."""
+        return self._descriptive_report(baseline, candidate, report_fixture_profiles, "Fixture profile")
+
+    def platform_observations(
+        self, baseline: list[str] | tuple[str, ...], candidate: list[str] | tuple[str, ...],
+    ) -> dict[str, object]:
+        """Describe supervised Linux runs and selected Sysmon processes separately."""
+        return self._descriptive_report(baseline, candidate, report_platform_observations, "Platform observation")
+
+    def _descriptive_report(
+        self, baseline: list[str] | tuple[str, ...], candidate: list[str] | tuple[str, ...],
+        describe: Callable[[Sequence[EvidenceBundle], Sequence[EvidenceBundle]], dict[str, object]], label: str,
+    ) -> dict[str, object]:
         before, after = _cohort_ids(baseline, candidate)
         before_bundles = tuple(self._primary.open(run_id) for run_id in before)
         after_bundles = tuple(self._candidate.open(run_id) for run_id in after)
         try:
-            report = report_fixture_profiles(before_bundles, after_bundles)
+            report = describe(before_bundles, after_bundles)
         except ComparisonLimitError:
-            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Fixture profile report exceeds its supported budget.") from None
+            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, f"{label} report exceeds its supported budget.") from None
         except ComparisonError:
-            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiments are incompatible with fixture profile reporting.") from None
+            raise ResearchAPIError(
+                ResearchProblem.INCOMPATIBLE, f"The experiments are incompatible with {label.lower()} reporting."
+            ) from None
         except (EvidenceError, EventValidationError):
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Fixture profile evidence could not be verified.") from None
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, f"{label} evidence could not be verified.") from None
         self._primary.check()
         self._candidate.check()
         return report

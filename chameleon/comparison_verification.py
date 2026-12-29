@@ -13,11 +13,13 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
 from .fixture_profile_report import report_fixture_profiles
 from .normalization import BLACKOUT_NORMALIZATION_VERSION, NORMALIZATION_VERSION, NormalizationError
+from .platform_observations import report_platform_observations
 from .saved_report import SavedReportTooLarge, read_saved_report
 if TYPE_CHECKING:
     from .research_api import _EvidenceRoot
 
 MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + len(b',"ok":true\r\n')
+ReportKind = Literal["strict", "fixture-profiles", "platform-observations"]
 
 
 class ReportVerificationError(ValueError):
@@ -37,7 +39,7 @@ class ReportRunPin:
 @dataclass(frozen=True, slots=True)
 class ReportVerification:
     report_sha256: str
-    kind: Literal["strict", "fixture-profiles"]
+    kind: ReportKind
     baseline: tuple[ReportRunPin, ...]
     candidate: tuple[ReportRunPin, ...]
 
@@ -94,7 +96,7 @@ def _parse_saved_report(raw: bytes) -> _SavedComparison:
     )
 
 
-def _report_kind(report: dict[str, object]) -> Literal["strict", "fixture-profiles"]:
+def _report_kind(report: dict[str, object]) -> ReportKind:
     schema_version = report.get("schema_version")
     if type(schema_version) is not int or schema_version not in (1, 2):
         raise ReportVerificationError("Saved report has an unsupported comparison schema version.")
@@ -104,8 +106,11 @@ def _report_kind(report: dict[str, object]) -> Literal["strict", "fixture-profil
         and normalization in (NORMALIZATION_VERSION, BLACKOUT_NORMALIZATION_VERSION)
     ):
         return "strict"
-    if schema_version == 1 and "normalization_version" not in report and report.get("scope") == "descriptive-fixture-profiles":
-        return "fixture-profiles"
+    if schema_version == 1 and "normalization_version" not in report:
+        if report.get("scope") == "descriptive-fixture-profiles":
+            return "fixture-profiles"
+        if report.get("scope") == "descriptive-platform-observations":
+            return "platform-observations"
     raise ReportVerificationError("Saved report has an unsupported comparison kind or normalization version.")
 
 
@@ -170,6 +175,8 @@ def _recompute_saved_report(
             expected = compare_bundles(
                 before, after, report_schema_version=saved.schema_version, normalization_version=saved.normalization_version,
             ).to_dict()
+        elif selection.kind == "platform-observations":
+            expected = report_platform_observations(before, after)
         else:
             expected = report_fixture_profiles(before, after)
         if saved.canonical != canonical_json(expected):

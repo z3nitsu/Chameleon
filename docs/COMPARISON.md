@@ -120,6 +120,23 @@ python -m chameleon evidence inspect comparison-demo/evidence EXPERIMENT_ID EVEN
 
 The returned `raw_base64` encodes the original line. The synthetic lab identity, clock, snapshot, exit status and cleanup fields illustrate the bundle format. The fixture digest covers the five scenario scripts expressed as ordered event data. The demonstration cannot qualify a deployment or establish a cause for an observed difference. For measured results, see the [KVM case study](CASE_STUDY.md).
 
+## Linux and Windows observations
+
+Use `--platform-observations` to review supervised Linux application runs alongside offline Windows Sysmon process selections. Put Linux IDs in the baseline and Windows IDs in the candidate. Omit `--candidate-root` when both sets are in one private evidence directory.
+
+```sh
+python -m chameleon compare "$linux_root" --platform-observations \
+  --baseline "$linux_id" --candidate "$windows_id" --candidate-root "$windows_root" \
+  > "$private/platforms.json"
+python -m chameleon verify-report "$private/platforms.json" "$linux_root" --candidate-root "$windows_root"
+```
+
+Each side keeps its own application digest, deployment binding, collector version, required coverage and world fixed. The Windows side requires the Sysmon selection format (collector version 2). Check the tasks, arguments and inputs yourself. Matching binary hashes within a group do not guarantee matching launches. Strict comparisons still reject mixed platforms.
+
+For each side, the report counts runs with a root process start, a root exit and a file removal. Each category contributes at most one observation per run. Each example points to the original event and raw byte range. Unknowns stay in the denominator, even when a collector reports complete coverage within its own scope. Inspect the recorded outcome and cleanup state alongside each observation.
+
+Linux excludes child starts and exits. Top-level `/tmp` notifications can coalesce, include moves out of the directory and lack writer attribution. Windows deletions belong to the selected process. The report keeps paths, clocks, process IDs and exit statuses separate. It cannot establish absence, equivalent workloads or a platform effect. Use `verify-report` for reproduction. Statistical summaries and HTML export require strict comparisons.
+
 ## Fixture profile reports
 
 Use a fixture profile report to inspect what the same pinned `network-smoke` fixture reported across enrolled profiles, such as zero-NIC Blackout and paired Ghost. Supply sealed evidence bundles from the exact same fixture identity and source hash. Within each cohort, the runs must share one effective world, lab deployment and collector policy. The report surfaces differences in the recorded world, deployment and collection metadata between cohorts.

@@ -491,7 +491,8 @@ class _ResearchHandler(BaseRequestHandler):
                 raise _invalid("Replay verification requires an experiment ID and accepts an optional manifest digest and source.")
             return api.verify_replay(body["run_id"], manifest_sha256=body.get("manifest_sha256"), source=body.get("source"))
 
-        if path in (b"/api/v1/compare", b"/api/v1/fixture-profiles", b"/api/v1/replay/prepare", b"/api/v1/world/validate"):
+        comparisons = (b"/api/v1/compare", b"/api/v1/fixture-profiles", b"/api/v1/platform-observations")
+        if path in comparisons or path in (b"/api/v1/replay/prepare", b"/api/v1/world/validate"):
             _method(method, b"POST")
             _query(query)
             body = self._json_body(headers, prefix, length, deadline)
@@ -501,7 +502,7 @@ class _ResearchHandler(BaseRequestHandler):
                 except ConfigurationError as exc:
                     raise _invalid(str(exc)) from None
                 return {"world": plan.settings(), "world_sha256": plan.sha256}
-            if path in (b"/api/v1/compare", b"/api/v1/fixture-profiles"):
+            if path in comparisons:
                 baseline, candidate = body.get("baseline"), body.get("candidate")
                 if (
                     body.keys() != {"baseline", "candidate"}
@@ -510,6 +511,8 @@ class _ResearchHandler(BaseRequestHandler):
                     raise _invalid("Comparison requires baseline and candidate experiment ID lists.")
                 if path == b"/api/v1/fixture-profiles":
                     return api.fixture_profiles(baseline, candidate)
+                if path == b"/api/v1/platform-observations":
+                    return api.platform_observations(baseline, candidate)
                 return api.compare(baseline, candidate).to_dict()
             if (
                 body.keys() not in ({"run_id"}, {"run_id", "manifest_sha256"}) or type(body["run_id"]) is not str

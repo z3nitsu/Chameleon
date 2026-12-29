@@ -12,8 +12,9 @@
 | `inspect(run_id, event_id, manifest_sha256=None)` | Verifies the bundle and returns the raw artifact ID, byte offset, length, and Base64 encoding of the original span. The event determines the locator. |
 | `compare(baseline, candidate)` | Verifies and compares up to eight distinct run IDs per cohort, within the comparison engine's combined evidence limits. Comparison findings retain their raw evidence references. |
 | `fixture_profiles(baseline, candidate)` | Reads the baseline from the primary root and the candidate from the enrolled candidate root, or from the primary root when serving one. Returns the bounded descriptive report for the pinned `network-smoke` fixture. |
+| `platform_observations(baseline, candidate)` | Describes supervised Linux application runs in the primary root and Windows Sysmon selections in the candidate root. Counts observed runs separately and retains coverage and raw event references. [Scope and limits](COMPARISON.md#linux-and-windows-observations) |
 | `verify_world_study(raw, plan_sha256=..., connected_source="primary")` | Verifies the canonical selection digest, reopens each sealed run and returns the version 6 five-world report with timing and resources. |
-| `verify_saved_report(raw, candidate_source=None)` | Recomputes a saved strict comparison or fixture profile report using the report's manifest digests. Returns `kind`, the SHA-256 of the original file bytes, the selected `candidate_source`, and the recomputed `report`. |
+| `verify_saved_report(raw, candidate_source=None)` | Recomputes a saved strict comparison, fixture profile or platform observation report using the report's manifest digests. Returns `kind`, the SHA-256 of the original file bytes, the selected `candidate_source`, and the recomputed `report`. |
 | `verify_broker_isolation(raw)` | Replays a fixed local broker isolation packet up to 128 KiB. Returns its SHA-256 and the original ASCII trace row, including the terminating line feed, for each control. Offsets and lengths are relative to the decoded `broker_jsonl` field for that control's ingress port. |
 | `inspect_fixture_receipt(run_id, kind, source="primary", manifest_sha256=None)` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
 | `paired_startup(run_id, manifest_sha256=..., source="primary")` | Reopens the sealed enrollment and startup evidence. Returns the original index and its digest when retained. |
@@ -150,6 +151,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/isolation-studies/{run_id}/artifacts/{kind}` | Requires `manifest_sha256`. Use `broker` with `instance_id` and `case`, `console` with `instance_id`, `role`, and phase `routes`, `started`, or `success`, or `workload` with the digest alone. Returns the original artifact name, offset, length, base64 bytes, and SHA-256 of those bytes. |
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
 | `POST /api/v1/fixture-profiles` | JSON object with `baseline` and `candidate` ID arrays for a descriptive fixture profile report |
+| `POST /api/v1/platform-observations` | JSON object with a Linux `baseline` ID array and a Windows Sysmon `candidate` ID array |
 | `POST /api/v1/studies/worlds/verify` | Version 1 study plan as `application/json`, up to 64 KiB. Requires `plan_sha256`. Optional `connected_source` selects `primary` (default) or `candidate`. Add `require_resource_intervals=true` to require measured QEMU intervals. Omit the field for the default review. |
 | `POST /api/v1/reports/verify` | Original saved report bytes as `application/json`, up to 2 MiB plus 12 bytes for the CLI envelope. Optional `candidate_source` is `primary` or `candidate`. |
 | `POST /api/v1/replay/prepare` | JSON object with `run_id` and optional `manifest_sha256`. Returns the verified plan with `source_manifest_sha256`. |
@@ -185,7 +187,7 @@ In **Run evidence**, **Verify replay** checks the selected completed replay agai
 
 World studies use the [canonical plan digest](COMPARISON.md#verify-recorded-repeatability-across-worlds) retained independently during selection. Blackout always uses the primary evidence root. The other four worlds use the selected connected root. Use the CLI when those runs span additional roots. The service checks the plan before opening evidence and returns HTTP 409 on a digest mismatch. A valid study with unmet expectations returns HTTP 200 with `ok` and `recorded_outcomes_met` both false. Inspect world issues and run issues to distinguish a missing reply across the cohort from a failed run.
 
-Saved report verification always opens the baseline in the primary root. The default candidate source is `primary` for strict comparisons and `candidate` for fixture profiles. Set `candidate_source` explicitly when the report used a different candidate root. The service verifies the report in memory and returns HTTP 409 if the pinned evidence is unavailable or the report differs from the recomputed result.
+Saved report verification always opens the baseline in the primary root. The default candidate source is `primary` for strict comparisons and `candidate` for fixture profiles and platform observations. Set `candidate_source` explicitly when the report used a different candidate root. The service verifies the report in memory and returns HTTP 409 if the pinned evidence is unavailable or the report differs from the recomputed result.
 
 ## Browser workspace
 

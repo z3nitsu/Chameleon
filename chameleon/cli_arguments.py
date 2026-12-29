@@ -1036,7 +1036,10 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     compare.add_argument("--baseline", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Baseline runs")
     compare.add_argument("--candidate", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Candidate runs")
     compare.add_argument("--candidate-root", type=Path, help="Private evidence root for candidate runs")
-    compare.add_argument("--fixture-profiles", action="store_true", help="Report reviewed network fixture observations across deployments")
+    mode = compare.add_mutually_exclusive_group()
+    mode.add_argument("--fixture-profiles", action="store_true", help="Report reviewed network fixture observations across deployments")
+    mode.add_argument("--platform-observations", action="store_true",
+                      help="Describe Linux application traces alongside Windows Sysmon selections")
 
     verify_report = commands.add_parser("verify-report", help="Reproduce a saved comparison against its sealed source bundles")
     verify_report.add_argument("report", type=Path, help="Comparison JSON from the CLI or workspace")
