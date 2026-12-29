@@ -2,6 +2,40 @@
 
 Chameleon uses Python 3.12 or later with the standard-library `sqlite3` module. Start with world validation from the reviewed checkout or install the `chameleon-research` wheel for the `chameleon` command. World configuration, evidence inspection, comparison, replay preparation, and the local research API require no lab. [Quick start](../README.md#start-without-a-vm)
 
+## Verify a signed release
+
+Use this procedure for releases that include `SHA256SUMS.sig`. The [v0.7.0 release](https://github.com/z3nitsu/Chameleon/releases/tag/v0.7.0) has an unsigned checksum list. For unsigned downloads, obtain an independent digest for each file before using it.
+
+Run the verifier from a **separately trusted checkout** with Python 3.12 or later. Keep the checkout, system [OpenSSH tool](DEPENDENCIES.md) and public key outside the download directory. Obtain the expected version and the SHA-256 of the maintainer's public key file through a trusted channel. The digest covers the entire single-line OpenSSH Ed25519 public key file, including its comment and line ending. It differs from an SSH key fingerprint.
+
+Create a fresh local directory under your control. On Linux, use mode `0700` and keep the files protected from group and other writes. Place exactly five regular, unlinked files there. Replace `VERSION` with the distribution version without the leading `v`.
+
+| File | Purpose |
+| --- | --- |
+| `chameleon-VERSION-core.zip` | Core wheel container |
+| `chameleon-VERSION.tar.gz` | Source distribution |
+| `chameleon_research-VERSION-py3-none-any.whl` | Workspace wheel |
+| `SHA256SUMS` | SHA-256 of the three assets in the order above |
+| `SHA256SUMS.sig` | Detached OpenSSH signature of the checksum file |
+
+On Linux, supply the absolute path to the trusted system executable.
+
+```sh
+python -B -m tools.verify_release "$DOWNLOAD" --version "$CHAMELEON_VERSION" \
+  --signer-key "$PUBLIC_KEY" "$PUBLIC_KEY_SHA256" --ssh-keygen /usr/bin/ssh-keygen
+```
+
+On Windows with the system OpenSSH client installed, use PowerShell.
+
+```powershell
+python -B -m tools.verify_release $Download --version $ChameleonVersion `
+  --signer-key $PublicKey $PublicKeySha256 --ssh-keygen "$env:SystemRoot\System32\OpenSSH\ssh-keygen.exe"
+```
+
+Require exit code zero and a receipt with `scope` equal to `signed-release-assets`. Preserve the receipt and keep the files unchanged. The verifier limits each asset to 32 MiB. It checks the signature and each file without extracting archives or running their contents. A missing signature, wrong key, wrong version, extra file or failed verifier stops the check. There is no unsigned fallback.
+
+Use the source digest in `assets` for the [extraction check](#prepare-a-source-archive) and the workspace wheel digest for the [installation check](#install-and-verify). The core digest covers the ZIP. If using the inner wheel, obtain it from the verified ZIP and verify the wheel separately against the matching checkout. The signature does not establish freshness or runtime compatibility. See the [trust assumptions](THREAT_MODEL.md#assets-and-trust-boundaries).
+
 ## Prepare a source archive
 
 A Git checkout already has the index used by the builder and installation verifier. For a Chameleon source tarball, start in the directory containing the archive. Obtain its SHA-256 independently and set `EXPECTED_SOURCE_SHA256` to the 64 lowercase hex digits. The adjacent checksum list helps detect copying errors but cannot establish provenance on its own.
