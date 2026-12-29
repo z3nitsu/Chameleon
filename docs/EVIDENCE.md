@@ -284,6 +284,8 @@ The review expects one record for each of the following observations.
 
 Exit code zero and `ok: true` mean the review completed. Check `profile_status` separately. A `matching` profile contains the requested operations and no unexpected records. An `incomplete` profile lacks an expected observation. An outgoing attempt without a source address or port is unresolved. A `divergent` profile includes an extra, duplicate or conflicting record and takes precedence over gaps. Invalid pins, a mismatched launch or a damaged bundle fail the review.
 
+For either fixture file, the review checks the optional SHA-256 in the [Sysmon deletion record](https://github.com/microsoft/SysmonCommon/blob/main/manifest.xml) (ID 23 or 26) against the ten bytes `Chameleon` followed by LF. Deletion on close can occur even if the write fails. A conflicting digest makes the profile `divergent` and adds the deletion event ID to `unexpected`. The deletion still counts as observed. A malformed hash list or invalid SHA-256 fails review. Without a SHA-256, only the deletion operation is checked.
+
 `missing` lists the unresolved operations. `unexpected` identifies conflicting or extra event IDs. Each entry in `observations` gives the event ID and its exact byte range in the retained XML. Use [source verification](#select-one-process-from-a-mixed-sysmon-export) to locate a record in the original export. The review preserves record order and checks operation counts without inferring execution order. It cannot prove absence, file contents, successful datagram delivery, exit status, containment or cleanup. Coverage remains partial even on a match.
 
 ### Review repeated Windows observation trials

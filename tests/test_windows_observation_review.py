@@ -158,6 +158,35 @@ class WindowsObservationReviewTests(unittest.TestCase):
         self.assertEqual(result["unexpected"], ["windows-6"])
         self.assertEqual(result["missing"], [])
 
+    def test_deletion_hash_conflicts_preserve_the_observed_operation_and_reference(self):
+        for kind, number, path in ((26, 3, CONTROL), (23, 8, CHANGED)):
+            with self.subTest(kind=kind):
+                deletion = event(kind, number, TargetFilename=path, Hashes="SHA256=" + digest(b""))
+                self.prepare("changed", changes={number: deletion})
+                result = self.review()
+                self.assertEqual(result["profile_status"], "divergent")
+                self.assertEqual(result["unexpected"], [f"windows-{number}"])
+                self.assertEqual(result["missing"], [])
+                row, = (r for r in result["observations"] if r["event_id"] == f"windows-{number}")
+                self.assertEqual(row["operation"], "control-delete" if number == 3 else "changed-delete")
+                ref = row["raw_ref"]
+                self.assertEqual(self.trace[ref["offset"]:ref["offset"] + ref["length"]], deletion)
+                self.assertNotIn(digest(b""), json.dumps(result))
+
+    def test_deletion_hashes_allow_matching_sha256_or_unavailable_digest(self):
+        marker = digest(b"Chameleon\n").upper()
+        for hashes in ("MD5=" + "A" * 32 + ",sha256=" + marker, "SHA1=" + "A" * 40, "-", ""):
+            with self.subTest(hashes=hashes):
+                self.prepare(changes={3: event(23, 3, TargetFilename=CONTROL, Hashes=hashes)})
+                self.assertEqual(self.review()["profile_status"], "matching")
+
+    def test_malformed_or_duplicate_deletion_hashes_fail_review(self):
+        value = "SHA256=" + digest(b"Chameleon\n")
+        for hashes in ("SHA256=private-data", value + "," + value.lower(), value + ","):
+            with self.subTest(hashes=hashes):
+                self.prepare(changes={3: event(26, 3, TargetFilename=CONTROL, Hashes=hashes)})
+                self.review(1)
+
     def test_inbound_or_partial_attempt_cannot_replace_the_original_outbound_endpoints(self):
         receive = event(3, 6, Initiated="false", **UDP)
         for missing in ("SourceIp", "SourcePort"):

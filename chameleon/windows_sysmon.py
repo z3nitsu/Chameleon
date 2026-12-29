@@ -9,7 +9,7 @@ import re
 from xml.etree.ElementTree import Element, TreeBuilder
 from xml.parsers import expat
 
-from .events import MAX_PID, ConnectionAttempt, Event, EventType, ProcessStart
+from .events import MAX_PID, ConnectionAttempt, Event, EventType, FileActivity, ProcessStart
 from .evidence_manifest import (
     MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS, SYSMON_COLLECTOR, WINDOWS_TRACE, EvidenceError,
 )
@@ -77,7 +77,7 @@ def _fields(record: Element, computer: str) -> tuple[int, int, dict[str, str]]:
     return _number(header["EventID"].text or ""), _number(header["EventRecordID"].text or ""), values
 
 
-def _application_hash(hashes: str) -> str | None:
+def _recorded_sha256(hashes: str) -> str | None:
     if hashes in ("", "-"):
         return None
     seen = {}
@@ -161,13 +161,13 @@ def _check_invocation(fields: dict[str, str], invocation: dict[str, str]) -> Non
         raise EvidenceError("The selected Sysmon start does not match the reviewed Windows invocation")
 
 
-def _retained_fields(raw: bytes, event: Event, identity: tuple[str, str], kind: int) -> dict[str, str]:
+def _retained_fields(raw: bytes, event: Event, identity: tuple[str, str], *kinds: int) -> dict[str, str]:
     """Recover fields omitted by normalization from one verified, bounded event range."""
     computer, guid = identity
     if (
         event.collector != SYSMON_COLLECTOR or event.event_id != f"windows-{event.source_sequence}"
         or event.raw_ref.artifact_id != WINDOWS_TRACE or not 0 < len(raw) == event.raw_ref.length <= MAX_EVENT_BYTES
-        or not isinstance(event.payload, (ProcessStart, ConnectionAttempt))
+        or not isinstance(event.payload, (ProcessStart, ConnectionAttempt, FileActivity))
     ):
         raise EvidenceError("Invalid retained Sysmon record")
 
@@ -176,7 +176,7 @@ def _retained_fields(raw: bytes, event: Event, identity: tuple[str, str], kind: 
         raise EvidenceError("Expected one retained Sysmon record")
     record = records[0]
     if (
-        record.kind != kind or record.sequence != event.source_sequence or record.process != guid
+        record.kind not in kinds or record.sequence != event.source_sequence or record.process != guid
         or record.pid != event.payload.pid or record.length != len(raw)
     ):
         raise EvidenceError("Retained Sysmon record does not match the verified event")
@@ -189,12 +189,25 @@ def check_start_record(raw: bytes, start: Event, context: dict, invocation: dict
         raise EvidenceError("Invalid retained Sysmon process start")
     fields = _retained_fields(raw, start, validate_selection_context(context), 1)
     try:
-        digest = _application_hash(fields["Hashes"])
+        digest = _recorded_sha256(fields["Hashes"])
     except (KeyError, ValueError):
         raise EvidenceError("Invalid retained Sysmon application hash") from None
     if fields.get("Image") != start.payload.executable or digest != context["application_sha256"]:
         raise EvidenceError("Retained Sysmon application does not match the selected process")
     _check_invocation(fields, invocation)
+
+
+def retained_deletion_sha256(raw: bytes, event: Event, identity: tuple[str, str]) -> str | None:
+    """Read an optional target hash from a verified Sysmon deletion record."""
+    if event.event_type != EventType.FILE_DELETE or not isinstance(event.payload, FileActivity):
+        raise EvidenceError("Invalid retained Sysmon file deletion")
+    fields = _retained_fields(raw, event, identity, 23, 26)
+    if fields.get("TargetFilename") != event.payload.path:
+        raise EvidenceError("Retained Sysmon deletion does not match the verified target")
+    try:
+        return _recorded_sha256(fields.get("Hashes", ""))
+    except ValueError:
+        raise EvidenceError("Invalid retained Sysmon deletion hashes") from None
 
 
 def retained_attempt_fields(raw: bytes, event: Event, identity: tuple[str, str]) -> dict[str, str]:
@@ -374,7 +387,7 @@ def _parse(
         if not events:
             if kind != 1:
                 raise ValueError
-            digest = _application_hash(fields["Hashes"])
+            digest = _recorded_sha256(fields["Hashes"])
             if digest is None or digest != context["application_sha256"]:
                 raise ValueError
             if invocation is not None:
@@ -429,7 +442,7 @@ def find_processes(
         if record.kind == 1:
             if process in seen or "ParentProcessId" not in fields:
                 raise ValueError
-            digest = _application_hash(fields.get("Hashes", ""))
+            digest = _recorded_sha256(fields.get("Hashes", ""))
             if digest is None:
                 missing += 1
             elif digest == application_sha256:

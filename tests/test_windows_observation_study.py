@@ -160,6 +160,15 @@ class WindowsObservationStudyTests(unittest.TestCase):
         self.assertEqual(result["profile_status"], "incomplete")
         self.assertEqual(result, previous | {"schema_version": 2, "plan_sha256": receipt["plan_sha256"]})
 
+    def test_changed_file_hash_conflict_outweighs_gaps_without_losing_deletion_count(self):
+        deletion = event(26, 8, TargetFilename=CHANGED, Hashes="SHA256=" + digest(b"Chameleon\r\n"))
+        self.prepare(edits={SECOND: {9: None}, CHANGE: {8: deletion}})
+        result = self.review()
+        self.assertEqual(result["profile_status"], "divergent")
+        cohort = result["cohorts"]["changed"]
+        self.assertEqual(cohort["observed_runs"]["changed-delete"], 1)
+        self.assertEqual(cohort["trials"][0]["unexpected"], ["windows-8"])
+
     def test_rebuilt_plan_must_match_each_condition_and_the_entire_lab(self):
         receipt = study_receipt()
         plan = receipt["plan"]
