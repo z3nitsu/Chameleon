@@ -111,6 +111,10 @@ class RouteNetlinkError(LinkTopologyError):
     """A bounded Linux route netlink query could not complete or validate."""
 
 
+class LoopbackInventoryMismatch(RouteNetlinkError):
+    """A complete link dump violated the loopback-only policy."""
+
+
 @dataclass(frozen=True, slots=True)
 class LinkIdentity:
     """Kernel link fields, with None for unavailable optional metadata."""
@@ -555,11 +559,15 @@ def require_loopback_only(*, deadline: float | None = None) -> None:
     """
     records = _dump(_RTM_GETLINK, _LINK_DUMP_REQUEST, _RTM_NEWLINK, deadline=deadline)
     if len(records) != 1:
-        raise RouteNetlinkError("The Linux network namespace must contain exactly one loopback link.")
+        raise LoopbackInventoryMismatch("The Linux network namespace must contain exactly one loopback link.")
     payload, = records
-    link = _link_identity(payload, expected_name="lo")
+    link = _link_identity(payload)
+    if link.name != "lo":
+        raise LoopbackInventoryMismatch("The sole Linux interface has a different name.")
+    if link.xdp_attached is None:
+        raise RouteNetlinkError("The loopback XDP state is unavailable.")
     if not _is_plain_loopback(payload, link):
-        raise RouteNetlinkError("The sole Linux link does not match the expected loopback identity and XDP state.")
+        raise LoopbackInventoryMismatch("The sole Linux link does not match the expected loopback identity and XDP state.")
 
 
 def _enrolled_link_reply(

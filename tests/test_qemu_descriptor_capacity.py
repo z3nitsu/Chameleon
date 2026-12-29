@@ -39,7 +39,7 @@ class QemuDescriptorCapacityTests(unittest.TestCase):
             slots.assert_called_once_with(self.namespace, self.budget)
             self.assertEqual(limit.call_args_list, [call(), call()])
             slots.return_value = frozenset({0, 1, 4, 7, 83, 101})
-            with self.assertRaisesRegex(capacity.QemuDescriptorCapacityError, "Observed 79 free slots"):
+            with self.assertRaisesRegex(capacity.InsufficientDescriptorHeadroom, "Observed 79 free slots"):
                 self.check()
 
             slots.return_value = frozenset({0, 1, 4, 7, 101})

@@ -26,6 +26,10 @@ class QemuDescriptorCapacityError(PreflightError):
     """Native controller descriptor capacity could not be established."""
 
 
+class InsufficientDescriptorHeadroom(QemuDescriptorCapacityError):
+    """A stable inventory leaves too few slots below the soft limit."""
+
+
 def _soft_descriptor_limit() -> int:
     import resource
 
@@ -113,7 +117,7 @@ def require_descriptor_headroom(namespace: PinnedNetworkNamespace, *, retained: 
     free = soft - sum(slot < soft for slot in slots)
     required = retained + _TRANSIENT_DESCRIPTORS
     if free < required:
-        raise QemuDescriptorCapacityError(
+        raise InsufficientDescriptorHeadroom(
             f"Native QEMU requires {required} free descriptor slots for this batch. "
             f"Observed {free} free slots below the soft limit of {soft}."
         )

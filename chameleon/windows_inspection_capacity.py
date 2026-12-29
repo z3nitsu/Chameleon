@@ -24,6 +24,12 @@ def _number(value: object, minimum: int = 0) -> bool:
     return type(value) is int and minimum <= value < 2**64
 
 
+def require_inspection_descriptors(namespace: PinnedNetworkNamespace, budget: Budget) -> None:
+    # Both task directories remain open through socket inspection.
+    # Include the child pidfds, process and fd directories and five samples.
+    require_descriptor_headroom(namespace, retained=2 * _MAX_THREADS + 24, budget=budget)
+
+
 @dataclass(frozen=True, slots=True)
 class InspectionCapacity:
     """The dedicated Linux account, exact cgroup limit and measured host overhead."""
@@ -87,9 +93,7 @@ class InspectionResources:
         if admit is not None:
             _require(not children)
             self.capacity.require_headroom(admit, sample["memory_current_bytes"])
-            # Both task directories remain open through socket inspection.
-            # Include the child pidfds, process and fd directories and five samples.
-            require_descriptor_headroom(self.namespace, retained=2 * _MAX_THREADS + 24, budget=budget)
+            require_inspection_descriptors(self.namespace, budget)
         self.namespace.recheck()
         budget.check()
         self._previous = sample

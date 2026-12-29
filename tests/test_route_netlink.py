@@ -14,6 +14,7 @@ from chameleon.host_link_identity import pin_network_namespace
 from chameleon.route_netlink import (
     LinkCounters,
     LinkIdentity,
+    LoopbackInventoryMismatch,
     RouteNetlinkError,
     _attributes,
     _bridge_member_payloads,
@@ -578,9 +579,10 @@ class SyntheticLinkTests(unittest.TestCase):
             "attached XDP": loopback(attached),
         }
         for label, raw in cases.items():
-            with self.subTest(label=label), self.assertRaises(RouteNetlinkError):
+            with self.subTest(label=label), self.assertRaises(RouteNetlinkError) as caught:
                 self.reply(raw + done())
                 require_loopback_only()
+            self.assertEqual(isinstance(caught.exception, LoopbackInventoryMismatch), label != "unknown XDP state")
 
     def test_loopback_only_rejects_filtered_rows_and_incomplete_dump(self) -> None:
         zeros = attribute(43, attribute(2, b"\0"))

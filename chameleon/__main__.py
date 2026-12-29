@@ -157,6 +157,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(output, indent=2, sort_keys=True))
             return 0 if output["ok"] else 1
         elif args.command == "windows":
+            if args.action == "check-inspection-scope":
+                from .windows_inspection_scope import check_inspection_scope
+
+                output = check_inspection_scope(include_enrollment=args.include_enrollment is True)
+                print(json.dumps(output, indent=2, sort_keys=True), file=sys.stdout if output["ok"] else sys.stderr)
+                return 0 if output["ok"] else 1
             if args.action == "verify-inspection-provider":
                 from .windows_provider import verify_inspection_provider
 

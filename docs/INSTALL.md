@@ -348,13 +348,27 @@ chameleon windows verify-inspection-provider \
 
 This command holds both files while checking root ownership, protected directories, native ELF headers, permissions, file capabilities and contents. It reads neither the guest disk nor the TPM state and starts neither executable. Retain `provider_sha256` independently for journal review. It binds the two roles to their file sizes and digests. Verify the loader, libraries, firmware and deployment policy separately. Repeat enrollment after a package change.
 
+### Check the Windows inspection scope
+
+Before preparing a writable restore, run the following as the unprivileged controller in its intended Linux network namespace and cgroup v2 leaf. Run the command as the sole process in the leaf. A resident shell or service manager there will cause a refusal.
+
+```sh
+chameleon windows check-inspection-scope
+```
+
+The JSON report checks the operator, loopback-only link inventory, exclusive process membership with no subgroups, positive finite leaf memory limit, available descriptor slots and stability across samples. It uses a ten-second cooperative deadline. Exit 0 writes success to stdout. Exit 1 writes the checks to stderr. `FAIL` indicates an observed policy violation, `BLOCKED` means the prerequisite or a reliable observation was unavailable, and `NOT EXERCISED` means an earlier check prevented that observation.
+
+For private enrollment, add `--include-enrollment`. Only a successful check includes the UID, workload cgroup digest, memory limit in bytes and network namespace boot ID, device and inode. Keep these identifiers private and compare them with the independent deployment inventory. Preserve the provisioned leaf and namespaces between checks and inspection. Recreating a service with the same name can change their identities.
+
+This command opens no guest files and starts no children. Passing these checks grants no authorization. Independently verify the AppArmor policy, provider access, capacity for the actual machine, containment and supervision before any inspection.
+
 ### Coordinate a paused Windows inspection
 
 The Linux library entry point [`inspect_paused_restore`](../chameleon/windows_paused_inspection.py) combines the claim, child handoff, QMP checks, shutdown and file verification. Use it **instead of** claiming the copy yourself. It requires a trusted deployment implementation of `InspectionHost`. Supervised implementations must now confirm each waiting guard through `verify_waiting(child, pid, budget)` before release. No CLI switch starts a guest.
 
 For a dedicated x86-64 Linux controller with AppArmor and cgroup v2, [`inspect_linux_restore`](../chameleon/windows_inspection_host.py) supplies the host implementation. It takes the same machine inputs and executable pins, plus `policy=` and `checks=` in place of `host=` and `expected_namespace=`. The supervisor runs only on the main controller thread. It never configures a namespace, installs a profile or moves processes.
 
-1. Independently provision a private loopback-only network namespace and a dedicated leaf cgroup with finite `memory.max`. Enroll the workload identity with `open_current_cgroup(budget=budget, workload_controls=True)` from [cgroup_resources](../chameleon/cgroup_resources.py) in the provisioned scope. Record the returned group's `scope_sha256` in private operator storage. Workload enrollment includes PID and time namespaces. The ordinary counter digest omits them and is incompatible.
+1. Independently provision a private loopback-only network namespace and a dedicated leaf cgroup with finite `memory.max`. Use the [private scope check](#check-the-windows-inspection-scope) for `enrollment.cgroup_sha256` or obtain the same `scope_sha256` from `open_current_cgroup(budget=budget, workload_controls=True)` in [cgroup_resources](../chameleon/cgroup_resources.py). Workload enrollment includes PID and time namespaces. The ordinary counter digest omits them and is incompatible.
 2. Construct [`InspectionCapacity`](../chameleon/windows_inspection_capacity.py) with the unprivileged UID, the exact leaf byte limit, measured provider overhead in bytes and that workload digest. Reserve enough memory for the controller, file cache, guest RAM and both providers. The controller checks headroom before and after hashing the restore, then again at admission. It requires CPU capacity for the requested vCPUs, room for both providers' thread limits and 216 free controller descriptor slots. File cache charged during verification counts against the available budget.
 3. Construct `LinuxInspectionPolicy` with that capacity, the enrolled network namespace identity, the independent provider digest and the enforcing AppArmor profile names for the controller, QEMU and swtpm, in that order. Use deployed `chameleon-` profiles. The Python guards inherit the controller profile. The providers must enter their enrolled profiles at exec.
 4. Supply independent `InspectionChecks`. Its `preflight` must validate the deployment lease, containment tests, resource reservation, cleanup arrangements and durable claim receipt. Its `verify_live` must wait for negotiation and confirm the full descriptor and process policy on both checks. Its `verify_retired` must confirm scope retirement on success and failure. Each decision must return the Boolean `True` to proceed. Keep the evidence separately.

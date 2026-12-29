@@ -18,7 +18,7 @@ _WINDOWS_INPUTS = {
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
-    "--qemu", "--swtpm", "--provider-sha256",
+    "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment",
     "--comparison", "--control-invocation", "--changed-invocation",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
@@ -149,6 +149,12 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
 
     windows = commands.add_parser("windows", help="Verify Windows inputs and manage powered-off state", allow_abbrev=False)
     operations = windows.add_subparsers(dest="action", required=True)
+    scope = operations.add_parser(
+        "check-inspection-scope", help="Check the current Linux controller scope without accessing a guest",
+        allow_abbrev=False,
+    )
+    scope.add_argument("--include-enrollment", action=_Once, nargs=0,
+                       help="Include private scope identifiers only after all scope checks pass")
     provider = operations.add_parser(
         "verify-inspection-provider", help="Verify QEMU and swtpm executables on Linux without starting them",
         allow_abbrev=False,
