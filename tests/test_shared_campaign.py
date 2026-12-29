@@ -29,6 +29,7 @@ from chameleon.application_services import server_context
 from chameleon.campaign_rebuild import rebuild_campaign
 from chameleon.comparison_verification import summarize_report, verify_comparison_report
 from chameleon.config import ConfigurationError
+from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import canonical_json
 from chameleon.html_report import _verified_html
 from chameleon.linux_file_publication import rename_noreplace
@@ -87,6 +88,9 @@ class SharedCampaignTests(unittest.TestCase):
         manifest = journal(b"", run_id="a" * 32, application_sha256=pin, **settings)["plan.json"]
         return replace(image(self.runs[service.machine]), manifest=manifest, service=service, scheduler=scheduler)
 
+    def guest_console(self, service):
+        return world_console("blackout")
+
     def provision(self, guest, serial, budget, record, channel):
         facts = stage_facts()
         if guest.service.machine == "beta":
@@ -97,7 +101,7 @@ class SharedCampaignTests(unittest.TestCase):
         facts["retired"]["services"] = self.collect_services(
             channel, budget, lambda: record("resumed", facts["resumed"])
         )
-        raw = (world_console("blackout").replace(b"3 blackout", b"4 shared")
+        raw = (self.guest_console(guest.service).replace(b"3 blackout", b"4 shared")
                .replace(b"NETWORK disabled", b"NETWORK shared").replace(b"END 3", b"END 4"))
         if guest.scheduler:
             policy = guest.service
@@ -191,6 +195,18 @@ class SharedCampaignTests(unittest.TestCase):
                 self.assertTrue(services["complete"])
                 return services
 
+        # A complete service journal can accompany an incomplete guest trace.
+        # Only alpha's first delayed repetition reports partial coverage.
+        record = b"CHAMELEON FILE create 13 61\n"
+        delayed = iter((True, False, False))
+
+        def console(service):
+            if service.machine == "alpha" and service.delay_ms == 25:
+                raw = world_console("blackout")
+                return raw.replace(b"2048 complete\n", b"2048 partial\n") if next(delayed) else raw
+            return world_console("blackout", files=record)
+
+        self.guest_console = console
         self.collect_services = collect
         enrollment = json.loads(self.groups[0].read_bytes())
         enrollment.update(version=4, certificate=str(cert), certificate_sha256=sha256(cert.read_bytes()).hexdigest())
@@ -207,10 +223,13 @@ class SharedCampaignTests(unittest.TestCase):
         self.assertTrue(verify_shared_campaign(self.output, self.evidence, result["campaign_sha256"])["ok"])
         control = [0, 200, 200, 200, 200]
         changes = [[3, 200, 200, 200, 200], [0, 503, 200, 200, 200], [0, 200, 503, 503, 503], control, [None]]
+        partial = result["sessions"][12]["machines"]["alpha"]["run_id"]
         for number, codes in enumerate(changes, 2):
             for machine in ("alpha", "beta"):
                 path = self.output / f"comparison-{number:02}-{machine}.json"
                 self.assertEqual(path.with_suffix(".html").read_bytes(), _verified_html(path, self.evidence, None)[1])
+                if number == 5:
+                    self.check_delayed_files(json.loads(path.read_bytes()), machine, partial, record)
                 if number == 4:
                     rows = json.loads(path.read_bytes())["application_responses"]
                     self.assertEqual(sum(row["observed_codes_differ"] for row in rows), 3 if machine == "alpha" else 0)
@@ -225,6 +244,31 @@ class SharedCampaignTests(unittest.TestCase):
                                      ["dns", "http", "https", "https", "https"][:len(want)])
                     if want == [None]:
                         self.assertEqual(sequence[0]["outcome"], "dropped")
+
+    def check_delayed_files(self, report, machine, partial, record):
+        finding, = [item for item in report["findings"] if item["event_type"] == "file-create"]
+        candidate = finding["candidate"]
+        observed = [finding["baseline"]]
+        self.assertEqual(candidate["observed_absence_runs"], 0)
+        if machine == "alpha":
+            self.assertEqual(finding["classification"], "indeterminate")
+            self.assertEqual(candidate["indeterminate_runs"], 3)
+            self.assertIn(partial, {run["experiment_id"] for run in candidate["runs"]})
+            for run in candidate["runs"]:
+                self.assertIsNone(run["observed_count"])
+                expected = "coverage-partial" if run["experiment_id"] == partial else "clock-domain-unqualified"
+                self.assertEqual(run["comparison_limited_by"], expected)
+        else:
+            self.assertEqual(finding["classification"], "observed-in-both")
+            observed.append(candidate)
+        for cohort in observed:
+            self.assertEqual(cohort["observed_runs"], 3)
+            for run in cohort["runs"]:
+                bundle = EvidenceBundle.open(self.evidence, run["experiment_id"])
+                ref, = run["references"]
+                event, = [item for item in bundle.verify() if item.event_id == ref["event_id"]]
+                self.assertEqual(ref["raw_ref"], event.raw_ref.to_dict())
+                self.assertEqual(bundle.inspect(event.raw_ref), record)
 
     def test_review_binds_enrollments_order_repeat_and_guest_inputs(self):
         review = self.preview()

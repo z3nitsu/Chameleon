@@ -938,6 +938,8 @@ PYTHONPATH=tests python -B -m unittest -v \
 
 The test uses scripted guests, private Unix sockets and a temporary certificate. It checks the simulator, sealed journals, ordered response codes and all ten JSON and HTML comparison pairs. It does not run the guest executable or qualify VM containment. A skipped test leaves this check unverified.
 
+The scripted delay condition deliberately omits a file event on alpha. Its first trace reports partial coverage. The other two traces use guest clocks without a matched controller window. All three observations must remain indeterminate even though the service journals are complete. The test follows the positive findings in both baselines and the unchanged beta control back to nine original console records.
+
 ### Schedule a temporary HTTP outage
 
 Use the [shared campaign](#run-a-shared-service-campaign) with two explicit group files. Keep the same test certificate and review each guest profile. For a control that probes the service three times, build the [retry example](../fixtures/application_retry_example.c), inspect and import it, and use its digest for both machines.
