@@ -40,7 +40,7 @@ CHILD = r"""
 import json, os, signal, socket, sys
 signal.alarm(12)
 role, gate, fd, path, version, replies, fault = sys.argv[1:]
-if fault == "missing-gate":
+if fault == "missing-gate" or (role == "swtpm" and fault in ("writer-in-reader-slot", "preloaded")):
     signal.pause()
 try:
     if os.read(int(gate), 1) != b"1":
@@ -118,12 +118,33 @@ class ScriptedHost:
         fds = child.pass_fds
         if self.fault == "missing-disk" and child.role == "qemu":
             fds = fds[:-1]
-        process = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-S", "-c", CHILD, child.role, str(release_fd), str(child.pass_fds[0]),
-             str(self.log), json.dumps(VERSION), json.dumps(replies), self.fault],
-            pass_fds=fds if self.fault == "missing-gate" else (*fds, release_fd), stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        with ExitStack() as temporary:
+            saved_reader = None
+            if child.role == "swtpm" and self.fault in ("extra-writer", "writer-in-reader-slot", "preloaded"):
+                writer = os.open(f"/proc/self/fd/{release_fd}", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                temporary.callback(os.close, writer)
+                if self.fault == "preloaded":
+                    self.test.assertEqual(os.write(writer, b"x"), 1)
+                elif self.fault == "extra-writer":
+                    fds = (*fds, writer)
+                else:
+                    saved_reader = os.dup(release_fd)
+                    temporary.callback(os.close, saved_reader)
+                    os.dup2(writer, release_fd, inheritable=False)
+            elif self.fault == f"{child.role}-extra-reader":
+                duplicate = os.dup(release_fd)
+                temporary.callback(os.close, duplicate)
+                fds = (*fds, duplicate)
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-S", "-c", CHILD, child.role, str(release_fd), str(child.pass_fds[0]),
+                     str(self.log), json.dumps(VERSION), json.dumps(replies), self.fault],
+                    pass_fds=fds if self.fault == "missing-gate" else (*fds, release_fd), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            finally:
+                if saved_reader is not None:
+                    os.dup2(saved_reader, release_fd, inheritable=False)
         self.children[child.role] = process
         self.test.addCleanup(self.stop, process)
         if self.fault == "handoff":
@@ -234,6 +255,7 @@ class WindowsPausedInspectionTests(unittest.TestCase):
             ("second-start", OSError), ("before", ContainmentRejected), ("after", ContainmentRejected),
             ("cancel", RunCancelled), ("inventory", OSError), ("exit", RecoveryRequired),
             ("missing-disk", (OSError, ContainmentRejected)), ("retirement", RecoveryRequired), ("state", ValueError),
+            ("qemu-extra-reader", ContainmentRejected),
         ):
             with self.subTest(fault=fault):
                 self.prepare(fault)
@@ -251,6 +273,9 @@ class WindowsPausedInspectionTests(unittest.TestCase):
                     self.assertIn("query-named-block-nodes", self.host.commands())
                 elif fault == "exit":
                     self.assertEqual(self.host.children["qemu"].returncode, 24)
+                elif fault == "qemu-extra-reader":
+                    self.assertTrue((self.journal / "swtpm.json").exists())
+                    self.assertFalse((self.journal / "qemu.json").exists())
                 elif fault in ("state", "retirement"):
                     self.assertIn("retired", self.host.checks)
                 self.assertFalse((self.journal / "result.json").exists())
@@ -264,6 +289,8 @@ class WindowsPausedInspectionTests(unittest.TestCase):
 
     def test_first_guard_failures_check_the_scope_and_preserve_the_claim(self):
         for fault, error in (("missing-gate", (OSError, ContainmentRejected)),
+                             ("extra-writer", ContainmentRejected), ("writer-in-reader-slot", ContainmentRejected),
+                             ("swtpm-extra-reader", ContainmentRejected), ("preloaded", ContainmentRejected),
                              ("start-cancel", RunCancelled), ("handoff", OSError)):
             with self.subTest(fault=fault):
                 self.prepare(fault)

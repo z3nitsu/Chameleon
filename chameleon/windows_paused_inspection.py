@@ -17,6 +17,7 @@ from typing import Literal, Protocol
 from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .host_link_identity import _boot_id, _identity, _open_directory, _read_entry, _require_procfs
+from .qemu_console_attachment import _FD_NAME, _FDINFO, _MAX_FDS, _MAX_FDINFO
 from .qemu_guard_identity import _WAIT_SAME_THREAD
 from .qemu_monitor import open_restored_monitor
 from .qemu_runtime import _MAX_STAT, _start_ticks
@@ -92,6 +93,48 @@ def _plan(
 
 
 @dataclass(frozen=True, slots=True)
+class _ReleasePipe:
+    reader: int
+    writer: int
+    original: os.stat_result
+
+    def check(self, process: int, slots: int) -> None:
+        import fcntl
+        import select
+
+        # Both ends of an anonymous pipe have the same inode. An inherited
+        # writer would prevent EOF when the controller dies before release.
+        for fd, mode in ((self.reader, os.O_RDONLY), (self.writer, os.O_WRONLY)):
+            _require(os.path.samestat(self.original, os.fstat(fd)) and not os.get_inheritable(fd))
+            _require(fcntl.fcntl(fd, fcntl.F_GETFL) & (os.O_ACCMODE | os.O_PATH | os.O_NONBLOCK) == mode)
+        name = str(self.reader)
+        seen = False
+        with os.scandir(slots) as entries:
+            for count, entry in enumerate(entries, 1):
+                _require(count <= _MAX_FDS and _FD_NAME.fullmatch(entry.name) is not None)
+                try:
+                    info = os.stat(entry.name, dir_fd=slots)
+                except FileNotFoundError:
+                    # The interpreter can close a transient import descriptor
+                    # during startup. The gate itself must remain observable.
+                    _require(entry.name != name)
+                    continue
+                if os.path.samestat(self.original, info):
+                    _require(entry.name == name and not seen)
+                    seen = True
+        _require(seen)
+        with ExitStack() as stack:
+            fdinfo = _open_directory(stack, "fdinfo", parent=process)
+            record = _FDINFO.fullmatch(_read_entry(fdinfo, name, _MAX_FDINFO))
+            _require(record is not None and int(record[4]) == self.original.st_ino
+                     and int(record[2], 8) & ~os.O_CLOEXEC == os.O_RDONLY)
+        _require(os.path.samestat(self.original, os.stat(name, dir_fd=slots)))
+        watcher = select.poll()
+        watcher.register(self.reader, select.POLLIN)
+        _require(not watcher.poll(0))
+
+
+@dataclass(frozen=True, slots=True)
 class _OwnedChild:
     process: Popen[bytes]
     pidfd: int
@@ -99,14 +142,14 @@ class _OwnedChild:
     start_ticks: int
     inherited: dict[int, tuple[int, int]]
 
-    def check(self, proc: int, *, gate_fd: int | None = None) -> None:
+    def check(self, proc: int, *, gate: _ReleasePipe | None = None) -> None:
         _require(self.process.pid == self.pid and self.process.returncode is None)
         with ExitStack() as stack:
             process = _open_directory(stack, str(self.pid), parent=proc)
             _require(_start_ticks(_read_entry(process, "stat", _MAX_STAT), self.pid) == self.start_ticks)
             slots = _open_directory(stack, "fd", parent=process)
-            if gate_fd is not None:
-                _require(os.path.samestat(os.fstat(gate_fd), os.stat(str(gate_fd), dir_fd=slots)))
+            if gate is not None:
+                gate.check(process, slots)
             for number, identity in self.inherited.items():
                 _require(_identity(os.stat(str(number), dir_fd=slots)) == identity)
         _require(_waitable(self.pidfd))
@@ -130,6 +173,7 @@ def _start(
         reader, writer = os.pipe2(os.O_CLOEXEC)
         gate.callback(os.close, writer)
         gate.callback(os.close, reader)
+        pipe = _ReleasePipe(reader, writer, os.fstat(reader))
         child = host.start_guarded(spec, reader, budget)
         _require(isinstance(child, Popen) and child.returncode is None)
         try:
@@ -150,7 +194,7 @@ def _start(
             process = _open_directory(handles, str(child.pid), parent=proc)
             ticks = _start_ticks(_read_entry(process, "stat", _MAX_STAT), child.pid)
         owned = _OwnedChild(child, pidfd, child.pid, ticks, inherited)
-        owned.check(proc, gate_fd=reader)
+        owned.check(proc, gate=pipe)
         journal.publish(spec.role + ".json", {
             "schema_version": 1, "kind": "windows-guard-intent", "role": spec.role,
             "run_id": budget.run_id, "claim_sha256": plan.claim_sha256, "boot_id": _boot_id(proc),
@@ -159,7 +203,7 @@ def _start(
         }, budget)
         before_release()
         journal.check()
-        owned.check(proc, gate_fd=reader)
+        owned.check(proc, gate=pipe)
         budget.check()
         _require(os.write(writer, b"1") == 1)
     return owned
