@@ -9,7 +9,7 @@ import os
 from .connected_qemu_runtime import _thread_ids
 from .controller import Budget, ContainmentRejected
 from .host_link_identity import PinnedNetworkNamespace, _open_directory, _read_entry
-from .qemu_guard_identity import _require_guest_namespace, _require_no_launch_capabilities
+from .qemu_guard_identity import _require_apparmor, _require_guest_namespace, _require_no_launch_capabilities
 from .qemu_runtime import QemuProcessPolicy, _MAX_STAT, _MAX_STATUS, _check_status, _start_ticks
 from .qemu_transport_preflight import _syscall
 from .tap_descriptor import _SYS_KCMP
@@ -63,7 +63,9 @@ class InspectionThreads:
             tasks[tid] = _open_directory(stack, str(tid), parent=directory)
         return cls(leader, directory, tasks)
 
-    def observe(self, namespace: PinnedNetworkNamespace, budget: Budget) -> ThreadGenerations:
+    def observe(
+        self, namespace: PinnedNetworkNamespace, budget: Budget, *, apparmor_profile: str | None = None,
+    ) -> ThreadGenerations:
         """Require the pinned tasks to share the leader's table at this observation."""
         _require(_thread_ids(self.directory, self.leader) == tuple(self.tasks))
         gid, groups = require_inspection_groups()
@@ -76,6 +78,9 @@ class InspectionThreads:
                 _read_entry(task, "status", _MAX_STATUS), tid, self.leader, len(self.tasks), uid, gid, groups,
             )
             _require_guest_namespace(task, namespace)
+            if apparmor_profile is not None:
+                with ExitStack() as stack:
+                    _require_apparmor(stack, task, apparmor_profile)
             if tid != self.leader:
                 _require(_syscall()(
                     _SYS_KCMP, ctypes.c_int(self.leader), ctypes.c_int(tid), ctypes.c_int(_KCMP_FILES),

@@ -30,6 +30,7 @@ from .qemu_stream_attachment import _read_generation_argv
 from .route_netlink import require_loopback_only
 from .tap_descriptor import _native_abi
 from .windows_deployment import require_operator
+from .windows_inspection_capacity import InspectionResources
 from .windows_inspection_channels import InspectionChannels, OriginalChannels, inspect_windows_channels
 from .windows_inspection_journal import InspectionJournal
 from .windows_inspection_threads import require_inspection_groups
@@ -64,17 +65,11 @@ class InspectionPlan:
                 spec.executable.recheck()
 
 
-class InspectionHost(Protocol):
-    """The deployment owns executable pins, isolation, guarded exec and external retirement proof."""
-
-    kind: Literal["scripted", "supervised"]
+class InspectionChecks(Protocol):
+    """Independent deployment evidence, including isolation and retirement proof."""
 
     def preflight(self, plan: InspectionPlan, budget: Budget) -> bool:
         """Confirm the enrolled deployment, containment controls and available capacity."""
-        ...
-
-    def start_guarded(self, child: InspectionChild, release_fd: int, budget: Budget) -> Popen[bytes]:
-        """Return a direct guard. Supervised guards send 'R' and EOF on stdout before waiting for '1'."""
         ...
 
     def verify_live(self, plan: InspectionPlan, qemu_pid: int, tpm_pid: int, budget: Budget) -> bool:
@@ -83,6 +78,18 @@ class InspectionHost(Protocol):
 
     def verify_retired(self, plan: InspectionPlan, budget: Budget) -> bool:
         """Confirm an empty scope on every path, including partial launches and forced exits."""
+        ...
+
+
+class InspectionHost(InspectionChecks, Protocol):
+    kind: Literal["scripted", "supervised"]
+
+    def start_guarded(self, child: InspectionChild, release_fd: int, budget: Budget) -> Popen[bytes]:
+        """Return a direct guard. Supervised guards send 'R' and EOF on stdout before waiting for '1'."""
+        ...
+
+    def verify_waiting(self, child: InspectionChild, pid: int, budget: Budget) -> bool:
+        """For a supervised guard, confirm its confinement and scope before release."""
         ...
 
 
@@ -315,6 +322,8 @@ def _start(
             "arguments_sha256": sha256(b"".join(arg.encode("ascii") + b"\0" for arg in spec.arguments)).hexdigest(),
         }, budget)
         before_release()
+        if spec.executable is not None:
+            _require(host.verify_waiting(spec, child.pid, budget))
         journal.check()
         owned.check(proc, gate=pipe, namespace=namespace)
         plan.recheck_executables()
@@ -392,6 +401,7 @@ def _inspect(
                     monitor_fd=plan.profile.monitor_fd, link_fd=plan.profile.tpm_fd, control_fd=plan.tpm.pass_fds[0],
                     expected_inodes=plan.channel_inodes, namespace=original.namespace, budget=budget, operator_authorized=True,
                     verify_threads=plan.qemu.executable is not None,
+                    profiles=original.profiles,
                 )
                 original.check(current, previous)
                 previous = current
@@ -423,7 +433,8 @@ def inspect_paused_restore(
     registry: Path, journal: Path, code_fd: int, expected_version: tuple[int, int, int],
     budget: Budget, host: InspectionHost, operator_authorized: bool,
     provider_pins: WindowsProviderPins | None = None, expected_namespace: NetworkNamespaceIdentity | None = None,
-    verify_scripted_channels: bool = False,
+    expected_provider_sha256: str | None = None, verify_scripted_channels: bool = False,
+    profiles: tuple[str, str] | None = None, resources: InspectionResources | None = None,
 ) -> dict[str, object]:
     """Consume one restore for a prelaunch inspection. Never continue the CPU or retire the UUID."""
     require_operator()
@@ -441,14 +452,19 @@ def inspect_paused_restore(
     _require(type(verify_scripted_channels) is bool)
     _require((kind == "supervised" and type(provider_pins) is WindowsProviderPins
               and type(expected_namespace) is NetworkNamespaceIdentity)
-             or (kind == "scripted" and provider_pins is None and expected_namespace is None))
+             or (kind == "scripted" and provider_pins is None and expected_namespace is None
+                 and profiles is None and resources is None and expected_provider_sha256 is None))
     if kind == "supervised":
+        _require(callable(getattr(host, "verify_waiting", None)))
         require_inspection_groups()
     with ExitStack() as stack:
         proc = _open_directory(stack, "/proc")
         _require_procfs(proc)
         _require_caller_pid_namespace(proc)
         provider = None if provider_pins is None else stack.enter_context(open_windows_provider(provider_pins, budget))
+        if expected_provider_sha256 is not None:
+            _require(type(expected_provider_sha256) is str and provider is not None
+                     and expected_provider_sha256 == provider.provider_sha256)
         log = InspectionJournal.open(stack, journal, state, registry)
         controller, monitor = socket.socketpair(socket.AF_UNIX)
         stack.enter_context(controller)
@@ -463,11 +479,11 @@ def inspect_paused_restore(
                 _check_network(namespace, budget)
             original = OriginalChannels.observe(
                 namespace, controller, monitor, link, control, budget,
-                operator_authorized=operator_authorized,
+                operator_authorized=operator_authorized, profiles=profiles,
             )
         claim = stack.enter_context(claim_restored_files(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, code_fd=code_fd,
-            monitor_fd=monitor.fileno(), tpm_fd=link.fileno(), budget=budget,
+            monitor_fd=monitor.fileno(), tpm_fd=link.fileno(), budget=budget, resources=resources,
         ))
         plan = _plan(claim, budget.run_id, controller.fileno(), control.fileno(), expected_version, provider)
         binding = {

@@ -196,6 +196,10 @@ class ScriptedHost:
             process.kill()
             process.wait(timeout=3)
 
+    def verify_waiting(self, child, pid, budget):
+        self.test.assertEqual(self.children[child.role].pid, pid)
+        return True
+
     def verify_live(self, plan, qemu_pid, tpm_pid, budget):
         self.test.assertEqual(plan, self.plan)
         self.test.assertEqual((qemu_pid, tpm_pid), (self.children["qemu"].pid, self.children["swtpm"].pid))

@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.config import ConfigurationError
-from chameleon.controller import Budget, RunCancelled
+from chameleon.controller import Budget, ContainmentRejected, RunCancelled
 from chameleon.evidence_manifest import canonical_json
 from chameleon.windows_installer import RestoredProfile
 from test_windows_deployment import MACHINE, VM_UUID, invoke, replace
@@ -103,6 +103,27 @@ class WindowsRestoredFileTests(unittest.TestCase):
     def retire_args(self, pin):
         return ["retire-claimed-restore", *self.verify_args()[1:], "--registry", self.registry,
                 "--claim-sha256", pin, "--confirm-processes-retired"]
+
+    def test_capacity_refusal_before_or_after_hashing_preserves_unclaimed_restore(self):
+        from chameleon import windows_snapshot
+        from chameleon.windows_inspection_capacity import InspectionResources
+
+        resources = InspectionResources.__new__(InspectionResources)
+        for previous in (0, 1):
+            with self.subTest(previous=previous), patch.object(
+                InspectionResources, "observe", side_effect=[None] * previous + [ContainmentRejected("limit")],
+            ) as verify, patch.object(
+                windows_snapshot, "_snapshot_manifest", wraps=windows_snapshot._snapshot_manifest,
+            ) as digest:
+                with self.assertRaisesRegex(ContainmentRejected, "limit"), self.claim(resources=resources):
+                    self.fail("capacity failure exposed the restore")
+                self.assertEqual(digest.call_count, previous)
+                self.assertEqual(verify.call_count, previous + 1)
+                self.assertEqual(verify.call_args.kwargs["admit"].memory_mib, 4096)
+                self.assertEqual({p.name for p in self.state.iterdir()}, STATE.keys())
+                self.assertFalse((self.registry / VM_UUID / "active.json").exists())
+        with self.claim() as claimed:
+            self.assertEqual(claimed.profile.vm_uuid, VM_UUID)
 
     def test_machine_reservation_follows_uuid_across_plans_without_blocking_other_machines(self):
         other = "23456789-1234-4234-8234-123456789abc"

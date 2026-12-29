@@ -124,6 +124,22 @@ class WindowsChannelBindingTests(unittest.TestCase):
                 self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
     @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
+    def test_labels_cover_both_worker_rosters_on_both_sides_of_socket_sampling(self):
+        with self.hold("threads", enroll=True) as held:
+            held.update(verify_threads=True, profiles=("chameleon-emulator", "chameleon-tpm"))
+            with patch("chameleon.windows_inspection_threads._require_apparmor") as label:
+                inspect_windows_channels(**held)
+                self.assertEqual([c.args[2] for c in label.call_args_list],
+                                 ["chameleon-emulator"] * 2 + ["chameleon-tpm"] * 2
+                                 + ["chameleon-emulator"] * 2 + ["chameleon-tpm"] * 2)
+                label.side_effect = [None] * 7 + [ContainmentRejected("last worker")]
+                with self.assertRaisesRegex(ContainmentRejected, "last worker"):
+                    inspect_windows_channels(**held)
+            held.update(verify_threads=False)
+            with self.assertRaises(ContainmentRejected):
+                inspect_windows_channels(**held)
+
+    @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
     def test_worker_splitting_after_peer_sampling_blocks_success_and_releases_descriptors(self):
         with self.hold("late-split", enroll=True) as held:
             held["verify_threads"] = True

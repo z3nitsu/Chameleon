@@ -18,6 +18,7 @@ from .controller import Budget
 from .evidence_manifest import canonical_json
 from .windows_deployment import read_deployment
 from .windows_gpt import inspect_gpt
+from .windows_inspection_capacity import InspectionResources
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget, _file_states, _verify_bytes
 from .windows_machine import MachineClaim, MachineSlot
@@ -224,6 +225,7 @@ def _check_claimed_restore(
 def _claim(
     stack: ExitStack, state: str, plan: dict, deployment_sha256: str, snapshot_sha256: str,
     code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget, slot: MachineSlot,
+    resources: InspectionResources | None,
 ) -> RestoredFiles:
     import fcntl
 
@@ -239,10 +241,16 @@ def _claim(
     for fd in (root.fd, profile.disk_fd, profile.vars_fd):
         stack.callback(os.close, os.dup(fd))
     states, peers = _file_states(profile), _channels(profile)
+    if resources is not None:
+        resources.observe(budget, admit=profile)
     _verify_bytes(code_fd, profile.code_bytes, plan["inputs"]["uefi_code"]["sha256"], budget)
     manifest, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
     _require(actual == snapshot_sha256)
     _check_layout(files["disk.raw"])
+    if resources is not None:
+        # Buffered verification can charge the controller's cgroup for
+        # page cache. Check again before writing either reservation.
+        resources.observe(budget, admit=profile)
     cold._check_set(root.fd, files)
     _require(_file_states(profile) == states and _channels(profile) == peers)
     for fd in (root.fd, profile.disk_fd, profile.vars_fd):
@@ -279,16 +287,19 @@ def _claim(
 def claim_restored_files(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, *,
     registry: Path | str, code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget,
+    resources: InspectionResources | None = None,
 ) -> Iterator[RestoredFiles]:
     """Consume a fresh v2 restore. Context exit alone never retires its UUID."""
     _check_budget(budget)
+    _require(resources is None or type(resources) is InspectionResources)
     _validate_claim(budget.run_id, snapshot_sha256)
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     with ExitStack() as stack:
         try:
             slot = MachineSlot.acquire(stack, registry, state, plan["vm_uuid"], budget.run_id)
             slot.admit()
-            pinned = _claim(stack, state, plan, deployment_sha256, snapshot_sha256, code_fd, monitor_fd, tpm_fd, budget, slot)
+            pinned = _claim(stack, state, plan, deployment_sha256, snapshot_sha256, code_fd, monitor_fd, tpm_fd,
+                            budget, slot, resources)
         except TimeoutError:
             raise
         except (boot.BootArtifactError, OSError, OverflowError, ValueError):

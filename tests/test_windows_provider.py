@@ -158,6 +158,12 @@ class WindowsProviderTests(unittest.TestCase):
         self.assert_released()
         self.assertFalse(case.active.exists())
         self.assertFalse(list(case.journal.iterdir()))
+        with patch(INVENTORY) as inventory, self.assertRaises(ContainmentRejected):
+            case.inspect(provider_pins=pins, expected_namespace=ns, expected_provider_sha256="0" * 64)
+        inventory.assert_not_called()
+        self.assert_released()
+        self.assertFalse(case.active.exists())
+        self.assertFalse(list(case.journal.iterdir()))
         self.fault = "second-open"
         with self.assertRaises(ValueError):
             case.inspect(provider_pins=pins, expected_namespace=ns)

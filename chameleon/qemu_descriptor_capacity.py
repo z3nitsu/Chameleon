@@ -86,10 +86,17 @@ def require_native_qemu_descriptor_capacity(namespace: PinnedNetworkNamespace, *
     no reservation against later unrelated opens, system-wide exhaustion or
     additional descriptors opened by QEMU within the child process.
     """
-    if not _native_abi() or type(namespace) is not PinnedNetworkNamespace:
-        raise QemuDescriptorCapacityError("Native QEMU descriptor capacity requires a pinned Linux namespace")
     if type(guest_count) is not int or not 1 <= guest_count <= MAX_MACHINES:
         raise QemuDescriptorCapacityError("Native QEMU descriptor capacity requires a bounded guest count")
+    require_descriptor_headroom(namespace, retained=guest_count * _DESCRIPTORS_PER_GUEST, budget=budget)
+
+
+def require_descriptor_headroom(namespace: PinnedNetworkNamespace, *, retained: int, budget: Budget) -> None:
+    """Budget the caller's retained descriptors plus the shared transient margin."""
+    if not _native_abi() or type(namespace) is not PinnedNetworkNamespace:
+        raise QemuDescriptorCapacityError("Native QEMU descriptor capacity requires a pinned Linux namespace")
+    if type(retained) is not int or not 0 <= retained <= _MAX_OPEN_FDS:
+        raise QemuDescriptorCapacityError("Native QEMU descriptor capacity requires a bounded descriptor count")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
         raise QemuDescriptorCapacityError("Native QEMU descriptor capacity requires a finite deadline")
     budget.check()
@@ -104,7 +111,7 @@ def require_native_qemu_descriptor_capacity(namespace: PinnedNetworkNamespace, *
         raise QemuDescriptorCapacityError("Could not verify native QEMU descriptor capacity") from exc
     budget.check()
     free = soft - sum(slot < soft for slot in slots)
-    required = guest_count * _DESCRIPTORS_PER_GUEST + _TRANSIENT_DESCRIPTORS
+    required = retained + _TRANSIENT_DESCRIPTORS
     if free < required:
         raise QemuDescriptorCapacityError(
             f"Native QEMU requires {required} free descriptor slots for this batch. "
