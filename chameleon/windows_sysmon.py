@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Discover reviewed processes and project pinned Sysmon XML into offline evidence."""
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -470,9 +471,12 @@ class _Candidate:
 def find_processes(
     raw: bytes, *, computer: str, trace_sha256: str, application_sha256: str,
     invocation: dict[str, str] | None = None, rendered: bool = False,
+    check_collector_window: bool = False,
 ) -> dict[str, object]:
     """List matching starts without returning unrelated paths, arguments or record bodies."""
     validate_computer(computer)
+    if type(check_collector_window) is not bool or (check_collector_window and rendered is not True):
+        raise EvidenceError("Collector window checks require a rendered Windows archive")
     if type(application_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", application_sha256):
         raise EvidenceError("Invalid Windows application digest")
     seen: set[str] = set()
@@ -509,10 +513,19 @@ def find_processes(
                 match.registry_sequences.append(record.sequence)
         seen.add(process)
 
-    count = _walk(raw, computer, trace_sha256, observe)
+    signals: list[int] = []
+    count = _walk(raw, computer, trace_sha256, observe, collector=signals.append if check_collector_window else None)
     if not count:
         raise EvidenceError("No Sysmon records to inspect")
-    return {
-        "source_records": count, "starts_without_sha256": missing,
-        "candidates": [asdict(row) | launches.get(guid, {}) for guid, row in matches.items()],
-    }
+    candidates = []
+    for guid, row in matches.items():
+        candidate = asdict(row) | launches.get(guid, {})
+        if check_collector_window:
+            # Record order is strict. An event may interrupt several overlapping processes.
+            end = len(signals) if row.exit_sequence is None else bisect_left(signals, row.exit_sequence)
+            candidate["collector_interruptions"] = end - bisect_right(signals, row.start_sequence)
+        candidates.append(candidate)
+    result = {"source_records": count, "starts_without_sha256": missing, "candidates": candidates}
+    if check_collector_window:
+        result["collector_records"] = len(signals)
+    return result

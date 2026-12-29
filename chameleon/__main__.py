@@ -944,6 +944,7 @@ def main(argv: list[str] | None = None) -> int:
                         args.trace, args.trace_sha256, args.computer, Path(path), pin, archive=args.saved_evtx is True,
                         invocation=_optional_pin(args.windows_invocation),
                         include_registry_values=args.include_registry_values is True,
+                        check_collector_window=args.check_collector_window is True,
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc

@@ -18,7 +18,9 @@ from .evidence_manifest import (
 )
 from .local_input import local_evidence_root, read_local_input
 from .windows_sysmon import COLLECTOR_POLICY, CollectorWindow
-from .windows_trace import EVTX_VALUE_POLICY, MAX_TRACE_BYTES, parse_windows_trace, read_windows_invocation, selected_record
+from .windows_trace import (
+    EVTX_POLICY, EVTX_VALUE_POLICY, MAX_TRACE_BYTES, parse_windows_trace, read_windows_invocation, selected_record,
+)
 from .worlds import validate_world
 
 
@@ -192,7 +194,7 @@ class ProcessSelection:
     def receipt(self, sequence: int | None) -> dict[str, object]:
         rendered = self.rendered_xml_sha256 is not None
         selection = {
-            "schema_version": 1, "policy": "sysmon-saved-evtx" if rendered else "sysmon-process-guid",
+            "schema_version": 1, "policy": EVTX_POLICY if rendered else "sysmon-process-guid",
             "source_context_sha256": self.source_context_sha256, "source_trace_sha256": self.source_trace_sha256,
             "source_records": self.source_records, "selected_records": len(self.source_ranges),
             "excluded_records": self.source_records - len(self.source_ranges),

@@ -151,7 +151,17 @@ chameleon evidence find-windows-processes source.xml \
   --windows-application "$APPLICATION" "$APPLICATION_SHA256"
 ```
 
-Use the same bounded XML and event IDs as [mixed export selection](#select-one-process-from-a-mixed-sysmon-export). On Windows, supply a [saved archive](#read-a-saved-sysmon-evtx-archive-on-windows) and add `--saved-evtx` to query that file. To include registry value writes in the lookup, add `--include-registry-values` alongside `--saved-evtx`. This returns a version 3 receipt with `archive_policy` set to `sysmon-saved-evtx-values`. The source digest covers the EVTX file. The response also reports the digest of the rendered XML. The [collector window check](#check-for-collector-interruptions-in-a-saved-archive) adds records during import. Always use the import receipt for verification, since rendered digests and offsets can change.
+Use the same bounded XML and event IDs as [mixed export selection](#select-one-process-from-a-mixed-sysmon-export). On Windows, supply a [saved archive](#read-a-saved-sysmon-evtx-archive-on-windows) and add `--saved-evtx` to query that file. To include registry value writes in the lookup, add `--include-registry-values` alongside `--saved-evtx`. This returns a version 3 receipt with `archive_policy` set to `sysmon-saved-evtx-values`. The source digest covers the EVTX file. The response also reports the digest of the rendered XML. Use the same query for import.
+
+For planned archives, include the [collector window check](#check-for-collector-interruptions-in-a-saved-archive) during lookup.
+
+```powershell
+python -B -m chameleon evidence find-windows-processes saved.evtx --saved-evtx --check-collector-window `
+  --trace-sha256 $ArchiveDigest --computer $GuestComputer `
+  --windows-application $Application $ApplicationDigest
+```
+
+The version 4 receipt reports `collector_window` as `sysmon-v1`. Use that value in the archive context. You can also request registry value writes. `collector_records` counts all service changes, configuration changes and errors in the query. Each candidate's `collector_interruptions` counts those during its lifetime, through the end of the query if its exit is missing. One record can affect multiple overlapping processes. Lookup keeps affected candidates visible. Planned import rejects any candidate with a nonzero count. Zero cannot establish uninterrupted coverage.
 
 The read-only lookup returns `candidates` in start-record order. Each contains the matching `root_process_guid`, PID, guest UTC start time, start record number, any recorded exit number and a list of registry record numbers. Multiple launches of the same image remain separate, including reused PIDs. Compare the candidates with the independent run record. Choose the matching GUID explicitly and determine each registry view and value name from the deployment. If attribution remains ambiguous, leave the export unassigned.
 
@@ -166,7 +176,7 @@ chameleon evidence find-windows-processes source.xml \
   --windows-invocation invocation.json "$INVOCATION_SHA256"
 ```
 
-This option returns version 2 for XML and the default archive query. With `--include-registry-values`, the receipt stays at version 3 and retains the archive policy. In both versions the invocation check adds `invocation_sha256` and keeps every candidate with the reviewed executable digest. Each candidate has an `invocation_status` based on its process creation record.
+This option returns version 2 for XML and the default archive query. Extended archive queries retain their version 3 or 4 policy. In each case the invocation check adds `invocation_sha256` and keeps every candidate with the reviewed executable digest. Each candidate has an `invocation_status` based on its process creation record.
 
 | Status | Meaning |
 | --- | --- |

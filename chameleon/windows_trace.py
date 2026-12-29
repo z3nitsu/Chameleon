@@ -17,6 +17,7 @@ from .local_input import read_local_input
 
 
 EVTX_VALUE_POLICY = "sysmon-saved-evtx-values"
+EVTX_POLICY = "sysmon-saved-evtx"
 _FIELDS = {"schema_version", "experiment_id", "source_sequence", "timestamp", "event_type", "payload"}
 
 
@@ -146,13 +147,16 @@ def read_windows_invocation(application_sha256: str, path: Path, expected_sha256
 def find_windows_processes(
     trace: Path, trace_sha256: str, computer: str, application: Path, application_sha256: str, *, archive: bool,
     invocation: tuple[Path, str] | None = None, include_registry_values: bool = False,
+    check_collector_window: bool = False,
 ) -> dict[str, object]:
     """Inspect a pinned acquisition before preparing the context for a specific process."""
     from .windows_application import inspect_application
-    from .windows_sysmon import find_processes, validate_computer
+    from .windows_sysmon import COLLECTOR_POLICY, find_processes, validate_computer
 
     if type(include_registry_values) is not bool or (include_registry_values and not archive):
         raise EvidenceError("Registry value query selection requires a saved EVTX archive")
+    if type(check_collector_window) is not bool or (check_collector_window and not archive):
+        raise EvidenceError("Collector window checks require a saved EVTX archive")
     validate_computer(computer)
     check = inspect_application(application, sha256_pin=application_sha256)
     result = {
@@ -170,8 +174,15 @@ def find_windows_processes(
     if archive:
         from .windows_evtx import render_archive
 
-        raw = render_archive(trace, sha256_pin=trace_sha256, include_registry_values=include_registry_values)
-        if include_registry_values:
+        raw = render_archive(
+            trace, sha256_pin=trace_sha256, include_registry_values=include_registry_values,
+            include_collector_events=check_collector_window,
+        )
+        if check_collector_window:
+            result.update(schema_version=4, collector_window=COLLECTOR_POLICY,
+                          archive_policy=EVTX_VALUE_POLICY if include_registry_values else EVTX_POLICY)
+            result["limitations"].append("Zero collector interruptions cannot establish continuous observation.")
+        elif include_registry_values:
             result.update(schema_version=3, archive_policy=EVTX_VALUE_POLICY)
         trace_sha256 = sha256(raw).hexdigest()
         result["rendered_xml_sha256"] = trace_sha256
@@ -179,5 +190,5 @@ def find_windows_processes(
         raw = read_local_input(trace, limit=MAX_TRACE_BYTES, label="Sysmon XML")
     return result | find_processes(
         raw, computer=computer, trace_sha256=trace_sha256, application_sha256=application_sha256,
-        invocation=launch, rendered=archive,
+        invocation=launch, rendered=archive, check_collector_window=check_collector_window,
     )
