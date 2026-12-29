@@ -343,7 +343,20 @@ The command reproduces the comparison and checks every launch against its condit
 
 Read `profile_status` before interpreting counts. Any divergent trial makes the study `divergent`. Otherwise a gap makes it `incomplete`. Only a study with every expected profile is `matching`. In each cohort, `observed_runs` counts trials containing each operation once, including trials with conflicting records. Inspect `trials` for missing operations, unexpected events and original XML byte ranges. For example, a changed file deletion in one of two changed trials gives `changed-delete: 1`. The other trial might have lost that record. All coverage remains partial. This offline review cannot establish absence, causality, guest isolation or successful cleanup.
 
-Study review leaves collector windows unverified, even with a matching plan. To check an archive, [reproduce its selection](#reproduce-a-windows-selection) and check `selection.collector_window` in the result. An earlier import can contain the same process observations without having checked collector events.
+#### Recheck every saved archive
+
+The comparison and plan alone leave collector windows unverified. On an isolated Windows system, add the following arguments to the review command above to reproduce every [saved archive selection](#reproduce-a-windows-selection). Use the original context and the independent context and rendered XML digests recorded for each trial. The context pins the binary archive. Keep these inputs and the receipt private.
+
+```sh
+--study-plan study.json "$PLAN_SHA256" \
+--trial-evtx "$CONTROL_1" c1.json "$C1_CONTEXT_SHA256" c1.evtx "$C1_RENDERED_SHA256" \
+--trial-evtx "$CONTROL_2" c2.json "$C2_CONTEXT_SHA256" c2.evtx "$C2_RENDERED_SHA256" \
+--trial-evtx "$CHANGED_1" d1.json "$D1_CONTEXT_SHA256" d1.evtx "$D1_RENDERED_SHA256"
+```
+
+Supply each planned ID once, in any order. Each trial requires a distinct binary archive and rendering. The original contexts must request the [collector window check](#check-for-collector-interruptions-in-a-saved-archive). Review renders one archive at a time, checks the full query digest and reproduces both sealed artifacts. A mismatch or a recorded collector interruption during the selected lifetime fails the entire review. For earlier contexts without the window policy, use individual source verification.
+
+The version 3 receipt adds `archive_selections` keyed by trial ID. Each entry gives the source digests, selection counts and `collector_window`. A missing exit leaves the interval open through the last queried record and the exit operation missing. Distinct digests cannot prove independent restores or collection without gaps. Check `profile_status` separately.
 
 ### Select one process from a mixed Sysmon export
 

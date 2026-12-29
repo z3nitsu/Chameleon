@@ -19,7 +19,7 @@ _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment",
-    "--comparison", "--control-invocation", "--changed-invocation", "--study-plan",
+    "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
@@ -895,6 +895,11 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     study.add_argument("root", type=Path, help="Private evidence root for both cohorts")
     study.add_argument("--comparison", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
                        help="Saved strict comparison with at least two controls and one changed trial")
+    study.add_argument(
+        "--trial-evtx", action="append", nargs=5,
+        metavar=("ID", "CONTEXT", "CONTEXT_SHA256", "ARCHIVE", "RENDERED_SHA256"),
+        help="Reproduce a saved Sysmon archive on Windows. Supply once per trial with --study-plan",
+    )
     for operation in (ingest, preview, study):
         operation.add_argument("--study-plan", action=_Once, nargs=2, metavar=("PATH", "SHA256"),
                                help="Require the recorded Windows study plan and its independently retained plan_sha256")

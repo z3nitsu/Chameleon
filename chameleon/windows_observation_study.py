@@ -2,12 +2,12 @@
 """Reproduce one strict comparison and check its Windows observation trials."""
 
 from pathlib import Path
-from typing import cast
+from typing import Sequence, cast
 
 from .comparison import MAX_REPORT_BYTES
 from .comparison_verification import ReportVerificationError, _parse_saved_report, _read_report, _reproduce
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
-from .windows_observation import _BASE, _CHANGE, _review_trial
+from .windows_observation import TrialArchive, _BASE, _CHANGE, _review_trial
 from .windows_observation_plan import computer_digest, read_observation_plan
 
 
@@ -15,16 +15,37 @@ _OPERATIONS = _BASE + _CHANGE + ("process-exit", "loopback-inbound", "unresolved
 _LIMIT = "Windows observation study exceeds the report byte limit"
 
 
+def _by_trial(plan: dict | None, archives: Sequence[TrialArchive]) -> dict[str, TrialArchive]:
+    if plan is None:
+        raise EvidenceError("Windows archive review requires a pinned study plan")
+    expected = set(plan["control_ids"] + plan["changed_ids"])
+    indexed = {}
+    for item in archives:
+        if item.experiment_id not in expected or item.experiment_id in indexed:
+            raise EvidenceError("Duplicate or unplanned Windows archive trial")
+        if any(type(pin) is not str or not _SHA256.fullmatch(pin)
+               for pin in (item.context_sha256, item.rendered_xml_sha256)):
+            raise EvidenceError("Invalid Windows study archive digest")
+        indexed[item.experiment_id] = item
+    if indexed.keys() != expected:
+        raise EvidenceError("Supply one archive for every planned Windows trial")
+    if len({item.rendered_xml_sha256 for item in archives}) != len(indexed):
+        raise EvidenceError("Each planned Windows trial requires a distinct archive rendering")
+    return indexed
+
+
 def review_study(
     root: Path, *, comparison: tuple[Path, str], application: tuple[Path, str],
     control: tuple[Path, str], changed: tuple[Path, str], user_sid_sha256: str,
     study_plan: tuple[Path, str] | None = None,
+    archives: Sequence[TrialArchive] | None = None,
 ) -> dict[str, object]:
     """Count trials with a recorded operation. Missing observations cannot establish absence."""
     if any(not isinstance(pin, str) or not _SHA256.fullmatch(pin)
            for pin in (comparison[1], application[1], control[1], changed[1], user_sid_sha256)):
         raise EvidenceError("Invalid Windows study digest")
     plan = None if study_plan is None else read_observation_plan(*study_plan)
+    sources = {} if archives is None else _by_trial(plan, archives)
     if plan is not None:
         inputs = plan["inputs"]
         if (inputs["application_sha256"] != application[1] or inputs["user_sid_sha256"] != user_sid_sha256
@@ -56,6 +77,8 @@ def review_study(
     settings = set()
     statuses = set()
     cohorts = {}
+    selections = {}
+    archive_digests = set()
     remaining = MAX_REPORT_BYTES
     for condition, group, invocation in (("control", pins.baseline, control), ("changed", pins.candidate, changed)):
         counts = dict.fromkeys(_OPERATIONS, 0)
@@ -65,6 +88,7 @@ def review_study(
                 root, run.experiment_id, manifest_sha256=run.manifest_sha256, application=application[0],
                 application_sha256=application[1], invocation=invocation[0], invocation_sha256=invocation[1],
                 condition=condition, user_sid_sha256=user_sid_sha256,
+                archive=sources.get(run.experiment_id),
             )
             settings.add(trial.setting)
             if plan is not None and computer_digest(trial.setting[0]) != plan["inputs"]["computer_sha256"]:
@@ -72,6 +96,13 @@ def review_study(
             if len(settings) != 1:
                 raise EvidenceError("Keep the same computer, image, directory and command quoting across the study")
             remaining -= len(canonical_json(trial.receipt))
+            if trial.selection is not None:
+                digest = trial.selection["source_trace_sha256"]
+                if digest in archive_digests:
+                    raise EvidenceError("Each planned Windows trial requires a distinct archive")
+                archive_digests.add(digest)
+                selections[run.experiment_id] = trial.selection
+                remaining -= len(canonical_json(trial.selection))
             if remaining < 0:
                 raise EvidenceError(_LIMIT)
             trials.append(trial.receipt)
@@ -81,6 +112,11 @@ def review_study(
                     counts[operation] += 1
         cohorts[condition] = {"trials": trials, "observed_runs": counts}
     status = "divergent" if "divergent" in statuses else "incomplete" if "incomplete" in statuses else "matching"
+    window_limit = (
+        "Collector windows remain unverified. Reproduce each archive selection from its pinned source."
+        if archives is None else
+        "Reproduced archive selections cannot establish uninterrupted delivery, active policy or guest identity."
+    )
     result = {
         "schema_version": 1, "mode": "offline-windows-study", "report_sha256": pins.report_sha256,
         "application_sha256": application[1], "user_sid_sha256": user_sid_sha256, "world_sha256": world,
@@ -89,11 +125,15 @@ def review_study(
         "limitations": [
             "Counts describe trials with recorded operations. Zero cannot establish absence.",
             "Distinct process selections cannot establish independent executions or a causal effect.",
-            "Collector windows remain unverified. Reproduce each archive selection from its pinned source.",
+            window_limit,
         ],
     }
     if study_plan is not None:
         result.update(schema_version=2, plan_sha256=study_plan[1])
+    if archives is not None:
+        if selections.keys() != sources.keys():
+            raise EvidenceError("Incomplete Windows study archive verification")
+        result.update(schema_version=3, archive_selections=selections)
     if len(canonical_json({"ok": True, **result})) + 1 > MAX_REPORT_BYTES:
         raise EvidenceError(_LIMIT)
     return result

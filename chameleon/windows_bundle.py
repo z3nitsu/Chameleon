@@ -222,12 +222,16 @@ def select_windows_process(context: bytes, trace: bytes, *, context_sha256: str)
     return _selection(data, trace, context_sha256)
 
 
-def select_saved_archive(context: bytes, archive: Path, *, context_sha256: str) -> ProcessSelection:
+def select_saved_archive(
+    context: bytes, archive: Path, *, context_sha256: str, planned_trial: str | None = None,
+) -> ProcessSelection:
     """Keep binary input pins separate from rendered XML and retained artifact pins."""
     from .windows_evtx import render_archive
     from .windows_sysmon import validate_selection_context
 
-    data, _, _ = _context(context, context_sha256, archive=True)
+    data, run, _ = _context(context, context_sha256, archive=True)
+    if planned_trial is not None and (run.experiment_id != planned_trial or "collector_window" not in data):
+        raise EvidenceError("The original archive context must identify the planned trial and Sysmon collector window")
     validate_selection_context(data)
     # Older contexts must reproduce their original query, rendered bytes and offsets.
     xml = render_archive(
@@ -263,7 +267,7 @@ def _selection(data: dict, trace: bytes, context_sha256: str) -> ProcessSelectio
 
 def check_sysmon_source(
     manifest: EvidenceManifest, events: tuple[Event, ...], context_path: Path, context_sha256: str, source: Path,
-    *, rendered_xml_sha256: str | None, sequence: int | None,
+    *, rendered_xml_sha256: str | None, sequence: int | None, planned_archive: bool = False,
 ) -> dict[str, object]:
     """Reproduce the two artifacts of an already verified Sysmon timeline from an independent source."""
     if manifest.run.fixture_id != WINDOWS_FIXTURE or manifest.run.collectors != ((WINDOWS_TRACE, "2"),):
@@ -273,7 +277,14 @@ def check_sysmon_source(
     ):
         raise EvidenceError("Invalid rendered Windows XML SHA-256")
     context = read_local_input(context_path, limit=MAX_CONFIG_BYTES, label="Windows context")
-    selected = select_source(context, source, context_sha256=context_sha256, archive=rendered_xml_sha256 is not None)
+    if planned_archive:
+        if rendered_xml_sha256 is None:
+            raise EvidenceError("Planned Windows archive review requires a rendered XML digest")
+        selected = select_saved_archive(
+            context, source, context_sha256=context_sha256, planned_trial=manifest.run.experiment_id,
+        )
+    else:
+        selected = select_source(context, source, context_sha256=context_sha256, archive=rendered_xml_sha256 is not None)
     if selected.rendered_xml_sha256 != rendered_xml_sha256:
         raise EvidenceError("Rendered Windows XML differs from the original query result")
     # The original context and mixed source are intentionally external. Both derived

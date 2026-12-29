@@ -907,6 +907,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = _windows_import(args)
             elif args.action == "review-windows-study":
                 from .evidence_manifest import EvidenceError
+                from .windows_observation import TrialArchive
                 from .windows_observation_study import review_study
 
                 try:
@@ -916,6 +917,10 @@ def main(argv: list[str] | None = None) -> int:
                         control=_pinned_input(args.control_invocation), changed=_pinned_input(args.changed_invocation),
                         user_sid_sha256=args.user_sid_sha256,
                         study_plan=_optional_pin(args.study_plan),
+                        archives=None if args.trial_evtx is None else [
+                            TrialArchive(run, Path(context), pin, Path(archive), rendered)
+                            for run, context, pin, archive, rendered in args.trial_evtx
+                        ],
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc

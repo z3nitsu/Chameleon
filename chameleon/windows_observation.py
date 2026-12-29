@@ -5,13 +5,13 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 import re
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 from .events import ConnectionAttempt, Event, EventType, FileActivity, InboundConnection, RegistryActivity
 from .evidence import EvidenceBundle
 from .evidence_manifest import WINDOWS_TRACE, EvidenceError, _SHA256
 from .observation_verification import read_verified_timeline
-from .windows_bundle import check_sysmon_application, retained_invocation_inputs
+from .windows_bundle import check_sysmon_application, check_sysmon_source, retained_invocation_inputs
 from .windows_sysmon import retained_attempt_fields, retained_deletion_sha256, validate_selection_context
 
 
@@ -23,11 +23,23 @@ _PROBE_SHA256 = sha256(b"Chameleon\n").hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
+class TrialArchive:
+    """Independently pinned inputs for reproducing one planned process selection."""
+
+    experiment_id: str
+    context: Path
+    context_sha256: str
+    archive: Path
+    rendered_xml_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class _Trial:
     receipt: dict[str, object]
     operations: frozenset[str]
     # Keep the computer and invocation out of the public receipt.
     setting: tuple[str, str, str]
+    selection: dict | None
 
 
 def launch_setting(launch: dict[str, str], condition: str) -> tuple[str, str]:
@@ -119,6 +131,7 @@ def review_observation(
 def _review_trial(
     root: Path, experiment_id: str, *, manifest_sha256: str, application: Path, application_sha256: str,
     invocation: Path, invocation_sha256: str, condition: str, user_sid_sha256: str,
+    archive: TrialArchive | None = None,
 ) -> _Trial:
     if condition not in ("control", "changed") or any(
         not isinstance(pin, str) or not _SHA256.fullmatch(pin)
@@ -179,4 +192,11 @@ def _review_trial(
         "profile_status": "divergent" if unexpected else "incomplete" if missing else "matching",
         "missing": missing, "unexpected": unexpected, "observations": observations,
     }
-    return _Trial(receipt, frozenset(seen), setting)
+    selection = None
+    if archive is not None:
+        checked = check_sysmon_source(
+            manifest, events, archive.context, archive.context_sha256, archive.archive,
+            rendered_xml_sha256=archive.rendered_xml_sha256, sequence=None, planned_archive=True,
+        )
+        selection = cast(dict, checked["selection"])
+    return _Trial(receipt, frozenset(seen), setting, selection)
