@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import type { CampaignPolicy, CampaignSchedule, ResearchClient } from './api';
+import type { CampaignPolicy, CampaignSchedule, ResearchClient, ResponsePolicy } from './api';
 import { scheduleJson } from './api';
 import './campaign-editor.css';
 
 type Validation = Awaited<ReturnType<ResearchClient['validateCampaign']>>;
-type Group = { machines: CampaignPolicy[] };
+type Policy = CampaignPolicy | ResponsePolicy;
+type Group<T extends Policy> = { machines: T[] };
 
 const worlds = [
   { id: 'ghost-internet', name: 'Ghost Internet', description: 'Simulated DNS and healthy HTTP responses' },
@@ -16,6 +17,10 @@ const worlds = [
 
 function healthy(id: string): CampaignPolicy {
   return { id, delay_ms: 0, loss_percent: 0, seed: 1, broken: false };
+}
+
+function services(id: string): ResponsePolicy {
+  return { id, delay_ms: 0, loss_percent: 0, seed: 1, dns_response: 'address', http_status: 200, https_status: 200 };
 }
 
 function role(index: number) {
@@ -58,12 +63,14 @@ function WorldOrder({ order, change }: { order: string[]; change: (value: string
   </>;
 }
 
-function SharedGroups({ groups, change }: { groups: Group[]; change: (value: Group[]) => void }) {
+function SharedGroups<T extends Policy>({ groups, change, create }: {
+  groups: Group<T>[]; change: (value: Group<T>[]) => void; create: (id: string) => T;
+}) {
   const roster = groups[0].machines;
   function addMachine() {
     let number = roster.length + 1;
     while (roster.some(machine => machine.id === `machine-${number}`)) number++;
-    change(groups.map(group => ({ machines: [...group.machines, healthy(`machine-${number}`)] })));
+    change(groups.map(group => ({ machines: [...group.machines, create(`machine-${number}`)] })));
   }
 
   return <>
@@ -80,12 +87,12 @@ function SharedGroups({ groups, change }: { groups: Group[]; change: (value: Gro
         </div>
         {machines.map((machine, position) => {
           const prefix = `${role(index)} · ${machine.id || position + 1} · `;
-          function update(patch: Partial<CampaignPolicy>) {
+          function update(patch: Partial<Policy>) {
             change(groups.map((group, i) => i !== index && patch.id === undefined ? group : {
               machines: group.machines.map((item, j) => j === position ? { ...item, ...patch } : item),
             }));
           }
-          return <div className="schedule-machine" key={position}>
+          return <div className={'broken' in machine ? 'schedule-machine' : 'schedule-machine schedule-services'} key={position}>
             {index === 0 ? <label className="field">Machine ID
               <input required maxLength={32} pattern="[a-z][a-z0-9\-]{0,31}"
                 title="Start with a lowercase letter. Use lowercase letters, digits or hyphens."
@@ -110,10 +117,28 @@ function SharedGroups({ groups, change }: { groups: Group[]; change: (value: Gro
                 disabled={machine.loss_percent === 0} value={Number.isNaN(machine.seed) ? '' : machine.seed}
                 onChange={event => update({ seed: event.target.valueAsNumber })} />
             </label>
-            <label className="schedule-broken">
+            {'broken' in machine ? <label className="schedule-broken">
               <input type="checkbox" checked={machine.broken} aria-label={prefix + 'Broken'}
                 onChange={event => update({ broken: event.target.checked })} /> Broken
-            </label>
+            </label> : <>
+              <label className="field">DNS
+                <select aria-label={prefix + 'DNS'} value={machine.dns_response}
+                  onChange={event => update({ dns_response: event.target.value === 'address' ? 'address' : 'nxdomain' })}>
+                  <option value="address">Address</option>
+                  <option value="nxdomain">NXDOMAIN</option>
+                </select>
+              </label>
+              {(['http_status', 'https_status'] as const).map(key => {
+                const label = key === 'http_status' ? 'HTTP' : 'HTTPS';
+                return <label className="field" key={key}>{label}
+                  <select aria-label={prefix + label} value={machine[key]}
+                    onChange={event => update({ [key]: event.target.value === '200' ? 200 : 503 })}>
+                    <option>200</option>
+                    <option>503</option>
+                  </select>
+                </label>;
+              })}
+            </>}
             {index === 0 && roster.length > 1 && <button type="button" className="button"
               aria-label={`Remove machine ${machine.id} from all groups`}
               onClick={() => change(groups.map(group => ({ machines: group.machines.filter((_, j) => j !== position) })))}>
@@ -133,10 +158,16 @@ export function CampaignEditor({ client }: { client: ResearchClient }) {
   const [shared, setShared] = useState(false);
   const [repeat, setRepeat] = useState(2);
   const [order, setOrder] = useState(['ghost-internet', 'broken-internet']);
-  const [groups, setGroups] = useState<Group[]>([
+  const [legacyGroups, setLegacyGroups] = useState<Group<CampaignPolicy>[]>([
     { machines: [healthy('alpha'), healthy('beta')] },
     { machines: [{ ...healthy('alpha'), delay_ms: 25 }, healthy('beta')] },
   ]);
+  const [independent, setIndependent] = useState(false);
+  const [serviceGroups, setServiceGroups] = useState<Group<ResponsePolicy>[]>([
+    { machines: [services('alpha'), services('beta')] },
+    { machines: [{ ...services('alpha'), dns_response: 'nxdomain' }, services('beta')] },
+  ]);
+  const groups = independent ? serviceGroups : legacyGroups;
   const [result, setResult] = useState<Validation>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
@@ -166,9 +197,10 @@ export function CampaignEditor({ client }: { client: ResearchClient }) {
         return;
       }
     }
-    const schedule: CampaignSchedule = shared
-      ? { version: 1, kind: 'shared', repeat, groups }
-      : { version: 1, kind: 'standalone', repeat, worlds: order };
+    const schedule: CampaignSchedule = !shared
+      ? { version: 1, kind: 'standalone', repeat, worlds: order }
+      : independent ? { version: 2, kind: 'shared', repeat, groups: serviceGroups }
+      : { version: 1, kind: 'shared', repeat, groups: legacyGroups };
     await check(schedule);
   }
 
@@ -184,7 +216,11 @@ export function CampaignEditor({ client }: { client: ResearchClient }) {
         setRepeat(schedule.repeat);
         setShared(schedule.kind === 'shared');
         if (schedule.kind === 'standalone') setOrder(schedule.worlds);
-        else setGroups(schedule.groups);
+        else {
+          setIndependent(schedule.version === 2);
+          if (schedule.version === 2) setServiceGroups(schedule.groups);
+          else setLegacyGroups(schedule.groups);
+        }
       }
       setResult(response);
     } catch (reason) {
@@ -229,9 +265,22 @@ export function CampaignEditor({ client }: { client: ResearchClient }) {
             </select>
           </label>
         </div>
-        {shared
-          ? <SharedGroups groups={groups} change={value => { invalidate(); setGroups(value); }} />
-          : <WorldOrder order={order} change={value => { invalidate(); setOrder(value); }} />}
+        {shared ? <>
+          <div>
+            <label className="schedule-independent">
+              <input type="checkbox" checked={independent} aria-describedby="schedule-services-note"
+                onChange={event => { invalidate(); setIndependent(event.target.checked); }} />
+              Independent services
+            </label>
+            <p className="subtle" id="schedule-services-note">
+              Set DNS, HTTP and HTTPS separately in a v2 schedule. Requires v4 shared enrollment.
+              Switching keeps each draft’s machine settings.
+            </p>
+          </div>
+          {independent
+            ? <SharedGroups groups={serviceGroups} create={services} change={value => { invalidate(); setServiceGroups(value); }} />
+            : <SharedGroups groups={legacyGroups} create={healthy} change={value => { invalidate(); setLegacyGroups(value); }} />}
+        </> : <WorldOrder order={order} change={value => { invalidate(); setOrder(value); }} />}
       </div>
       <aside className="panel schedule-review" aria-label="Schedule review">
         <h2>Schedule summary</h2>

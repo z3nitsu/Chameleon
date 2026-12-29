@@ -84,8 +84,8 @@ def plan_settings(world: str | None, service: ServicePolicy | None = None, sched
     if service is not None:
         if world is not None:
             raise ConfigurationError("A shared port supplies its own world")
-        if scheduler and service.http_outage:
-            raise ConfigurationError("Packet shaping does not support HTTP outages")
+        if scheduler:
+            port_policy(service, True)
         policy = service.world()
         settings = {
             **PLAN_SETTINGS, "world": policy.settings()["name"], "world_sha256": policy.sha256,

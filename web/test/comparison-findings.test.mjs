@@ -417,6 +417,70 @@ test('application network binds the shaping layer, run order, session and world 
   }
 });
 
+function serviceReport() {
+  const input = networkReport('response');
+  input.comparison_identity.timeout_seconds = 3;
+  const [secure] = input.application_responses;
+  const plain = structuredClone(secure), dns = structuredClone(secure);
+  plain.request.host = 'fixture.test';
+  dns.event_type = 'dns-response';
+  dns.request = { name: 'fixture.test', query_type: 1 };
+  input.application_responses.push(plain, dns);
+  for (const [i, side] of ['baseline', 'candidate'].entries()) {
+    const session = input.application_network.runs[i];
+    input[side].world = {
+      version: 3, name: 'custom', experiment: { restore_snapshot: true, timeout_seconds: 3 },
+      network: {
+        external_access: false, latency_ms: session.delay_ms, packet_loss_percent: session.loss_percent,
+        ...(i ? { loss_seed: session.seed } : {}),
+        dns: { mode: 'simulated', response: i ? 'nxdomain' : 'address' },
+        http: { enabled: true, status_code: i ? 503 : 200 },
+        https: { enabled: true, status_code: i ? 200 : 503 },
+      },
+    };
+    Object.assign(session, { requests: 3 + i, written: 3, dropped: i, tls_starts: 1 });
+    for (const [row, code] of [[secure, i ? 200 : 503], [plain, i ? 503 : 200], [dns, i ? 3 : 0]]) {
+      row.observed_codes_differ = true;
+      row[side][0].code = code;
+      const run = row[side][0].runs[0];
+      run.observations = 1;
+      run.example.event_id = 'response-' + code;
+    }
+  }
+  return input;
+}
+
+test('recorded services bind DNS, HTTP and HTTPS independently to each response session', () => {
+  assert.ok(validComparisonFindings(serviceReport()));
+  for (const change of [
+    input => { delete input.application_network; },
+    input => { input.comparison_identity.collectors[0].version = '5'; },
+    input => { input.comparison_identity.timeout_seconds = 4; },
+    input => { input.application_network.runs[1].tls_starts = null; },
+    input => { Object.assign(input.application_network.runs[0], { requests: 4, dropped: 1 }); },
+    (input, network) => { network.packet_loss_percent = input.application_network.runs[1].loss_percent = 100; },
+    input => { input.baseline.world.network.loss_seed = 1; },
+    (_, network) => { delete network.loss_seed; },
+    (_, network) => { network.dns.response = 'address'; },
+    (_, network) => { network.http.status_code = 200; },
+    (_, network) => { network.https.status_code = 503; },
+    (_, network) => { network.https.enabled = false; },
+    (_, network) => { network.http.outage = { first: 1, count: 1 }; },
+    (_, network) => { network.external_access = true; },
+    (_, network) => { delete network.https; },
+  ]) {
+    const input = serviceReport();
+    change(input, input.candidate.world.network);
+    assert.equal(validComparisonFindings(input), false, change.toString());
+  }
+  const quiet = serviceReport();
+  quiet.application_responses = [];
+  quiet.candidate.world.network.packet_loss_percent = 100;
+  Object.assign(quiet.application_network.runs[0], { requests: 0, written: 0, tls_starts: 0 });
+  Object.assign(quiet.application_network.runs[1], { loss_percent: 100, written: 0, dropped: 4 });
+  assert.ok(validComparisonFindings(quiet));
+});
+
 function outageReport(first = 2, count = 2, observations = [[2, 2]]) {
   const input = networkReport('response');
   input.comparison_identity.timeout_seconds = 3;

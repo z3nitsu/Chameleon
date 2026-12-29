@@ -92,6 +92,61 @@ def seal_shared_records(root, run, records):
 
 
 class SharedTraceTests(unittest.TestCase):
+    def test_one_service_at_a_time_across_repeated_response_traces(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        healthy = replace(BASE, broken=None, dns_response="address", http_status=200, https_status=200)
+        worlds = {healthy.world().sha256}
+        for protocol, change, codes in (("dns", {"dns_response": "nxdomain"}, (0, 3)),
+                                        ("http", {"http_status": 503}, (200, 503)),
+                                        ("https", {"https_status": 503}, (200, 503))):
+            policy = replace(healthy, **change)
+            self.assertNotIn(policy.world().sha256, worlds)
+            worlds.add(policy.world().sha256)
+            with self.subTest(protocol=protocol):
+                cohorts = []
+                for service, code in zip((healthy, policy), codes, strict=True):
+                    options = dict(protocol=None, http_codes=(code,)) if protocol == "http" else dict(protocol=protocol)
+                    cohorts.append([shared_bundle(root, service, **options) for _ in range(3)])
+                report = compare_bundles(*cohorts).to_dict()
+                row, = report["application_responses"]
+                self.assertTrue(row["observed_codes_differ"])
+                self.assertEqual(report["candidate"]["world"], policy.world().settings())
+                for side, code in zip(("baseline", "candidate"), codes, strict=True):
+                    result, = row[side]
+                    self.assertEqual(result["code"], code)
+                    self.assertEqual([item["observations"] for item in result["runs"]], [1, 1, 1])
+                run = cohorts[1][0].manifest.run.experiment_id
+                self.assertEqual(ResearchAPI(root).recorded_world(run).world, policy.world())
+                self.assertEqual(prepare_replay(root, run).world, policy.world())
+
+    def test_explicit_responses_require_complete_canonical_session_records(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        policy = replace(BASE, broken=None, dns_response="address", http_status=200,
+                         https_status=503, delay_ms=10, loss_percent=10, seed=7)
+        data = shared_bundle(root, policy, None).manifest.run.to_dict()
+        world = data["world"]
+        self.assertEqual(validate_recorded_world(world), policy.world())
+        with self.assertRaises(ConfigurationError):
+            validate_world(world)
+        with self.assertRaises(ConfigurationError):
+            port_policy(policy, True)
+        with self.assertRaises(ConfigurationError):
+            shared_bundle(root, policy, None, legacy=True)
+        with self.assertRaises(EvidenceError):
+            RunMetadata.from_mapping(dict(data, collectors=[{"id": "application-trace", "version": "5"}]))
+        for change in ({"external_access": True}, {"dns": {"mode": "disabled"}}, {"latency_ms": 251},
+                       {"https": {"enabled": False}}, {"http": {"enabled": True, "status_code": 200.0}},
+                       {"loss_seed": False}, {"packet_loss_percent": 0}):
+            with self.subTest(change=change), self.assertRaises(ConfigurationError):
+                validate_recorded_world(dict(world, network=dict(world["network"], **change)))
+        run, records = shared_records(policy, None)
+        plan = json.loads(records["plan.json"])
+        for service in (dict(plan["service"], broken=None), dict(plan["service"], http_outage=None),
+                        dict(plan["service"], https_status=200)):
+            records["plan.json"] = canonical_json(dict(plan, service=service))
+            with self.assertRaises(ConfigurationError):
+                _validate_prefix(records.__getitem__, set(), run)
+
     def test_outage_binds_retained_records_and_compares_repetitions(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         outage = replace(BASE, http_outage={"first": 2, "count": 1})

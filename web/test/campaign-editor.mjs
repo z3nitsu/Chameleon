@@ -192,6 +192,46 @@ export async function testCampaignEditor(page) {
     assert.ok(await field('Candidate 1 · beta · Broken').isChecked());
     assert.equal(await loss.inputValue(), '100');
     assert.equal(await seed.inputValue(), '239');
+    const independent = field('Independent services');
+    assert.equal(await independent.isChecked(), false);
+    await independent.check();
+    await checkDraft();
+    assert.equal(await field('Candidate 1 · alpha · DNS').inputValue(), 'nxdomain');
+    assert.equal(await field('Candidate 1 · beta · Broken').count(), 0);
+    await button('Add machine').click();
+    assert.equal(await field('Candidate 1 · machine-3 · DNS').inputValue(), 'address');
+    await button('Remove machine machine-3 from all groups').click();
+    await field('Candidate 1 · alpha · HTTP').selectOption('503');
+    await field('Candidate 1 · beta · HTTPS').selectOption('503');
+    await loss.fill('25');
+    await seed.fill('42');
+    const serviceAlpha = {
+      id: 'alpha', delay_ms: 0, loss_percent: 0, seed: 1, dns_response: 'address', http_status: 200, https_status: 200,
+    };
+    const serviceBeta = { ...serviceAlpha, id: 'beta' };
+    const services = {
+      version: 2, kind: 'shared', repeat: 3,
+      groups: [{ machines: [serviceAlpha, serviceBeta] }, { machines: [
+        { ...serviceAlpha, dns_response: 'nxdomain', http_status: 503 },
+        { ...serviceBeta, https_status: 503, loss_percent: 25, seed: 42 },
+      ] }],
+    };
+    const serviceBytes = await checkExport(services, services, 6, 12);
+    await field('Candidate 1 · alpha · HTTP').selectOption('200');
+    await checkDraft();
+    await independent.uncheck();
+    assert.ok(await field('Candidate 1 · beta · Broken').isChecked());
+    assert.equal(await seed.inputValue(), '239');
+    await checkImport(serviceBytes);
+    assert.ok(await independent.isChecked());
+    assert.equal(await field('Candidate 1 · alpha · HTTP').inputValue(), '503');
+    assert.equal(await field('Candidate 1 · alpha · HTTPS').inputValue(), '200');
+    assert.equal(await field('Candidate 1 · beta · HTTPS').inputValue(), '503');
+    assert.equal(await seed.inputValue(), '42');
+    assert.ok(await editor.evaluate(form => form.scrollWidth <= form.clientWidth
+      && document.documentElement.scrollWidth <= window.innerWidth), 'Service schedule overflows on mobile');
+    await checkImport(sharedBytes);
+    assert.equal(await independent.isChecked(), false);
     assert.deepEqual([...new Set(posts)], ['/api/v1/campaign/validate']);
     assert.ok(await editor.evaluate(form => form.scrollWidth <= form.clientWidth
       && document.documentElement.scrollWidth <= window.innerWidth), 'Imported schedule overflows on mobile');

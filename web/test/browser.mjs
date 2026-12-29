@@ -654,10 +654,21 @@ async function checkRegistry(page, registryRow, registryId) {
   assert.equal(await registryPane.getByRole('button', { name: 'Prepare replay' }).count(), 0);
 }
 
-async function checkRecordedOutage(page, session) {
+async function checkReadOnlyWorld(page, session, version) {
   // Keep the fixture in canonical key order so the expected bytes and digest
   // are independent of the browser's world serializer.
-  const world = {
+  const world = version === 3 ? {
+    experiment: { restore_snapshot: true, timeout_seconds: 3 },
+    name: 'custom',
+    network: {
+      dns: { mode: 'simulated', response: 'nxdomain' },
+      external_access: false,
+      http: { enabled: true, status_code: 503 },
+      https: { enabled: true, status_code: 200 },
+      latency_ms: 250, loss_seed: 42, packet_loss_percent: 50,
+    },
+    version: 3,
+  } : {
     experiment: { restore_snapshot: true, timeout_seconds: 3 },
     name: 'custom',
     network: {
@@ -690,7 +701,9 @@ async function checkRecordedOutage(page, session) {
   const preset = editor.getByLabel('Preset', { exact: true });
   const timeout = editor.getByLabel('Timeout (seconds)');
   const exportButton = editor.getByRole('button', { name: 'Export JSON', exact: true });
-  const outage = editor.getByRole('heading', { name: 'Recorded HTTP outage', exact: true });
+  const heading = editor.getByRole('heading', {
+    name: version === 3 ? 'Recorded service responses' : 'Recorded HTTP outage', exact: true,
+  });
   async function openRecord(config) {
     await page.route(url => url.origin === session.origin && url.pathname === `/api/v1/runs/${runId}/world`,
       route => route.fulfill({ json: { experiment_id: runId, world: config, world_sha256: digest } }), { times: 1 });
@@ -701,28 +714,31 @@ async function checkRecordedOutage(page, session) {
   await preset.selectOption('slow-internet');
   await timeout.fill('119');
   await openRecord(world);
-  await outage.waitFor();
-  for (const text of ['Schema v2 · Read only', 'Only accepted HTTP requests count, starting at 1.',
-    'Requests 3–4 · HTTP 503', 'HTTP 200 from request 5 onward', runId, digest]) {
+  await heading.waitFor();
+  const expected = version === 3
+    ? ['NXDOMAIN', '503', '200', '250 ms', '50%', '42']
+    : ['Only accepted HTTP requests count, starting at 1.', 'Requests 3–4 · HTTP 503', 'HTTP 200 from request 5 onward'];
+  for (const text of [`Schema v${version} · Read only`, ...expected, runId, digest]) {
     await editor.getByText(text, { exact: true }).waitFor();
   }
   assert.equal(await editor.locator('form, input, select, textarea').count(), 0);
   const pending = page.waitForEvent('download');
   await exportButton.click();
   const download = await pending;
-  assert.equal(download.suggestedFilename(), `custom.v2.${digest}.json`);
+  assert.equal(download.suggestedFilename(), `custom.v${version}.${digest}.json`);
   assert.deepEqual(await readFile(await download.path()), bytes);
   await editor.getByRole('button', { name: 'Return to v1 editor' }).click();
   assert.equal(await preset.inputValue(), 'slow-internet');
   assert.equal(await timeout.inputValue(), '119');
   assert.equal(await exportButton.isDisabled(), true);
 
-  // A different valid schedule with the original digest must fail verification.
+  // A different valid policy with the original digest must fail verification.
   const changed = structuredClone(world);
-  changed.network.http.outage.first = 4;
+  if (version === 3) changed.network.https.status_code = 503;
+  else changed.network.http.outage.first = 4;
   await openRecord(changed);
   await editor.getByRole('alert').filter({ hasText: 'The recorded world does not match the selected run.' }).waitFor();
-  assert.equal(await outage.count(), 0);
+  assert.equal(await heading.count(), 0);
   assert.equal(await exportButton.isDisabled(), true);
   assert.equal(await timeout.inputValue(), '119');
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
@@ -3348,7 +3364,8 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(reportPosts, requestedReports);
-  await checkRecordedOutage(page, session);
+  await checkReadOnlyWorld(page, session, 2);
+  await checkReadOnlyWorld(page, session, 3);
   // Add examples to a mixed inventory after the earlier pagination and coverage checks.
   const registry = spawnSync(python, ['-B', '-c', `
 from pathlib import Path

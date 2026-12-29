@@ -35,7 +35,10 @@ function policyDetails(m: Machine) {
     return `HTTP 503 for ${count} from request ${first} · HTTP 200 from request ${first + count}`;
   }
   if (m.delay_ms === undefined) return '';
-  return `${m.delay_ms} ms · ${m.loss_percent}% loss`
+  const responses = m.dns_response
+    ? `DNS ${m.dns_response === 'address' ? 'address' : 'NXDOMAIN'} · HTTP ${m.http_status} · HTTPS ${m.https_status} · `
+    : '';
+  return `${responses}${m.delay_ms} ms · ${m.loss_percent}% loss`
     + (m.loss_percent ? ' · seed ' + m.seed : '') + (m.broken ? ' · NXDOMAIN / 503' : '');
 }
 

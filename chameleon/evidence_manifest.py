@@ -260,10 +260,10 @@ class RunMetadata:
             if collector.id in sources:
                 raise EvidenceError("Duplicate collector ID")
             sources[collector.id] = collector.version
-        if data["world"]["version"] == 2 and (
+        if data["world"]["version"] in (2, 3) and (
             fixture_id != "application-guest" or sources != {"application-trace": "4"}
         ):
-            raise EvidenceError("An HTTP outage requires a shared application response trace")
+            raise EvidenceError("Recorded service worlds require a shared application response trace")
         required = set()
         for entry in _items(data["required_coverage"], "required coverage", MAX_COVERAGE):
             scope = _fields(entry, "required coverage", {"collector_id", "event_type"})

@@ -24,7 +24,7 @@ from .operator_files import read_operator_file
 from .run_cancellation import cancellation_signals
 
 _GROUP = {"version", "environment", "certificate", "certificate_sha256", "machines"}
-_MACHINE = {"id", "profile", "application_sha256", "broken", "delay_ms", "loss_percent", "seed"}
+_INPUTS = {"profile", "application_sha256"}
 
 
 def _read(path: Path, size: int, label: str) -> bytes:
@@ -56,7 +56,7 @@ def _prepare(path: Path, store: Path, reservations: GuestReservations,
     raw = _read(path, MAX_CONFIG_BYTES, "shared service enrollment")
     cfg = decode_json_object(raw)
     fields = _GROUP | {"netem"} if cfg.get("version") == 2 else _GROUP
-    if (cfg.keys() != fields or type(cfg["version"]) is not int or cfg["version"] not in (1, 2, 3)
+    if (cfg.keys() != fields or type(cfg["version"]) is not int or cfg["version"] not in (1, 2, 3, 4)
             or type(cfg["machines"]) is not list or not 1 <= len(cfg["machines"]) <= MAX_GUESTS
             or type(cfg["certificate"]) is not str or not cfg["certificate"].startswith("/")):
         raise ValueError
@@ -71,15 +71,13 @@ def _prepare(path: Path, store: Path, reservations: GuestReservations,
     certificate = _read(Path(cfg["certificate"]), 8192, "public simulator certificate")
     guests = {}
     roots = [store.absolute()]
-    machine_fields = _MACHINE | {"http_outage"} if cfg["version"] == 3 else _MACHINE
     services = []
     for entry in cfg["machines"]:
-        if (type(entry) is not dict or entry.keys() != machine_fields or type(entry["profile"]) is not str
+        if (type(entry) is not dict or not _INPUTS <= entry.keys() or type(entry["profile"]) is not str
                 or not entry["profile"].startswith("/")):
             raise ValueError
-        policy = ServicePolicy(cfg["environment"], entry["id"], cfg["certificate_sha256"],
-                               entry["delay_ms"], entry["loss_percent"], entry["seed"], entry["broken"],
-                               entry.get("http_outage"))
+        policy = ServicePolicy.from_machine(cfg["environment"], cfg["certificate_sha256"],
+                                            {k: v for k, v in entry.items() if k not in _INPUTS}, cfg["version"])
         services.append(policy.settings())
         if policy.machine in guests:
             raise ValueError

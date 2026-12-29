@@ -33,7 +33,7 @@ from test_application_services import BASE, DNS
 
 def observation(policy, protocol="dns"):
     lost = policy.drops(1)
-    code = (3 if policy.broken else 0) if protocol == "dns" else (503 if policy.broken else 200)
+    code = policy.status(protocol, 1)
     ready = 100 + policy.delay_ms * 1_000_000
     return dict(protocol=protocol, attempt=1, started_ns=100, ready_ns=ready, finished_ns=ready + 1,
                 code=None if lost else code, outcome="dropped" if lost else "written",

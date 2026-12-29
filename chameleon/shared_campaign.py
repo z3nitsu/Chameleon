@@ -41,8 +41,8 @@ def _variant(base: dict, group: dict) -> dict:
     for entry in group["machines"]:
         name = entry["id"]
         template = base["machines"][name]["plan"]
-        policy = replace(ServicePolicy(**template["service"]), delay_ms=entry["delay_ms"],
-                         loss_percent=entry["loss_percent"], seed=entry["seed"], broken=entry["broken"])
+        policy = ServicePolicy.from_machine(base["environment"], template["service"]["certificate_sha256"],
+                                            entry, base["version"])
         plan = with_world(template, None, policy, scheduler_from_plan(template))
         machines[name] = {"plan": plan, "plan_sha256": _digest(canonical_json(plan))}
     return {**base, "machines": machines}
@@ -64,6 +64,8 @@ def _inputs(groups: tuple[Path, ...], store: Path, repeat: int,
         first, images, certificate = _prepare(groups[0], store, reservations, owner)
         if schedule is not None:
             validate_group_plan(first)
+            if (first["version"] == 4) != (schedule["version"] == 2):
+                raise ConfigurationError("Version two schedules require a version four shared enrollment and vice versa")
             plans = [_variant(first, group) for group in schedule["groups"]]
             return campaign_plan(plans, repeat), images, certificate
         # Retain only one roster of images. campaign_plan verifies that all

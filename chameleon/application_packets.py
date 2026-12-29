@@ -55,8 +55,8 @@ def read_scheduler(spec: dict) -> tuple[PacketScheduler, bytes]:
 
 
 def port_policy(policy: ServicePolicy, packets: bool) -> ServicePolicy:
-    if packets and policy.http_outage:
-        raise ConfigurationError("Packet shaping does not support HTTP outages")
+    if packets and (policy.http_outage or policy.broken is None):
+        raise ConfigurationError("Packet shaping requires a version two network policy")
     # The kernel already shapes both directions. Do not impair a second time at the simulator.
     return replace(policy, delay_ms=0, loss_percent=0, seed=1) if packets else policy
 

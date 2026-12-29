@@ -93,6 +93,10 @@ async function checkShared(page, button, text, output, pin, kind) {
   await button('Verify campaign').click();
   await text('Verified snapshot').waitFor();
   const members = kind === 'roster' ? 24 : 8;
+  if (kind === 'roster') {
+    await page.getByText(/DNS NXDOMAIN · HTTP 200 · HTTPS 200/).first().waitFor();
+    await page.getByText(/DNS address · HTTP 200 · HTTPS 503/).first().waitFor();
+  }
   assert.equal(await page.locator('.campaign-member').count(), members);
   assert.equal(await text('Requests 1 · TLS starts 1').count(), members);
   const { comparisons, sessions } = JSON.parse(await readFile(join(output, 'campaign.json'), 'utf8'));
@@ -194,7 +198,7 @@ import sys
 sys.path.insert(0, 'tests')
 from test_campaign_research import standalone_fixture, shared_fixture
 build = standalone_fixture if sys.argv[3] == 'standalone' else shared_fixture
-options = dict(machines=("alpha", "beta", "delta", "gamma"), group_count=3) if sys.argv[3] == 'roster' else {}
+options = dict(machines=("alpha", "beta", "delta", "gamma"), group_count=3, independent=True) if sys.argv[3] == 'roster' else {}
 if sys.argv[3] == 'standalone':
     options['reverse_ids'] = True
 print(*build(Path(sys.argv[1]), Path(sys.argv[2]), **options))

@@ -332,8 +332,9 @@ def _validate_receipt(run_id: str, receipt: dict, read: Callable[[str], bytes]) 
         raise ValueError
     plan_bytes = read("plan.json")
     plan_data = decode_json_object(plan_bytes)
-    if "http_outage" in plan_data.get("service", {}) and (version != 2 or "service_session" not in receipt):
-        raise ConfigurationError("An HTTP outage requires a bound shared session")
+    if ({"http_outage", "dns_response"}.intersection(plan_data.get("service", {}))
+            and (version != 2 or "service_session" not in receipt)):
+        raise ConfigurationError("The response policy requires a bound shared session")
     if version == 1 and input_plan_pin(plan_data) is not None:
         raise ConfigurationError("Guest input evidence requires a version two receipt")
     plan = sha256(plan_bytes).hexdigest()

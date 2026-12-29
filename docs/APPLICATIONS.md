@@ -302,7 +302,9 @@ schedule=(--store "$private/objects" --group "$private/group.json"
   --schedule "$private/campaign-schedule.json")
 ```
 
-The template supplies the exact roster, applications, profiles, environment, certificate and shaping layer. Each scheduled group supplies all four policy fields for each machine, including the baseline. Machine order is normalized by ID. The controller rejects missing or extra machines, duplicate groups and mixed scheduling options. A changed enrollment or policy changes the plan digest.
+The template supplies the exact roster, applications, profiles, environment, certificate and shaping layer. Each scheduled group supplies every policy field for each machine, including the baseline. Machine order is normalized by ID. The controller rejects missing or extra machines, duplicate groups and mixed scheduling options. A changed enrollment or policy changes the plan digest.
+
+Version 1 schedules use `broken` with response or packet shaping. For [independent service responses](#change-one-service-at-a-time), pair a version 2 shared schedule with a version 4 group. Scheduled HTTP outages still require explicit group files.
 
 Review the complete preview and save its `plan_sha256` before launch. The exported schedule digest covers only the design. The plan digest binds that design to the private inputs. [Monitor the campaign](RESEARCH.md#campaigns) with the plan digest and use the returned `campaign_sha256` to verify the completed collection.
 
@@ -896,6 +898,30 @@ For a response-layer control with the expanded HTTPS example, run the healthy ba
 | 20% loss, seed 1 | DNS, HTTP and two HTTPS replies written, final HTTPS `/version` reply dropped | Exit code 10 |
 
 Verify every session against its roster and check the same requests on the unchanged peer. A missing response code is an unknown observation. The `broken` setting changes both DNS and web responses, so that comparison alone cannot isolate either effect. Packet shaping has a separate random sequence.
+
+### Change one service at a time
+
+Use the [shared campaign](#run-a-shared-service-campaign) to isolate a change in DNS, HTTP or HTTPS. Make a private copy of the response-layer enrollment. Set its top-level `version` to 4. On **every** machine replace `broken` with the three fields below and keep the existing profile, application digest, ID and shaping settings.
+
+| Field | Healthy control | Alternative |
+| --- | --- | --- |
+| `dns_response` | `"address"` | `"nxdomain"` |
+| `http_status` | `200` | `503` |
+| `https_status` | `200` | `503` |
+
+The DNS choice applies to both simulated names. HTTPS applies to the fixture and supported JSON routes, including `/health` and `/version`. A 503 is an application response over an established TLS connection. No setting enables an upstream resolver, new destination or external network.
+
+In **Campaigns → Design**, select **Shared**, enable **Independent services** and choose three repetitions. Start with both machines healthy, zero delay and loss, and seed 1. Keep beta healthy in every group. Use these separate changes on alpha, starting from the baseline each time.
+
+| Candidate | Single change | Expected simulator writes for the expanded example |
+| --- | --- | --- |
+| DNS | `dns_response` set to `"nxdomain"` | NXDOMAIN, HTTP 200, HTTPS 200 |
+| HTTP | `http_status` set to `503` | DNS address, HTTP 503, HTTPS 200 |
+| HTTPS | `https_status` set to `503` | DNS address, HTTP 200, HTTPS 503 |
+
+Download the [schedule](#use-a-workspace-schedule) and review the bound plan before launch. Alternatively use explicit version 4 files for all groups. Keep packet shaping and scheduled outages in separate campaigns. Vary response delay and seeded loss in their own candidates. A dropped reply has no observed response code.
+
+The example contacts loopback directly even after NXDOMAIN. Other programs may stop after a failed lookup. Inspect the original request order and guest results before attributing a change. A simulator write cannot establish delivery. The evidence records all three choices in a read-only version 3 world and binds the trace to its service session. This world is specific to shared response traces and cannot be used as a standalone world configuration.
 
 ### Schedule a temporary HTTP outage
 

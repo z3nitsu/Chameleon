@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { startupReport, type StartupReport } from './startupEvidence';
 import { matchesCampaignIndex } from './campaignIndex';
-import { validComparisonFindings, validHttpOutage, validOutageWorld } from './comparisonFindings';
+import { validComparisonFindings, validHttpOutage, validOutageWorld, validServiceWorld } from './comparisonFindings';
 import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
 import { appendFilePage, FILE_PAGE_SIZE, type FileActivity, type FileActivityPage } from './fileActivity';
 import { appendProcessPage, PROCESS_PAGE_SIZE, type ProcessTree, type ProcessTreePage } from './processTree';
@@ -398,6 +398,19 @@ export type RecordedWorldConfig = WorldConfig | {
     http: { enabled: true; status_code: 200; outage: HttpOutage };
     latency_ms: 0;
     packet_loss_percent: 0;
+  };
+  experiment: { restore_snapshot: true; timeout_seconds: 3 };
+} | {
+  version: 3;
+  name: 'custom';
+  network: {
+    external_access: false;
+    dns: { mode: 'simulated'; response: 'address' | 'nxdomain' };
+    http: { enabled: true; status_code: 200 | 503 };
+    https: { enabled: true; status_code: 200 | 503 };
+    latency_ms: number;
+    packet_loss_percent: number;
+    loss_seed?: number;
   };
   experiment: { restore_snapshot: true; timeout_seconds: 3 };
 };
@@ -1841,9 +1854,16 @@ export interface CampaignPolicy {
   broken: boolean;
 }
 
+export type ResponsePolicy = Omit<CampaignPolicy, 'broken'> & {
+  dns_response: 'address' | 'nxdomain';
+  http_status: 200 | 503;
+  https_status: 200 | 503;
+};
+
 export type CampaignSchedule =
   | { version: 1; kind: 'standalone'; repeat: number; worlds: string[] }
-  | { version: 1; kind: 'shared'; repeat: number; groups: { machines: CampaignPolicy[] }[] };
+  | { version: 1; kind: 'shared'; repeat: number; groups: { machines: CampaignPolicy[] }[] }
+  | { version: 2; kind: 'shared'; repeat: number; groups: { machines: ResponsePolicy[] }[] };
 
 export interface CampaignMember {
   machine: string;
@@ -1865,10 +1885,13 @@ export interface CampaignSummary {
   layer: 'response' | 'packet' | 'standalone';
   kind: 'shared' | 'standalone';
   repeat: number;
-  groups: { number: number; plan_sha256: string; machines: ({ machine: string; world: string; http_outage?: HttpOutage } & Partial<CampaignPolicy>)[] }[];
+  groups: { number: number; plan_sha256: string; machines: CampaignMachine[] }[];
   sessions: { number: number; group: number; session: string | null; members: CampaignMember[] }[];
   comparisons: { machine: string; baseline_group: number; candidate_group: number; report_sha256: string }[];
 }
+
+type CampaignMachine = { machine: string; world: string; http_outage?: HttpOutage }
+  & Partial<Omit<CampaignPolicy & ResponsePolicy, 'id'>>;
 
 export type CampaignStatus = { configured: false } | { configured: true; phase: 'waiting'; plan_sha256: string } | CampaignSummary;
 
@@ -1892,6 +1915,22 @@ export function scheduleJson(schedule: CampaignSchedule): string {
       : value);
 }
 
+function validMachinePolicy(m: CampaignMachine, summary: CampaignSummary, independent: boolean) {
+  const { dns_response: dns, http_status: http, https_status: https } = m;
+  if (independent) {
+    return summary.kind === 'shared' && summary.layer === 'response' && m.world === 'custom'
+      && !Object.hasOwn(m, 'broken') && !Object.hasOwn(m, 'http_outage')
+      && (dns === 'address' || dns === 'nxdomain') && (http === 200 || http === 503) && (https === 200 || https === 503)
+      && Number.isInteger(m.delay_ms) && m.delay_ms! >= 0 && m.delay_ms! <= 250
+      && Number.isInteger(m.loss_percent) && m.loss_percent! >= 0 && m.loss_percent! <= 100
+      && Number.isInteger(m.seed) && m.seed! >= 1 && m.seed! <= (m.loss_percent ? 0xffffffff : 1);
+  }
+  return dns === undefined && http === undefined && https === undefined
+    && (m.http_outage === undefined || (summary.layer === 'response' && m.world === 'custom'
+      && m.broken === false && m.delay_ms === 0 && m.loss_percent === 0 && m.seed === 1
+      && validHttpOutage(m.http_outage)));
+}
+
 function validCampaign(summary: CampaignSummary, digest?: string): boolean {
   if (!summary?.configured || !isDigest(summary.plan_sha256)
     || !Number.isInteger(summary.repeat) || summary.repeat < 2 || summary.repeat > 8
@@ -1904,9 +1943,7 @@ function validCampaign(summary: CampaignSummary, digest?: string): boolean {
     || !groups.every((g, i) => g?.number === i + 1 && isDigest(g.plan_sha256)
       && Array.isArray(g.machines) && g.machines.length === roster.length
       && g.machines.every((m, j) => isLogicalId(m?.machine) && m.machine === roster[j].machine && isLogicalId(m.world)
-        && (m.http_outage === undefined || (summary.layer === 'response' && m.world === 'custom'
-          && m.broken === false && m.delay_ms === 0 && m.loss_percent === 0 && m.seed === 1
-          && validHttpOutage(m.http_outage)))))) return false;
+        && validMachinePolicy(m, summary, roster[0].dns_response !== undefined)))) return false;
   const seen = new Set<string>();
   if (sessions.length > groups.length * repeat || !sessions.every((s, i) =>
     s?.number === i + 1 && s.group === Math.floor(i / repeat) + 1
@@ -2233,7 +2270,7 @@ export class ResearchClient {
 
   async recordedWorld(runId: string, source: EvidenceSource, signal?: AbortSignal): Promise<RecordedWorld> {
     const result = await this.request<RecordedWorld>(`/runs/${encodeURIComponent(runId)}/world${query({ source })}`, signal);
-    if (result?.world?.version !== 1 && (result?.world?.version !== 2 || !validOutageWorld(result.world))) {
+    if (result?.world?.version !== 1 && !validOutageWorld(result?.world) && !validServiceWorld(result?.world)) {
       throw new ResearchError('response', 'The recorded world has an unsupported configuration.');
     }
     return result;
@@ -2332,8 +2369,10 @@ export class ResearchClient {
     };
     const schedule = (original ? decodeJsonBytes(original, decodeSchedule) : input) as CampaignSchedule;
     signal?.throwIfAborted();
-    const normalized = schedule.kind === 'standalone' ? schedule : { ...schedule,
-      groups: schedule.groups.map(g => ({ machines: [...g.machines].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) })) };
+    const normalized = structuredClone(schedule);
+    if (normalized.kind === 'shared') {
+      for (const group of normalized.groups) group.machines.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    }
     const sessions = schedule.repeat * (schedule.kind === 'standalone' ? schedule.worlds.length : schedule.groups.length);
     const json = scheduleJson(normalized);
     if (result?.execution_allowed !== false || result.session_count !== sessions

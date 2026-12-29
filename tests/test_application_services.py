@@ -78,6 +78,30 @@ class ServiceTests(unittest.TestCase):
             port.exchange(b"D", DNS)
 
 
+    def test_independent_controls_reject_ambiguous_or_incomplete_policies(self):
+        policy = replace(BASE, broken=None, dns_response="address", http_status=200, https_status=200)
+        self.assertEqual(ServicePolicy(**policy.settings()), policy)
+        for change in ({"broken": False}, {"broken": True}, {"http_outage": {"first": 1, "count": 1}},
+                       {"dns_response": None}, {"dns_response": "external"}, {"http_status": False},
+                       {"http_status": 200.0}, {"https_status": None}, {"https_status": 503.0}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replace(policy, **change)
+
+    def test_response_loss_never_supplies_an_observed_status(self):
+        policy = replace(BASE, broken=None, dns_response="nxdomain", http_status=503,
+                         https_status=200, loss_percent=100, seed=5)
+        port = ServicePort(policy, ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER))
+        for kind, query in ((b"D", DNS), (b"H", HTTP)):
+            self.assertEqual(port.exchange(kind, query), (b"X", b""))
+            attempt = port.attempts[-1]
+            self.assertIsNone(attempt["code"])
+            attempt["finished_ns"] = attempt["ready_ns"]
+        journal = dict(complete=True, attempts=port.attempts)
+        validate_attempts(policy, journal)
+        port.attempts[1]["code"] = 503
+        with self.assertRaises(ValueError):
+            validate_attempts(policy, journal)
+
     def test_route_metadata_validation(self):
         policy = replace(BASE, loss_percent=100)
         port = ServicePort(policy, ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER))
@@ -115,7 +139,8 @@ class TLSTests(unittest.TestCase):
             context = _tls_context()
             context.load_cert_chain(cert, key)
             self.enterContext(patch("chameleon.application_services.server_context", return_value=context))
-        self.service = SharedInternet((a, b), pem, key.read_bytes())
+        self.pem, self.key = pem, key.read_bytes()
+        self.service = SharedInternet((a, b), self.pem, self.key)
         self.trusted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.trusted.load_verify_locations(cadata=pem.decode("ascii"))
 
@@ -153,6 +178,36 @@ class TLSTests(unittest.TestCase):
             self.assertEqual(port.attempts[0]["protocol"], "https")
             self.assertNotIn("host", port.attempts[0])
             self.assertNotIn("target", port.attempts[0])
+
+    def test_dns_http_and_tls_are_independent_on_the_same_origin(self):
+        baseline = replace(self.service.ports["alpha"].policy, broken=None, dns_response="address",
+                           http_status=200, https_status=200)
+        peer = replace(baseline, machine="beta")
+        for changes, expected in (({}, (0, 200, 200)), ({"dns_response": "nxdomain"}, (3, 200, 200)),
+                                  ({"http_status": 503}, (0, 503, 200)), ({"https_status": 503}, (0, 200, 503))):
+            self.service = SharedInternet((replace(baseline, **changes), peer), self.pem, self.key)
+            for machine, port in self.service.ports.items():
+                dns, plain, secure = expected if machine == "alpha" else (0, 200, 200)
+                with self.subTest(changes=changes, machine=machine):
+                    for query in (DNS, DNS[:12] + b"\x03api" + DNS[12:]):
+                        reply = port.exchange(b"D", query)[1]
+                        self.assertEqual(reply[3] & 15, dns)
+                        self.assertEqual(int.from_bytes(reply[6:8]), int(dns == 0))
+                    self.assertTrue(port.exchange(b"H", HTTP)[1].startswith(b"HTTP/1.1 %d " % plain))
+                    self.assertTrue(self.exchange(machine).startswith(b"HTTP/1.1 %d " % secure))
+                    for path, body in ((b"/health", b'{"status":"healthy"}'), (b"/version", b'{"version":1}')):
+                        reply = self.exchange(machine, API, request=HEALTH.replace(b"/health", path))
+                        self.assertTrue(reply.startswith(b"HTTP/1.1 %d " % secure))
+                        self.assertEqual(reply.split(b"\r\n\r\n")[1].strip(),
+                                         body if secure == 200 else b'{"status":"unavailable"}')
+                    self.assertEqual([a["code"] for a in port.attempts], [dns, dns, plain, secure, secure, secure])
+                    for item in port.attempts:
+                        item.update(finished_ns=item["ready_ns"], outcome="written")
+                    journal = dict(complete=True, attempts=port.attempts)
+                    validate_attempts(port.policy, journal)
+                    port.attempts[2]["response_sha256"] = "0" * 64
+                    with self.assertRaises(ValueError):
+                        validate_attempts(port.policy, journal)
 
     def test_static_json_routes_and_journal(self):
         for machine, port in self.service.ports.items():

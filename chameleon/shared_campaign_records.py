@@ -36,6 +36,8 @@ def campaign_plan(groups: list[dict], repeat: int) -> dict:
     policies = set()
     for group in groups:
         machines = validate_group_plan(group)["machines"]
+        if (group["version"] == 4) != (groups[0]["version"] == 4):
+            raise ConfigurationError("Use version four for every group with individual service responses")
         identities = {name: shared_template(entry["plan"]) for name, entry in machines.items()}
         if baseline is None:
             baseline = identities

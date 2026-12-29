@@ -30,6 +30,7 @@ from chameleon.linux_file_publication import rename_noreplace
 from chameleon.qemu_native_firmware import QemuNativeFirmwareError
 from chameleon.shared_campaign import plan_shared_campaign, run_shared_campaign, verify_shared_campaign
 from test_application_group import observation
+from test_application_outage_group import _schedule
 from test_application_roster import save
 from test_application_run import image, stage_facts
 from test_application_trace import journal
@@ -116,6 +117,38 @@ class SharedCampaignTests(unittest.TestCase):
         if "plan_sha256" not in changes:
             options["plan_sha256"] = self.preview()["plan_sha256"]
         return run_shared_campaign(groups or self.groups, self.store, **(options | changes))
+
+    def test_independent_schedule_pins_unmodified_peer_and_https_treatment(self):
+        enrollment = json.loads(self.groups[0].read_bytes())
+        schedule = _schedule()
+        with self.assertRaises(ConfigurationError):
+            plan_shared_campaign(self.groups[:1], self.store, repeat=3, schedule=schedule)
+        enrollment["version"] = 4
+        for entry in enrollment["machines"]:
+            del entry["broken"]
+            entry.update(dns_response="address", http_status=200, https_status=200)
+        self.groups[0].write_bytes(canonical_json(enrollment))
+        with self.assertRaises(ConfigurationError):
+            plan_shared_campaign(self.groups[:1], self.store, repeat=3, schedule=_schedule(1))
+        review = plan_shared_campaign(self.groups[:1], self.store, repeat=3, schedule=schedule)
+        schedule["groups"][1]["machines"][0].update(dns_response="address", https_status=503)
+        with self.assertRaises(ConfigurationError):
+            self.start(self.groups[:1], repeat=3, schedule=schedule, plan_sha256=review["plan_sha256"])
+        self.dispatch.assert_not_called()
+        pin = plan_shared_campaign(self.groups[:1], self.store, repeat=3, schedule=schedule)["plan_sha256"]
+        result = self.start(self.groups[:1], repeat=3, schedule=schedule, plan_sha256=pin)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.provider.call_count, 12)
+        self.assertTrue(verify_shared_campaign(self.output, self.evidence, result["campaign_sha256"])["ok"])
+        for machine, code in (("alpha", 503), ("beta", 200)):
+            path = self.output / f"comparison-02-{machine}.json"
+            report = json.loads(path.read_bytes())
+            self.assertEqual(path.with_suffix(".html").read_bytes(), _verified_html(path, self.evidence, None)[1])
+            row, = report["application_responses"]
+            self.assertEqual(row["baseline"][0]["code"], 200)
+            self.assertEqual(row["candidate"][0]["code"], code)
+            self.assertEqual(len(row["candidate"][0]["runs"]), 3)
+            self.assertIs(row["observed_codes_differ"], machine == "alpha")
 
     def test_review_binds_enrollments_order_repeat_and_guest_inputs(self):
         review = self.preview()

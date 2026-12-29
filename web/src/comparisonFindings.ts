@@ -10,6 +10,7 @@ type Scope = ComparisonReport['scopes'][number];
 type Evidence = { seen: Set<string>; count: number; sysmon: boolean };
 type World = ComparisonReport['baseline']['world'];
 type OutageWorld = Extract<World, { version: 2 }>;
+type ServiceWorld = Extract<World, { version: 3 }>;
 type ResponseRow = NonNullable<ComparisonReport['application_responses']>[number];
 
 export function presenceChange({ baseline, candidate }: Finding) {
@@ -321,6 +322,22 @@ export function validOutageWorld(world: unknown): world is OutageWorld {
     && validHttpOutage(outage);
 }
 
+export function validServiceWorld(world: unknown): world is ServiceWorld {
+  if (!world || typeof world !== 'object' || Array.isArray(world)) return false;
+  const { version, name, experiment, network } = world as Partial<ServiceWorld>;
+  const dns = network?.dns;
+  const service = (value: ServiceWorld['network']['http']) => value?.enabled === true
+    && (value.status_code === 200 || value.status_code === 503) && Object.keys(value).length === 2;
+  return version === 3 && name === 'custom' && Object.keys(world).length === 4
+    && experiment?.timeout_seconds === 3 && experiment.restore_snapshot === true && Object.keys(experiment).length === 2
+    && network?.external_access === false && integer(network.latency_ms, 0, 250)
+    && integer(network.packet_loss_percent, 0, 100)
+    && (network.packet_loss_percent === 0 ? Object.keys(network).length === 6
+      : Object.keys(network).length === 7 && integer(network.loss_seed, 1, 0xffff_ffff))
+    && dns?.mode === 'simulated' && (dns.response === 'address' || dns.response === 'nxdomain')
+    && Object.keys(dns).length === 2 && service(network.http) && service(network.https);
+}
+
 function validApplicationNetwork(report: ComparisonReport, version: string): boolean {
   const network = report.application_network;
   if (network === undefined) return true;
@@ -347,7 +364,9 @@ function validApplicationNetwork(report: ComparisonReport, version: string): boo
         || !integer(row.requests, 0, 8) || !integer(row.written, 0, 8)
         || !integer(row.dropped, 0, packet || cohort.world.version === 2 ? 0 : 8)
         || row.written + row.dropped !== row.requests
-        || (cohort.world.version === 2 && row.tls_starts === null)
+        || (cohort.world.version === 3 && ((row.loss_percent === 0 && row.dropped !== 0)
+          || (row.loss_percent === 100 && row.written !== 0)))
+        || ((cohort.world.version === 2 || cohort.world.version === 3) && row.tls_starts === null)
         || (row.tls_starts !== null && !integer(row.tls_starts, 0, row.requests))) return false;
       sessions.add(row.session);
       const queue = row.packet_queue;
@@ -363,6 +382,12 @@ function validApplicationNetwork(report: ComparisonReport, version: string): boo
 function validResponseCodes(world: World, shared: boolean, request: ResponseRow['request'],
   results: ResponseRow['baseline']): boolean {
   const dns = 'name' in request;
+  if (world.version === 3) {
+    const { network } = world;
+    const code = dns ? (network.dns.response === 'address' ? 0 : 3)
+      : (request.host.endsWith(':443') ? network.https : network.http).status_code;
+    return results.length === 1 && results[0].code === code;
+  }
   if (world.version === 2 && !dns && request.host === 'fixture.test') {
     // Only plain HTTP advances the outage. Each run starts again at request one.
     const counts = new Map<string, { total: number; failed: number }>();
@@ -393,10 +418,12 @@ function validApplicationResponses(report: ComparisonReport, scopes: Map<string,
   const traced = fixture.id === 'application-guest' && collectors.length === 1
     && collectors[0].id === 'application-trace' && ['3', '4', '5'].includes(collectors[0].version);
   for (const { world } of [report.baseline, report.candidate]) {
-    if (world.version === 2) {
+    if (world.version === 2 || world.version === 3) {
       if (!traced || collectors[0].version !== '4' || !report.application_network
-        || report.comparison_identity.timeout_seconds !== 3 || !validOutageWorld(world)) return false;
+        || report.comparison_identity.timeout_seconds !== 3
+        || !(validOutageWorld(world) || validServiceWorld(world))) return false;
     } else if ((world.version !== undefined && world.version !== 1)
+      || (world.network && Object.hasOwn(world.network, 'https'))
       || (world.network?.http && Object.hasOwn(world.network.http, 'outage'))) return false;
   }
   if (!traced) return rows === undefined && report.application_network === undefined;

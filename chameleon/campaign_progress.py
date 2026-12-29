@@ -6,6 +6,7 @@ import re
 import stat
 
 from .application_campaign import _digest, _read, reviewed_plan
+from .application_services import RESPONSE_FIELDS, SHAPING_FIELDS
 from .config import decode_json_object
 from .evidence_manifest import canonical_json
 from .shared_campaign_records import campaign_plan
@@ -37,9 +38,8 @@ def policies(plans: list[dict], shared: bool) -> list[dict]:
         if shared:
             for name, item in sorted(plan["machines"].items()):
                 guest = item["plan"]
-                fields = {k: guest["service"][k] for k in ("delay_ms", "loss_percent", "broken", "seed")}
-                if "http_outage" in guest["service"]:
-                    fields["http_outage"] = guest["service"]["http_outage"]
+                allowed = SHAPING_FIELDS | RESPONSE_FIELDS | {"broken", "http_outage"}
+                fields = {k: v for k, v in guest["service"].items() if k in allowed}
                 machines.append({"machine": name, "world": guest["world"], **fields})
         else:
             machines.append({"machine": "application", "world": plan["world"]})

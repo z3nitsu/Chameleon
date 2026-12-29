@@ -14,11 +14,13 @@ from .network_ethernet_shaping import _seeded_ethernet_drop
 from .network_policy import NetworkImpairment
 from .network_service_wire import dns_reply, http_reply, http_response_bytes
 from .simulation import FIXTURE_ZONE
-from .worlds import HttpOutage, MAX_SERVICE_EXCHANGES, WorldPlan, validate_world
+from .worlds import HttpOutage, MAX_SERVICE_EXCHANGES, WorldPlan, validate_recorded_world
 
 SHARED_COLLECTOR = "application-console-v4"
 MAX_EXCHANGES = MAX_SERVICE_EXCHANGES
 MAX_RECORDS = 64
+RESPONSE_FIELDS = frozenset({"dns_response", "http_status", "https_status"})
+SHAPING_FIELDS = frozenset({"delay_ms", "loss_percent", "seed"})
 LIMITS = {b"D": 512, b"H": 1024, b"T": 2048, b"R": 0}
 _ID = re.compile("[a-z][a-z0-9-]{0,31}")
 _HTTPS_NAMES = (FIXTURE_ZONE, f"api.{FIXTURE_ZONE}")
@@ -37,8 +39,21 @@ class ServicePolicy:
     delay_ms: int
     loss_percent: int
     seed: int
-    broken: bool
+    broken: bool | None = None
     http_outage: HttpOutage | dict | None = None
+    dns_response: str | None = None
+    http_status: int | None = None
+    https_status: int | None = None
+
+    @classmethod
+    def from_machine(cls, environment: str, certificate_sha256: str, entry: dict, version: int) -> "ServicePolicy":
+        """Accept only the path-free policy fields of the selected group format."""
+        fields = SHAPING_FIELDS | (RESPONSE_FIELDS if version == 4 else {"broken"})
+        if version == 3:
+            fields = fields | {"http_outage"}
+        if type(entry) is not dict or entry.keys() != fields | {"id"}:
+            raise ConfigurationError("Expected a machine ID and its complete network policy")
+        return cls(environment, entry["id"], certificate_sha256, **{k: entry[k] for k in fields})
 
     def __post_init__(self) -> None:
         if (
@@ -47,10 +62,18 @@ class ServicePolicy:
             or type(self.delay_ms) is not int or not 0 <= self.delay_ms <= 250
             or type(self.loss_percent) is not int or not 0 <= self.loss_percent <= 100
             or type(self.seed) is not int or not 1 <= self.seed < 2**32
-            or (not self.loss_percent and self.seed != 1) or type(self.broken) is not bool
+            or (not self.loss_percent and self.seed != 1)
         ):
             raise ConfigurationError("Invalid shared application service policy")
 
+        if self.broken is None:
+            if (self.http_outage is not None or type(self.dns_response) is not str
+                    or self.dns_response not in ("address", "nxdomain")
+                    or any(type(code) is not int or code not in (200, 503)
+                           for code in (self.http_status, self.https_status))):
+                raise ConfigurationError("Choose separate DNS, HTTP and HTTPS responses")
+        elif type(self.broken) is not bool or any(getattr(self, key) is not None for key in RESPONSE_FIELDS):
+            raise ConfigurationError("Do not combine broken with individual service responses")
         if self.http_outage is not None:
             if self.broken or self.delay_ms or self.loss_percent:
                 raise ConfigurationError("HTTP outages require otherwise healthy, unshaped services")
@@ -59,7 +82,9 @@ class ServicePolicy:
 
     def status(self, protocol: str, http_ordinal: int) -> int:
         if protocol == "dns":
-            return 3 if self.broken else 0
+            return 3 if self.broken or self.dns_response == "nxdomain" else 0
+        if self.broken is None:
+            return self.https_status if protocol == "https" else self.http_status
         outage = self.http_outage
         if protocol == "http" and outage and outage.covers(http_ordinal):
             return 503
@@ -72,13 +97,15 @@ class ServicePolicy:
         name = "broken-internet" if self.broken else "ghost-internet"
         if shaped:
             name = "custom" if self.broken else "slow-internet"
-        return validate_world({
-            "name": name, "version": 1,
+        independent = self.broken is None
+        return validate_recorded_world({
+            "name": "custom" if independent else name, "version": 3 if independent else 1,
             "experiment": {"timeout_seconds": 3, "restore_snapshot": True},
             "network": {
                 "external_access": False,
-                "dns": {"mode": "simulated", "response": "nxdomain" if self.broken else "address"},
-                "http": {"enabled": True, "status_code": 503 if self.broken else 200},
+                "dns": {"mode": "simulated", "response": "nxdomain" if self.status("dns", 0) else "address"},
+                "http": {"enabled": True, "status_code": self.status("http", 0)},
+                **({"https": {"enabled": True, "status_code": self.https_status}} if independent else {}),
                 "latency_ms": self.delay_ms, "packet_loss_percent": self.loss_percent,
                 **({"loss_seed": self.seed} if self.loss_percent else {}),
             },
@@ -89,14 +116,13 @@ class ServicePolicy:
         return _seeded_ethernet_drop(self.machine, profile, attempt)
 
     def settings(self) -> dict:
-        fields = asdict(self)
-        if self.http_outage is None:
-            del fields["http_outage"]
-        return fields
+        return {key: value for key, value in asdict(self).items() if value is not None}
 
 
 def validate_group_services(version: int, services: list[dict]) -> None:
-    """Keep scheduled outages exclusive to unshaped version three groups."""
+    """Check group-wide constraints after validation of individual policies."""
+    if any(("dns_response" in service) != (version == 4) for service in services):
+        raise ConfigurationError("Individual DNS, HTTP and HTTPS responses require a version four group")
     scheduled = any("http_outage" in service for service in services)
     if scheduled != (version == 3):
         raise ConfigurationError("HTTP outages require a version three group with at least one schedule")
@@ -156,9 +182,9 @@ def validate_attempts(policy: ServicePolicy, data: dict) -> None:
         if item["protocol"] == "http":
             http_ordinal += 1
         code = policy.status(item["protocol"], http_ordinal)
-        if policy.http_outage and item["protocol"] == "http":
+        if (policy.http_outage or policy.broken is None) and item["protocol"] == "http" and not lost:
             if item.get("response_sha256") != sha256(http_response_bytes(code)).hexdigest():
-                raise ValueError("HTTP response bytes disagree with the outage schedule")
+                raise ValueError("HTTP response bytes disagree with the service policy")
         if (
             item.keys() != fields or type(item["attempt"]) is not int or item["attempt"] != index
             or (not sent and (data["complete"] or index != len(data["attempts"])))
@@ -231,8 +257,8 @@ def _response(policy: ServicePolicy, kind: str, request: bytes, sni: str | None,
     status = policy.status(kind, http_ordinal)
     if kind == "dns":
         api = request[12:16].lower() == b"\x03api"
-        response = dns_reply(request, response="nxdomain" if policy.broken else "address",
-                             answer_address=None if policy.broken else "127.0.0.1", api=api)
+        response = dns_reply(request, response="nxdomain" if status == 3 else "address",
+                             answer_address=None if status == 3 else "127.0.0.1", api=api)
         if api and response is not None:
             return response, status, {"host": _HTTPS_NAMES[1]}
     else:
@@ -243,8 +269,8 @@ def _response(policy: ServicePolicy, kind: str, request: bytes, sni: str | None,
                 host = match[2].decode("ascii").lower()
                 if host not in _HTTPS_NAMES or host != sni:
                     raise ValueError("Unsupported HTTPS origin")
-                body = b'{"status":"unavailable"}\n' if policy.broken else _JSON_BODIES[target]
-                line = b"503 Service Unavailable" if policy.broken else b"200 OK"
+                body = b'{"status":"unavailable"}\n' if status == 503 else _JSON_BODIES[target]
+                line = b"503 Service Unavailable" if status == 503 else b"200 OK"
                 headers = (b"HTTP/1.1 " + line + b"\r\nContent-Type: application/json\r\n"
                            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii"))
                 return headers + body, status, {"host": host, "target": target}

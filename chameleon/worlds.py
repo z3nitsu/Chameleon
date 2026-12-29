@@ -86,16 +86,37 @@ class HttpOutage:
         return WorldPlan(json.dumps(data, sort_keys=True, separators=(",", ":")).encode(), 3)
 
 
+def _response_world(value: dict) -> WorldPlan:
+    """Bind HTTPS independently of plain HTTP in a shared response trace."""
+    network = value["network"]
+    https = _validate_http(network["https"])
+    shared = validate_world({
+        **value, "version": 1,
+        "network": {k: v for k, v in network.items() if k != "https"},
+    })
+    if (value["name"] != "custom" or shared.timeout_seconds != 3
+            or network["dns"]["mode"] != "simulated" or not network["http"]["enabled"]
+            or not https["enabled"] or network["latency_ms"] > 250):
+        raise ConfigurationError("Invalid shared response world")
+    resolved = shared.settings()
+    resolved["version"] = 3
+    resolved["network"]["https"] = https
+    return WorldPlan(json.dumps(resolved, sort_keys=True, separators=(",", ":")).encode(), 3)
+
+
 def validate_recorded_world(value: object) -> WorldPlan:
     """Read service-only records without enabling them in general-purpose world execution."""
-    if type(value) is not dict or value.get("version") != 2:
+    if type(value) is not dict or value.get("version") not in (2, 3):
         return validate_world(value)
     try:
-        world = HttpOutage.parse(value["network"]["http"]["outage"]).world()
+        if value["version"] == 3:
+            world = _response_world(value)
+        else:
+            world = HttpOutage.parse(value["network"]["http"]["outage"]).world()
         if json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() != world.canonical_json:
-            raise ConfigurationError("Invalid HTTP outage world")
+            raise ConfigurationError("Noncanonical shared service world")
     except (KeyError, TypeError, ValueError) as exc:
-        raise ConfigurationError("Invalid HTTP outage world") from exc
+        raise ConfigurationError("Invalid recorded service world") from exc
     return world
 
 

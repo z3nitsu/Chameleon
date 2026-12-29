@@ -67,9 +67,9 @@ def standalone_fixture(primary: Path, output: Path, *, reverse_ids: bool = False
 
 
 def shared_fixture(primary: Path, output: Path, *, machines: tuple[str, ...] = ("alpha", "beta"),
-                   group_count: int = 2) -> tuple[str, str]:
+                   group_count: int = 2, independent: bool = False) -> tuple[str, str]:
     """Build independent, simultaneous synthetic HTTPS rosters for browser inspection."""
-    scheduler = PacketScheduler(None)
+    scheduler = None if independent else PacketScheduler(None)
     groups, sessions, comparisons, cohorts = [], [], [], []
     seen = set()
     for number in range(1, group_count + 1):
@@ -78,11 +78,18 @@ def shared_fixture(primary: Path, output: Path, *, machines: tuple[str, ...] = (
                           0, 1, slot == 1 and number == 2)
             for slot, name in enumerate(machines)
         ]
+        if independent:
+            policies = [
+                ServicePolicy("team", name, "a" * 64, 0, 0, 1,
+                              dns_response="nxdomain" if slot == 0 and number == 2 else "address",
+                              http_status=200, https_status=503 if slot == 0 and number == 3 else 200)
+                for slot, name in enumerate(machines)
+            ]
         plans = {}
         for policy in policies:
             raw = journal(b"", run_id="a" * 32, **plan_settings(None, policy, scheduler))["plan.json"]
             plans[policy.machine] = dict(plan=json.loads(raw), plan_sha256=_digest(raw))
-        group = dict(version=2, environment="team", enrollment_sha256=str(number) * 64,
+        group = dict(version=4 if independent else 2, environment="team", enrollment_sha256=str(number) * 64,
                      guest_memory_mib=len(machines) * MEMORY_MIB, machines=plans)
         groups.append(group)
         save(output / f"group-{number:02}.json", group_preview(group))

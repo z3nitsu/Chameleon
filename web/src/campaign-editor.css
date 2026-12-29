@@ -50,6 +50,10 @@
 .schedule-machine input { font-size: 14px; }
 .schedule-machine input:disabled { opacity: .65; }
 .schedule-broken { display: flex; align-items: center; min-height: 35px; gap: 4px; }
+.schedule-independent { display: flex; gap: 6px; align-items: center; font-weight: 550; margin-bottom: 4px; }
+.schedule-services { grid-template-columns: minmax(128px, 1.5fr) repeat(2, minmax(0, 1fr)) minmax(0, 1.4fr); }
+.schedule-services + .schedule-services { border-top: 1px solid var(--line); padding-top: 8px; }
+.schedule-services select { font-size: 14px; }
 .schedule-review { gap: 9px; }
 .schedule-review > strong { font-size: 16px; font-variant-numeric: tabular-nums; }
 .schedule-review h3 { padding-top: 12px; margin-top: 4px; border-top: 1px solid var(--line); }
@@ -60,6 +64,7 @@
 
 @container (max-width: 610px) {
   .schedule-machine { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .schedule-services { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .schedule-machine + .schedule-machine { border-top: 1px solid var(--line); padding-top: 8px; }
 }
 @container (max-width: 440px) {

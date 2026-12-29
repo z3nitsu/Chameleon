@@ -12,10 +12,9 @@ from .operator_files import read_operator_file
 from .shared_campaign_records import check_counts
 
 _FIELDS = {"version", "kind", "repeat"}
-_MACHINE = {"id", "delay_ms", "loss_percent", "seed", "broken"}
 
 
-def _shared_groups(groups: list, repeat: int) -> list[dict]:
+def _shared_groups(groups: list, repeat: int, version: int) -> list[dict]:
     check_counts(groups, repeat)
     normalized = []
     roster = None
@@ -26,11 +25,8 @@ def _shared_groups(groups: list, repeat: int) -> list[dict]:
             raise ConfigurationError("Expected a bounded shared machine roster")
         machines = {}
         for entry in group["machines"]:
-            if type(entry) is not dict or entry.keys() != _MACHINE:
-                raise ConfigurationError("Expected only a machine ID and its network policy")
             # The environment and certificate are supplied later by the private enrollment.
-            policy = ServicePolicy("preview", entry["id"], "0" * 64, entry["delay_ms"], entry["loss_percent"],
-                                   entry["seed"], entry["broken"])
+            policy = ServicePolicy.from_machine("preview", "0" * 64, entry, 4 if version == 2 else 1)
             if policy.machine in machines:
                 raise ConfigurationError("Duplicate machine ID in shared schedule")
             machines[policy.machine] = entry.copy()
@@ -49,16 +45,17 @@ def _shared_groups(groups: list, repeat: int) -> list[dict]:
 
 def validate_schedule(data: dict) -> dict:
     """Normalize machine order, preserving baseline and candidate order."""
-    if (type(data) is not dict or type(data.get("version")) is not int or data["version"] != 1
+    if (type(data) is not dict or type(data.get("version")) is not int or data["version"] not in (1, 2)
             or type(data.get("kind")) is not str):
-        raise ConfigurationError("Expected a version 1 campaign schedule")
-    if data["kind"] == "standalone" and data.keys() == _FIELDS | {"worlds"} and type(data["worlds"]) is list:
+        raise ConfigurationError("Expected a version 1 or 2 campaign schedule")
+    if (data["kind"] == "standalone" and data["version"] == 1 and data.keys() == _FIELDS | {"worlds"}
+            and type(data["worlds"]) is list):
         _schedule(tuple(data["worlds"]), data["repeat"])
         schedule = {**data, "worlds": data["worlds"].copy()}
         sessions = len(schedule["worlds"]) * schedule["repeat"]
         guests = sessions
     elif data["kind"] == "shared" and data.keys() == _FIELDS | {"groups"} and type(data["groups"]) is list:
-        groups = _shared_groups(data["groups"], data["repeat"])
+        groups = _shared_groups(data["groups"], data["repeat"], data["version"])
         schedule = {**data, "groups": groups}
         sessions = len(groups) * schedule["repeat"]
         guests = sessions * len(groups[0]["machines"])

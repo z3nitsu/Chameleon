@@ -240,7 +240,7 @@ export function WorldWorkspace({ client, recordedWorld }: {
       if (request.signal.aborted || pending.current !== request) return;
       if (result.world.version === 1) {
         setDraft(draftFromWorld(result.world));
-      } else if (!recorded || result.world.version !== 2) {
+      } else if (!recorded || (result.world.version !== 2 && result.world.version !== 3)) {
         throw new Error("The editor requires a version 1 world configuration.");
       }
       setActivity({ state: "valid", result, client, recorded });
@@ -305,23 +305,34 @@ export function WorldWorkspace({ client, recordedWorld }: {
       change={(value) => update((current) => ({ ...current, [field]: value }))} />;
   }
 
-  if (recorded && validated?.world.version === 2) {
-    const { first, count } = validated.world.network.http.outage;
-    const affected = count === 1 ? `Request ${first}` : `Requests ${first}–${first + count - 1}`;
+  if (recorded && validated && validated.world.version !== 1) {
+    const { world } = validated;
+    const { network } = world;
+    const outage = "outage" in network.http ? network.http.outage : null;
     return (
       <section className="panel world-workspace" aria-labelledby={title}>
         <div className="section-head world-workspace__head">
           <h2 ref={heading} id={title} tabIndex={-1}>World configuration</h2>
-          <span className="subtle">Schema v2 · Read only</span>
+          <span className="subtle">Schema v{world.version} · Read only</span>
         </div>
         <div className="world-workspace__topology">
-          <h3>Recorded HTTP outage</h3>
-          <p>Only accepted HTTP requests count, starting at 1.</p>
+          <h3>{outage ? "Recorded HTTP outage" : "Recorded service responses"}</h3>
+          {outage && <p>Only accepted HTTP requests count, starting at 1.</p>}
           <dl className="world-workspace__services">
-            {first > 1 && <div><dt>Before the outage</dt><dd>HTTP 200</dd></div>}
-            <div><dt>Outage</dt><dd>{affected} · HTTP 503</dd></div>
-            <div><dt>Recovery</dt><dd>HTTP 200 from request {first + count} onward</dd></div>
-            <div><dt>DNS</dt><dd>Simulated address</dd></div>
+            {outage && <>
+              {outage.first > 1 && <div><dt>Before the outage</dt><dd>HTTP 200</dd></div>}
+              <div><dt>Outage</dt><dd>{outage.count === 1 ? `Request ${outage.first}`
+                : `Requests ${outage.first}–${outage.first + outage.count - 1}`} · HTTP 503</dd></div>
+              <div><dt>Recovery</dt><dd>HTTP 200 from request {outage.first + outage.count} onward</dd></div>
+            </>}
+            <div><dt>DNS</dt><dd>{network.dns.response === "address" ? "Simulated address" : "NXDOMAIN"}</dd></div>
+            {"https" in network && <>
+              <div><dt>HTTP</dt><dd>{network.http.status_code}</dd></div>
+              <div><dt>HTTPS</dt><dd>{network.https.status_code}</dd></div>
+              <div><dt>Response delay</dt><dd>{network.latency_ms} ms</dd></div>
+              <div><dt>Response loss</dt><dd>{network.packet_loss_percent}%</dd></div>
+              {network.loss_seed !== undefined && <div><dt>Loss seed</dt><dd>{network.loss_seed}</dd></div>}
+            </>}
             <div><dt>Internet access</dt><dd>Blocked in configuration</dd></div>
             <div><dt>Timeout</dt><dd>{validated.world.experiment.timeout_seconds} seconds</dd></div>
           </dl>
