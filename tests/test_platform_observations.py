@@ -127,6 +127,9 @@ class PlatformObservationTests(unittest.TestCase):
         selection(secondary, WINDOWS)
         http = http_fixture.ResearchHTTPTests()
         http.api = ResearchAPI(self.root, candidate_root=secondary)
+        for source, collector in (("primary", "application-trace"), ("candidate", "windows-trace")):
+            run, = http.api.list_runs(source=source).to_dict()["runs"]
+            self.assertEqual(run["collectors"], [{"id": collector, "version": "2"}])
         http.root = self.root
         http.server = http._server_without_socket()
         http.host = f"127.0.0.1:{http.server.port}"

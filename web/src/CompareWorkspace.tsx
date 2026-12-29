@@ -6,10 +6,12 @@ import { OfflineWindowsNotice } from "./OfflineWindowsNotice";
 import { downloadReport } from "./downloadReport";
 import { isDigest, SYNTHETIC_COMPARISON_FIXTURE } from "./api";
 import type {
-  ComparisonReport, EvidenceSource, FixtureProfileReport, RecordedWorldSelection, ReportDocument, ResearchClient, RunSummary,
+  ComparisonReport, EvidenceSource, FixtureProfileReport, RecordedWorldSelection, ReportDocument, ResearchClient, RunSummary, VerifiedSavedReport,
 } from "./api";
 import "./compare-workspace.css";
 import { FixtureProfileResults } from "./FixtureProfileResults";
+import { PlatformObservationResults } from "./PlatformObservationResults";
+import type { PlatformObservationReport } from "./platformObservations";
 import type { PinnedEvidenceSelection } from "./RunWorkspace";
 import { FindingEvidenceGraph, findingTimeline, orderedRuns, positionLabel } from "./FindingEvidenceGraph";
 import { RunTimelines, type TimelineFocus } from "./RunTimelines";
@@ -33,7 +35,7 @@ type ResultRun = ComparisonReport["baseline"]["runs"][number];
 type EventReference = Finding["baseline"]["runs"][number]["references"][number];
 type EvidenceHandler = (reference: EventReference) => void;
 type Role = "baseline" | "candidate";
-type ComparisonMode = "strict" | "fixture-profiles";
+type ComparisonMode = VerifiedSavedReport["kind"];
 
 interface WorldGroup {
   hash: string;
@@ -49,6 +51,7 @@ interface Draft {
 type ReadyReport = { candidateSource: EvidenceSource; reopened?: boolean } & (
   | { status: "strict-ready"; document: ReportDocument<ComparisonReport> }
   | { status: "profiles-ready"; document: ReportDocument<FixtureProfileReport> }
+  | { status: "platforms-ready"; document: ReportDocument<PlatformObservationReport> }
 );
 
 type RequestState = { client: ResearchClient; mode: ComparisonMode } & (
@@ -57,8 +60,9 @@ type RequestState = { client: ResearchClient; mode: ComparisonMode } & (
   | ReadyReport
 );
 
-interface ProfileInventory {
+interface ComparisonInventory {
   client: ResearchClient;
+  mode: ComparisonMode;
   runs: RunSummary[];
   cursor: string | null;
   pages: number;
@@ -128,15 +132,25 @@ function worldGroups(runs: RunSummary[]): WorldGroup[] {
   );
 }
 
-function useProfileInventory(client: ResearchClient, source: EvidenceSource, enabled: boolean) {
-  const [inventory, setInventory] = useState<ProfileInventory | null>(null);
+function eligibleRun(run: RunSummary, mode: ComparisonMode, source: EvidenceSource) {
+  if (run.availability !== "sealed") return false;
+  if (mode === "fixture-profiles") return run.fixture_id === "network-smoke";
+  if (mode !== "platform-observations" || run.collectors?.length !== 1) return false;
+  const collector = run.collectors[0];
+  return source === "primary"
+    ? run.fixture_id === "application-guest" && collector?.id === "application-trace"
+    : run.fixture_id === "windows-observations" && collector?.id === "windows-trace" && collector.version === "2";
+}
+
+function useComparisonInventory(client: ResearchClient, source: EvidenceSource, mode: ComparisonMode) {
+  const [inventory, setInventory] = useState<ComparisonInventory | null>(null);
   const pending = useRef<AbortController | null>(null);
 
-  const requestPage = useCallback(async (previous: ProfileInventory | null) => {
+  const requestPage = useCallback(async (previous: ComparisonInventory | null) => {
     if (pending.current || (previous && previous.pages >= MAX_INVENTORY_PAGES)) return;
     const controller = new AbortController();
     pending.current = controller;
-    const current = previous ?? { client, runs: [], cursor: null, pages: 0, loading: false, error: "" };
+    const current = previous ?? { client, mode, runs: [], cursor: null, pages: 0, loading: false, error: "" };
     setInventory({ ...current, loading: true, error: "" });
     try {
       const page = await client.listRuns(current.cursor ?? undefined, controller.signal, source);
@@ -145,10 +159,10 @@ function useProfileInventory(client: ResearchClient, source: EvidenceSource, ena
       }
       const runs = new Map(current.runs.map((run) => [run.experiment_id, run]));
       for (const run of page.runs) {
-        if (run.fixture_id === "network-smoke" && run.availability === "sealed") runs.set(run.experiment_id, run);
+        if (eligibleRun(run, mode, source)) runs.set(run.experiment_id, run);
       }
       if (!controller.signal.aborted) setInventory({
-        client, runs: [...runs.values()], cursor: page.next_cursor, pages: current.pages + 1, loading: false, error: "",
+        client, mode, runs: [...runs.values()], cursor: page.next_cursor, pages: current.pages + 1, loading: false, error: "",
       });
     } catch (error) {
       if (!controller.signal.aborted) setInventory({
@@ -157,10 +171,10 @@ function useProfileInventory(client: ResearchClient, source: EvidenceSource, ena
     } finally {
       if (pending.current === controller) pending.current = null;
     }
-  }, [client, source]);
+  }, [client, mode, source]);
 
   useEffect(() => {
-    if (!enabled) {
+    if (mode === "strict") {
       // Keep the draft's manifest pins, but never offer an old inventory on re-entry.
       setInventory(null);
       return;
@@ -170,15 +184,15 @@ function useProfileInventory(client: ResearchClient, source: EvidenceSource, ena
       pending.current?.abort();
       pending.current = null;
     };
-  }, [enabled, requestPage]);
+  }, [mode, requestPage]);
 
-  const current = inventory?.client === client ? inventory : null;
+  const current = inventory?.client === client && inventory.mode === mode ? inventory : null;
   return { inventory: current, loadMore: () => void requestPage(current) };
 }
 
-function ProfileInventoryControls({ role, inventory, loadMore }: {
+function InventoryControls({ role, inventory, loadMore }: {
   role: Role;
-  inventory: ProfileInventory | null;
+  inventory: ComparisonInventory | null;
   loadMore: () => void;
 }) {
   if (!inventory || inventory.loading) return <p className="subtle" role="status">Loading {role} runs…</p>;
@@ -553,6 +567,19 @@ function matchesCohort(runs: readonly Pick<ResultRun, "experiment_id" | "manifes
   ));
 }
 
+function matchesPlatformMetadata(report: PlatformObservationReport, selected: Record<Role, readonly RunSummary[]>) {
+  return ROLES.every(role => {
+    const cohort = report[role];
+    const inventory = new Map(selected[role].map(run => [run.experiment_id, run]));
+    return cohort.runs.every(run => {
+      const entry = inventory.get(run.experiment_id);
+      return entry && entry.world === cohort.world && entry.world_sha256 === cohort.world_sha256
+        && entry.collectors[0]?.id === cohort.collector.id && entry.collectors[0]?.version === cohort.collector.version
+        && entry.outcome === run.outcome && entry.cleanup === run.cleanup;
+    });
+  });
+}
+
 function matchesStrictMetadata(report: ComparisonReport, selected: Record<Role, readonly RunSummary[]>) {
   return ROLES.every(role => {
     const cohort = report[role];
@@ -793,23 +820,24 @@ export function ComparisonResults({ client, report, candidateSource, onEvidence:
 export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: CompareWorkspaceProps) {
   const [mode, setMode] = useState<ComparisonMode>("strict");
   const [allDrafts, setAllDrafts] = useState<Record<ComparisonMode, Record<Role, Draft>>>(
-    { strict: EMPTY_COHORTS, "fixture-profiles": EMPTY_COHORTS },
+    { strict: EMPTY_COHORTS, "fixture-profiles": EMPTY_COHORTS, "platform-observations": EMPTY_COHORTS },
   );
   const [requestState, setRequestState] = useState<RequestState | null>(null);
   const [savedFile, setSavedFile] = useState<File>();
   const [savedCandidateSource, setSavedCandidateSource] = useState<EvidenceSource>();
   const pending = useRef<AbortController | null>(null);
-  const profiles = mode === "fixture-profiles";
-  const baselineInventory = useProfileInventory(client, "primary", profiles);
-  const candidateInventory = useProfileInventory(client, "candidate", profiles);
+  const descriptive = mode !== "strict";
+  const platforms = mode === "platform-observations";
+  const baselineInventory = useComparisonInventory(client, "primary", mode);
+  const candidateInventory = useComparisonInventory(client, "candidate", mode);
   const strictGroups = useMemo(() => worldGroups(runs), [runs]);
-  const baselineGroups = profiles ? worldGroups(baselineInventory.inventory?.runs ?? []) : strictGroups;
-  const candidateGroups = profiles ? worldGroups(candidateInventory.inventory?.runs ?? []) : strictGroups;
+  const baselineGroups = descriptive ? worldGroups(baselineInventory.inventory?.runs ?? []) : strictGroups;
+  const candidateGroups = descriptive ? worldGroups(candidateInventory.inventory?.runs ?? []) : strictGroups;
   const drafts = allDrafts[mode];
   const chosenGroups = {
     baseline: baselineGroups.find((group) => group.hash === drafts.baseline.world) ?? baselineGroups[0],
     candidate: candidateGroups.find((group) => group.hash === drafts.candidate.world)
-      ?? (profiles ? candidateGroups[0] : candidateGroups[1] ?? candidateGroups[0]),
+      ?? (descriptive ? candidateGroups[0] : candidateGroups[1] ?? candidateGroups[0]),
   };
   const selections = {
     baseline: selectedRuns(chosenGroups.baseline, drafts.baseline),
@@ -818,7 +846,7 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
   const fixtures = new Set([...selections.baseline, ...selections.candidate].flatMap(
     (run) => run.fixture_id ? [run.fixture_id] : []
   ));
-  const fixtureConflict = fixtures.size > 1;
+  const fixtureConflict = !platforms && fixtures.size > 1;
   const current = requestState?.client === client && requestState.mode === mode ? requestState : null;
   const loading = current?.status === "loading";
   const missingSelection = ROLES.some((role) => selections[role].length !== drafts[role].runs.length);
@@ -852,12 +880,15 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
     if (new Set([...baseline, ...candidate]).size !== baseline.length + candidate.length) return;
     const controller = startRequest("compare");
     try {
-      const settled: RequestState = profiles
+      const settled: RequestState = platforms
+        ? { client, mode, status: "platforms-ready", candidateSource: "candidate", document: await client.platformObservations(baseline, candidate, controller.signal) }
+        : mode === "fixture-profiles"
         ? { client, mode, status: "profiles-ready", candidateSource: "candidate", document: await client.fixtureProfiles(baseline, candidate, controller.signal) }
         : { client, mode, status: "strict-ready", candidateSource: "primary", document: await client.compare(baseline, candidate, controller.signal) };
       const report = settled.document.report;
       if (!matchesCohort(report.baseline.runs, selections.baseline) || !matchesCohort(report.candidate.runs, selections.candidate)
-        || (settled.status === "strict-ready" && !matchesStrictMetadata(settled.document.report, selections))) {
+        || (settled.status === "strict-ready" && !matchesStrictMetadata(settled.document.report, selections))
+        || (settled.status === "platforms-ready" && !matchesPlatformMetadata(settled.document.report, selections))) {
         throw new Error("The comparison does not match the selected evidence. Refresh the run inventory and select the runs again.");
       }
       if (!controller.signal.aborted) setRequestState(settled);
@@ -882,6 +913,8 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
       setMode(kind);
       setRequestState(kind === "strict"
         ? { ...selection, status: "strict-ready", document: restored.document }
+        : kind === "platform-observations"
+        ? { ...selection, status: "platforms-ready", document: restored.document }
         : { ...selection, status: "profiles-ready", document: restored.document });
     } catch (error) {
       if (!controller.signal.aborted) setRequestState({
@@ -900,13 +933,16 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
           Comparison mode
           <select aria-label="Comparison mode" value={mode} onChange={(event) => {
             clearRequest();
-            setMode(event.target.value === "fixture-profiles" ? "fixture-profiles" : "strict");
+            const value = event.target.value;
+            setMode(value === "fixture-profiles" || value === "platform-observations" ? value : "strict");
           }}>
             <option value="strict">Strict comparison</option>
             <option value="fixture-profiles">Fixture profiles</option>
+            <option value="platform-observations">Linux and Windows observations</option>
           </select>
         </label>
-        {profiles || strictGroups.length > 0 ? (
+        {platforms && <p>Choose supervised Linux applications as the baseline and offline Windows Sysmon selections as the candidate. Each side is counted separately.</p>}
+        {descriptive || strictGroups.length > 0 ? (
           <form onSubmit={compare} aria-busy={loading}>
             <div className="compare-two-columns">
               {ROLES.map((role) => <CohortSelector key={role} role={role}
@@ -914,7 +950,7 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
                 draft={{ ...drafts[role], runs: selections[role] }}
                 other={selections[role === "baseline" ? "candidate" : "baseline"].map((run) => run.experiment_id)}
                 disabled={loading} onChange={(draft) => update(role, draft)}
-                pagination={profiles && <ProfileInventoryControls role={role}
+                pagination={descriptive && <InventoryControls role={role}
                   {...(role === "baseline" ? baselineInventory : candidateInventory)} />} />)}
             </div>
             <div className="toolbar compare-submit">
@@ -925,7 +961,9 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
                 ? <p className="error" role="status">A selected revision is missing from the loaded inventory. Load more runs or update your selection.</p>
                 : fixtureConflict
                 ? <p className="error" role="status">Choose runs from the same fixture.</p>
-                : <p className="subtle">{profiles
+                : <p className="subtle">{platforms
+                  ? "Keep the application, collector, deployment and world fixed within each platform."
+                  : mode === "fixture-profiles"
                   ? "Choose distinct network-smoke runs with one world, deployment, and collector policy per cohort."
                   : "Use distinct runs and one effective world per cohort."}</p>}
             </div>
@@ -956,7 +994,7 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
         </form>
         {current?.status === "loading" && current.action === "open" && <p role="status">Verifying saved report…</p>}
         {current?.status === "error" && <p className="error" role="alert">{current.message}</p>}
-        {(current?.status === "strict-ready" || current?.status === "profiles-ready") && current.reopened &&
+        {current && "reopened" in current && current.reopened &&
           <p role="status">Saved report verified.</p>}
       </section>
       {current?.status === "strict-ready" && <ComparisonResults client={client} report={current.document.report}
@@ -964,6 +1002,9 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
       {current?.status === "profiles-ready" && <FixtureProfileResults client={client} report={current.document.report}
         candidateSource={current.candidateSource} onEvidence={onEvidence} onOpenWorld={onOpenWorld}
         onExport={() => downloadReport(current.document, "fixture-profiles")} />}
+      {current?.status === "platforms-ready" && <PlatformObservationResults report={current.document.report}
+        candidateSource={current.candidateSource} onEvidence={onEvidence}
+        onExport={() => downloadReport(current.document, "platform-observations")} />}
     </div>
   );
 }

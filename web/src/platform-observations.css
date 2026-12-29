@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.platform-observations {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.platform-observations p { margin: 0; }
+.platform-observations h4 + p { margin-block: 6px; }
+.platform-observations details { margin-block-end: 12px; }
+.platform-observations summary { cursor: pointer; }
+.platform-observations dd { margin: 2px 0 8px; }
+.platform-observations .data-table { table-layout: fixed; }
+.platform-observations .data-table span { display: block; font-weight: 400; }
+.platform-observations .data-table th[scope="rowgroup"] { background: var(--compare-selected); }
+
+@media (max-width: 480px) {
+  .platform-observations .data-table :is(th, td) { padding: 6px 4px; }
+}

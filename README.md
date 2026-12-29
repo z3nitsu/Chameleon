@@ -34,6 +34,8 @@ With the [workspace assets](docs/RESEARCH.md#browser-workspace) installed or bui
 
 With **v0.7.0 stable**, you can run the [offline comparison demo](#start-without-a-vm) in PowerShell. **This v0.8 development checkout** also supports importing [Windows JSON Lines traces](docs/EVIDENCE.md#import-windows-observations-for-comparison) and [selected Sysmon XML records](docs/EVIDENCE.md#import-selected-sysmon-xml-records) for offline comparison. Windows operators can also test the [saved EVTX reader](docs/EVIDENCE.md#read-a-saved-sysmon-evtx-archive-on-windows). [Preview the import](docs/EVIDENCE.md#preview-a-windows-import) to inspect operation counts and source bytes before writing a bundle.
 
+To [review Linux and Windows observations together](docs/COMPARISON.md#linux-and-windows-observations), choose **Linux and Windows observations** in the workspace's Compare view. Each platform has separate counts and links to its original records. Missing records remain unknown.
+
 From PowerShell at the checkout root, use Python 3.12 or later with SQLite support. Generate and verify a synthetic comparison in a fresh directory. The last command shows the Windows trace import options on `develop`. These commands run offline without starting a VM.
 
 ```powershell

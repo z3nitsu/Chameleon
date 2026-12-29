@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { startupReport, type StartupReport } from './startupEvidence';
 import { matchesCampaignIndex } from './campaignIndex';
+import { isPlatformObservationReport, type PlatformObservationReport } from './platformObservations';
 import { validComparisonFindings, validHttpOutage, validOutageWorld, validServiceWorld } from './comparisonFindings';
 import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
 import { appendFilePage, FILE_PAGE_SIZE, type FileActivity, type FileActivityPage } from './fileActivity';
@@ -16,6 +17,7 @@ export interface RunSummary {
   experiment_id: string;
   availability: 'sealed' | 'unavailable';
   fixture_id: string | null;
+  collectors: { id: string; version: string }[];
   world: string | null;
   world_sha256: string | null;
   started_at: string | null;
@@ -831,7 +833,9 @@ export interface ReportDocument<T> {
 export type VerifiedSavedReport = { candidateSource: EvidenceSource } & (
   | { kind: 'strict'; document: ReportDocument<ComparisonReport> }
   | { kind: 'fixture-profiles'; document: ReportDocument<FixtureProfileReport> }
+  | { kind: 'platform-observations'; document: ReportDocument<PlatformObservationReport> }
 );
+type SavedReport = VerifiedSavedReport['document']['report'];
 
 export interface BrokerIsolationControl {
   case: string;
@@ -1300,7 +1304,7 @@ function isBrokerMeasurement(row: BrokerMeasurement, runIds: ReadonlySet<string>
     && isBrokerMeasurementReference(wait.max_reference, row.experiment_id));
 }
 
-function isComparisonReport(report: ComparisonReport | FixtureProfileReport | undefined): report is ComparisonReport {
+function isComparisonReport(report: SavedReport | undefined): report is ComparisonReport {
   if (!report || typeof report !== 'object' || !('normalization_version' in report)
     || !validComparisonFindings(report)) return false;
   if (report.schema_version === 1) return true;
@@ -2419,6 +2423,14 @@ export class ResearchClient {
     return this.requestReport('/fixture-profiles', signal, { baseline, candidate });
   }
 
+  async platformObservations(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<PlatformObservationReport>> {
+    const result = await this.requestReport<PlatformObservationReport>('/platform-observations', signal, { baseline, candidate });
+    if (!isPlatformObservationReport(result.report)) {
+      throw new ResearchError('response', 'The platform observation report is inconsistent.');
+    }
+    return result;
+  }
+
   async verifyWorldStudy(plan: Blob, pin: string, source: EvidenceSource, signal?: AbortSignal,
     requireResourceIntervals = false): Promise<ReportDocument<unknown>> {
     if (typeof requireResourceIntervals !== 'boolean') {
@@ -2455,16 +2467,19 @@ export class ResearchClient {
     signal?.throwIfAborted();
     const verified = decodeJsonBytes(verifiedBytes, decodeReport) as {
       kind?: unknown; report_sha256?: unknown; candidate_source?: unknown;
-      report?: ComparisonReport | FixtureProfileReport;
+      report?: SavedReport;
     } | null;
     const kind = verified?.kind;
-    const source = candidateSource ?? (kind === 'fixture-profiles' ? 'candidate' : 'primary');
+    const source = candidateSource ?? (kind === 'strict' ? 'primary' : 'candidate');
     const report = verified?.report;
     if (verified?.report_sha256 === sha256 && verified.candidate_source === source) {
       if (kind === 'strict' && isComparisonReport(report)) {
         return { kind, candidateSource: source, document: { report, file, sha256 } };
       }
       if (kind === 'fixture-profiles' && report?.schema_version === 1 && 'scope' in report && report.scope === 'descriptive-fixture-profiles') {
+        return { kind, candidateSource: source, document: { report, file, sha256 } };
+      }
+      if (kind === 'platform-observations' && isPlatformObservationReport(report)) {
         return { kind, candidateSource: source, document: { report, file, sha256 } };
       }
     }

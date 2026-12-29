@@ -101,6 +101,7 @@ class RunSummary:
     replay_of: str | None = None
     manifest_sha256: str | None = None
     replay_source_manifest_sha256: str | None = None
+    collectors: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def _sealed(cls, manifest: EvidenceManifest) -> RunSummary:
@@ -123,6 +124,7 @@ class RunSummary:
             replay_of=cast(str | None, metadata["replay_of"]),
             manifest_sha256=manifest.sha256,
             replay_source_manifest_sha256=manifest.run.replay_source_manifest_sha256,
+            collectors=manifest.run.collectors,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -143,6 +145,7 @@ class RunSummary:
             "replay_of": self.replay_of,
             "manifest_sha256": self.manifest_sha256,
             "replay_source_manifest_sha256": self.replay_source_manifest_sha256,
+            "collectors": [{"id": key, "version": version} for key, version in self.collectors],
         }
 
 

@@ -1933,7 +1933,7 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
   function reportRoute(request) {
     const url = new URL(request.url());
     if (request.method() === 'POST' && url.origin === session.origin &&
-        ['/api/v1/compare', '/api/v1/fixture-profiles'].includes(url.pathname)) return url.pathname;
+        ['/api/v1/compare', '/api/v1/fixture-profiles', '/api/v1/platform-observations'].includes(url.pathname)) return url.pathname;
   }
   page.on('request', request => {
     const path = reportRoute(request);
@@ -1964,7 +1964,7 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
     assert.match(stale.manifest_sha256, /^[0-9a-f]{64}$/);
     assert.notEqual(stale.manifest_sha256, original.manifest_sha256);
     assert.equal(await comparison.getByRole('alert').filter({ hasText: message }).innerText(), message);
-    assert.equal(await comparison.getByRole('heading', { name: /^(Findings|Fixture profile results)$/ }).count(), 0);
+    assert.equal(await comparison.getByRole('heading', { name: /^(Findings|Fixture profile results|Platform observations)$/ }).count(), 0);
     assert.equal(await exportReport.count(), 0);
 
     const retried = await compareReport(path);
@@ -3634,6 +3634,87 @@ sys.stdout.buffer.write(canonical_json(result.to_dict()))
   assert.equal(demoSample.payload.status_code, 503);
   await demoNotice.waitFor();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  const linuxRun = '001a'.repeat(8);
+  const windowsRun = '001b'.repeat(8);
+  const nonSysmon = '001c'.repeat(8);
+  const platforms = spawnSync(python, ['-B', '-c', `
+import sys
+from pathlib import Path
+sys.path.insert(0, 'tests')
+from test_application_console_v2 import console
+from test_application_trace import write_bundle
+from test_platform_observations import selection
+from test_windows_comparison import sources
+from test_windows_bundle import digest
+from chameleon.windows_bundle import import_windows_trace
+primary, secondary = map(Path, sys.argv[1:3])
+write_bundle(primary, console(b"delete 9007199254740993 61", finish=b"9007199254740994 0 0 partial"), run_id=sys.argv[3])
+selection(secondary, sys.argv[4])
+context, trace = sources(sys.argv[5])
+import_windows_trace(secondary, context, trace, context_sha256=digest(context))
+`, primaryRoot, candidateRoot, linuxRun, windowsRun, nonSysmon], { ...pythonOptions, timeout: 15000 });
+  assert.equal(platforms.status, 0, platforms.error?.message ?? platforms.stderr?.toString('utf8'));
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  await compareMode.selectOption('platform-observations');
+  await baseline.getByRole('checkbox', { name: new RegExp(linuxRun) }).check();
+  await candidate.getByRole('checkbox', { name: new RegExp(windowsRun) }).check();
+  assert.equal(await candidate.getByRole('checkbox', { name: new RegExp(nonSysmon) }).count(), 0);
+  const platformRoute = '/api/v1/platform-observations';
+  for (const change of [
+    report => { report.candidate.summary['root-exit'].observed_runs++; },
+    report => { report.baseline.runs[0].observations['root-start'].example.experiment_id = windowsRun; },
+    report => { report.baseline.runs[0].observations['file-removal'].example.raw_ref.offset = 0; },
+    report => { report.candidate.runs[0].observations['root-start'].example.source_sequence = 2 ** 53; },
+  ]) {
+    await page.route(url => url.origin === session.origin && url.pathname === platformRoute, async route => {
+      const response = await route.fetch();
+      const report = JSON.parse(await response.text(), (_, value, context) =>
+        typeof value === 'number' && !Number.isSafeInteger(value) ? JSON.rawJSON(context.source) : value);
+      change(report);
+      await route.fulfill({ response, body: JSON.stringify(report) });
+    }, { times: 1 });
+    await compareReport(platformRoute);
+    await comparison.getByRole('alert').filter({ hasText: 'The platform observation report is inconsistent.' }).waitFor();
+    assert.equal(await exportReport.count(), 0);
+  }
+  const platformBytes = await compareAfterPinMismatch(platformRoute, 'candidate');
+  assert.ok(platformBytes.includes('9007199254740993'));
+  const platformTable = comparison.getByRole('table', { name: 'Observed runs by platform' });
+  await platformTable.getByRole('row').filter({ hasText: 'File removal' }).getByText('1 unknown').waitFor();
+  const linuxTable = comparison.getByRole('table', { name: 'Linux observations by run' });
+  const windowsTable = comparison.getByRole('table', { name: 'Windows observations by run' });
+  await linuxTable.getByText('Coverage partial', { exact: true }).waitFor();
+  assert.equal(await windowsTable.getByText('Coverage unavailable', { exact: true }).count(), 2);
+  await page.setViewportSize({ width: 390, height: 850 });
+  await comparison.locator('summary').filter({ hasText: 'Recorded SHA-256 digests' }).first().click();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await page.setViewportSize({ width: 1400, height: 950 });
+  await assertReportExport(platformBytes, 'chameleon-platform-observations');
+  await compareMode.selectOption('fixture-profiles');
+  await exportReport.waitFor({ state: 'hidden' });
+  const platformReport = await verifiedSavedReport(await submitSavedReport('platforms.json', platformBytes),
+    platformBytes, 'platform-observations', 'candidate');
+  assert.equal(await compareMode.inputValue(), 'platform-observations');
+  await assertReportExport(platformBytes, 'chameleon-platform-observations');
+  for (const [table, source, group, operation, artifact, root] of [
+    [windowsTable, 'candidate', platformReport.candidate, 'root-start', 'windows-trace', candidateRoot],
+    [linuxTable, 'primary', platformReport.baseline, 'file-removal', 'application-console', primaryRoot],
+  ]) {
+    const run = group.runs[0];
+    const { event_id: eventId, raw_ref: ref } = run.observations[operation].example;
+    const raw = page.waitForResponse(response => new URL(response.url()).pathname ===
+      `/api/v1/runs/${run.experiment_id}/events/${eventId}/raw`);
+    await table.getByRole('button', { name: 'Open ' + eventId, exact: true }).click();
+    const response = await raw;
+    assert.equal(response.status(), 200);
+    const params = new URL(response.url()).searchParams;
+    assert.equal(params.get('source'), source);
+    assert.equal(params.get('manifest_sha256'), run.manifest_sha256);
+    const original = await readFile(join(root, run.experiment_id, 'artifact-' + artifact + '.raw'));
+    assert.deepEqual(Buffer.from((await response.json()).data, 'base64'), original.subarray(ref.offset, ref.offset + ref.length));
+    await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  }
+  assert.deepEqual(reportPosts, requestedReports);
   assert.deepEqual(errors, []);
   await nav.getByRole('button', { name: 'Campaigns', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect a campaign' }).waitFor();
