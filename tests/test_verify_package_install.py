@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile, ZipInfo
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 from chameleon.__main__ import main as cli_main
 from chameleon.worlds import load_world
@@ -24,6 +24,7 @@ from tools import verify_package_install as verify
 _VERSION = tomllib.loads((verify._ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 _DIST = f"chameleon_research-{_VERSION}.dist-info"
 _WHEEL = f"chameleon_research-{_VERSION}-py3-none-any.whl"
+_CORE_ZIP = f"chameleon-{_VERSION}-core.zip"
 _RECORD = f"{_DIST}/RECORD"
 _LICENSE = (verify._ROOT / "LICENSE").read_bytes()
 _NOTICE = (verify._ROOT / "web/licenses/react-MIT.txt").read_bytes()
@@ -75,6 +76,14 @@ def _wheel(members, *, record=None, linked=None):
             else:
                 archive.writestr(name, data)
         archive.writestr(_RECORD, _record(members) if record is None else record)
+    return raw.getvalue()
+
+
+def _core_zip(wheel, *, names=(_WHEEL,), compression=ZIP_STORED):
+    raw = BytesIO()
+    with ZipFile(raw, "w", compression=compression) as archive:
+        for name in names:
+            archive.writestr(name, wheel)
     return raw.getvalue()
 
 
@@ -350,6 +359,109 @@ class VerifyPackageInstallTests(unittest.TestCase):
                 self.assertTrue(err.getvalue().strip())
                 self.assertNotIn(str(wheel.parent), err.getvalue())
                 self.assertFalse(target.exists())
+
+    def test_core_zip_reports_outer_and_inner_digests_without_extraction(self):
+        wheel, _ = self.archive_fixture()
+        path = wheel.with_name(_CORE_ZIP)
+        raw = _wheel(_members())
+        digest = sha256(raw).hexdigest()
+        for compression in (ZIP_STORED, ZIP_DEFLATED):
+            with self.subTest(compression=compression), patch.object(ZipFile, "_extract_member", side_effect=AssertionError):
+                bundle = _core_zip(raw, compression=compression)
+                path.write_bytes(bundle)
+                pin = sha256(bundle).hexdigest()
+                expected = {
+                    "ok": True, "scope": "verified-local-wheel-archive", "variant": "core",
+                    "distribution": "chameleon-research", "version": _VERSION, "core_zip_sha256": pin,
+                    "wheel_sha256": digest, "wheel_sha256_pinned": False, "runtime_verified": False,
+                    "module_count": len(_MODULES),
+                }
+                report = verify.verify_package_install(path, archive_only=True, core_zip_sha256=pin)
+                self.assertEqual(report, expected)
+                args = [str(path), "--archive-only", "--core-zip-sha256", pin, "--wheel-sha256", digest]
+                with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    self.assertEqual(verify.main(args), 0)
+                self.assertEqual(err.getvalue(), "")
+                self.assertEqual(json.loads(out.getvalue()), expected | {"wheel_sha256_pinned": True})
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_core_zip_requires_matching_outer_pin_before_parsing(self):
+        wheel, _ = self.archive_fixture()
+        path = wheel.with_name(_CORE_ZIP)
+        raw = _wheel(_members())
+        bundle = _core_zip(raw)
+        path.write_bytes(bundle)
+        stale = sha256(_core_zip(raw, compression=ZIP_DEFLATED)).hexdigest()
+        with patch.object(verify, "ZipFile", side_effect=AssertionError("Unverified ZIP opened")):
+            for pin in (None, "", "A" * 64, "0" * 63, 0, b"0" * 64, stale, sha256(raw).hexdigest()):
+                with self.subTest(pin=pin), self.assertRaises(verify.PackageVerificationError):
+                    verify.verify_package_install(
+                        path, archive_only=True, core_zip_sha256=pin, wheel_sha256=sha256(raw).hexdigest(),
+                    )
+
+    def test_core_zip_refuses_wrong_names_duplicates_links_and_unsupported_compression(self):
+        wheel, _ = self.archive_fixture()
+        path = wheel.with_name(_CORE_ZIP)
+        raw = _wheel(_members())
+        linked = ZipInfo(_WHEEL)
+        linked.create_system = 3
+        linked.external_attr = (stat.S_IFLNK | 0o777) << 16
+        with self.assertWarns(UserWarning):
+            duplicate = _core_zip(raw, names=(_WHEEL, _WHEEL))
+        for label, selected, bundle in (
+            ("outer name", path.with_name("other.zip"), _core_zip(raw)),
+            ("empty", path, _core_zip(raw, names=())),
+            ("inner name", path, _core_zip(raw, names=("other.whl",))),
+            ("nested", path, _core_zip(raw, names=("dist/" + _WHEEL,))),
+            ("extra", path, _core_zip(raw, names=(_WHEEL, "extra"))),
+            ("duplicate", path, duplicate),
+            ("symlink", path, _core_zip(raw, names=(linked,))),
+            ("compression", path, _core_zip(raw, compression=ZIP_BZIP2)),
+        ):
+            with self.subTest(case=label), self.assertRaises(verify.PackageVerificationError):
+                selected.write_bytes(bundle)
+                verify.verify_package_install(selected, archive_only=True, core_zip_sha256=sha256(bundle).hexdigest())
+
+    def test_core_zip_rejects_oversized_declared_wheel_before_reading_member(self):
+        wheel, _ = self.archive_fixture()
+        path = wheel.with_name(_CORE_ZIP)
+        bundle = bytearray(_core_zip(_wheel(_members()), compression=ZIP_DEFLATED))
+        # Set the uncompressed size in both the local header and the central directory.
+        size = (verify._MAX_WHEEL_BYTES + 1).to_bytes(4, "little")
+        central = bundle.rindex(b"PK\x01\x02")
+        bundle[22:26] = bundle[central + 24:central + 28] = size
+        path.write_bytes(bundle)
+        with patch.object(ZipFile, "read", side_effect=AssertionError("Oversized member read")):
+            with self.assertRaises(verify.PackageVerificationError):
+                verify.verify_package_install(path, archive_only=True, core_zip_sha256=sha256(bundle).hexdigest())
+
+    def test_core_zip_enforces_inner_pin_variant_and_checkout(self):
+        wheel, _ = self.archive_fixture()
+        path = wheel.with_name(_CORE_ZIP)
+        raw = _wheel(_members())
+        bundle = _core_zip(raw)
+        path.write_bytes(bundle)
+        pin = sha256(bundle).hexdigest()
+        options = ["--core-zip-sha256", pin]
+        for extra in (options, ["--workspace"], ["--wheel-sha256", pin], ["--wheel-sha256", "invalid"]):
+            with self.subTest(extra=extra), redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                self.assertEqual(verify.main([str(path), "--archive-only", *options, *extra]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertTrue(err.getvalue().strip())
+                self.assertNotIn(str(path.parent), err.getvalue())
+        for members, workspace in (
+            (_members(workspace=True), True),
+            (_members(workspace=True), False),
+            (_members() | {"chameleon/__main__.py": b"# changed"}, False),
+        ):
+            changed = _wheel(members)
+            bundle = _core_zip(changed)
+            path.write_bytes(bundle)
+            with self.subTest(workspace=workspace, count=len(members)), self.assertRaises(verify.PackageVerificationError):
+                verify.verify_package_install(
+                    path, archive_only=True, workspace=workspace, core_zip_sha256=sha256(bundle).hexdigest(),
+                    wheel_sha256=sha256(changed).hexdigest(),
+                )
 
     def test_application_control_refusal_keeps_launcher_check_mandatory_and_hides_paths(self):
         directory = Path("private-marker#!")

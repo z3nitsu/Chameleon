@@ -9,6 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from zipfile import ZipFile
 
 from chameleon.evidence_manifest import canonical_json
 from tools.build_package import build_package
@@ -69,13 +70,22 @@ class PackageTransitionTests(unittest.TestCase):
 
         wheel = build_package(self.root)
         pin = sha256(wheel.read_bytes()).hexdigest()
-        receipt = verify_package_install(wheel, wheel_sha256=pin, install_venv=current)
+        version = wheel.name.split("-")[1]
+        core = self.root / f"chameleon-{version}-core.zip"
+        with ZipFile(core, "x") as container:
+            container.write(wheel, wheel.name)
+        outer = sha256(core.read_bytes()).hexdigest()
+        receipt = verify_package_install(core, core_zip_sha256=outer, install_venv=current)
+        self.assertEqual(receipt["core_zip_sha256"], outer)
+        self.assertEqual(receipt["wheel_sha256"], pin)
+        self.assertIs(receipt["wheel_sha256_pinned"], False)
         self.assertIs(receipt["runtime_verified"], True)
         new = current / _SCRIPTS / f"chameleon{_SUFFIX}"
         for environment in (previous, current):
             self.run_command(environment / _SCRIPTS / f"python{_SUFFIX}", *pip, "check")
         self.run_command(new, "check-install", "--venv", previous, "--wheel-sha256", pin, refusal=True)
         self.run_command(new, "check-install", "--venv", current, "--wheel-sha256", _PREVIOUS_SHA256, refusal=True)
+        self.run_command(new, "check-install", "--venv", current, "--wheel-sha256", outer, refusal=True)
 
         for launcher in (old, new, old, new):
             self.assertEqual(sha256(old.read_bytes()).hexdigest(), old_launcher)

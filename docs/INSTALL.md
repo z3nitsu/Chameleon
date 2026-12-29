@@ -34,7 +34,7 @@ python -B -m tools.verify_release $Download --version $ChameleonVersion `
 
 Require exit code zero and a receipt with `scope` equal to `signed-release-assets`. Preserve the receipt and keep the files unchanged. The verifier limits each asset to 32 MiB. It checks the signature and each file without extracting archives or running their contents. A missing signature, wrong key, wrong version, extra file or failed verifier stops the check. There is no unsigned fallback.
 
-Use the source digest in `assets` for the [extraction check](#prepare-a-source-archive) and the workspace wheel digest for the [installation check](#install-and-verify). The core digest covers the ZIP. If using the inner wheel, obtain it from the verified ZIP and verify the wheel separately against the matching checkout. The signature does not establish freshness or runtime compatibility. See the [trust assumptions](THREAT_MODEL.md#assets-and-trust-boundaries).
+Use the source digest in `assets` for the [extraction check](#prepare-a-source-archive), the workspace wheel digest for the [installation check](#install-and-verify) or the ZIP digest for [core installation](#install-from-a-core-zip). The signature does not establish freshness or runtime compatibility. See the [trust assumptions](THREAT_MODEL.md#assets-and-trust-boundaries).
 
 ## Prepare a source archive
 
@@ -89,6 +89,26 @@ python -B -m tools.verify_package_install "$wheel" --workspace --wheel-sha256 "$
 
 The receipt reports `wheel_sha256_pinned` as true when the independent digest was supplied and matched. A digest calculated only from a newly received file cannot establish its origin.
 
+### Install from a core ZIP
+
+For a release download named `chameleon-VERSION-core.zip`, use the matching reviewed checkout and the independently verified digest of the entire ZIP. Set `CORE_ZIP` to the download path. You can check the contents without unpacking the ZIP or installing the wheel.
+
+```sh
+python -B -m tools.verify_package_install "$CORE_ZIP" --archive-only \
+  --core-zip-sha256 "$EXPECTED_CORE_ZIP_SHA256"
+```
+
+To retain a new installation, choose an unused absolute destination as described in [Keep a verified installation](#keep-a-verified-installation).
+
+```sh
+python -B -m tools.verify_package_install "$CORE_ZIP" \
+  --core-zip-sha256 "$EXPECTED_CORE_ZIP_SHA256" --install-venv "$NEW_VENV"
+```
+
+The verifier checks the ZIP digest before parsing the container. It accepts a ZIP up to 32 MiB with one stored or deflated core wheel up to 16 MiB at its root. Only that wheel's verified bytes go to the installer. The original directory stays unchanged. Omit `--workspace` for this variant.
+
+Keep both digests. `core_zip_sha256` identifies the download. Use `wheel_sha256` for [runtime checks](#check-the-running-installation). If you also supply an independent digest for the inner wheel with `--wheel-sha256`, both must match. Only that additional check sets `wheel_sha256_pinned` to true.
+
 ### Verify a wheel without installing it
 
 To inspect a wheel before approving installation, use the matching reviewed checkout and an independently retained digest. Omit `--workspace` for a core wheel.
@@ -118,7 +138,7 @@ If the verifier reports Windows Application Control error 4551, the host policy 
 
 ### Keep a verified installation
 
-Use `--install-venv` to retain the exact installation that passed the checks. This requires `--wheel-sha256`. For your own trusted local build, set `EXPECTED_WHEEL_SHA256` to the `wheel_sha256` in the initial verification receipt. For any supplied wheel use an independently trusted digest. The installer reads the original wheel once and installs from its verified private copy.
+Use `--install-venv` to retain the exact installation that passed the checks. This requires `--wheel-sha256` for a standalone wheel or `--core-zip-sha256` for a [core ZIP](#install-from-a-core-zip). For your own trusted local build, set `EXPECTED_WHEEL_SHA256` to the `wheel_sha256` in the initial verification receipt. For any supplied wheel use an independently trusted digest. The installer reads the original file once and installs from its verified private copy.
 
 Choose an unused path outside the checkout under an existing directory you own and control. On Linux the parent must deny group and other writes. Use a direct path without linked directories. The example assumes the absolute wheel and checkout paths saved above. Omit `--workspace` for the core wheel.
 
@@ -184,7 +204,7 @@ Keep the working environment at its original path. Stop the workspace and wait f
 
 4. Require identical report digests and run identities at every step. Check a private copy of each compatible study before directing new work to the new executable. To roll back, stop new work, finish cleanup with the version that owns it and select the original executable again. Preserve any evidence the older version cannot read. Never rewrite it for compatibility.
 
-To reproduce the automated trial, use a reviewed Git checkout with the [build dependencies](#build-a-local-wheel). Set `CHAMELEON_V070_WHEEL` to the local path of the original [v0.7.0 workspace wheel](https://github.com/z3nitsu/Chameleon/releases/tag/v0.7.0). The test checks its exact published SHA-256 before installation and builds the current core wheel offline.
+To reproduce the automated trial, use a reviewed Git checkout with the [build dependencies](#build-a-local-wheel). Set `CHAMELEON_V070_WHEEL` to the local path of the original [v0.7.0 workspace wheel](https://github.com/z3nitsu/Chameleon/releases/tag/v0.7.0). The test checks its exact published SHA-256 before installation, builds the current core wheel offline and installs it from a digest-pinned ZIP. The installed CLI must recognize the inner wheel digest and reject the ZIP digest as a runtime identity.
 
 ```sh
 export CHAMELEON_V070_WHEEL="/path/to/chameleon_research-0.7.0-py3-none-any.whl"

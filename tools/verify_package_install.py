@@ -22,7 +22,7 @@ import sys
 import sysconfig
 from tempfile import TemporaryDirectory, gettempdir
 import tomllib
-from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 from zlib import error as ZlibError
 
 from chameleon.worlds import load_world
@@ -52,11 +52,11 @@ class PackageVerificationError(ValueError):
     """The selected wheel did not pass the offline acceptance check."""
 
 
-def _read_wheel(path: Path) -> bytes:
+def _read_wheel(path: Path, *, limit: int = _MAX_WHEEL_BYTES) -> bytes:
     before = path.lstat()
     if (
         not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not _unlinked(before)
-        or path.resolve(strict=True) != path or not 0 < before.st_size <= _MAX_WHEEL_BYTES
+        or path.resolve(strict=True) != path or not 0 < before.st_size <= limit
     ):
         raise PackageVerificationError("The wheel must be a bounded regular file at its original path")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -64,13 +64,36 @@ def _read_wheel(path: Path) -> bytes:
         opened = os.fstat(stream.fileno())
         if _file_identity(opened) != _file_identity(before):
             raise PackageVerificationError("The wheel changed while opening")
-        raw = stream.read(_MAX_WHEEL_BYTES + 1)
+        raw = stream.read(limit + 1)
         if (
             len(raw) != opened.st_size or _file_snapshot(os.fstat(stream.fileno())) != _file_snapshot(opened)
             or _file_snapshot(path.lstat()) != _file_snapshot(before)
         ):
             raise PackageVerificationError("The wheel changed while reading")
         return raw
+
+
+def _regular_member(info: ZipInfo, limit: int) -> bool:
+    return (
+        info.filename == info.orig_filename and stat.S_IFMT(info.external_attr >> 16) in (0, stat.S_IFREG)
+        and not info.external_attr & 0x10 and not info.flag_bits & 1
+        and info.compress_type in (ZIP_STORED, ZIP_DEFLATED) and info.file_size <= limit
+    )
+
+
+def _core_wheel(path: Path, pin: str, name: str) -> bytes:
+    """Read the sole wheel from a verified release ZIP without extracting any paths."""
+    raw = _read_wheel(path, limit=32 * 1024 * 1024)
+    if sha256(raw).hexdigest() != pin:
+        raise PackageVerificationError("The core ZIP does not match the recorded SHA-256")
+    with ZipFile(BytesIO(raw)) as archive:
+        members = archive.infolist()
+        if len(members) != 1 or members[0].filename != name or not _regular_member(members[0], _MAX_WHEEL_BYTES):
+            raise PackageVerificationError("The core ZIP must contain only the current Chameleon wheel at its root")
+        wheel = archive.read(members[0])
+        if not wheel or len(wheel) != members[0].file_size:
+            raise PackageVerificationError("The core ZIP contains an empty or incomplete wheel")
+        return wheel
 
 
 def _check_headers(
@@ -114,12 +137,9 @@ def _verify_archive(
         for info in members:
             name = info.filename
             if (
-                name != info.orig_filename or name.casefold() in known_names
+                not _regular_member(info, _MAX_MEMBER_BYTES) or name.casefold() in known_names
                 or (name not in required and name != f"{dist}/top_level.txt")
                 or Path(name).stem.lower() in _WINDOWS_DEVICE_NAMES
-                or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
-                or info.external_attr & 0x10 or info.flag_bits & 1
-                or info.compress_type not in (ZIP_STORED, ZIP_DEFLATED) or info.file_size > _MAX_MEMBER_BYTES
             ):
                 raise PackageVerificationError("The wheel contains an unsafe, unexpected or oversized archive member")
             known_names.add(name.casefold())
@@ -334,24 +354,34 @@ def _reserve_venv(destination: Path) -> tuple[int, int]:
 
 def verify_package_install(
     wheel: Path, *, workspace: bool = False, wheel_sha256: str | None = None, install_venv: Path | None = None,
-    archive_only: bool = False,
+    archive_only: bool = False, core_zip_sha256: str | None = None,
 ) -> dict[str, object]:
     """Verify one wheel snapshot and, by default, test it in a fresh environment."""
     if type(archive_only) is not bool:
         raise PackageVerificationError("Archive-only verification requires an explicit boolean")
     if archive_only and install_venv is not None:
         raise PackageVerificationError("Cannot combine --archive-only with --install-venv")
-    if install_venv is not None and wheel_sha256 is None:
-        raise PackageVerificationError("A retained installation requires --wheel-sha256")
+    if install_venv is not None and wheel_sha256 is None and core_zip_sha256 is None:
+        raise PackageVerificationError("A retained installation requires --wheel-sha256 or --core-zip-sha256")
     if wheel_sha256 is not None and (type(wheel_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", wheel_sha256)):
         raise PackageVerificationError("Supply the wheel SHA-256 as 64 lowercase hexadecimal characters")
+    if core_zip_sha256 is not None:
+        if workspace:
+            raise PackageVerificationError("Cannot combine --workspace with a core ZIP")
+        if type(core_zip_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", core_zip_sha256):
+            raise PackageVerificationError("Supply the core ZIP SHA-256 as 64 lowercase hexadecimal characters")
     try:
         project = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
         distribution, version = project["name"], project["version"]
         name = f"{distribution.replace('-', '_')}-{version}-py3-none-any.whl"
-        if wheel.name != name:
-            raise PackageVerificationError("Select the current Chameleon py3-none-any wheel")
-        raw = _read_wheel(wheel.absolute())
+        if core_zip_sha256 is not None:
+            if wheel.name != f"chameleon-{version}-core.zip":
+                raise PackageVerificationError("Select the current Chameleon core ZIP")
+            raw = _core_wheel(wheel.absolute(), core_zip_sha256, name)
+        else:
+            if wheel.name != name:
+                raise PackageVerificationError("Select the current Chameleon py3-none-any wheel")
+            raw = _read_wheel(wheel.absolute())
         digest = sha256(raw).hexdigest()
         if wheel_sha256 is not None and digest != wheel_sha256:
             raise PackageVerificationError("The selected wheel does not match the recorded SHA-256")
@@ -365,6 +395,8 @@ def verify_package_install(
         }
         if workspace_assets is not None:
             report["workspace_assets_sha256"] = {key: value.hex() for key, value in workspace_assets.items()}
+        if core_zip_sha256 is not None:
+            report["core_zip_sha256"] = core_zip_sha256
         if archive_only:
             return report | {
                 "scope": "verified-local-wheel-archive", "runtime_verified": False, "module_count": len(modules),
@@ -434,20 +466,23 @@ def verify_package_install(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("wheel", type=Path, help="Operator-reviewed local wheel built with tools.build_package")
+    parser.add_argument("wheel", type=Path, help="Reviewed local wheel or digest-pinned core ZIP")
     parser.add_argument("--archive-only", action="count", default=0,
                         help="Check the archive against the checkout without installing it or testing its runtime")
     parser.add_argument("--wheel-sha256", action="append", help="Require the independently recorded SHA-256 of the complete wheel")
+    parser.add_argument("--core-zip-sha256", action="append",
+                        help="Read one wheel from the current core ZIP after checking the entire ZIP digest")
     parser.add_argument("--install-venv", type=Path, action="append",
-                        help="Retain the verified installation at a new path outside the checkout (requires --wheel-sha256)")
+                        help="Retain the verified installation outside the checkout (requires a wheel or core ZIP digest)")
     parser.add_argument("--workspace", action="store_true", help="Match the three built workspace assets in web/dist")
     args = parser.parse_args(argv)
     try:
         if args.archive_only > 1:
             raise PackageVerificationError("Supply --archive-only at most once")
-        if any(values and len(values) != 1 for values in (args.install_venv, args.wheel_sha256)):
-            raise PackageVerificationError("Supply the wheel digest and installation destination at most once")
+        if any(values and len(values) != 1 for values in (args.install_venv, args.wheel_sha256, args.core_zip_sha256)):
+            raise PackageVerificationError("Supply each digest and installation destination at most once")
         result = verify_package_install(args.wheel, workspace=args.workspace, archive_only=bool(args.archive_only),
+                                        core_zip_sha256=args.core_zip_sha256[0] if args.core_zip_sha256 else None,
                                         wheel_sha256=args.wheel_sha256[0] if args.wheel_sha256 else None,
                                         install_venv=args.install_venv[0] if args.install_venv else None)
     except PackageVerificationError as exc:
