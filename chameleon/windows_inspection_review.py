@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Check a completed paused inspection against independently retained digests."""
+"""Diagnose private paused-inspection records or verify a confirmed result."""
 
 from contextlib import ExitStack
 from hashlib import sha256
@@ -31,13 +31,16 @@ def _digest(value: object) -> None:
     _require(isinstance(value, str) and boot._SHA256.fullmatch(value) is not None)
 
 
-def _inventory(directory: int) -> None:
+def _inventory(directory: int) -> tuple[str, ...]:
     remaining = set(_NAMES)
     with os.scandir(directory) as entries:
         for entry in entries:
             _require(entry.name in remaining)
             remaining.remove(entry.name)
-    _require(not remaining)
+    # Only a nonempty prefix of the publication order can describe a stopped writer.
+    names = tuple(name for name in _NAMES if name not in remaining)
+    _require(bool(names) and names == _NAMES[:len(names)])
+    return names
 
 
 def _read(
@@ -78,19 +81,21 @@ def _guard(raw: bytes, role: str, run_id: str, claim: str) -> _Guard:
     return _Guard(boot_id, pid, ticks, arguments)
 
 
-def _verify(records: dict[str, bytes], binding: dict, result_sha256: str) -> None:
-    result = records["result.json"]
-    _require(sha256(result).hexdigest() == result_sha256)
+def _check_records(records: dict[str, bytes], binding: dict) -> None:
     _require(records["claim.json"] == canonical_json({**binding, "kind": "windows-paused-claim"}))
-    tpm, qemu = (
-        _guard(records[role + ".json"], role, binding["run_id"], binding["claim_sha256"])
-        for role in ("swtpm", "qemu")
-    )
+    if "swtpm.json" not in records:
+        return
+    tpm = _guard(records["swtpm.json"], "swtpm", binding["run_id"], binding["claim_sha256"])
+    if "qemu.json" not in records:
+        return
+    qemu = _guard(records["qemu.json"], "qemu", binding["run_id"], binding["claim_sha256"])
     # Both direct children coexist during the second live check. Start times
     # can coincide at the resolution of the kernel tick counter.
     _require(tpm.boot_id == qemu.boot_id and tpm.pid != qemu.pid
              and tpm.ticks <= qemu.ticks and tpm.arguments != qemu.arguments)
-    _require(result == canonical_json({
+    if "result.json" not in records:
+        return
+    _require(records["result.json"] == canonical_json({
         **binding, "kind": "windows-paused-inspection", "status": "prelaunch",
         "records_sha256": {name: sha256(records[name]).hexdigest() for name in _NAMES[:-1]},
         "resumed": False, "quit_acknowledged": True, "qemu_exit": 0, "swtpm_exit": 0,
@@ -98,15 +103,13 @@ def _verify(records: dict[str, bytes], binding: dict, result_sha256: str) -> Non
     }))
 
 
-def verify_paused_inspection(
+def _review(
     journal: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
-    claim_sha256: str, result_sha256: str, provider_sha256: str | None = None,
-) -> dict[str, object]:
-    """Verify historical consistency only. Never inspect processes or change reservations."""
+    claim_sha256: str, provider_sha256: str | None, result_sha256: str | None,
+) -> tuple[dict, tuple[str, ...]]:
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     _validate_claim(run_id, snapshot_sha256)
     _digest(claim_sha256)
-    _digest(result_sha256)
     import fcntl
 
     try:
@@ -116,8 +119,12 @@ def verify_paused_inspection(
             root = chain[-1]
             _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
             fcntl.flock(root.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            _inventory(root.fd)
-            opened = {name: _read(stack, root, name, flags) for name in _NAMES}
+            names = _inventory(root.fd)
+            if result_sha256 is not None:
+                _require(names == _NAMES)
+            opened = {name: _read(stack, root, name, flags) for name in names}
+            if result_sha256 is not None:
+                _require(sha256(opened["result.json"][1]).hexdigest() == result_sha256)
             claim = decode_json_object(opened["claim.json"][1])
             version, provider = claim["qemu_version"], claim["provider_kind"]
             _require(type(version) is list and len(version) == 3
@@ -132,13 +139,44 @@ def verify_paused_inspection(
                 _digest(provider_sha256)
                 _require(provider == "supervised")
                 binding.update(schema_version=2, provider_sha256=provider_sha256)
-            _verify({name: raw for name, (_, raw) in opened.items()}, binding, result_sha256)
+            _check_records({name: raw for name, (_, raw) in opened.items()}, binding)
             for name, (item, _) in opened.items():
                 item.check(root.fd, name)
-            _inventory(root.fd)
+            _require(_inventory(root.fd) == names)
             boot._check_chain(chain)
     except (boot.BootArtifactError, OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
         raise ConfigurationError(_ERROR) from None
+    return binding, names
+
+
+def diagnose_paused_inspection(
+    journal: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
+    claim_sha256: str, provider_sha256: str | None = None,
+) -> dict[str, object]:
+    """Report the visible prefix only. A published result can predate a failed final check."""
+    binding, names = _review(
+        journal, deployment, deployment_sha256, snapshot_sha256, run_id,
+        claim_sha256=claim_sha256, provider_sha256=provider_sha256, result_sha256=None,
+    )
+    return {
+        "schema_version": 1, "action": "diagnose-paused-inspection", "ok": True,
+        "observed_records": list(names), "provider_kind": binding["provider_kind"],
+        "outcome": "unconfirmed", "requires_investigation": True, "records_verified": False,
+        "retirement_verified": False, "containment_verified": False,
+        "reusable": False, "execution_allowed": False, "guest_started": False,
+    }
+
+
+def verify_paused_inspection(
+    journal: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
+    claim_sha256: str, result_sha256: str, provider_sha256: str | None = None,
+) -> dict[str, object]:
+    """Verify historical consistency only. Never inspect processes or change reservations."""
+    _digest(result_sha256)
+    binding, _ = _review(
+        journal, deployment, deployment_sha256, snapshot_sha256, run_id,
+        claim_sha256=claim_sha256, provider_sha256=provider_sha256, result_sha256=result_sha256,
+    )
     return {
         **binding, "action": "verify-paused-inspection", "result_sha256": result_sha256,
         "ok": True, "records_verified": True, "retirement_verified": False, "containment_verified": False,

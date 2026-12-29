@@ -425,6 +425,28 @@ Version 2 supervised records require the independent digest from [the executable
 
 The reader requires exactly four private records. It rejects an active writer, incomplete or altered records, inconsistent process identities and any result that describes a resumed guest. `records_verified: true` confirms consistency with the supplied pins. Check `provider_kind` to distinguish scripted runs. The command reads no guest disks or process tables and leaves reservations unchanged. It cannot establish containment, current shutdown or custody of the expected digests. If the controller never returned a confirmed receipt, keep the copy and reservation out of service pending an independent investigation.
 
+### Diagnose an interrupted Windows inspection
+
+If the controller stopped without a confirmed return, keep the machine reserved and preserve the entire private journal. After independently confirming that the writer has stopped, supply the original claim digest retained at preflight and the same deployment, snapshot and provider pins used for verification.
+
+```sh
+chameleon windows diagnose-paused-inspection "$JOURNAL" --run-id "$RUN_ID" \
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --snapshot-sha256 "$SNAPSHOT_SHA256" --claim-sha256 "$CLAIM_SHA256" \
+  --provider-sha256 "$PROVIDER_SHA256"
+```
+
+Omit `--provider-sha256` only for version 1. The reader requires `claim.json` followed by zero or more records in publication order, without gaps. It checks every file present and rejects unexpected, malformed or inconsistent records. Preserve a failed journal as found. Never delete a damaged record to obtain a shorter report.
+
+| Last entry in `observed_records` | What the record describes |
+| --- | --- |
+| `claim.json` | The controller recorded the restore claim. |
+| `swtpm.json` | The controller recorded intent to release the software TPM guard. |
+| `qemu.json` | The controller recorded intent to release the QEMU guard. |
+| `result.json` | A terminal record was visible. Final confirmation might still have failed. |
+
+Exit 0 means only that the diagnostic read succeeded. Even with all four files, `outcome` stays `unconfirmed` and `requires_investigation` stays true. A missing record cannot prove a process was absent. Check external supervision evidence for both children and all descendants. The command never signals a process or retires a reservation. Only [verification with an independently confirmed result digest](#verify-a-paused-inspection-journal) can check the complete journal against that digest.
+
 ### Check a consumed restore after a paused inspection
 
 After a paused hardware inspection, independently confirm that QEMU and the software TPM have exited. To compare the consumed copy with its original cold snapshot, run the following as the same unprivileged Linux operator. Supply the run ID from the controller journal and the original deployment and snapshot pins.

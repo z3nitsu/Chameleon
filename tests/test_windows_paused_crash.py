@@ -13,12 +13,20 @@ from time import monotonic, sleep
 import traceback
 import unittest
 
+from chameleon.windows_inspection_review import diagnose_paused_inspection
 import test_windows_paused_inspection as paused
 
 
-def _controller(case):
+def _controller(case, receipt):
     signal.alarm(12)
+    preflight = case.host.preflight
     check = case.host.verify_live
+
+    def retain_claim(plan, budget):
+        case.assertIs(preflight(plan, budget), True)
+        case.assertEqual(os.write(receipt, plan.claim_sha256.encode("ascii")), 64)
+        os.close(receipt)
+        return True
 
     def crash_after_inventory(plan, qemu_pid, tpm_pid, budget):
         case.assertIs(check(plan, qemu_pid, tpm_pid, budget), True)
@@ -29,6 +37,7 @@ def _controller(case):
             os.kill(os.getpid(), signal.SIGKILL)
         return True
 
+    case.host.preflight = retain_claim
     case.host.verify_live = crash_after_inventory
     case.inspect()
     case.fail("Inspection returned without the second live check")
@@ -59,16 +68,23 @@ def _run_isolated():
     case = paused.WindowsPausedInspectionTests()
     try:
         case.prepare()
+        reader, writer = os.pipe()
         controller = os.fork()
         if controller == 0:
             try:
-                _controller(case)
+                os.close(reader)
+                _controller(case, writer)
             except BaseException:
                 traceback.print_exc()
             finally:
                 os._exit(1)
 
-        exits = _wait_for_family()
+        os.close(writer)
+        try:
+            exits = _wait_for_family()
+            retained = os.read(reader, 65).decode("ascii")
+        finally:
+            os.close(reader)
         case.assertEqual(exits.pop(controller), -signal.SIGKILL)
         case.assertEqual(case.host.commands(), [
             "qmp_capabilities", "query-status", *paused.inventory(), "query-status", "query-status",
@@ -78,6 +94,13 @@ def _run_isolated():
         marker = f.state / paused.restored.MARKER
         record = marker.read_bytes()
         pin = sha256(record).hexdigest()
+        case.assertEqual(pin, retained)
+        diagnosis = diagnose_paused_inspection(
+            str(case.journal), f.plan, f.pin, f.snapshot, "paused-test", claim_sha256=retained,
+        )
+        case.assertEqual(diagnosis["observed_records"], ["claim.json", "swtpm.json", "qemu.json"])
+        case.assertEqual(diagnosis["outcome"], "unconfirmed")
+        case.assertFalse(diagnosis["records_verified"])
         case.assertEqual(case.active.read_bytes(), record)
         case.assertEqual(json.loads((case.journal / "claim.json").read_bytes())["claim_sha256"], pin)
         # The QMP script exits 25 only on EOF without quit. Its TPM peer exits 0 on EOF.

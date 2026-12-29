@@ -192,6 +192,13 @@ def main(argv: list[str] | None = None) -> int:
                     args.destination, args.deployment, args.deployment_sha256, media=args.media,
                     uefi_code=args.uefi_code, uefi_vars=args.uefi_vars,
                 )
+            elif args.action == "diagnose-paused-inspection":
+                from .windows_inspection_review import diagnose_paused_inspection
+
+                output = diagnose_paused_inspection(
+                    args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
+                    claim_sha256=args.claim_sha256, provider_sha256=args.provider_sha256,
+                )
             elif args.action == "verify-paused-inspection":
                 from .windows_inspection_review import verify_paused_inspection
 

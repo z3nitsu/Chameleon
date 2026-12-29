@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Review surviving inspection records without certifying a result or releasing a machine."""
+
+import json
+import os
+import sys
+import unittest
+
+from chameleon.evidence_manifest import canonical_json
+from test_windows_deployment import invoke, replace
+import test_windows_inspection_review as review
+
+
+ACTION = "diagnose-paused-inspection"
+ORDER = ["claim.json", "swtpm.json", "qemu.json", "result.json"]
+
+
+class DiagnosisSyntaxTests(unittest.TestCase):
+    def test_diagnosis_requires_unique_input_pins_and_forbids_result_pin(self):
+        args = [ACTION, "private-journal", "--deployment", "private-plan", "--run-id", "private-run",
+                "--deployment-sha256", "a" * 64, "--snapshot-sha256", "b" * 64, "--claim-sha256", "c" * 64]
+        for index in range(2, len(args), 2):
+            with self.subTest(flag=args[index]):
+                invoke(*args[:index], *args[index + 2:], expected=2)
+                invoke(*args, *args[index:index + 2], expected=2)
+        invoke(*args, "--result-sha256", "d" * 64, expected=2)
+        invoke(*args, "--provider-sha256", "e" * 64, "--provider-sha256", "f" * 64, expected=2)
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
+class WindowsInspectionDiagnosisTests(unittest.TestCase):
+    def setUp(self):
+        self.case = review.WindowsInspectionReviewTests()
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.journal = self.case.journal
+        self.args = [ACTION, *self.case.args[1:self.case.args.index("--result-sha256")]]
+
+    def diagnose(self, count, *, provider=None):
+        before = self.case.snapshot()
+        flags = [] if provider is None else ["--provider-sha256", provider]
+        result = invoke(*self.args, *flags)
+        self.assertEqual(self.case.snapshot(), before)
+        expected = {
+            "schema_version": 1, "ok": True, "action": ACTION, "observed_records": ORDER[:count],
+            "provider_kind": "scripted" if provider is None else "supervised",
+            "outcome": "unconfirmed", "requires_investigation": True, "records_verified": False,
+            "containment_verified": False, "retirement_verified": False, "reusable": False,
+            "execution_allowed": False, "guest_started": False,
+        }
+        self.assertEqual(canonical_json(result), canonical_json(expected))
+
+    def test_each_nonempty_prefix_remains_unconfirmed_even_with_a_terminal_record(self):
+        for count in range(4, 0, -1):
+            with self.subTest(count=count):
+                self.diagnose(count)
+                invoke(*self.case.args, expected=0 if count == 4 else 1)
+            (self.journal / ORDER[count - 1]).unlink()
+        invoke(*self.args, expected=1)
+
+    def test_gaps_and_invalid_tail_cannot_fall_back_to_a_shorter_prefix(self):
+        for name in ORDER[:-1]:
+            with self.subTest(gap=name):
+                path = self.journal / name
+                saved = path.rename(self.journal.parent / name)
+                invoke(*self.args, expected=1)
+                saved.rename(path)
+        for name, changes in (("result.json", {"resumed": True}), ("qemu.json", {"role": "swtpm"}),
+                              ("swtpm.json", None)):
+            with self.subTest(tail=name):
+                path = self.journal / name
+                raw = path.read_bytes()
+                path.write_bytes(raw + b"\n" if changes is None else canonical_json(json.loads(raw) | changes))
+                invoke(*self.args, expected=1)
+                path.unlink()
+
+    def test_claim_only_still_requires_external_pins_and_an_idle_writer(self):
+        import fcntl
+
+        for name in ORDER[1:]:
+            (self.journal / name).unlink()
+        before = self.case.snapshot()
+        for flag in ("--deployment-sha256", "--snapshot-sha256", "--claim-sha256", "--run-id"):
+            with self.subTest(flag=flag):
+                invoke(*replace(self.args, flag, "other-run" if flag == "--run-id" else "0" * 64), expected=1)
+        fd = os.open(self.journal, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            invoke(*self.args, expected=1)
+        finally:
+            os.close(fd)
+        self.assertEqual(self.case.snapshot(), before)
+        self.diagnose(1)
+
+    def test_supervised_v2_requires_the_reviewed_provider_even_without_a_result(self):
+        provider = "b" * 64
+        (self.journal / "result.json").unlink()
+        invoke(*self.args, "--provider-sha256", provider, expected=1)
+        path = self.journal / "claim.json"
+        claim = json.loads(path.read_bytes())
+        claim.update(schema_version=2, provider_kind="supervised", provider_sha256=provider)
+        path.write_bytes(canonical_json(claim))
+        invoke(*self.args, expected=1)
+        invoke(*self.args, "--provider-sha256", "a" * 64, expected=1)
+        self.diagnose(3, provider=provider)

@@ -195,23 +195,29 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     review.add_argument("source", help="Private directory containing the four completed inspection records")
     review.add_argument("--result-sha256", action=_Once, required=True,
                         help="Independent result digest from the confirmed controller return")
-    review.add_argument("--provider-sha256", action=_Once,
-                        help="Required for v2 records, from independent verify-inspection-provider output")
+    diagnosis = operations.add_parser(
+        "diagnose-paused-inspection", allow_abbrev=False,
+        help="List consistent records in a stopped Windows inspection journal without confirming the outcome",
+    )
+    diagnosis.add_argument("source", help="Private journal directory after the controller has stopped")
+    for command in (review, diagnosis):
+        command.add_argument("--provider-sha256", action=_Once,
+                             help="Required for v2 records, from independent verify-inspection-provider output")
     retire = operations.add_parser(
         "retire-claimed-restore", allow_abbrev=False,
         help="Archive a Windows reservation after an unchanged paused inspection and confirmed shutdown",
     )
     retire.add_argument("--registry", type=Path, action=_Once, required=True, help="Shared private Windows reservation root")
-    for command in (review, retire):
+    for command in (review, diagnosis, retire):
         command.add_argument("--claim-sha256", action=_Once, required=True, help="Independent digest of the original provider claim")
     retire.add_argument("--confirm-processes-retired", action=_Once, nargs=0, required=True,
                         help="Confirm independent verification that QEMU and swtpm have exited")
     for command in (claimed, retire):
         command.add_argument("source", help="Powered-off, previously claimed restore directory")
-    for command in (claimed, retire, review):
+    for command in (claimed, retire, review, diagnosis):
         command.add_argument("--run-id", action=_Once, required=True, help="Independently recorded claim run ID")
         command.add_argument("--snapshot-sha256", action=_Once, required=True, help="Independently retained v2 snapshot digest")
-    for command in (verify, prepare, claimed, retire, review):
+    for command in (verify, prepare, claimed, retire, review, diagnosis):
         command.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private plan-deployment receipt")
         command.add_argument("--deployment-sha256", action=_Once, required=True, help="Independently retained deployment digest")
     for option, description in _WINDOWS_INPUTS.items():
