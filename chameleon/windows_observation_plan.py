@@ -151,3 +151,38 @@ def read_observation_plan(path: Path, expected_sha256: str) -> dict:
     except (KeyError, TypeError, ValueError, RecursionError):
         raise EvidenceError("Invalid Windows observation plan or independent digest mismatch") from None
     return rebuilt["plan"]
+
+
+def check_planned_import(
+    context: bytes, context_sha256: str, *, archive: bool, study_plan: tuple[Path, str],
+    application: tuple[Path, str], invocation: tuple[Path, str],
+) -> dict[str, object]:
+    """Check the original context before opening a trace, rendering an archive or sealing a run."""
+    from .windows_bundle import _context, check_sysmon_application
+    from .windows_sysmon import validate_selection_context
+    from .windows_trace import read_windows_invocation
+
+    plan = read_observation_plan(*study_plan)
+    data, run, _ = _context(context, context_sha256, archive=archive)
+    if data["schema_version"] != 2:
+        raise EvidenceError("A planned Windows study requires Sysmon observations")
+    if run.experiment_id in plan["control_ids"]:
+        condition = "control"
+    elif run.experiment_id in plan["changed_ids"]:
+        condition = "changed"
+    else:
+        raise EvidenceError("Trial is outside the Windows study plan")
+    inputs = plan["inputs"]
+    if (
+        data["lab"] != plan["lab"] or run.to_dict()["world_sha256"] != plan["world_sha256"]
+        or application[1] != inputs["application_sha256"] or invocation[1] != inputs[condition + "_invocation_sha256"]
+    ):
+        raise EvidenceError("Windows trial environment or launch differs from the study plan")
+    computer, _ = validate_selection_context(data)
+    launch = read_windows_invocation(application[1], *invocation)
+    if computer_digest(_setting(computer, launch, condition)[0]) != inputs["computer_sha256"]:
+        raise EvidenceError("Recorded computer differs from the Windows study plan")
+    check = check_sysmon_application(run, *application)
+    if check["application"]["subsystem"] != "console":
+        raise EvidenceError("The Windows observation fixture requires a console application")
+    return {"application_check": check, "study_check": {"plan_sha256": study_plan[1], "condition": condition}}

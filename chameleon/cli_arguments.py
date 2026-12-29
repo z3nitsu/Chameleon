@@ -882,8 +882,9 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     study.add_argument("root", type=Path, help="Private evidence root for both cohorts")
     study.add_argument("--comparison", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
                        help="Saved strict comparison with at least two controls and one changed trial")
-    study.add_argument("--study-plan", action=_Once, nargs=2, metavar=("PATH", "SHA256"),
-                       help="Require the recorded Windows study plan and its independently retained plan_sha256")
+    for operation in (ingest, preview, study):
+        operation.add_argument("--study-plan", action=_Once, nargs=2, metavar=("PATH", "SHA256"),
+                               help="Require the recorded Windows study plan and its independently retained plan_sha256")
     _study_invocations(study)
     for operation in (review, study):
         operation.add_argument("--user-sid-sha256", action=_Once, required=True,

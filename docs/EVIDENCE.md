@@ -228,6 +228,18 @@ Use the [Blackout world](../examples/blackout.v1.json). The command checks the d
 
 Retain `plan_sha256` separately before collection. It covers the canonical JSON of `plan`, including the sorted IDs for each condition. ID order carries no timing information. Use the exact `plan.lab` and `plan.world` objects in every [Sysmon context](#import-selected-sysmon-xml-records). The baseline digest covers the whole cold snapshot. The shared binding includes the deployment, provider, collector, account, application and both invocation digests. It also includes the digest of the UTF-8 computer name, lowercased only for all-ASCII names. Keep the receipt private.
 
+For each trial, add `--study-plan study.json "$PLAN_SHA256"` to both [preview](#preview-a-windows-import) and import. Supply `--windows-application` and `--windows-invocation` with their respective paths and digests. For example, preview a control from a mixed export with
+
+```sh
+chameleon evidence preview-windows-import context.json source.xml \
+  --context-sha256 "$CONTEXT_SHA256" --select-process \
+  --study-plan study.json "$PLAN_SHA256" \
+  --windows-application "$APPLICATION" "$APPLICATION_SHA256" \
+  --windows-invocation control.json "$CONTROL_SHA256"
+```
+
+The experiment ID selects the expected condition. A different lab, effective world, computer, application or invocation fails before import. For a changed trial, use the corresponding changed invocation and its digest. Check `study_check.condition` and `study_check.plan_sha256` on each receipt. These checks also work with single-process XML and, on Windows, `--saved-evtx`. They leave the stored artifacts and partial coverage unchanged. Retain the plan separately for [review of the complete study](#review-repeated-windows-observation-trials).
+
 ### Review a Windows observation trial
 
 Use this offline review after importing the [Windows observation fixture](../fixtures/README.md#windows-observation-control) as a version 2 Sysmon bundle. Keep a separate manifest digest and [invocation record](#verify-a-windows-invocation) for each trial. Use the independently reviewed console executable. Obtain the disposable account's SID from the guest provisioning record. Set `USER_SID_SHA256` to the SHA-256 of the exact ASCII SID without whitespace, a byte order mark or a line ending. Do not take the expected SID from the trace being checked.

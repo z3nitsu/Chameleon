@@ -903,7 +903,7 @@ def main(argv: list[str] | None = None) -> int:
                         application=_pinned_input(args.windows_application),
                         control=_pinned_input(args.control_invocation), changed=_pinned_input(args.changed_invocation),
                         user_sid_sha256=args.user_sid_sha256,
-                        study_plan=None if args.study_plan is None else _pinned_input(args.study_plan),
+                        study_plan=_optional_pin(args.study_plan),
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
@@ -930,7 +930,7 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     output = {"ok": True, **find_windows_processes(
                         args.trace, args.trace_sha256, args.computer, Path(path), pin, archive=args.saved_evtx is True,
-                        invocation=_invocation_input(args.windows_invocation),
+                        invocation=_optional_pin(args.windows_invocation),
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
@@ -1303,7 +1303,7 @@ def _pinned_input(option: list[str]) -> tuple[Path, str]:
     return Path(path), expected
 
 
-def _invocation_input(option: list[str] | None) -> tuple[Path, str] | None:
+def _optional_pin(option: list[str] | None) -> tuple[Path, str] | None:
     return None if option is None else _pinned_input(option)
 
 
@@ -1316,13 +1316,23 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
     from .windows_bundle import preview_windows_import, seal_windows_import, select_source
     from .windows_trace import MAX_TRACE_BYTES
 
-    if args.windows_invocation and not args.windows_application:
+    invocation = _optional_pin(args.windows_invocation)
+    if invocation is not None and args.windows_application is None:
         raise ConfigurationError("A Windows invocation check requires --windows-application")
     context = read_local_input(args.context, limit=MAX_CONFIG_BYTES, label="Windows context")
     pin = args.context_sha256
     selection = {}
     try:
-        if args.windows_application is not None:
+        if args.study_plan is not None:
+            from .windows_observation_plan import check_planned_import
+
+            if args.windows_application is None or invocation is None:
+                raise ConfigurationError("A Windows study import requires --windows-application and --windows-invocation")
+            selection.update(check_planned_import(
+                context, pin, archive=args.saved_evtx is True, study_plan=_pinned_input(args.study_plan),
+                application=_pinned_input(args.windows_application), invocation=invocation,
+            ))
+        elif args.windows_application is not None:
             from .windows_bundle import check_import_application
 
             source_path, expected = args.windows_application
@@ -1337,7 +1347,6 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
             selection["trace_sha256"] = sha256(trace).hexdigest()
         else:
             trace = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
-        invocation = _invocation_input(args.windows_invocation)
         if args.action == "preview-windows-import":
             preview = preview_windows_import(
                 context, trace, context_sha256=pin, sequence=args.sequence, invocation=invocation,
