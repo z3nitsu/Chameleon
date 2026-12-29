@@ -95,6 +95,15 @@ jobs:
           test_windows_observation_review test_windows_observation_study test_windows_comparison_identity
           test_windows_invocation test_windows_source_link
           test_windows_inbound test_windows_sysmon test_windows_comparison test_windows_process_lookup
+      - name: Verify paused Windows restores and journals with scripted children
+        if: runner.os == 'Linux'
+        env:
+          PYTHONPATH: tests
+        run: |
+          test "$(id -u)" -ne 0
+          python -B -m unittest \
+            test_windows_machine_reservation test_windows_restored_files \
+            test_windows_paused_inspection test_windows_paused_crash test_windows_inspection_review
       - name: Verify detached release signatures with disposable keys
         env:
           PYTHONPATH: tests
