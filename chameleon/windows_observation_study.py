@@ -8,6 +8,7 @@ from .comparison import MAX_REPORT_BYTES
 from .comparison_verification import ReportVerificationError, _parse_saved_report, _read_report, _reproduce
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .windows_observation import _BASE, _CHANGE, _review_trial
+from .windows_observation_plan import computer_digest, read_observation_plan
 
 
 _OPERATIONS = _BASE + _CHANGE + ("process-exit", "loopback-inbound", "unresolved-attempt")
@@ -17,11 +18,18 @@ _LIMIT = "Windows observation study exceeds the report byte limit"
 def review_study(
     root: Path, *, comparison: tuple[Path, str], application: tuple[Path, str],
     control: tuple[Path, str], changed: tuple[Path, str], user_sid_sha256: str,
+    study_plan: tuple[Path, str] | None = None,
 ) -> dict[str, object]:
     """Count trials with a recorded operation. Missing observations cannot establish absence."""
     if any(not isinstance(pin, str) or not _SHA256.fullmatch(pin)
            for pin in (comparison[1], application[1], control[1], changed[1], user_sid_sha256)):
         raise EvidenceError("Invalid Windows study digest")
+    plan = None if study_plan is None else read_observation_plan(*study_plan)
+    if plan is not None:
+        inputs = plan["inputs"]
+        if (inputs["application_sha256"] != application[1] or inputs["user_sid_sha256"] != user_sid_sha256
+                or inputs["control_invocation_sha256"] != control[1] or inputs["changed_invocation_sha256"] != changed[1]):
+            raise EvidenceError("Application, account or invocation differs from the Windows study plan")
     try:
         saved = _parse_saved_report(_read_report(comparison[0]))
         pins = saved.verification
@@ -29,12 +37,21 @@ def review_study(
             raise EvidenceError("The Windows study comparison differs from the pinned digest")
         if pins.kind != "strict" or len(pins.baseline) < 2:
             raise EvidenceError("Use a strict comparison with at least two Windows controls and one changed trial")
+        if plan is not None and (
+            [run.experiment_id for run in pins.baseline] != plan["control_ids"]
+            or [run.experiment_id for run in pins.candidate] != plan["changed_ids"]
+        ):
+            raise EvidenceError("Control or changed trials differ from the Windows study plan")
         report = _reproduce(saved, root, None).for_analysis()
     except ReportVerificationError as exc:
         raise EvidenceError(str(exc)) from exc
     world = cast(dict, report["baseline"])["world_sha256"]
     if world != cast(dict, report["candidate"])["world_sha256"]:
         raise EvidenceError("Keep the same world for Windows control and changed trials")
+    if plan is not None and (
+        world != plan["world_sha256"] or cast(dict, report["comparison_identity"])["lab"] != plan["lab"]
+    ):
+        raise EvidenceError("World or lab identity differs from the Windows study plan")
 
     settings = set()
     statuses = set()
@@ -50,6 +67,8 @@ def review_study(
                 condition=condition, user_sid_sha256=user_sid_sha256,
             )
             settings.add(trial.setting)
+            if plan is not None and computer_digest(trial.setting[0]) != plan["inputs"]["computer_sha256"]:
+                raise EvidenceError("Recorded computer differs from the Windows study plan")
             if len(settings) != 1:
                 raise EvidenceError("Keep the same computer, image, directory and command quoting across the study")
             remaining -= len(canonical_json(trial.receipt))
@@ -72,6 +91,8 @@ def review_study(
             "Distinct process selections cannot establish independent executions or a causal effect.",
         ],
     }
+    if study_plan is not None:
+        result.update(schema_version=2, plan_sha256=study_plan[1])
     if len(canonical_json({"ok": True, **result})) + 1 > MAX_REPORT_BYTES:
         raise EvidenceError(_LIMIT)
     return result

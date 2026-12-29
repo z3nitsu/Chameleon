@@ -16,9 +16,11 @@ from chameleon.evidence_manifest import canonical_json
 from chameleon.research_api import ResearchAPI
 from chameleon.windows_bundle import import_windows_trace
 from chameleon.windows_observation import review_observation
+from chameleon.windows_observation_plan import _receipt
 from chameleon.worlds import load_world
 from test_windows_application import pe_image
 from test_windows_bundle import digest
+from test_windows_deployment import VM_UUID
 from test_windows_observation import CHANGED, CONTROL, FOLDER, SID
 from test_windows_observation_review import IMAGE, KEY, UDP, event
 from test_windows_sysmon import GUID, sysmon_context, sysmon_trace
@@ -30,8 +32,26 @@ FIRST, SECOND, CHANGE = "11" * 16, "22" * 16, "33" * 16
 SID_PIN = digest(SID.encode("ascii"))
 
 
+def study_receipt(**changes):
+    """Use only portable synthetic inputs to test the reader on both platforms."""
+    pin = digest(pe_image(3))
+    inputs = {
+        "deployment_sha256": "ab" * 32, "provider_sha256": "cd" * 32, "collector_sha256": "ef" * 32,
+        "collector_config_sha256": "12" * 32, "application_sha256": pin, "user_sid_sha256": SID_PIN,
+        "computer_sha256": digest(b"lab.example"),
+    }
+    for condition in ("control", "changed"):
+        raw = line(dict(schema_version=1, application_sha256=pin, image=IMAGE,
+                        command_line=f'"{IMAGE}" --{condition}', current_directory=FOLDER + "\\"))
+        inputs[condition + "_invocation_sha256"] = digest(raw)
+    values = dict(vm_uuid=VM_UUID, snapshot_name="frozen", snapshot_sha256="af" * 32, inputs=inputs,
+                  world=load_world(ROOT / "examples/blackout.v1.json").settings(),
+                  control_ids=[FIRST, SECOND], changed_ids=[CHANGE])
+    return _receipt(**(values | changes))
+
+
 def prepare_study(root, *, controls=(SECOND, FIRST), candidates=(CHANGE,), edits=None, computer="lab.EXAMPLE",
-                  control_computer="LAB.example", other_world=False, quoted=True, drive="C"):
+                  control_computer="LAB.example", other_world=False, quoted=True, drive="C", lab=None, world=None):
     """Seal distinct launches, save a strict comparison and retain independent review receipts."""
     app = root / "private-app.exe"
     app.write_bytes(pe_image(3))
@@ -67,6 +87,10 @@ def prepare_study(root, *, controls=(SECOND, FIRST), candidates=(CHANGE,), edits
                 trace = trace.replace(FOLDER.encode(), (drive + FOLDER[1:]).encode())
             data = sysmon_context(trace, experiment_id=run, application_sha256=pin, computer=machine,
                                   root_process_guid=guid, registry_views={"4": "64-bit"} if rows[4] else {})
+            if lab is not None:
+                data["lab"] = lab
+            if world is not None:
+                data["world"] = world
             if changed and other_world:
                 data["world"] = load_world(ROOT / "examples/ghost-internet.v1.json").settings()
             context = line(data)
@@ -120,6 +144,65 @@ class WindowsObservationStudyTests(unittest.TestCase):
                                 for trial in cohort["trials"])
                     self.assertEqual(cohort["observed_runs"][operation], count)
         return result
+
+    def planned(self, receipt, *, pin=None, raw=None):
+        path = self.root / "private-plan.json"
+        path.write_bytes(canonical_json(receipt) if raw is None else raw)
+        return [*self.args, "--study-plan", str(path), pin or receipt["plan_sha256"]]
+
+    def test_matching_plan_preserves_partial_trials_and_legacy_output(self):
+        receipt = study_receipt()
+        self.prepare(lab=receipt["plan"]["lab"], edits={CHANGE: {8: None}})
+        previous = self.review()
+        self.assertEqual(previous["schema_version"], 1)
+        self.assertNotIn("plan_sha256", previous)
+        result = self.review(args=self.planned(receipt))
+        self.assertEqual(result["profile_status"], "incomplete")
+        self.assertEqual(result, previous | {"schema_version": 2, "plan_sha256": receipt["plan_sha256"]})
+
+    def test_rebuilt_plan_must_match_each_condition_and_the_entire_lab(self):
+        receipt = study_receipt()
+        plan = receipt["plan"]
+        self.prepare(lab=plan["lab"])
+        self.review(1, args=self.planned(receipt, pin="0" * 64))
+        for edits in (
+            {"control_ids": [FIRST, CHANGE], "changed_ids": [SECOND]}, {"changed_ids": [CHANGE, "44" * 16]},
+            {"snapshot_sha256": "1" * 64}, {"snapshot_name": "other"}, {"vm_uuid": "33333333-1111-2222-3333-123456789012"},
+            {"world": plan["world"] | {"experiment": {"restore_snapshot": True, "timeout_seconds": 59}}},
+            *({"inputs": plan["inputs"] | {name: "99" * 32}} for name in plan["inputs"]),
+        ):
+            with self.subTest(fields=tuple(edits)):
+                self.review(1, args=self.planned(study_receipt(**edits)))
+        self.prepare(lab=plan["lab"], computer="private-other", control_computer="private-other")
+        self.review(1, args=self.planned(receipt))
+
+    def test_a_plan_pins_the_supplied_sid_and_exact_invocation_bytes(self):
+        receipt = study_receipt()
+        self.prepare(lab=receipt["plan"]["lab"])
+        args = self.planned(receipt)
+        args[args.index("--user-sid-sha256") + 1] = "9" * 64
+        self.review(1, args=args)
+        for option in ("--control-invocation", "--changed-invocation"):
+            args = self.planned(receipt)
+            index = args.index(option) + 1
+            alternate = self.root / "private-variant.json"
+            alternate.write_bytes(b" " + Path(args[index]).read_bytes())
+            args[index:index + 2] = [str(alternate), digest(alternate.read_bytes())]
+            self.review(args=args[:-3])
+            self.review(1, args=args)
+
+    def test_modified_envelope_or_rehashed_inconsistent_plan_never_falls_back_to_unplanned(self):
+        receipt = study_receipt()
+        plan = receipt["plan"]
+        self.prepare(lab=plan["lab"])
+        for edits in ({"execution_allowed": True}, {"live_verified": 0}, {"ok": 1}, {"extra": "private-key"}):
+            self.review(1, args=self.planned(receipt | edits))
+        for edits in ({"schema_version": True}, {"world_sha256": "0" * 64}, {"control_ids": [SECOND, FIRST]},
+                      {"lab": plan["lab"] | {"binding_sha256": "0" * 64}}):
+            altered = plan | edits
+            self.review(1, args=self.planned(receipt | {"plan": altered, "plan_sha256": digest(canonical_json(altered))}))
+        for raw in (b'{"private-key":1,"private-key":2}', b'{"plan":[]}', b" " * 65537):
+            self.review(1, args=self.planned(receipt, raw=raw))
 
     def test_matching_study_keeps_individual_receipts_and_portable_cli_bytes(self):
         self.prepare()
@@ -198,7 +281,8 @@ class WindowsObservationStudyTests(unittest.TestCase):
 
     def test_syntax_errors_do_not_echo_private_values(self):
         self.prepare()
-        for extra in (["--user-sid-sha256", SID], ["--user-sid", SID], ["--comparison", "private-file"]):
+        for extra in (["--user-sid-sha256", SID], ["--user-sid", SID], ["--comparison", "private-file"],
+                      ["--study-plan", "private-path"], ["--study-plan", "private-path", "private-pin"] * 2):
             with self.subTest(extra=extra):
                 err = StringIO()
                 with redirect_stderr(err), self.assertRaises(SystemExit) as caught:

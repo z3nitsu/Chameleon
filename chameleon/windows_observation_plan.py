@@ -131,3 +131,23 @@ def plan_observation_study(
     if not has_windows_partitions(snapshot["gpt"]["partitions"]):
         raise EvidenceError("The Windows study disk requires EFI and Microsoft Basic Data partitions")
     return receipt
+
+
+def read_observation_plan(path: Path, expected_sha256: str) -> dict:
+    """Rebuild a portable plan from its inputs. Never reopen guest files during review."""
+    if type(expected_sha256) is not str or not _SHA256.fullmatch(expected_sha256):
+        raise EvidenceError("Invalid Windows observation plan digest")
+    raw = read_local_input(path, limit=MAX_CONFIG_BYTES, label="Windows observation plan")
+    try:
+        saved = decode_json_object(raw)
+        plan = saved["plan"]
+        lab = plan["lab"]
+        rebuilt = _receipt(
+            vm_uuid=lab["vm_uuid"], snapshot_name=lab["snapshot_name"], snapshot_sha256=lab["baseline_sha256"],
+            world=plan["world"], inputs=plan["inputs"], control_ids=plan["control_ids"], changed_ids=plan["changed_ids"],
+        )
+        if rebuilt["plan_sha256"] != expected_sha256 or canonical_json(rebuilt) != canonical_json(saved):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise EvidenceError("Invalid Windows observation plan or independent digest mismatch") from None
+    return rebuilt["plan"]

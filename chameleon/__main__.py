@@ -903,6 +903,7 @@ def main(argv: list[str] | None = None) -> int:
                         application=_pinned_input(args.windows_application),
                         control=_pinned_input(args.control_invocation), changed=_pinned_input(args.changed_invocation),
                         user_sid_sha256=args.user_sid_sha256,
+                        study_plan=None if args.study_plan is None else _pinned_input(args.study_plan),
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc

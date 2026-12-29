@@ -141,3 +141,35 @@ class WindowsObservationPlanTests(unittest.TestCase):
         damaged = self.snapshot()
         invoke(*args, expected=1)
         self.assertEqual(damaged, self.snapshot())
+
+    def test_study_review_binds_the_saved_comparison_to_the_planned_provider(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+
+        from chameleon.__main__ import main
+        from test_windows_observation_study import prepare_study
+
+        receipt = invoke(*self.base, *self.launch, *self.ids)
+        plan = receipt["plan"]
+        path = restored.write(self.fixture.root / "private-plan.json", canonical_json(receipt) + b"\n")
+        evidence = self.fixture.root / "private-evidence"
+        evidence.mkdir(mode=0o700)
+        args, _ = prepare_study(evidence, lab=plan["lab"], world=plan["world"])
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main([*args, "--study-plan", str(path), receipt["plan_sha256"]])
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        result = json.loads(out.getvalue())
+        self.assertIs(result["ok"], True)
+        self.assertEqual(result["schema_version"], 2)
+        self.assertEqual(result["plan_sha256"], receipt["plan_sha256"])
+        self.assertEqual((result["evidence_status"], result["profile_status"]), ("partial", "matching"))
+
+        other = invoke(*replace(self.base, "--provider-sha256", "f1" * 32), *self.launch, *self.ids)
+        self.assertNotEqual(other["plan"]["lab"]["binding_sha256"], plan["lab"]["binding_sha256"])
+        alternate = restored.write(self.fixture.root / "private-other.json", canonical_json(other) + b"\n")
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main([*args, "--study-plan", str(alternate), other["plan_sha256"]])
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertIs(json.loads(err.getvalue())["ok"], False)
