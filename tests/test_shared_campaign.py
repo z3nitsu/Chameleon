@@ -8,6 +8,10 @@ import json
 from multiprocessing import get_context
 import os
 from pathlib import Path
+import shutil
+import socket
+import ssl
+import struct
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -21,8 +25,9 @@ from chameleon.application_leases import GuestReservations
 from chameleon.application_recovery import lock_root
 from chameleon.application_roster import verify_shared
 from chameleon.application_run import verify_run
+from chameleon.application_services import server_context
 from chameleon.campaign_rebuild import rebuild_campaign
-from chameleon.comparison_verification import verify_comparison_report
+from chameleon.comparison_verification import summarize_report, verify_comparison_report
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
 from chameleon.html_report import _verified_html
@@ -33,6 +38,7 @@ from test_application_group import observation
 from test_application_outage_group import _schedule
 from test_application_roster import save
 from test_application_run import image, stage_facts
+from test_application_services import API, DNS, HEALTH, HTTP, create_origin_files, tls_request
 from test_application_trace import journal
 from test_application_worlds import world_console
 
@@ -66,7 +72,7 @@ class SharedCampaignTests(unittest.TestCase):
         self.capacity = {"estimated_max_guests": 16}
         self.enterContext(patch("chameleon.application_capacity.shared_capacity", return_value=self.capacity))
         self.enterContext(patch("chameleon.application_group.prepare_guest", self.prepare))
-        self.enterContext(patch("chameleon.application_services.server_context"))
+        self.context = self.enterContext(patch("chameleon.application_services.server_context"))
         self.provider = self.enterContext(patch("chameleon.application_run.provision", side_effect=self.provision))
         self.dispatch = self.enterContext(patch("chameleon.shared_campaign._dispatch", wraps=_dispatch))
 
@@ -88,17 +94,9 @@ class SharedCampaignTests(unittest.TestCase):
         facts["admitted"].update(channel.identity)
         for stage in ("dispatch", "owner", "admitted"):
             record(stage, facts[stage])
-        channel.admission.wait(timeout=10)
-        channel.admitted = True
-        record("resumed", facts["resumed"])
-        start = dict(attempt=1, started_ns=75, frame_bytes=50, frame_sha256="c" * 64)
-        channel.tls_checkpoint(1, start)
-        channel.tls_starts.append(start)
-        item = observation(channel.port.policy, "https")
-        channel.checkpoint(item)
-        channel.port.attempts.append(item)
-        channel.complete = True
-        facts["retired"]["services"] = dict(complete=True, attempts=[item], tls_starts=[start])
+        facts["retired"]["services"] = self.collect_services(
+            channel, budget, lambda: record("resumed", facts["resumed"])
+        )
         raw = (world_console("blackout").replace(b"3 blackout", b"4 shared")
                .replace(b"NETWORK disabled", b"NETWORK shared").replace(b"END 3", b"END 4"))
         if guest.scheduler:
@@ -109,6 +107,19 @@ class SharedCampaignTests(unittest.TestCase):
         os.write(serial, raw)
         record("retired", facts["retired"])
 
+    def collect_services(self, channel, budget, resumed):
+        channel.admission.wait(timeout=10)
+        channel.admitted = True
+        resumed()
+        start = dict(attempt=1, started_ns=75, frame_bytes=50, frame_sha256="c" * 64)
+        channel.tls_checkpoint(1, start)
+        channel.tls_starts.append(start)
+        item = observation(channel.port.policy, "https")
+        channel.checkpoint(item)
+        channel.port.attempts.append(item)
+        channel.complete = True
+        return dict(complete=True, attempts=[item], tls_starts=[start])
+
     def preview(self, groups=None, repeat=2):
         return plan_shared_campaign(self.groups if groups is None else groups, self.store, repeat=repeat)
 
@@ -118,7 +129,7 @@ class SharedCampaignTests(unittest.TestCase):
             options["plan_sha256"] = self.preview()["plan_sha256"]
         return run_shared_campaign(groups or self.groups, self.store, **(options | changes))
 
-    def test_independent_schedule_pins_unmodified_peer_and_https_treatment(self):
+    def test_independent_schedule_requires_matching_enrollment_and_plan_pin(self):
         enrollment = json.loads(self.groups[0].read_bytes())
         schedule = _schedule()
         with self.assertRaises(ConfigurationError):
@@ -135,20 +146,85 @@ class SharedCampaignTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             self.start(self.groups[:1], repeat=3, schedule=schedule, plan_sha256=review["plan_sha256"])
         self.dispatch.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL required for a private test origin")
+    def test_example_schedule_through_private_channels_and_verified_reports(self):
+        """Check framed DNS, HTTP and TLS with scripted guests and the real simulator."""
+        cert, self.key = create_origin_files(self.store.parent)
+        self.context.side_effect = server_context
+        client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        client.load_verify_locations(cafile=str(cert))
+
+        def collect(channel, budget, resumed):
+            with ExitStack() as stack:
+                stream = channel.attach(stack)
+                stream.settimeout(4)
+                incoming = stack.enter_context(stream.makefile("rb"))
+
+                def exchange(op, data):
+                    stream.sendall(struct.pack("!cH", op, len(data)) + data)
+                    reply, size = struct.unpack("!cH", incoming.read(3))
+                    self.assertLessEqual(size, 8192)
+                    payload = incoming.read(size)
+                    self.assertEqual(len(payload), size)
+                    return reply, payload
+
+                channel.start(budget)
+                channel.release()
+                resumed()
+                try:
+                    op, dns = exchange(b"D", DNS)
+                    if op == b"D":
+                        self.assertIn(dns[3] & 15, (0, 3))
+                        self.assertEqual(exchange(b"H", HTTP)[0], b"H")
+                        root = tls_request(self, exchange, client, "fixture.test", HTTP)
+                        for target in (b"/health", b"/version"):
+                            reply = tls_request(self, exchange, client, API, HEALTH.replace(b"/health", target))
+                            self.assertEqual(reply.split(b"\r\n")[0], root.split(b"\r\n")[0])
+                    else:
+                        self.assertEqual((op, dns), (b"X", b""))
+                    stream.shutdown(socket.SHUT_WR)
+                finally:
+                    incoming.close()
+                    stream.close()
+                    services = channel.finish(resumed=True)
+                self.assertTrue(services["complete"])
+                return services
+
+        self.collect_services = collect
+        enrollment = json.loads(self.groups[0].read_bytes())
+        enrollment.update(version=4, certificate=str(cert), certificate_sha256=sha256(cert.read_bytes()).hexdigest())
+        for entry in enrollment["machines"]:
+            del entry["broken"]
+            entry.update(dns_response="address", http_status=200, https_status=200)
+        self.groups[0].write_bytes(canonical_json(enrollment))
+        path = Path(__file__).resolve().parents[1] / "examples" / "campaigns" / "service-responses.v2.json"
+        schedule = json.loads(path.read_bytes())
         pin = plan_shared_campaign(self.groups[:1], self.store, repeat=3, schedule=schedule)["plan_sha256"]
         result = self.start(self.groups[:1], repeat=3, schedule=schedule, plan_sha256=pin)
         self.assertTrue(result["ok"], result)
-        self.assertEqual(self.provider.call_count, 12)
+        self.assertEqual(self.provider.call_count, 36)
         self.assertTrue(verify_shared_campaign(self.output, self.evidence, result["campaign_sha256"])["ok"])
-        for machine, code in (("alpha", 503), ("beta", 200)):
-            path = self.output / f"comparison-02-{machine}.json"
-            report = json.loads(path.read_bytes())
-            self.assertEqual(path.with_suffix(".html").read_bytes(), _verified_html(path, self.evidence, None)[1])
-            row, = report["application_responses"]
-            self.assertEqual(row["baseline"][0]["code"], 200)
-            self.assertEqual(row["candidate"][0]["code"], code)
-            self.assertEqual(len(row["candidate"][0]["runs"]), 3)
-            self.assertIs(row["observed_codes_differ"], machine == "alpha")
+        control = [0, 200, 200, 200, 200]
+        changes = [[3, 200, 200, 200, 200], [0, 503, 200, 200, 200], [0, 200, 503, 503, 503], control, [None]]
+        for number, codes in enumerate(changes, 2):
+            for machine in ("alpha", "beta"):
+                path = self.output / f"comparison-{number:02}-{machine}.json"
+                self.assertEqual(path.with_suffix(".html").read_bytes(), _verified_html(path, self.evidence, None)[1])
+                if number == 4:
+                    rows = json.loads(path.read_bytes())["application_responses"]
+                    self.assertEqual(sum(row["observed_codes_differ"] for row in rows), 3 if machine == "alpha" else 0)
+                summary = summarize_report(path, self.evidence, report_sha256=sha256(path.read_bytes()).hexdigest())
+                for side in ("baseline", "candidate"):
+                    pattern, = summary["service_sequences"][side]["patterns"]
+                    self.assertEqual(pattern["run_indexes"], [0, 1, 2])
+                    want = codes if machine == "alpha" and side == "candidate" else control
+                    sequence = pattern["sequence"]
+                    self.assertEqual([item["code"] for item in sequence], want)
+                    self.assertEqual([item["protocol"] for item in sequence],
+                                     ["dns", "http", "https", "https", "https"][:len(want)])
+                    if want == [None]:
+                        self.assertEqual(sequence[0]["outcome"], "dropped")
 
     def test_review_binds_enrollments_order_repeat_and_guest_inputs(self):
         review = self.preview()

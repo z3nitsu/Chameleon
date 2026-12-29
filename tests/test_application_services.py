@@ -122,15 +122,47 @@ class ServiceTests(unittest.TestCase):
                 validate_attempts(policy, dict(journal, attempts=[{k: v for k, v in item.items() if k != name}]))
 
 
+def create_origin_files(root):
+    cert, key = root / "public.pem", root / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-nodes", "-days", "1", "-subj", "/CN=fixture.test", "-addext",
+                    "subjectAltName=DNS:fixture.test,DNS:api.fixture.test",
+                    "-keyout", str(key), "-out", str(cert)], capture_output=True, check=True, timeout=30)
+    cert.chmod(0o600)
+    key.chmod(0o600)
+    return cert, key
+
+
+def tls_request(case, exchange, context, host, request):
+    """Use the same client over a service port or a framed private channel."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    peer = context.wrap_bio(incoming, outgoing, server_hostname=host)
+
+    def send():
+        while outgoing.pending:
+            op, data = exchange(b"T", outgoing.read(512))
+            case.assertIn(op, (b"T", b"F"))
+            incoming.write(data)
+
+    for _ in range(8):
+        try:
+            peer.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            send()
+    case.assertEqual(peer.version(), "TLSv1.3")
+    peer.write(request)
+    send()
+    result = peer.read(1024)
+    case.assertEqual(peer.read(1), b"")
+    return result
+
+
 @unittest.skipUnless(shutil.which("openssl"), "OpenSSL required")
 class TLSTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        cert, key = root / "public.pem", root / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-                        "-nodes", "-days", "1", "-subj", "/CN=fixture.test", "-addext",
-                        "subjectAltName=DNS:fixture.test,DNS:api.fixture.test",
-                        "-keyout", str(key), "-out", str(cert)], capture_output=True, check=True)
+        cert, key = create_origin_files(root)
         pem = cert.read_bytes()
         a = replace(BASE, certificate_sha256=sha256(pem).hexdigest())
         b = replace(a, machine="beta", broken=True)
@@ -145,29 +177,8 @@ class TLSTests(unittest.TestCase):
         self.trusted.load_verify_locations(cadata=pem.decode("ascii"))
 
     def exchange(self, machine, host="fixture.test", trusted=True, request=HTTP):
-        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         context = self.trusted if trusted else ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        peer = context.wrap_bio(incoming, outgoing, server_hostname=host)
-        port = self.service.ports[machine]
-
-        def send():
-            while outgoing.pending:
-                op, data = port.exchange(b"T", outgoing.read(512))
-                self.assertIn(op, (b"T", b"F"))
-                incoming.write(data)
-
-        for _ in range(8):
-            try:
-                peer.do_handshake()
-                break
-            except ssl.SSLWantReadError:
-                send()
-        self.assertEqual(peer.version(), "TLSv1.3")
-        peer.write(request)
-        send()
-        result = peer.read(1024)
-        self.assertEqual(peer.read(1), b"")
-        return result
+        return tls_request(self, self.service.ports[machine].exchange, context, host, request)
 
     def test_verified_https_sessions_are_distinct(self):
         self.assertIn(b"200 OK", self.exchange("alpha"))

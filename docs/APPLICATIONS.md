@@ -929,6 +929,15 @@ Download the [schedule](#use-a-workspace-schedule) and review the bound plan bef
 
 The example contacts loopback directly even after NXDOMAIN. Other programs may stop after a failed lookup. Inspect the original request order and guest results before attributing a change. A simulator write cannot establish delivery. The evidence records all three choices in a read-only version 3 world and binds the trace to its service session. This world is specific to shared response traces and cannot be used as a standalone world configuration.
 
+To check the example schedule offline from a source checkout, run this test as an unprivileged Linux user with OpenSSL available.
+
+```sh
+PYTHONPATH=tests python -B -m unittest -v \
+  test_shared_campaign.SharedCampaignTests.test_example_schedule_through_private_channels_and_verified_reports
+```
+
+The test uses scripted guests, private Unix sockets and a temporary certificate. It checks the simulator, sealed journals, ordered response codes and all ten JSON and HTML comparison pairs. It does not run the guest executable or qualify VM containment. A skipped test leaves this check unverified.
+
 ### Schedule a temporary HTTP outage
 
 Use the [shared campaign](#run-a-shared-service-campaign) with two explicit group files. Keep the same test certificate and review each guest profile. For a control that probes the service three times, build the [retry example](../fixtures/application_retry_example.c), inspect and import it, and use its digest for both machines.
