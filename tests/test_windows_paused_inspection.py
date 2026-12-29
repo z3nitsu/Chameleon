@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
@@ -39,7 +39,7 @@ def replies_for(profile):
 CHILD = r"""
 import json, os, signal, socket, sys
 signal.alarm(12)
-role, gate, fd, path, version, replies, fault = sys.argv[1:]
+role, gate, fd, path, version, replies, fault, link_fd = sys.argv[1:]
 if fault == "missing-gate" or (role == "swtpm" and fault in ("writer-in-reader-slot", "preloaded")):
     signal.pause()
 try:
@@ -48,6 +48,23 @@ try:
 finally:
     os.close(int(gate))
 with socket.socket(fileno=int(fd)) as channel:
+    if fault in ("native-pairs", "late-alias"):
+        if role == "swtpm":
+            token, fds, flags, _ = socket.recv_fds(channel, 1, 1)
+            if token != b"T" or len(fds) != 1 or flags & socket.MSG_CTRUNC:
+                sys.exit(26)
+            data = socket.socket(fileno=fds[0])
+            data.sendall(b"R")
+        else:
+            link = socket.socket(fileno=int(link_fd))
+            data, remote = socket.socketpair(socket.AF_UNIX)
+            if socket.send_fds(link, [b"T"], [remote.fileno()]) != 1:
+                sys.exit(27)
+            remote.close()
+            if data.recv(1) != b"R":
+                sys.exit(28)
+            with open(path + ".ready", "xb"):
+                pass
     if role == "swtpm":
         sys.exit(0 if channel.recv(1) == b"" else 22)
 
@@ -65,6 +82,8 @@ with socket.socket(fileno=int(fd)) as channel:
             print(name, file=log, flush=True)
             if request != {"execute": name, "id": request["id"]} or name not in replies:
                 sys.exit(23)
+            if name == "query-named-block-nodes" and fault == "late-alias":
+                extra = data.dup()
             send({"id": request["id"], "return": replies[name]})
             if name == "quit":
                 if fault == "no-exit":
@@ -138,7 +157,7 @@ class ScriptedHost:
             try:
                 process = subprocess.Popen(
                     [sys.executable, "-I", "-B", "-S", "-c", CHILD, child.role, str(release_fd), str(child.pass_fds[0]),
-                     str(self.log), json.dumps(VERSION), json.dumps(replies), self.fault],
+                     str(self.log), json.dumps(VERSION), json.dumps(replies), self.fault, str(self.plan.profile.tpm_fd)],
                     pass_fds=fds if self.fault == "missing-gate" else (*fds, release_fd), stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
@@ -167,6 +186,10 @@ class ScriptedHost:
         stage = "before" if "before" not in self.checks else "after"
         self.checks.append(stage)
         if stage == "before":
+            if self.fault in ("native-pairs", "late-alias"):
+                while not self.log.with_suffix(".ready").exists():
+                    budget.check()
+                    sleep(0.005)
             self.test.assertEqual(self.commands(), [])
         else:
             self.test.assertIn("query-named-block-nodes", self.commands())
@@ -182,7 +205,8 @@ class ScriptedHost:
         budget.check()
         if self.fault == "state":
             (self.fixture.state / "disk.raw").write_bytes(bytes(plan.profile.disk_bytes))
-        return self.fault != "retirement"
+        # The synthetic provider never issues a successful supervised receipt.
+        return self.fault not in ("retirement", "native-pairs")
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")

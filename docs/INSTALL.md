@@ -350,6 +350,21 @@ Pass the state directory, deployment path and two independent digests described 
 
 The reservation remains active on success, interruption and failure after claim publication. If the controller disappears, have the external supervisor establish shutdown and reconcile the records before considering retirement. Never signal a process by a journaled PID alone.
 
+#### Verify the private monitor and TPM channels
+
+For a `supervised` inspection, use a controller with access to existing Linux Unix socket diagnostics, `pidfd_getfd` and `KCMP_FILE` for its own direct children. Keep all three processes in the same isolated network namespace. If these checks are unavailable, stop. The controller does not load modules or change host permissions.
+
+Before claiming the restore the controller identifies the two anonymous socket pairs it created. The provider's first `verify_live` call must wait within the stage deadline for TPM negotiation and descriptor setup to finish. The controller then checks the monitor, the TPM control channel and one additional QEMU–TPM stream. It repeats these checks after QMP inventory and requires the same sockets, child generations and descriptor slots. Unexpected sockets, aliases or changed peers block the inspection. Each sampled descriptor table is limited to 512 entries.
+
+To test kernel access with two inert Python children on an authorized Linux host, run the following from the checkout as an unprivileged user. The tests transfer a private socket between the children, check reciprocal peers and deliberately introduce a duplicate descriptor during a scripted monitor exchange. They do not start QEMU or a TPM.
+
+```sh
+CHAMELEON_TEST_WINDOWS_CHANNELS=1 PYTHONPATH=tests python -B -m unittest \
+  test_windows_inspection_channels test_windows_channel_binding
+```
+
+Passing these tests confirms access for the test processes. Repeat the checks under the actual provider's confinement before qualification.
+
 ### Verify a paused inspection journal
 
 As the unprivileged Linux operator, check a closed journal using the deployment receipt, the original snapshot and claim digests, and the result digest from the controller's confirmed return. Use the run ID recorded before launch. Never derive the expected result digest from the journal under review.

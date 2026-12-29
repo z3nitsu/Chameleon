@@ -16,13 +16,14 @@ from typing import Literal, Protocol
 
 from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, ContainmentRejected, RecoveryRequired
-from .host_link_identity import _boot_id, _identity, _open_directory, _read_entry, _require_procfs
+from .host_link_identity import _boot_id, _identity, _open_directory, _read_entry, _require_procfs, pin_network_namespace
 from .qemu_console_attachment import _FD_NAME, _FDINFO, _MAX_FDS, _MAX_FDINFO
 from .qemu_guard_identity import _WAIT_SAME_THREAD
 from .qemu_monitor import open_restored_monitor
 from .qemu_runtime import _MAX_STAT, _start_ticks
 from .tap_descriptor import _native_abi
 from .windows_deployment import require_operator
+from .windows_inspection_channels import InspectionChannels, OriginalChannels, inspect_windows_channels
 from .windows_inspection_journal import InspectionJournal
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget
@@ -222,6 +223,7 @@ def _verify_retired(host: InspectionHost, plan: InspectionPlan) -> None:
 def _inspect(
     proc: int, host: InspectionHost, plan: InspectionPlan, journal: InspectionJournal, claim: RestoredFiles,
     controller: socket.socket, monitor: socket.socket, link: socket.socket, control: socket.socket, budget: Budget,
+    original: OriginalChannels | None,
 ) -> None:
     from .qemu_native_launcher import _wait_child_clean_exit
 
@@ -254,13 +256,24 @@ def _inspect(
         monitor.close()
         link.close()
 
+        previous: InspectionChannels | None = None
+
         def check_live() -> None:
+            nonlocal previous
             budget.check()
             journal.check()
             tpm.check(proc)
             qemu.check(proc)
             check_control()
             _require(host.verify_live(plan, qemu.pid, tpm.pid, budget))
+            if original is not None:
+                current = inspect_windows_channels(
+                    controller=controller, qemu_pid=qemu.pid, tpm_pid=tpm.pid,
+                    monitor_fd=plan.profile.monitor_fd, link_fd=plan.profile.tpm_fd, control_fd=plan.tpm.pass_fds[0],
+                    expected_inodes=plan.channel_inodes, namespace=original.namespace, budget=budget, operator_authorized=True,
+                )
+                original.check(current, previous)
+                previous = current
             check_control()
             tpm.check(proc)
             qemu.check(proc)
@@ -311,6 +324,12 @@ def inspect_paused_restore(
         control, link = socket.socketpair(socket.AF_UNIX)
         stack.enter_context(control)
         stack.enter_context(link)
+        original = None
+        if kind == "supervised":
+            original = OriginalChannels.observe(
+                stack.enter_context(pin_network_namespace()), controller, monitor, link, control, budget,
+                operator_authorized=operator_authorized,
+            )
         claim = stack.enter_context(claim_restored_files(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, code_fd=code_fd,
             monitor_fd=monitor.fileno(), tpm_fd=link.fileno(), budget=budget,
@@ -326,7 +345,7 @@ def inspect_paused_restore(
         stage.check()
         _require(host.preflight(plan, stage))
         log.check()
-        _inspect(proc, host, plan, log, claim, controller, monitor, link, control, stage)
+        _inspect(proc, host, plan, log, claim, controller, monitor, link, control, stage, original)
         claim.verify_stopped(deployment, deployment_sha256, snapshot_sha256)
         result = {
             **binding, "kind": "windows-paused-inspection", "status": "prelaunch",
