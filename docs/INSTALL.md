@@ -444,6 +444,25 @@ The [Linux Windows inspection guard](../chameleon/windows_exec_guard.py) require
 
 The reservation remains active on success, interruption and failure after claim publication. If the controller disappears, have the external supervisor establish shutdown and reconcile the records before considering retirement. Never signal a process by a journaled PID alone.
 
+#### Inspect a prepared trial while paused
+
+For a rehearsal, use a separate private parent to [prepare a Windows trial copy](EVIDENCE.md#prepare-a-windows-trial-copy). The inspection consumes this copy even though the guest CPUs stay paused. Allocate an inspection run ID outside both planned cohorts. Use another fresh restore for actual collection.
+
+Pass `trial=` to the supervised Linux entry point along with the normal scope, operator authorization and independent provider checks. Set the state argument to the prepared directory named for the experiment ID. Use the independently retained plan and trial digests and the same staged files used for preparation.
+
+```python
+from chameleon.windows_study_trial import StudyTrialPin
+
+trial = StudyTrialPin(
+    study_plan=(plan_path, plan_sha256), experiment_id=experiment_id,
+    trial_sha256=trial_sha256, application=application_path,
+    control=control_path, changed=changed_path,
+    collector=sysmon_path, collector_config=profile_path,
+)
+```
+
+The controller rechecks the staged inputs and matches the opened provider to the plan and policy. It reconstructs the trial digest under the restore locks before writing the one-use marker. A different assignment, VM or copy fails before consumption. Scripted providers cannot accept a trial. The resulting version 3 claim and any completed result bind the trial digest. These records cover a paused inspection only. They cannot establish application execution or collector readiness.
+
 #### Verify the private monitor and TPM channels
 
 For a `supervised` inspection, use a controller with access to existing Linux Unix socket diagnostics, `pidfd_getfd`, `KCMP_FILE` and `KCMP_FILES` for its own direct children. Keep all three processes in the same isolated network namespace. Construct the independently enrolled [network identity](../chameleon/link_topology.py) using `NetworkNamespaceIdentity(boot_id=boot_id, device=device, inode=inode)`. The controller checks the namespace before claiming the restore. Stop if the enrollment is stale or checks are unavailable. The controller does not load modules or change host permissions.
@@ -480,7 +499,7 @@ chameleon windows verify-paused-inspection "$JOURNAL" --run-id "$RUN_ID" \
   --result-sha256 "$RESULT_SHA256" --provider-sha256 "$PROVIDER_SHA256"
 ```
 
-Version 2 supervised records require the independent digest from [the executable check](#check-windows-inspection-executables). For version 1 records, including scripted runs, omit `--provider-sha256`. Version 1 has no executable binding. The reader rejects a provider digest supplied for those records.
+Versions 2 and 3 require the independent digest from [the executable check](#check-windows-inspection-executables). For version 3 also supply `--trial-sha256 "$TRIAL_SHA256"` from [trial preparation](EVIDENCE.md#prepare-a-windows-trial-copy). Omit the trial pin for earlier versions. Version 1, including scripted runs, has no executable binding and rejects `--provider-sha256`.
 
 The reader requires exactly four private records. It rejects an active writer, incomplete or altered records, inconsistent process identities and any result that describes a resumed guest. `records_verified: true` confirms consistency with the supplied pins. Check `provider_kind` to distinguish scripted runs. The command reads no guest disks or process tables and leaves reservations unchanged. It cannot establish containment, current shutdown or custody of the expected digests. If the controller never returned a confirmed receipt, keep the copy and reservation out of service pending an independent investigation.
 
@@ -495,7 +514,7 @@ chameleon windows diagnose-paused-inspection "$JOURNAL" --run-id "$RUN_ID" \
   --provider-sha256 "$PROVIDER_SHA256"
 ```
 
-Omit `--provider-sha256` only for version 1. The reader requires `claim.json` followed by zero or more records in publication order, without gaps. It checks every file present and rejects unexpected, malformed or inconsistent records. Preserve a failed journal as found. Never delete a damaged record to obtain a shorter report.
+Omit `--provider-sha256` only for version 1. Add `--trial-sha256 "$TRIAL_SHA256"` for version 3 even if only the claim survived. The reader requires `claim.json` followed by zero or more records in publication order, without gaps. It checks every file present and rejects unexpected, malformed or inconsistent records. Preserve a failed journal as found. Never delete a damaged record to obtain a shorter report.
 
 | Last entry in `observed_records` | What the record describes |
 | --- | --- |

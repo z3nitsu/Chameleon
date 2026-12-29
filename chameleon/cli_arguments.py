@@ -261,7 +261,9 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     diagnosis.add_argument("source", help="Private journal directory after the controller has stopped")
     for command in (review, diagnosis):
         command.add_argument("--provider-sha256", action=_Once,
-                             help="Required for v2 records, from independent verify-inspection-provider output")
+                             help="Required for v2 and v3 records, from independent verify-inspection-provider output")
+        command.add_argument("--trial-sha256", action=_Once,
+                             help="Required for v3 records, from independent prepare-study-trial output")
     retire = operations.add_parser(
         "retire-claimed-restore", allow_abbrev=False,
         help="Archive a Windows reservation after an unchanged paused inspection and confirmed shutdown",

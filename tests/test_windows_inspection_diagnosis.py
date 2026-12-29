@@ -25,6 +25,7 @@ class DiagnosisSyntaxTests(unittest.TestCase):
                 invoke(*args, *args[index:index + 2], expected=2)
         invoke(*args, "--result-sha256", "d" * 64, expected=2)
         invoke(*args, "--provider-sha256", "e" * 64, "--provider-sha256", "f" * 64, expected=2)
+        invoke(*args, "--trial-sha256", "e" * 64, "--trial-sha256", "f" * 64, expected=2)
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
@@ -36,9 +37,11 @@ class WindowsInspectionDiagnosisTests(unittest.TestCase):
         self.journal = self.case.journal
         self.args = [ACTION, *self.case.args[1:self.case.args.index("--result-sha256")]]
 
-    def diagnose(self, count, *, provider=None):
+    def diagnose(self, count, *, provider=None, trial=None):
         before = self.case.snapshot()
         flags = [] if provider is None else ["--provider-sha256", provider]
+        if trial is not None:
+            flags.extend(["--trial-sha256", trial])
         result = invoke(*self.args, *flags)
         self.assertEqual(self.case.snapshot(), before)
         expected = {
@@ -103,3 +106,21 @@ class WindowsInspectionDiagnosisTests(unittest.TestCase):
         invoke(*self.args, expected=1)
         invoke(*self.args, "--provider-sha256", "a" * 64, expected=1)
         self.diagnose(3, provider=provider)
+        invoke(*self.args, "--provider-sha256", provider, "--trial-sha256", "c" * 64, expected=1)
+
+    def test_supervised_v3_claim_only_requires_both_pins_and_remains_unconfirmed(self):
+        provider, trial = "b" * 64, "c" * 64
+        flags = ["--provider-sha256", provider, "--trial-sha256", trial]
+        invoke(*self.args, *flags[2:], expected=1)
+        strict = self.case.bind_journal(schema_version=3, provider_kind="supervised",
+                                        provider_sha256=provider, trial_sha256=trial)
+        self.diagnose(4, provider=provider, trial=trial)
+        for name in ORDER[1:]:
+            (self.journal / name).unlink()
+        before = self.case.snapshot()
+        invoke(*strict, *flags, expected=1)
+        for invalid in ([], flags[:2], flags[2:], replace(flags, "--provider-sha256", "0" * 64),
+                        replace(flags, "--trial-sha256", "0" * 64)):
+            invoke(*self.args, *invalid, expected=1)
+        self.assertEqual(self.case.snapshot(), before)
+        self.diagnose(1, provider=provider, trial=trial)

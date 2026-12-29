@@ -24,6 +24,7 @@ class WindowsInspectionArgumentTests(unittest.TestCase):
             with self.subTest(option=args[i]):
                 invoke(*args[:i], *args[i + 2:], expected=2)
                 invoke(*args, *args[i:i + 2], expected=2)
+        invoke(*args, "--trial-sha256", "e" * 64, "--trial-sha256", "f" * 64, expected=2)
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
@@ -90,19 +91,22 @@ class WindowsInspectionReviewTests(unittest.TestCase):
         (self.journal / "result.json").write_bytes(b" " * 4097)
         invoke(*self.args, expected=1)
 
+    def bind_journal(self, **binding):
+        claim = canonical_json(json.loads(self.original["claim.json"]) | binding)
+        result = json.loads(self.original["result.json"]) | binding
+        result["records_sha256"]["claim.json"] = sha256(claim).hexdigest()
+        terminal = canonical_json(result)
+        (self.journal / "claim.json").write_bytes(claim)
+        (self.journal / "result.json").write_bytes(terminal)
+        return replace(self.args, "--result-sha256", sha256(terminal).hexdigest())
+
     def test_v2_binds_a_supervised_provider_and_rejects_missing_or_legacy_pins(self):
         provider = "b" * 64
         flags = ["--provider-sha256", provider]
         invoke(*self.args, *flags, expected=1)
         for kind in ("scripted", "supervised"):
             binding = {"schema_version": 2, "provider_kind": kind, "provider_sha256": provider}
-            claim = canonical_json(json.loads(self.original["claim.json"]) | binding)
-            result = json.loads(self.original["result.json"]) | binding
-            result["records_sha256"]["claim.json"] = sha256(claim).hexdigest()
-            terminal = canonical_json(result)
-            (self.journal / "claim.json").write_bytes(claim)
-            (self.journal / "result.json").write_bytes(terminal)
-            args = replace(self.args, "--result-sha256", sha256(terminal).hexdigest())
+            args = self.bind_journal(**binding)
             invoke(*args, expected=1)
             invoke(*args, "--provider-sha256", "a" * 64, expected=1)
             if kind == "scripted":
@@ -111,6 +115,30 @@ class WindowsInspectionReviewTests(unittest.TestCase):
                 receipt = invoke(*args, *flags)
                 self.assertEqual(receipt["provider_sha256"], provider)
                 self.assertIs(receipt["containment_verified"], False)
+                invoke(*args, *flags, "--trial-sha256", "c" * 64, expected=1)
+
+    def test_v3_binds_both_independent_pins_to_claim_and_result(self):
+        provider, trial = "b" * 64, "c" * 64
+        flags = ["--provider-sha256", provider, "--trial-sha256", trial]
+        invoke(*self.args, *flags[2:], expected=1)
+        binding = dict(schema_version=3, provider_sha256=provider, trial_sha256=trial)
+        scripted = self.bind_journal(provider_kind="scripted", **binding)
+        invoke(*scripted, *flags, expected=1)
+        args = self.bind_journal(provider_kind="supervised", **binding)
+        before = self.snapshot()
+        for invalid in ([], flags[:2], flags[2:], replace(flags, "--provider-sha256", "0" * 64),
+                        replace(flags, "--trial-sha256", "0" * 64)):
+            invoke(*args, *invalid, expected=1)
+        receipt = invoke(*args, *flags)
+        self.assertEqual(self.snapshot(), before)
+        for key, value in binding.items():
+            self.assertEqual(receipt[key], value)
+        self.assertIs(receipt["records_verified"], True)
+        self.assertIs(receipt["retirement_verified"], False)
+        path = self.journal / "result.json"
+        changed = canonical_json(json.loads(path.read_bytes()) | {"trial_sha256": "d" * 64})
+        path.write_bytes(changed)
+        invoke(*replace(args, "--result-sha256", sha256(changed).hexdigest()), *flags, expected=1)
 
     def test_private_regular_complete_inventory_is_required(self):
         path = self.journal / "qemu.json"

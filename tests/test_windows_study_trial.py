@@ -51,7 +51,7 @@ class TrialCommandTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
 class WindowsStudyTrialTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, provider=plans.PROVIDER):
         self.study = study = plans.WindowsObservationPlanTests()
         self.addCleanup(study.doCleanups)
         study.setUp()
@@ -61,7 +61,8 @@ class WindowsStudyTrialTests(unittest.TestCase):
         collector = write(f.root / "private-collector.exe", pe_image(3) + b"collector")
         profile = (ROOT / "fixtures/windows_observation_sysmon.xml").read_bytes()
         config = write(f.root / "private-config.xml", profile)
-        base = replace(study.base, "--collector-sha256", digest(collector.read_bytes()))
+        base = replace(study.base, "--provider-sha256", provider)
+        base = replace(base, "--collector-sha256", digest(collector.read_bytes()))
         base = replace(base, "--collector-config-sha256", digest(profile))
         receipt = invoke(*base, *study.launch, *study.ids)
         plan = write(f.root / "private-plan.json", canonical_json(receipt))
@@ -70,6 +71,36 @@ class WindowsStudyTrialTests(unittest.TestCase):
         self.inputs = (app, control, changed, collector, config, f.plan)
         self.options = ["--study-plan", plan, self.pin, "--deployment", f.plan, "--trial-files", app, control,
                         changed, "--collector", collector, "--collector-config", config]
+
+    def inspection_pin(self, run, digest_pin):
+        from chameleon.windows_study_trial import StudyTrialPin
+
+        app, control, changed, collector, config, _ = self.inputs
+        return StudyTrialPin(
+            study_plan=(self.options[1], self.pin), experiment_id=run, trial_sha256=digest_pin,
+            application=app, control=control, changed=changed, collector=collector, collector_config=config,
+        )
+
+    def test_claim_requires_matching_assignment_provider_and_separate_inspection_id(self):
+        from chameleon.config import ConfigurationError
+
+        f = self.fixture
+        f.state = self.trials / FIRST
+        pin = self.inspection_pin(FIRST, self.prepare(FIRST)["trial_sha256"])
+        args = [str(f.state), f.pin, f.snapshot, plans.PROVIDER, "restore-test"]
+        for index, bad in enumerate((str(self.trials / SECOND), "0" * 64, "0" * 64, "0" * 64, SECOND)):
+            with self.subTest(index=index), self.assertRaises(ConfigurationError):
+                pin.prepare_claim(*args[:index], bad, *args[index + 1:])
+        expected = pin.prepare_claim(*args)
+        f.reject_unclaimed(trial=pin.prepare_claim(*args[:-1], "another-run"))
+        self.inputs[1].write_bytes(b"changed")
+        with self.assertRaises(ConfigurationError):
+            pin.prepare_claim(*args)
+        # Replace the checked path with byte-identical state before acquisition.
+        f.state.rename(f.root / "private-preserved")
+        f.restore(f.state)
+        f.reject_unclaimed(trial=expected)
+        self.assert_copy(f.state)
 
     def prepare(self, run, *, expected=0):
         return invoke("prepare-study-trial", self.fixture.cold, self.trials, "--experiment-id", run,

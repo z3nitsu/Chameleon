@@ -208,9 +208,11 @@ class LinuxHostTests(unittest.TestCase):
         inspect.assert_not_called()
         self.resources.observe.side_effect = None
         inspect.side_effect = ValueError("deployment mismatch")
+        trial = Mock(spec=host.StudyTrialPin)
         with self.assertRaisesRegex(ValueError, "deployment mismatch"):
-            self.invoke()
+            self.invoke(trial=trial)
         options = inspect.call_args.kwargs
+        self.assertIs(options["trial"], trial)
         self.assertIsInstance(options["host"], host._LinuxHost)
         self.assertEqual(options["expected_provider_sha256"], self.policy.provider_sha256)
         self.assertIs(options["expected_namespace"], self.policy.namespace)

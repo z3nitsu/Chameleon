@@ -27,6 +27,7 @@ from .windows_paused_inspection import (
     InspectionChecks, InspectionChild, InspectionPlan, _check_network, _require, _waitable, inspect_paused_restore,
 )
 from .windows_provider import WindowsProviderPins
+from .windows_study_trial import StudyTrialPin
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +170,7 @@ def inspect_linux_restore(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, *,
     registry: Path, journal: Path, code_fd: int, expected_version: tuple[int, int, int], budget: Budget,
     policy: LinuxInspectionPolicy, provider_pins: WindowsProviderPins, checks: InspectionChecks,
-    operator_authorized: bool,
+    operator_authorized: bool, trial: StudyTrialPin | None = None,
 ) -> dict[str, object]:
     """Inspect a disk-only restore under independent deployment controls. Never resume it."""
     _require(operator_authorized)
@@ -201,6 +202,6 @@ def inspect_linux_restore(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, journal=journal,
             code_fd=code_fd, expected_version=expected_version, budget=budget, host=host,
             operator_authorized=True, provider_pins=provider_pins, expected_namespace=policy.namespace,
-            expected_provider_sha256=policy.provider_sha256,
+            expected_provider_sha256=policy.provider_sha256, trial=trial,
             profiles=(policy.qemu_profile, policy.swtpm_profile), resources=resources,
         )

@@ -22,6 +22,7 @@ from .windows_inspection_capacity import InspectionResources
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget, _file_states, _verify_bytes
 from .windows_machine import MachineClaim, MachineSlot
+from .windows_study_trial import TrialClaim
 
 
 _TPM = "tpm2-00.permall"
@@ -257,7 +258,7 @@ def _check_claimed_restore(
 def _claim(
     stack: ExitStack, state: str, plan: dict, deployment_sha256: str, snapshot_sha256: str,
     code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget, slot: MachineSlot,
-    resources: InspectionResources | None,
+    resources: InspectionResources | None, trial: TrialClaim | None,
 ) -> RestoredFiles:
     import fcntl
 
@@ -289,6 +290,15 @@ def _claim(
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     boot._check_chain(chain)
     slot.require_free()
+    if trial is not None:
+        # A preflight read of the path cannot establish which directory is now locked.
+        parent = chain[-2]
+        _require(parent.initial.st_dev == root.initial.st_dev and parent.initial.st_uid == os.geteuid()
+                 and stat.S_IMODE(parent.initial.st_mode) == 0o700)
+        _require(trial.matches(
+            state, budget.run_id, profile.vm_uuid, deployment_sha256, snapshot_sha256,
+            cold._copy_identity(parent.fd, root.fd, files),
+        ))
     budget.check()
 
     # Consume the restore before exposing any descriptors. Even a partial marker
@@ -320,11 +330,12 @@ def _claim(
 def claim_restored_files(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, *,
     registry: Path | str, code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget,
-    resources: InspectionResources | None = None,
+    resources: InspectionResources | None = None, trial: TrialClaim | None = None,
 ) -> Iterator[RestoredFiles]:
     """Consume a fresh v2 restore. Context exit alone never retires its UUID."""
     _check_budget(budget)
     _require(resources is None or type(resources) is InspectionResources)
+    _require(trial is None or type(trial) is TrialClaim)
     _validate_claim(budget.run_id, snapshot_sha256)
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     with ExitStack() as stack:
@@ -332,7 +343,7 @@ def claim_restored_files(
             slot = MachineSlot.acquire(stack, registry, state, plan["vm_uuid"], budget.run_id)
             slot.admit()
             pinned = _claim(stack, state, plan, deployment_sha256, snapshot_sha256, code_fd, monitor_fd, tpm_fd,
-                            budget, slot, resources)
+                            budget, slot, resources, trial)
         except TimeoutError:
             raise
         except (boot.BootArtifactError, OSError, OverflowError, ValueError):

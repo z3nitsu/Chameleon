@@ -172,6 +172,58 @@ class WindowsProviderTests(unittest.TestCase):
         self.assertFalse(list(case.journal.iterdir()))
         self.assertEqual(case.host.starts, [])
 
+    def test_trial_binding_precedes_consumption_and_survives_preflight_refusal(self):
+        from chameleon.config import ConfigurationError
+        from test_windows_study_trial import FIRST, SECOND, WindowsStudyTrialTests
+
+        provider = sha256(canonical_json({
+            "qemu": {"bytes": 101, "sha256": QEMU[1]}, "swtpm": {"bytes": 73, "sha256": TPM[1]},
+        })).hexdigest()
+        study = WindowsStudyTrialTests()
+        self.addCleanup(study.doCleanups)
+        study.setUp(provider)
+        case = paused.WindowsPausedInspectionTests()
+        case.fixture = f = study.fixture
+        case.journal = f.root / "journal"
+        case.journal.mkdir(mode=0o700)
+        case.host = paused.ScriptedHost(self, f, case.journal, "refused")
+        f.state = study.trials / FIRST
+        trial = study.inspection_pin(FIRST, study.prepare(FIRST)["trial_sha256"])
+        other = study.prepare(SECOND)["trial_sha256"]
+        options = dict(provider_pins=WindowsProviderPins(QEMU, TPM),
+                       expected_namespace=self.enterContext(pin_network_namespace()).identity)
+        with self.assertRaises(ContainmentRejected):
+            case.inspect(trial=trial)
+        case.host.kind = "supervised"
+        with self.assertRaises(ContainmentRejected):
+            case.inspect(trial=trial, **options)
+        self.opener.assert_not_called()
+        options["expected_provider_sha256"] = provider
+        with patch(INVENTORY), patch(PEERS):
+            for wrong in (replace(trial, experiment_id=SECOND), replace(trial, trial_sha256=other)):
+                with self.assertRaises(ConfigurationError):
+                    case.inspect(trial=wrong, **options)
+                study.assert_copy(f.state)
+                self.assertEqual(list(case.journal.iterdir()), [])
+                self.assertEqual(case.host.checks, [])
+                self.assertFalse(any(f.registry.rglob("active.json")))
+            with self.assertRaises(ContainmentRejected):
+                case.inspect(trial=trial, **options)
+        self.assertEqual(case.host.checks, ["preflight", "retired"])
+        self.assertEqual(case.host.starts, [])
+        self.assert_released()
+        self.assertEqual([p.name for p in case.journal.iterdir()], ["claim.json"])
+        claim = json.loads((case.journal / "claim.json").read_bytes())
+        self.assertEqual(claim["schema_version"], 3)
+        self.assertEqual(claim["trial_sha256"], trial.trial_sha256)
+        self.assertEqual(claim["provider_sha256"], provider)
+        study.verify(FIRST, trial.trial_sha256, expected=1)
+        study.verify(SECOND, other)
+        review = invoke("diagnose-paused-inspection", case.journal, *f.binding, "--snapshot-sha256", f.snapshot,
+                        "--run-id", "paused-test", "--claim-sha256", claim["claim_sha256"],
+                        "--provider-sha256", provider, "--trial-sha256", trial.trial_sha256)
+        self.assertEqual(review["outcome"], "unconfirmed")
+
     def test_network_inventory_must_pass_before_claim_and_before_each_release(self):
         ns = self.enterContext(pin_network_namespace()).identity
         for stage in ("claim", "swtpm", "qemu"):

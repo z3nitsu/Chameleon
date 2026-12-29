@@ -38,6 +38,7 @@ from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget
 from .windows_provider import PinnedWindowsProvider, WindowsProviderPins, open_windows_provider
 from .windows_restored_files import RestoredFiles, claim_restored_files
+from .windows_study_trial import StudyTrialPin
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,6 +434,7 @@ def inspect_paused_restore(
     provider_pins: WindowsProviderPins | None = None, expected_namespace: NetworkNamespaceIdentity | None = None,
     expected_provider_sha256: str | None = None, verify_scripted_channels: bool = False,
     profiles: tuple[str, str] | None = None, resources: InspectionResources | None = None,
+    trial: StudyTrialPin | None = None,
 ) -> dict[str, object]:
     """Consume one restore for a prelaunch inspection. Never continue the CPU or retire the UUID."""
     require_operator()
@@ -448,6 +450,8 @@ def inspect_paused_restore(
         callable(getattr(host, name, None)) for name in ("preflight", "start_guarded", "verify_live", "verify_retired")
     ))
     _require(type(verify_scripted_channels) is bool)
+    _require(trial is None or (type(trial) is StudyTrialPin and kind == "supervised"
+                               and expected_provider_sha256 is not None))
     _require((kind == "supervised" and type(provider_pins) is WindowsProviderPins
               and type(expected_namespace) is NetworkNamespaceIdentity)
              or (kind == "scripted" and provider_pins is None and expected_namespace is None
@@ -463,6 +467,12 @@ def inspect_paused_restore(
         if expected_provider_sha256 is not None:
             _require(type(expected_provider_sha256) is str and provider is not None
                      and expected_provider_sha256 == provider.provider_sha256)
+        trial_claim = None
+        if trial is not None:
+            trial_claim = trial.prepare_claim(
+                state, deployment_sha256, snapshot_sha256, provider.provider_sha256, budget.run_id,
+            )
+            budget.check()
         log = InspectionJournal.open(stack, journal, state, registry)
         controller, monitor = socket.socketpair(socket.AF_UNIX)
         stack.enter_context(controller)
@@ -481,7 +491,7 @@ def inspect_paused_restore(
             )
         claim = stack.enter_context(claim_restored_files(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, code_fd=code_fd,
-            monitor_fd=monitor.fileno(), tpm_fd=link.fileno(), budget=budget, resources=resources,
+            monitor_fd=monitor.fileno(), tpm_fd=link.fileno(), budget=budget, resources=resources, trial=trial_claim,
         ))
         plan = _plan(claim, budget.run_id, controller.fileno(), control.fileno(), expected_version, provider)
         binding = {
@@ -492,6 +502,8 @@ def inspect_paused_restore(
         if provider is not None:
             provider.recheck()
             binding.update(schema_version=2, provider_sha256=provider.provider_sha256)
+        if trial_claim is not None:
+            binding.update(schema_version=3, trial_sha256=trial_claim.trial_sha256)
         log.publish("claim.json", {**binding, "kind": "windows-paused-claim"}, budget)
         stage = Budget(budget.run_id, min(budget.deadline, monotonic() + 60), budget.cancellation)
         stage.check()
