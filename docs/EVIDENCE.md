@@ -139,6 +139,25 @@ The read-only lookup returns `candidates` in start-record order. Each contains t
 
 `starts_without_sha256` counts starts without a usable SHA-256 field. Malformed or repeated SHA-256 entries fail lookup. An empty candidate list cannot establish that an application never ran. Lookup checks framing and identity. [Preview the selected process](#preview-a-windows-import) for operation-specific validation before import.
 
+To distinguish launches of the same executable with different arguments, include the [reviewed invocation](#verify-a-windows-invocation) for one trial.
+
+```sh
+chameleon evidence find-windows-processes source.xml \
+  --trace-sha256 "$SOURCE_SHA256" --computer "$GUEST_COMPUTER" \
+  --windows-application "$APPLICATION" "$APPLICATION_SHA256" \
+  --windows-invocation invocation.json "$INVOCATION_SHA256"
+```
+
+This option changes the lookup response from version 1 to version 2. It adds `invocation_sha256` and keeps every candidate with the reviewed executable digest. Each candidate has an `invocation_status` based on its process creation record.
+
+| Status | Meaning |
+| --- | --- |
+| `matching` | The image, command line and working directory match exactly after XML decoding. |
+| `different` | At least one available field differs, even if another is missing. |
+| `incomplete` | There is no known difference, but a field is unavailable, blank or marked `-`. A valid process identity is still required. |
+
+The response omits the launch strings. Each `source_ref` gives the zero-based byte offset and length of the start element in the pinned XML. For a saved archive, `rendered_xml_ref` refers only to the XML identified by `rendered_xml_sha256`. A match can occur more than once. Select the GUID independently and supply both checks again at preview, import and verification.
+
 ### Check the recorded process against a reviewed executable
 
 Pass `--windows-application PATH SHA256` to [inspect the executable](INSTALL.md#inspect-a-reviewed-windows-application) independently of the guest log. Use the whole-file digest retained when the application was reviewed. For example, check the same private file at each step.

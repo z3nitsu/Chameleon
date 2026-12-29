@@ -7,7 +7,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
-from .config import decode_json_object
+from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .events import ConnectionAttempt, ConnectionOutcome, Event, ProcessExit, ProcessStart
 from .evidence_manifest import (
     MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES as MAX_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS as MAX_TRACE_EVENTS,
@@ -121,8 +121,30 @@ def selected_record(raw: bytes, events: tuple[Event, ...], sequence: int | None)
     raise EvidenceError("Requested Windows trace sequence is absent or invalid")
 
 
+def read_windows_invocation(application_sha256: str, path: Path, expected_sha256: str) -> dict[str, str]:
+    """Load the private launch fields for this application without retaining them in a receipt."""
+    raw = read_local_input(path, limit=MAX_CONFIG_BYTES, label="Windows invocation")
+    if sha256(raw).hexdigest() != expected_sha256:
+        raise EvidenceError("Windows invocation differs from the expected SHA-256")
+    try:
+        record = decode_json_object(raw)
+    except ConfigurationError:
+        # A duplicate key can itself contain private input.
+        raise EvidenceError("Invalid Windows invocation JSON") from None
+    fields = {"Image": "image", "CommandLine": "command_line", "CurrentDirectory": "current_directory"}
+    if (
+        record.keys() != {"schema_version", "application_sha256", *fields.values()}
+        or type(record["schema_version"]) is not int or record["schema_version"] != 1
+        or record["application_sha256"] != application_sha256
+        or any(not isinstance(record[k], str) or record[k].strip() in ("", "-") for k in fields.values())
+    ):
+        raise EvidenceError("Invalid Windows invocation or mismatched application digest")
+    return {name: record[key] for name, key in fields.items()}
+
+
 def find_windows_processes(
     trace: Path, trace_sha256: str, computer: str, application: Path, application_sha256: str, *, archive: bool,
+    invocation: tuple[Path, str] | None = None,
 ) -> dict[str, object]:
     """Inspect a pinned acquisition before preparing the context for a specific process."""
     from .windows_application import inspect_application
@@ -138,6 +160,10 @@ def find_windows_processes(
             "Manually review the process, registry views and run context before import.",
         ],
     }
+    launch = None
+    if invocation is not None:
+        launch = read_windows_invocation(application_sha256, *invocation)
+        result.update(schema_version=2, invocation_sha256=invocation[1])
     if archive:
         from .windows_evtx import render_archive
 
@@ -148,4 +174,5 @@ def find_windows_processes(
         raw = read_local_input(trace, limit=MAX_TRACE_BYTES, label="Sysmon XML")
     return result | find_processes(
         raw, computer=computer, trace_sha256=trace_sha256, application_sha256=application_sha256,
+        invocation=launch, rendered=archive,
     )

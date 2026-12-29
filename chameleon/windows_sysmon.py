@@ -123,8 +123,19 @@ def parse_sysmon(
     return events
 
 
+def _invocation_status(fields: dict[str, str], invocation: dict[str, str]) -> str:
+    status = "matching"
+    for name in ("Image", "CommandLine", "CurrentDirectory"):
+        observed = fields.get(name, "")
+        if observed.strip() in ("", "-"):
+            status = "incomplete"
+        elif observed != invocation[name]:
+            return "different"
+    return status
+
+
 def _check_invocation(fields: dict[str, str], invocation: dict[str, str]) -> None:
-    if any(fields.get(name) != invocation[name] for name in ("Image", "CommandLine", "CurrentDirectory")):
+    if _invocation_status(fields, invocation) != "matching":
         raise EvidenceError("The selected Sysmon start does not match the reviewed Windows invocation")
 
 
@@ -363,13 +374,17 @@ class _Candidate:
     registry_sequences: list[int] = field(default_factory=list)
 
 
-def find_processes(raw: bytes, *, computer: str, trace_sha256: str, application_sha256: str) -> dict[str, object]:
+def find_processes(
+    raw: bytes, *, computer: str, trace_sha256: str, application_sha256: str,
+    invocation: dict[str, str] | None = None, rendered: bool = False,
+) -> dict[str, object]:
     """List matching starts without returning unrelated paths, arguments or record bodies."""
     validate_computer(computer)
     if type(application_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", application_sha256):
         raise EvidenceError("Invalid Windows application digest")
     seen: set[str] = set()
     matches: dict[str, _Candidate] = {}
+    launches: dict[str, dict[str, object]] = {}
     images: dict[str, str] = {}
     missing = 0
 
@@ -389,6 +404,12 @@ def find_processes(raw: bytes, *, computer: str, trace_sha256: str, application_
             elif digest == application_sha256:
                 matches[process] = _Candidate(process, record.pid, record.sequence, fields["UtcTime"])
                 images[process] = fields["Image"]
+                if invocation is not None:
+                    ref = "rendered_xml_ref" if rendered else "source_ref"
+                    launches[process] = {
+                        "invocation_status": _invocation_status(fields, invocation),
+                        ref: {"offset": record.offset, "length": record.length},
+                    }
         elif process in matches:
             match = matches[process]
             if match.exit_sequence is not None or match.pid != record.pid or fields["Image"] != images[process]:
@@ -404,5 +425,5 @@ def find_processes(raw: bytes, *, computer: str, trace_sha256: str, application_
         raise EvidenceError("No Sysmon records to inspect")
     return {
         "source_records": count, "starts_without_sha256": missing,
-        "candidates": [asdict(row) for row in matches.values()],
+        "candidates": [asdict(row) | launches.get(guid, {}) for guid, row in matches.items()],
     }

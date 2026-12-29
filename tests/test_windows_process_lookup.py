@@ -33,6 +33,18 @@ class WindowsProcessLookupTests(unittest.TestCase):
         self.pin = digest(pe_image())
         self.hashes = "SHA256=" + self.pin
         self.start = sysmon_event(1, 7, Hashes=self.hashes, CommandLine="private-command")
+        self.fields = dict(Hashes=self.hashes, CommandLine="private-command", CurrentDirectory="D:\\private-dir\\")
+        self.launch = {
+            "schema_version": 1, "application_sha256": self.pin, "image": IMAGE,
+            "command_line": self.fields["CommandLine"], "current_directory": self.fields["CurrentDirectory"],
+        }
+        self.path = self.root / "private-launch.json"
+        self.launch_bytes = None
+
+    def invocation(self, raw=None):
+        self.launch_bytes = line(self.launch, b"\r\n") if raw is None else raw
+        self.path.write_bytes(self.launch_bytes)
+        return "--windows-invocation", str(self.path), digest(self.launch_bytes)
 
     def lookup(self, raw, *args, expected=0, trace_pin=None, app_pin=None, computer="LAB.example"):
         self.trace.write_bytes(raw)
@@ -51,7 +63,11 @@ class WindowsProcessLookupTests(unittest.TestCase):
         output = (err if expected else out).getvalue()
         for secret in ("private-", OTHER, "<Event", "raw_base64", "CommandLine"):
             self.assertNotIn(secret, output)
-        self.assertEqual(set(self.root.iterdir()), {self.trace, self.exe})
+        inputs = {self.trace, self.exe}
+        if self.launch_bytes is not None:
+            inputs.add(self.path)
+            self.assertEqual(self.path.read_bytes(), self.launch_bytes)
+        self.assertEqual(set(self.root.iterdir()), inputs)
         self.assertEqual(self.trace.read_bytes(), raw)
         if expected == 2:
             self.assertTrue(output)
@@ -74,6 +90,8 @@ class WindowsProcessLookupTests(unittest.TestCase):
             sysmon_event(1, 23, ProcessGuid=SECOND, UtcTime=later, Hashes="MD5=" + "b" * 32 + "," + self.hashes.upper()),
         )
         result = self.lookup(raw)
+        self.assertEqual(result["schema_version"], 1)
+        self.assertNotIn("invocation_sha256", result)
         self.assertEqual((result["source_records"], result["starts_without_sha256"]), (8, 0))
         self.assertEqual(result["candidates"], [
             {"root_process_guid": GUID, "pid": 42, "start_sequence": 7, "utc_time": STAMP,
@@ -81,6 +99,71 @@ class WindowsProcessLookupTests(unittest.TestCase):
             {"root_process_guid": SECOND, "pid": 42, "start_sequence": 23, "utc_time": later,
              "exit_sequence": None, "registry_sequences": []},
         ])
+
+    def test_repeated_launches_preserve_all_candidates_and_exact_xml_ranges(self):
+        first = sysmon_event(1, 1, **self.fields)
+        second = sysmon_event(1, 5, ProcessGuid=SECOND, **self.fields)
+        third = sysmon_event(1, 8, ProcessGuid=GUID.replace("0123", "9999"), Hashes=self.hashes,
+                             CommandLine="private-other")
+        raw = sysmon_trace(first, sysmon_event(12, 2), sysmon_event(5, 3), sysmon_event(1, 4, ProcessGuid=OTHER),
+                           second, sysmon_event(5, 6, ProcessGuid=SECOND), third)
+        expected = self.lookup(raw)["candidates"]
+        result = self.lookup(raw, *self.invocation())
+        self.assertEqual(result["schema_version"], 2)
+        self.assertEqual(result["invocation_sha256"], digest(self.launch_bytes))
+        self.assertNotIn("root_process_guid", result)
+        self.assertEqual(len(expected), 3)
+        for row, start, status in zip(expected, (first, second, third), ("matching", "matching", "different")):
+            row.update(invocation_status=status, source_ref={"offset": raw.index(start), "length": len(start)})
+        self.assertEqual(result["candidates"], expected)
+        self.lookup(sysmon_trace(first, b"<Event>"), *self.invocation(), expected=1)
+
+    def test_literal_differences_take_priority_over_incomplete_fields(self):
+        args = self.invocation()
+        for field in ("CommandLine", "CurrentDirectory"):
+            for value in (None, "", "  ", "-"):
+                with self.subTest(field=field, value=value):
+                    fields = self.fields | {field: value}
+                    for image, status in ((IMAGE, "incomplete"), (IMAGE.lower(), "different")):
+                        raw = sysmon_trace(sysmon_event(1, 1, Image=image, **fields))
+                        candidate, = self.lookup(raw, *args)["candidates"]
+                        self.assertEqual(candidate["invocation_status"], status)
+            raw = sysmon_trace(sysmon_event(1, 1, **(self.fields | {field: self.fields[field] + " "})))
+            candidate, = self.lookup(raw, *args)["candidates"]
+            self.assertEqual(candidate["invocation_status"], "different")
+        self.lookup(sysmon_trace(sysmon_event(1, 1, Image=None, **self.fields)), *args, expected=1)
+
+    def test_invocation_with_no_candidates_still_checks_the_pins(self):
+        raw = sysmon_trace(sysmon_event(1, 1, Hashes=None), sysmon_event(1, 2, ProcessGuid=OTHER))
+        args = self.invocation()
+        result = self.lookup(raw, *args)
+        self.assertEqual((result["candidates"], result["starts_without_sha256"]), ([], 1))
+        self.assertEqual(result["invocation_sha256"], args[-1])
+        self.lookup(raw, *args, trace_pin="0" * 64, expected=1)
+        self.lookup(raw, *args, *args, expected=2)
+        self.lookup(raw, "--windows-invocation", str(self.root / "private-absent"), args[-1], expected=1)
+
+    def test_invocation_validation_precedes_render_and_ranges_address_rendered_xml(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        archive = b"ElfFile\x00\xffprivate-archive"
+        start = sysmon_event(1, 3, **self.fields)
+        raw = sysmon_trace(sysmon_event(1, 1, ProcessGuid=OTHER), start)
+        with patch("chameleon.windows_evtx.render_archive", return_value=raw) as render:
+            args = self.invocation()
+            self.lookup(archive, "--saved-evtx", *args[:-1], "0" * 64, expected=1)
+            self.lookup(archive, "--saved-evtx", *args, app_pin="0" * 64, expected=1)
+            duplicate = b'{"command_line":"private-other",' + self.launch_bytes[1:]
+            for invalid in (line(self.launch | {"application_sha256": "0" * 64}), duplicate, b"private-malformed"):
+                self.lookup(archive, "--saved-evtx", *self.invocation(invalid), expected=1)
+            render.assert_not_called()
+            result = self.lookup(archive, "--saved-evtx", *self.invocation())
+            render.assert_called_once_with(self.trace, sha256_pin=digest(archive))
+        self.assertEqual(result["source_trace_sha256"], digest(archive))
+        self.assertEqual(result["rendered_xml_sha256"], digest(raw))
+        candidate, = result["candidates"]
+        self.assertEqual(candidate["invocation_status"], "matching")
+        self.assertNotIn("source_ref", candidate)
+        self.assertEqual(candidate["rendered_xml_ref"], {"offset": raw.index(start), "length": len(start)})
 
     def test_candidate_guid_and_record_numbers_reproduce_the_selected_xml(self):
         raw = sysmon_trace(

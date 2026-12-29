@@ -809,7 +809,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     review.add_argument("--condition", action=_Once, required=True, choices=("control", "changed"))
     review.add_argument("--user-sid-sha256", action=_Once, required=True,
                         help="SHA-256 of the guest account SID in ASCII without a line ending")
-    for operation in (preview, ingest, verify, review):
+    for operation in (preview, ingest, verify, lookup, review):
         operation.add_argument(
             "--windows-invocation", action=_Once, nargs=2, required=operation is review, metavar=("PATH", "SHA256"),
             help="Check the exact Sysmon start against a private launch record (requires --windows-application)",

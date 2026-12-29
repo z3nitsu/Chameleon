@@ -17,7 +17,7 @@ from .evidence_manifest import (
     EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _SHA256, _utc, canonical_json,
 )
 from .local_input import local_evidence_root, read_local_input
-from .windows_trace import MAX_TRACE_BYTES, parse_windows_trace, selected_record
+from .windows_trace import MAX_TRACE_BYTES, parse_windows_trace, read_windows_invocation, selected_record
 from .worlds import validate_world
 
 
@@ -109,26 +109,9 @@ def check_import_application(
 
 
 def _read_invocation(data: dict, path: Path, expected_sha256: str) -> dict[str, str]:
-    """Load the private launch fields for this application without retaining them in a receipt."""
     if data["schema_version"] != 2:
         raise EvidenceError("Invocation checks require a Sysmon version 2 trace")
-    raw = read_local_input(path, limit=MAX_CONFIG_BYTES, label="Windows invocation")
-    if sha256(raw).hexdigest() != expected_sha256:
-        raise EvidenceError("Windows invocation differs from the expected SHA-256")
-    try:
-        record = decode_json_object(raw)
-    except ConfigurationError:
-        # A duplicate key can itself contain private input.
-        raise EvidenceError("Invalid Windows invocation JSON") from None
-    fields = {"Image": "image", "CommandLine": "command_line", "CurrentDirectory": "current_directory"}
-    if (
-        record.keys() != {"schema_version", "application_sha256", *fields.values()}
-        or type(record["schema_version"]) is not int or record["schema_version"] != 1
-        or record["application_sha256"] != data["application_sha256"]
-        or any(not isinstance(record[k], str) or record[k].strip() in ("", "-") for k in fields.values())
-    ):
-        raise EvidenceError("Invalid Windows invocation or mismatched application digest")
-    return {name: record[key] for name, key in fields.items()}
+    return read_windows_invocation(data["application_sha256"], path, expected_sha256)
 
 
 def _invocation_receipt(start: Event, expected_sha256: str) -> dict[str, object]:

@@ -866,6 +866,7 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     output = {"ok": True, **find_windows_processes(
                         args.trace, args.trace_sha256, args.computer, Path(path), pin, archive=args.saved_evtx is True,
+                        invocation=_invocation_input(args.windows_invocation),
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
@@ -1232,6 +1233,13 @@ def _check_lab(path: Path, *, paused: bool, storage_policy: Path | None) -> dict
     return output
 
 
+def _invocation_input(option: list[str] | None) -> tuple[Path, str] | None:
+    if option is None:
+        return None
+    path, expected = option
+    return Path(path), expected
+
+
 def _windows_import(args: argparse.Namespace) -> dict[str, object]:
     from hashlib import sha256
 
@@ -1262,10 +1270,7 @@ def _windows_import(args: argparse.Namespace) -> dict[str, object]:
             selection["trace_sha256"] = sha256(trace).hexdigest()
         else:
             trace = read_local_input(args.trace, limit=MAX_TRACE_BYTES, label="Windows trace")
-        invocation = None
-        if args.windows_invocation is not None:
-            path, expected = args.windows_invocation
-            invocation = Path(path), expected
+        invocation = _invocation_input(args.windows_invocation)
         if args.action == "preview-windows-import":
             preview = preview_windows_import(
                 context, trace, context_sha256=pin, sequence=args.sequence, invocation=invocation,
