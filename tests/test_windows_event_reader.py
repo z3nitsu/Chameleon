@@ -76,7 +76,7 @@ class SyntheticEvents:
 
 
 class WindowsEventReaderTests(unittest.TestCase):
-    def read(self, api, path=_PATH, *, platform="win32", include_registry_values=False):
+    def read(self, api, path=_PATH, *, platform="win32", include_registry_values=False, include_collector_events=False):
         with (
             patch.object(reader.sys, "platform", platform),
             patch.object(reader, "_wevtapi", return_value=api),
@@ -84,7 +84,8 @@ class WindowsEventReaderTests(unittest.TestCase):
             patch.object(reader.time, "monotonic", new=lambda: api.now),
         ):
             try:
-                return reader.read_sysmon_xml(path, include_registry_values=include_registry_values)
+                return reader.read_sysmon_xml(path, include_registry_values=include_registry_values,
+                                              include_collector_events=include_collector_events)
             finally:
                 query = [_QUERY_HANDLE] if api.queries and api.fault != "query" else []
                 self.assertEqual(api.closed, api.issued + query)
@@ -107,6 +108,19 @@ class WindowsEventReaderTests(unittest.TestCase):
         with self.assertRaises(EvidenceError):
             self.read(api, include_registry_values="false")
         self.assertEqual(api.queries, [])
+
+    def test_collector_query_includes_all_three_signals_independently_of_value_writes(self):
+        for values in (False, True):
+            api = SyntheticEvents([rendered(sysmon_event(1, 1))])
+            self.read(api, include_registry_values=values, include_collector_events=True)
+            expected = _QUERY.replace("EventID=5", "EventID=4 or EventID=5").replace(
+                "EventID=23", ("EventID=13 or " if values else "") + "EventID=16 or EventID=23",
+            ).replace("EventID=26", "EventID=26 or EventID=255")
+            self.assertEqual(api.queries, [(None, str(_PATH), expected, 0x102)])
+        api = SyntheticEvents([])
+        with self.assertRaises(EvidenceError):
+            self.read(api, include_collector_events=1)
+        self.assertFalse(api.queries)
 
     def test_refuses_nonlocal_or_ambiguous_sources_before_querying(self):
         for name in (

@@ -36,7 +36,8 @@ class WindowsArchiveTests(unittest.TestCase):
         self.pin = digest(self.raw)
 
     def test_shared_readers_allowed_but_no_writer_during_render(self):
-        def render(path, *, include_registry_values):
+        def render(path, *, include_registry_values, include_collector_events):
+            self.assertIs(include_collector_events, False)
             self.assertIs(include_registry_values, True)
             self.assertEqual(path, self.path)
             self.assertEqual(path.read_bytes(), self.raw)
@@ -59,8 +60,9 @@ class WindowsArchiveTests(unittest.TestCase):
             state.st_ctime_ns += 2 if changed else 1
             return state
 
-        def render(path, *, include_registry_values):
+        def render(path, *, include_registry_values, include_collector_events):
             nonlocal changed
+            self.assertIs(include_collector_events, False)
             self.assertIs(include_registry_values, False)
             changed = True
             return b"<Events/>"
@@ -150,6 +152,34 @@ class WindowsArchiveTests(unittest.TestCase):
             self.assertNotIn("private-", str(selection.receipt(None)))
         self.path.write_bytes(b"closed")
 
+    def test_real_archive_lock_with_synthetic_collector_events(self):
+        from chameleon.windows_bundle import select_saved_archive
+        from test_windows_event_reader import SyntheticEvents, rendered
+        from test_windows_source_link import collector_event
+        from test_windows_sysmon import sysmon_context, sysmon_event
+        from test_windows_trace import line
+
+        context = line(sysmon_context(self.raw, source_format="sysmon-evtx", collector_window="sysmon-v1"))
+        for position in (6, 8):
+            rows = [sysmon_event(1, 7), sysmon_event(5, 9)]
+            rows.insert(int(position > 7), collector_event(4, position))
+            api = SyntheticEvents([rendered(row) for row in rows])
+            with (
+                patch("chameleon.windows_event_reader._wevtapi", return_value=api),
+                patch("chameleon.windows_event_reader._last_error", new=lambda: api.error),
+            ):
+                if position == 6:
+                    selection = select_saved_archive(context, self.path, context_sha256=digest(context))
+                    self.assertEqual(selection.receipt(None)["selection"]["collector_window"]["outside_records"], 1)
+                    self.assertNotIn(b"SchemaVersion", selection.trace)
+                else:
+                    with self.assertRaisesRegex(EvidenceError, "collector change or error"):
+                        select_saved_archive(context, self.path, context_sha256=digest(context))
+            self.assertIn("EventID=255", api.queries[0][2])
+            self.assertEqual(self.path.read_bytes(), self.raw)
+            with self.path.open("r+b"):
+                pass
+
     def test_native_query_refuses_a_pinned_non_archive_without_disclosing_its_path(self):
         from chameleon.windows_event_reader import read_sysmon_xml
 
@@ -158,7 +188,7 @@ class WindowsArchiveTests(unittest.TestCase):
             self.assertRaises(EvidenceError) as rejected,
         ):
             render_archive(self.path, sha256_pin=self.pin)
-        reader.assert_called_once_with(self.path, include_registry_values=False)
+        reader.assert_called_once_with(self.path, include_registry_values=False, include_collector_events=False)
         self.assertNotIn("private-", str(rejected.exception))
         self.assertIn("archive", str(rejected.exception))
         self.path.write_bytes(b"closed")

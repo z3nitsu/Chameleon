@@ -89,6 +89,7 @@ def review_study(
         "limitations": [
             "Counts describe trials with recorded operations. Zero cannot establish absence.",
             "Distinct process selections cannot establish independent executions or a causal effect.",
+            "Collector windows remain unverified. Reproduce each archive selection from its pinned source.",
         ],
     }
     if study_plan is not None:

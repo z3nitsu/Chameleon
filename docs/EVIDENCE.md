@@ -151,7 +151,7 @@ chameleon evidence find-windows-processes source.xml \
   --windows-application "$APPLICATION" "$APPLICATION_SHA256"
 ```
 
-Use the same bounded XML and event IDs as [mixed export selection](#select-one-process-from-a-mixed-sysmon-export). On Windows, supply a [saved archive](#read-a-saved-sysmon-evtx-archive-on-windows) and add `--saved-evtx` to query that file. To include registry value writes in the lookup, add `--include-registry-values` alongside `--saved-evtx`. This returns a version 3 receipt with `archive_policy` set to `sysmon-saved-evtx-values`. The source digest covers the EVTX file. The response also reports the digest of the rendered XML. Use the same query for import.
+Use the same bounded XML and event IDs as [mixed export selection](#select-one-process-from-a-mixed-sysmon-export). On Windows, supply a [saved archive](#read-a-saved-sysmon-evtx-archive-on-windows) and add `--saved-evtx` to query that file. To include registry value writes in the lookup, add `--include-registry-values` alongside `--saved-evtx`. This returns a version 3 receipt with `archive_policy` set to `sysmon-saved-evtx-values`. The source digest covers the EVTX file. The response also reports the digest of the rendered XML. The [collector window check](#check-for-collector-interruptions-in-a-saved-archive) adds records during import. Always use the import receipt for verification, since rendered digests and offsets can change.
 
 The read-only lookup returns `candidates` in start-record order. Each contains the matching `root_process_guid`, PID, guest UTC start time, start record number, any recorded exit number and a list of registry record numbers. Multiple launches of the same image remain separate, including reused PIDs. Compare the candidates with the independent run record. Choose the matching GUID explicitly and determine each registry view and value name from the deployment. If attribution remains ambiguous, leave the export unassigned.
 
@@ -254,7 +254,7 @@ chameleon evidence preview-windows-import context.json source.xml \
   --windows-invocation control.json "$CONTROL_SHA256"
 ```
 
-The experiment ID selects the expected condition. A different lab, effective world, computer, application or invocation fails before import. For a changed trial, use the corresponding changed invocation and its digest. Check `study_check.condition` and `study_check.plan_sha256` on each receipt. These checks also work with single-process XML and, on Windows, `--saved-evtx`. They leave the stored artifacts and partial coverage unchanged. Retain the plan separately for [review of the complete study](#review-repeated-windows-observation-trials).
+The experiment ID selects the expected condition. A different lab, effective world, computer, application or invocation fails before import. For a changed trial, use the corresponding changed invocation and its digest. Check `study_check.condition` and `study_check.plan_sha256` on each receipt. These checks also work with single-process XML and, on Windows, `--saved-evtx`. Planned archive imports require the [collector window check](#check-for-collector-interruptions-in-a-saved-archive). They leave the stored artifacts and partial coverage unchanged. Retain the plan separately for [review of the complete study](#review-repeated-windows-observation-trials).
 
 ### Check the staged Sysmon files
 
@@ -333,6 +333,8 @@ The command reproduces the comparison and checks every launch against its condit
 
 Read `profile_status` before interpreting counts. Any divergent trial makes the study `divergent`. Otherwise a gap makes it `incomplete`. Only a study with every expected profile is `matching`. In each cohort, `observed_runs` counts trials containing each operation once, including trials with conflicting records. Inspect `trials` for missing operations, unexpected events and original XML byte ranges. For example, a changed file deletion in one of two changed trials gives `changed-delete: 1`. The other trial might have lost that record. All coverage remains partial. This offline review cannot establish absence, causality, guest isolation or successful cleanup.
 
+Study review leaves collector windows unverified, even with a matching plan. To check an archive, [reproduce its selection](#reproduce-a-windows-selection) and check `selection.collector_window` in the result. An earlier import can contain the same process observations without having checked collector events.
+
 ### Select one process from a mixed Sysmon export
 
 Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 13, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file and `root_process_guid` set to the reviewed process. Supply registry views and value names only for the selected process. Keep the pinned context and the mixed source private.
@@ -377,6 +379,14 @@ Both queries read forward, use [Windows event XML rendering](https://learn.micro
 Keep the archive, the input context and the selection receipt together. `selection.source_trace_sha256` identifies the archive. `selection.rendered_xml_sha256` identifies the wrapped query result. The top-level digests identify the selected XML and derived context in the portable bundle. With `--sequence`, `rendered_xml_ref` locates the event within the rendered XML and `event.raw_ref` locates it in the selected XML. Neither offset addresses the binary archive. The preview returns the rendered element in `raw_base64`.
 
 The sealed bundle can be verified on another platform without Windows APIs. Reproducing the conversion requires the original archive and a compatible Windows renderer. No retained XML can prove which events the guest recorded or omitted.
+
+### Check for collector interruptions in a saved archive
+
+For a [planned study](#plan-a-windows-observation-study), add `"collector_window": "sysmon-v1"` to the original EVTX context before pinning it. Other archive imports may opt in. This extends either query above with [Sysmon events](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) for service state changes (4), configuration changes (16) and errors (255). The existing queries remain available to [reproduce earlier selections](#reproduce-a-windows-selection) with their original contexts.
+
+Chameleon checks the provider, channel, computer and record order before process selection. A collector event after the selected start and before its exit blocks preview and import. Without an exit, the check runs through the last queried record. Retain an interrupted archive privately for investigation. A restart, even with unchanged rules, may leave a gap.
+
+On success `selection.collector_window` gives the policy, start and exit record numbers and the count of collector events outside that interval. A missing exit is `null`. The rendered digest and source count cover all returned records. The sealed trace retains only the selected process. Keep the original context, archive and receipt for later verification. A clean interval cannot establish delivery of every event or the active configuration. XML-only imports cannot perform this archive check.
 
 ### Reproduce a Windows selection
 

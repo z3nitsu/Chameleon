@@ -167,6 +167,7 @@ class WindowsObservationStudyTests(unittest.TestCase):
         self.assertNotIn("plan_sha256", previous)
         result = self.review(args=self.planned(receipt))
         self.assertEqual(result["profile_status"], "incomplete")
+        self.assertIn("Collector windows remain unverified", " ".join(result["limitations"]))
         self.assertEqual(result, previous | {"schema_version": 2, "plan_sha256": receipt["plan_sha256"]})
 
     def test_changed_file_hash_conflict_outweighs_gaps_without_losing_deletion_count(self):

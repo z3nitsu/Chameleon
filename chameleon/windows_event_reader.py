@@ -8,15 +8,10 @@ import time
 from xml.parsers import expat
 
 from .evidence_manifest import MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS, EvidenceError
+from .windows_sysmon import COLLECTOR_EVENT_IDS
 
 
-_QUERY_PREFIX = (
-    "*[System[Provider[@Name='Microsoft-Windows-Sysmon'] and "
-    "(EventID=1 or EventID=3 or EventID=5 or EventID=11 or EventID=12 or "
-)
-_QUERY_SUFFIX = "EventID=23 or EventID=26)]]"
-_QUERY = _QUERY_PREFIX + _QUERY_SUFFIX
-_VALUE_QUERY = _QUERY_PREFIX + "EventID=13 or " + _QUERY_SUFFIX
+_PROCESS_IDS = (1, 3, 5, 11, 12, 23, 26)
 _QUERY_FILE_FORWARD = 0x002 | 0x100  # EvtQueryFilePath | EvtQueryForwardDirection
 _RENDER_EVENT_XML = 1
 _NO_MORE_ITEMS = 259
@@ -77,12 +72,22 @@ def _render(api, event: int) -> bytes:
     return raw
 
 
-def _read(api, path: str, deadline: float, *, include_registry_values: bool) -> bytes:
+def _query(include_registry_values: bool, include_collector_events: bool) -> str:
+    ids = _PROCESS_IDS
+    if include_registry_values:
+        ids += (13,)
+    if include_collector_events:
+        ids += COLLECTOR_EVENT_IDS
+    events = " or ".join(f"EventID={kind}" for kind in sorted(ids))
+    return f"*[System[Provider[@Name='Microsoft-Windows-Sysmon'] and ({events})]]"
+
+
+def _read(api, path: str, deadline: float, query_text: str) -> bytes:
     import ctypes
     from ctypes import wintypes as win
 
     _remaining_ms(deadline)
-    query = api.EvtQuery(None, path, _VALUE_QUERY if include_registry_values else _QUERY, _QUERY_FILE_FORWARD)
+    query = api.EvtQuery(None, path, query_text, _QUERY_FILE_FORWARD)
     if not query:
         raise EvidenceError("Cannot query the Windows archive")
     try:
@@ -118,12 +123,15 @@ def _read(api, path: str, deadline: float, *, include_registry_values: bool) -> 
     return bytes(result)
 
 
-def read_sysmon_xml(path: Path, *, include_registry_values: bool = False) -> bytes:
+def read_sysmon_xml(
+    path: Path, *, include_registry_values: bool = False, include_collector_events: bool = False,
+) -> bytes:
     """Read only an archived file. The caller holds its pin and lock throughout this call."""
     if sys.platform != "win32":
         raise EvidenceError("Windows archive rendering requires Windows")
     if (
-        type(include_registry_values) is not bool or not isinstance(path, PureWindowsPath) or not path.is_absolute()
+        type(include_registry_values) is not bool or type(include_collector_events) is not bool
+        or not isinstance(path, PureWindowsPath) or not path.is_absolute()
         or not re.fullmatch("[A-Za-z]:", path.drive) or path.suffix.lower() != ".evtx"
         or any(":" in part or "\0" in part or part.rstrip(" .") != part for part in path.parts[1:])
     ):
@@ -132,7 +140,7 @@ def read_sysmon_xml(path: Path, *, include_registry_values: bool = False) -> byt
 
     deadline = time.monotonic() + _TIMEOUT_SECONDS
     try:
-        return _read(_wevtapi(), str(path), deadline, include_registry_values=include_registry_values)
+        return _read(_wevtapi(), str(path), deadline, _query(include_registry_values, include_collector_events))
     except EvidenceError:
         raise
     except (OSError, ValueError, TypeError, AttributeError, OverflowError, ctypes.ArgumentError, expat.ExpatError):

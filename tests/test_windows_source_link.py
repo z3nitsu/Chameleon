@@ -17,6 +17,15 @@ from test_windows_sysmon import GUID, sysmon_context, sysmon_event, sysmon_trace
 from test_windows_trace import RUN, line, record
 
 
+def collector_event(kind, sequence):
+    fields = {
+        4: dict(State="Started", Version="15", SchemaVersion="4.90"),
+        16: dict(Configuration="private-config", ConfigurationFileHash="-"),
+        255: dict(ID="foo", Description="private-error"),
+    }
+    return sysmon_event(kind, sequence, ProcessId=None, ProcessGuid=None, Image=None, **fields[kind])
+
+
 class WindowsSourceLinkTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-link-"))).resolve()
@@ -89,11 +98,75 @@ class WindowsSourceLinkTests(unittest.TestCase):
     def test_archive_pin_covers_even_excluded_rendered_records(self):
         link = self.prepare(b"synthetic archive", archive=True)
         with patch("chameleon.windows_evtx.render_archive", return_value=self.xml) as render:
-            self.check_link(self.seal("--saved-evtx"), link, "rendered_xml_ref")
+            receipt = self.seal("--saved-evtx")
+            self.assertNotIn("collector_window", receipt["selection"])
+            self.check_link(receipt, link, "rendered_xml_ref")
+            self.assertFalse(any(c.kwargs.get("include_collector_events") for c in render.call_args_list))
             self.invoke(*self.pinned, *link[:-1], "private-pin", expected=1)
             self.invoke(*self.pinned, *link[:-1], "0" * 64, expected=1)
             render.return_value = self.xml.replace(self.other, self.other.replace(b"443", b"444"))
             self.invoke(*self.pinned, *link, expected=1)
+
+    def check_collector_window(self, exit_sequence, outside, **options):
+        link = self.prepare(b"synthetic archive", archive=True, collector_window="sysmon-v1", **options)
+        with patch("chameleon.windows_evtx.render_archive", return_value=self.xml) as render:
+            receipt = self.seal("--saved-evtx")
+            self.assertEqual(receipt["selection"]["collector_window"], {
+                "policy": "sysmon-v1", "start_sequence": 7, "exit_sequence": exit_sequence,
+                "outside_records": outside,
+            })
+            self.check_link(receipt, link, "rendered_xml_ref")
+            for call in render.call_args_list:
+                self.assertIs(call.kwargs["include_collector_events"], True)
+                self.assertIs(call.kwargs["include_registry_values"], "registry_value_names" in options)
+
+    def test_collector_window_requires_an_explicit_archive_policy(self):
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            for policy in ("private-unknown", None, True, {}):
+                self.prepare(b"input", archive=True, collector_window=policy)
+                self.invoke("preview-windows-import", str(self.context), str(self.source),
+                            "--context-sha256", digest(self.context.read_bytes()), "--saved-evtx", expected=1)
+            render.assert_not_called()
+        self.prepare(self.xml, collector_window="sysmon-v1")
+        for flags in ((), ("--select-process",)):
+            self.invoke("preview-windows-import", str(self.context), str(self.source),
+                        "--context-sha256", digest(self.context.read_bytes()), *flags, expected=1)
+
+    def test_archive_collector_window_replays_only_outside_signals(self):
+        self.xml = sysmon_trace(collector_event(4, 6), self.start, self.other, sysmon_event(3, 22),
+                                sysmon_event(5, 23), collector_event(16, 24), collector_event(255, 25))
+        self.check_collector_window(23, 3, registry_value_names={})
+
+    def test_archive_collector_window_without_exit_replays_through_end(self):
+        self.xml = sysmon_trace(collector_event(16, 6), self.start, self.other, sysmon_event(3, 22))
+        self.check_collector_window(None, 1)
+
+    def test_unrelated_exit_does_not_close_the_selected_window(self):
+        other_exit = sysmon_event(5, 11, ProcessGuid=GUID.replace("0123", "2345"), ProcessId="61")
+        self.xml = sysmon_trace(self.start, other_exit, collector_event(4, 15), sysmon_event(5, 23))
+        self.prepare(b"synthetic archive", archive=True, collector_window="sysmon-v1")
+        with patch("chameleon.windows_evtx.render_archive", return_value=self.xml):
+            result = self.invoke("preview-windows-import", str(self.context), str(self.source),
+                                 "--context-sha256", digest(self.context.read_bytes()), "--saved-evtx", expected=1)
+            self.assertIn("record 15", str(result))
+
+    def test_archive_collector_window_refuses_interruptions_and_invalid_outside_signals(self):
+        self.prepare(b"synthetic archive", archive=True, collector_window="sysmon-v1")
+        args = (str(self.context), str(self.source), "--context-sha256", digest(self.context.read_bytes()),
+                "--saved-evtx")
+        foreign = collector_event(4, 6).replace(b"LAB.example", b"private-other")
+        cases = [(foreign, self.start), (collector_event(16, 8), self.start),
+                 (collector_event(4, 6).replace(b"SchemaVersion", b"Unknown"), self.start),
+                 (collector_event(255, 6).replace(b"2026-12-08", b"2026-13-08"), self.start)]
+        for kind in (4, 16, 255):
+            rows = (self.start, self.other, sysmon_event(3, 22), collector_event(kind, 23))
+            cases.extend((rows, (*rows, sysmon_event(5, 24))))
+        for index, rows in enumerate(cases):
+            with self.subTest(case=index), patch("chameleon.windows_evtx.render_archive",
+                                                 return_value=sysmon_trace(*rows)):
+                self.invoke("preview-windows-import", *args, expected=1)
+                self.invoke("import-windows-trace", str(self.root), *args, expected=1)
+                self.assertFalse((self.root / RUN).exists())
 
     def test_archive_value_selection_reproduces_the_requested_query_and_exact_ranges(self):
         value = sysmon_event(13, 22, EventType="SetValue", TargetObject=r"HKU\Example\Mode", Details="sensitive")

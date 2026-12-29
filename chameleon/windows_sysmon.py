@@ -16,6 +16,13 @@ from .evidence_manifest import (
 
 
 _NAMESPACE = "http://schemas.microsoft.com/win/2004/08/events/event"
+COLLECTOR_POLICY = "sysmon-v1"
+_COLLECTOR_FIELDS = {
+    4: {"UtcTime", "State", "Version", "SchemaVersion"},
+    16: {"UtcTime", "Configuration", "ConfigurationFileHash"},
+    255: {"UtcTime", "ID", "Description"},
+}
+COLLECTOR_EVENT_IDS = tuple(_COLLECTOR_FIELDS)
 _PROVIDER = "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
 _GUID = re.compile(r"\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}")
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}")
@@ -220,9 +227,27 @@ def retained_attempt_fields(raw: bytes, event: Event, identity: tuple[str, str])
     return fields
 
 
-def select_process(raw: bytes, context: dict) -> tuple[bytes, dict[int, tuple[int, int]], int]:
+@dataclass(slots=True)
+class CollectorWindow:
+    """Record boundaries use channel sequence numbers, independent of the guest clock."""
+
+    start_sequence: int | None = None
+    exit_sequence: int | None = None
+    outside_records: int = 0
+
+    def observe(self, sequence: int) -> None:
+        if self.start_sequence is not None and self.exit_sequence is None:
+            raise EvidenceError(f"Sysmon collector change or error during the selected process at record {sequence}")
+        self.outside_records += 1
+
+
+def select_process(
+    raw: bytes, context: dict, *, window: CollectorWindow | None = None,
+) -> tuple[bytes, dict[int, tuple[int, int]], int]:
     """Keep the exact selected elements and their coordinates in the pinned source."""
-    events, total = _parse(raw, context, mixed=True)
+    if window is not None and window != CollectorWindow():
+        raise EvidenceError("Use a new collector window for each Windows selection")
+    events, total = _parse(raw, context, mixed=True, window=window)
     ranges = {event.source_sequence: (event.raw_ref.offset, event.raw_ref.length) for event in events}
     records = (raw[offset:offset + length] for offset, length in ranges.values())
     return b"<Events>" + b"".join(records) + b"</Events>", ranges, total
@@ -281,16 +306,21 @@ class _Record:
         datetime.fromisoformat(self.fields["UtcTime"])
 
 
-def _walk(raw: bytes, computer: str, trace_sha256: str, visit: Callable[[_Record], None]) -> int:
+def _walk(
+    raw: bytes, computer: str, trace_sha256: str, visit: Callable[[_Record], None],
+    *, collector: Callable[[int], None] | None = None,
+) -> int:
     """Apply bounds, provider and record ordering checks to every input record."""
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_WINDOWS_TRACE_BYTES:
         raise EvidenceError("Invalid Sysmon selection size")
     if sha256(raw).hexdigest() != trace_sha256:
         raise EvidenceError("Windows trace does not match the expected SHA-256")
-    return _walk_xml(raw, computer, visit)
+    return _walk_xml(raw, computer, visit, collector=collector)
 
 
-def _walk_xml(raw: bytes, computer: str, visit: Callable[[_Record], None]) -> int:
+def _walk_xml(
+    raw: bytes, computer: str, visit: Callable[[_Record], None], *, collector: Callable[[int], None] | None = None,
+) -> int:
     # No declarations, entity definitions, processing instructions or alternate encodings.
     if any(token in raw for token in (b"\0", b"<!", b"<?")):
         raise EvidenceError("Unsupported Sysmon XML framing")
@@ -346,10 +376,18 @@ def _walk_xml(raw: bytes, computer: str, visit: Callable[[_Record], None]) -> in
         if not previous < sequence < 2**53:
             raise ValueError
         previous = sequence
-        pid = _number(fields["ProcessId"])
-        process = fields["ProcessGuid"].lower()
         if not _TIME.fullmatch(fields["UtcTime"]):
             raise ValueError
+        if collector is not None and kind in _COLLECTOR_FIELDS:
+            # These records describe the collector on this computer, without a process GUID.
+            if fields.keys() != _COLLECTOR_FIELDS[kind]:
+                raise ValueError
+            datetime.fromisoformat(fields["UtcTime"])
+            collector(sequence)
+            records += 1
+            return
+        pid = _number(fields["ProcessId"])
+        process = fields["ProcessGuid"].lower()
         record = _Record(kind, sequence, fields, pid, process, offset, length)
         record.check_identity()
         visit(record)
@@ -369,6 +407,7 @@ def _walk_xml(raw: bytes, computer: str, visit: Callable[[_Record], None]) -> in
 
 def _parse(
     raw: bytes, context: dict, *, mixed: bool, invocation: dict[str, str] | None = None,
+    window: CollectorWindow | None = None,
 ) -> tuple[tuple[Event, ...], int]:
     computer, guid = validate_selection_context(context)
     views = context["registry_views"].copy()
@@ -406,7 +445,13 @@ def _parse(
             "raw_ref": {"artifact_id": WINDOWS_TRACE, "offset": record.offset, "length": record.length},
         }))
 
-    records = _walk(raw, computer, context["trace_sha256"], collect)
+        if window is not None:
+            if kind == 1:
+                window.start_sequence = sequence
+            elif kind == 5:
+                window.exit_sequence = sequence
+
+    records = _walk(raw, computer, context["trace_sha256"], collect, collector=window.observe if window else None)
     if not events or views or value_names:
         raise EvidenceError("Empty Sysmon selection or unused registry metadata")
     return tuple(events), records

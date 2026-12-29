@@ -142,6 +142,7 @@ class WindowsStudyImportTests(unittest.TestCase):
             mixed = self.trace.replace(b"</Events>", event(5, 2) + b"</Events>")
             if archive:
                 data["source_format"] = "sysmon-evtx"
+                data["collector_window"] = "sysmon-v1"
                 self.set_source(data, b"synthetic archive", "--saved-evtx")
             else:
                 self.set_source(data, mixed, "--select-process")
@@ -157,11 +158,15 @@ class WindowsStudyImportTests(unittest.TestCase):
 
     def test_wrong_condition_rejected_before_render_and_wrong_record_rejected_after_render(self):
         with patch("chameleon.windows_evtx.render_archive") as render:
-            self.prepare(CHANGE, source_format="sysmon-evtx")
+            self.prepare(CHANGE, source_format="sysmon-evtx", collector_window="sysmon-v1")
             self.source.append("--saved-evtx")
             self.reject()
             render.assert_not_called()
             self.prepare(source_format="sysmon-evtx")
+            self.source.append("--saved-evtx")
+            self.reject()
+            render.assert_not_called()
+            self.prepare(source_format="sysmon-evtx", collector_window="sysmon-v1")
             self.source.append("--saved-evtx")
             render.return_value = self.trace.replace(b"--control", b"--changed")
             self.reject()

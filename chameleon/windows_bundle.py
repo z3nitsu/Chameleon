@@ -2,7 +2,7 @@
 """Seal offline Windows observations and reproduce their claims from the original bytes."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -17,6 +17,7 @@ from .evidence_manifest import (
     EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _SHA256, _utc, canonical_json,
 )
 from .local_input import local_evidence_root, read_local_input
+from .windows_sysmon import COLLECTOR_POLICY, CollectorWindow
 from .windows_trace import EVTX_VALUE_POLICY, MAX_TRACE_BYTES, parse_windows_trace, read_windows_invocation, selected_record
 from .worlds import validate_world
 
@@ -68,9 +69,14 @@ def _context(
     try:
         data = decode_json_object(context)
         version = data.get("schema_version")
+        fields = data.keys()
+        if "collector_window" in fields:
+            if not archive or data["collector_window"] != COLLECTOR_POLICY:
+                raise EvidenceError("Unsupported Windows archive collector window")
+            fields = fields - {"collector_window"}
         if type(version) is not int or not (
             not archive and version == 1 and data.keys() == _CONTEXT_FIELDS
-            or version == 2 and data.keys() in (_SYSMON_FIELDS, _SYSMON_FIELDS | {"registry_value_names"})
+            or version == 2 and fields in (_SYSMON_FIELDS, _SYSMON_FIELDS | {"registry_value_names"})
             and data["source_format"] == ("sysmon-evtx" if archive else "sysmon-xml")
         ):
             raise EvidenceError("Invalid Windows context fields or version")
@@ -181,6 +187,7 @@ class ProcessSelection:
     source_trace_sha256: str
     rendered_xml_sha256: str | None = None
     include_registry_values: bool = False
+    collector_window: dict[str, object] | None = None
 
     def receipt(self, sequence: int | None) -> dict[str, object]:
         rendered = self.rendered_xml_sha256 is not None
@@ -194,6 +201,8 @@ class ProcessSelection:
             selection["rendered_xml_sha256"] = self.rendered_xml_sha256
             if self.include_registry_values:
                 selection["policy"] = EVTX_VALUE_POLICY
+            if self.collector_window is not None:
+                selection["collector_window"] = self.collector_window
         result: dict[str, object] = {"selection": selection}
         if sequence is not None:
             if type(sequence) is not int or sequence not in self.source_ranges:
@@ -219,7 +228,10 @@ def select_saved_archive(context: bytes, archive: Path, *, context_sha256: str) 
     data, _, _ = _context(context, context_sha256, archive=True)
     validate_selection_context(data)
     # Older contexts must reproduce their original query, rendered bytes and offsets.
-    xml = render_archive(archive, sha256_pin=data["trace_sha256"], include_registry_values="registry_value_names" in data)
+    xml = render_archive(
+        archive, sha256_pin=data["trace_sha256"], include_registry_values="registry_value_names" in data,
+        include_collector_events="collector_window" in data,
+    )
     return _selection(data, xml, context_sha256)
 
 
@@ -236,11 +248,14 @@ def _selection(data: dict, trace: bytes, context_sha256: str) -> ProcessSelectio
 
     rendered = sha256(trace).hexdigest() if data["source_format"] == "sysmon-evtx" else None
     xml_context = data | {"source_format": "sysmon-xml", "trace_sha256": rendered or data["trace_sha256"]}
-    selected, ranges, total = select_process(trace, xml_context)
+    # Query policy belongs to the pinned source. The sealed projection contains process records only.
+    window = CollectorWindow() if xml_context.pop("collector_window", None) is not None else None
+    selected, ranges, total = select_process(trace, xml_context, window=window)
     derived = canonical_json(xml_context | {"trace_sha256": sha256(selected).hexdigest()})
     return ProcessSelection(
         derived, selected, ranges, total, context_sha256, data["trace_sha256"], rendered,
         include_registry_values=rendered is not None and "registry_value_names" in data,
+        collector_window={"policy": COLLECTOR_POLICY, **asdict(window)} if window is not None else None,
     )
 
 

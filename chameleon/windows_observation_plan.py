@@ -173,6 +173,8 @@ def check_planned_import(
     data, run, _ = _context(context, context_sha256, archive=archive)
     if data["schema_version"] != 2:
         raise EvidenceError("A planned Windows study requires Sysmon observations")
+    if archive and "collector_window" not in data:
+        raise EvidenceError("A planned Windows archive import requires the Sysmon collector window")
     if run.experiment_id in plan["control_ids"]:
         condition = "control"
     elif run.experiment_id in plan["changed_ids"]:
