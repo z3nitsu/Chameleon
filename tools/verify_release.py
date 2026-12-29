@@ -28,6 +28,17 @@ class ReleaseVerificationError(ValueError):
     """The signed inventory or one of its local assets could not be verified."""
 
 
+def release_assets(version: str) -> dict[str, str]:
+    """Construct the permitted basenames in checksum order, independent of the signed text."""
+    if type(version) is not str or not _VERSION.fullmatch(version):
+        raise ReleaseVerificationError("Supply the expected Chameleon distribution version without a leading v")
+    return {
+        "core": f"chameleon-{version}-core.zip",
+        "source": f"chameleon-{version}.tar.gz",
+        "workspace": f"chameleon_research-{version}-py3-none-any.whl",
+    }
+
+
 def _inventory(directory: Path, expected: set[str]) -> dict[str, tuple[int, ...]]:
     root, info = _unlinked_path(directory, "release")
     if not stat.S_ISDIR(info.st_mode) or root.resolve(strict=True) != root:
@@ -82,14 +93,9 @@ def verify_release(
     directory: Path, *, version: str, signer_key: Path, signer_key_sha256: str, ssh_keygen: Path,
 ) -> dict[str, object]:
     """Authenticate exact asset bytes without extracting, installing or executing them."""
-    if not _VERSION.fullmatch(version):
-        raise ReleaseVerificationError("Supply the expected Chameleon distribution version without a leading v")
-    if not re.fullmatch("[0-9a-f]{64}", signer_key_sha256):
+    names = release_assets(version).values()
+    if type(signer_key_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", signer_key_sha256):
         raise ReleaseVerificationError("Supply an independent lowercase SHA-256 of the public key file")
-    names = (
-        f"chameleon-{version}-core.zip", f"chameleon-{version}.tar.gz",
-        f"chameleon_research-{version}-py3-none-any.whl",
-    )
     expected = {*names, "SHA256SUMS", "SHA256SUMS.sig"}
     try:
         initial = _inventory(directory, expected)
@@ -121,21 +127,32 @@ def verify_release(
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+class _ReleaseParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # A misplaced option can contain a private path or a trust input.
+        super().error("Invalid release arguments. See --help for the required inputs.")
+
+
+def release_parser(description: str) -> argparse.ArgumentParser:
+    parser = _ReleaseParser(description=description, allow_abbrev=False)
     parser.add_argument("directory", type=Path, help="Directory containing only the five signed release files")
     parser.add_argument("--version", required=True, action="append", help="Expected version such as 1.0.0")
     parser.add_argument("--signer-key", required=True, action="append", nargs=2, metavar=("PUBLIC_KEY", "SHA256"))
     parser.add_argument("--ssh-keygen", required=True, action="append", type=Path, help="Trusted absolute OpenSSH path")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def release_options(args: argparse.Namespace) -> dict:
+    if any(len(option) != 1 for option in (args.version, args.signer_key, args.ssh_keygen)):
+        raise ReleaseVerificationError("Supply each verification option exactly once")
+    path, digest = args.signer_key[0]
+    return dict(version=args.version[0], signer_key=Path(path), signer_key_sha256=digest, ssh_keygen=args.ssh_keygen[0])
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = release_parser(__doc__).parse_args(argv)
     try:
-        if any(len(option) != 1 for option in (args.version, args.signer_key, args.ssh_keygen)):
-            raise ReleaseVerificationError("Supply each verification option exactly once")
-        path, digest = args.signer_key[0]
-        result = verify_release(
-            args.directory, version=args.version[0], signer_key=Path(path),
-            signer_key_sha256=digest, ssh_keygen=args.ssh_keygen[0],
-        )
+        result = verify_release(args.directory, **release_options(args))
     except ReleaseVerificationError as exc:
         print(str(exc), file=sys.stderr)
         return 1

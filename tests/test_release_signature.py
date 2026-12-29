@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise offline verification with disposable OpenSSH keys and inert assets."""
+"""Exercise signed inventories and opt-in offline installation with disposable OpenSSH keys."""
 
 import hashlib
 import json
 import os
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,18 +24,16 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-@unittest.skipUnless(KEYGEN.is_file() or os.environ.get("CHAMELEON_REQUIRE_OPENSSH") == "1",
-                     "system ssh-keygen unavailable")
-class ReleaseSignatureTests(unittest.TestCase):
-    def setUp(self):
+class _TemporaryRelease(unittest.TestCase):
+    def prepare(self, version):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.env = dict(os.environ, SSH_AUTH_SOCK="none", SSH_ASKPASS_REQUIRE="never")
         self.directory = self.root / "private-release"
         self.directory.mkdir(mode=0o700)
         self.assets = [
-            self.directory / "chameleon-0.8.0rc1-core.zip",
-            self.directory / "chameleon-0.8.0rc1.tar.gz",
-            self.directory / "chameleon_research-0.8.0rc1-py3-none-any.whl",
+            self.directory / f"chameleon-{version}-core.zip",
+            self.directory / f"chameleon-{version}.tar.gz",
+            self.directory / f"chameleon_research-{version}-py3-none-any.whl",
         ]
         for asset in self.assets:
             asset.write_bytes(b"fixture " + asset.name.encode("ascii"))
@@ -65,6 +65,13 @@ class ReleaseSignatureTests(unittest.TestCase):
             "-Y", "sign", "-n", namespace, "-f", self.key.with_suffix(""), self.checksums,
         )
         self.signature.chmod(0o600)
+
+
+@unittest.skipUnless(KEYGEN.is_file() or os.environ.get("CHAMELEON_REQUIRE_OPENSSH") == "1",
+                     "system ssh-keygen unavailable")
+class ReleaseSignatureTests(_TemporaryRelease):
+    def setUp(self):
+        self.prepare("0.8.0rc1")
 
     def verify(self):
         return subprocess.run(
@@ -126,3 +133,55 @@ class ReleaseSignatureTests(unittest.TestCase):
         data[index] = ord("A") if data[index] != ord("A") else ord("B")
         self.signature.write_bytes(data)
         self.assert_rejected()
+
+
+@unittest.skipUnless(os.environ.get("CHAMELEON_SIGNED_INSTALL"), "Requires an explicit offline installation trial")
+class SignedReleaseInstallTests(_TemporaryRelease):
+    def test_signed_asset_installs_the_exact_selected_wheel_and_checks_its_launcher(self):
+        from tools.build_package import build_package
+
+        variant = os.environ["CHAMELEON_SIGNED_INSTALL"]
+        self.assertIn(variant, ("core", "workspace"))
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        self.prepare(version)
+        self.assertFalse(self.root.is_relative_to(ROOT))
+        self.env["PIP_NO_INDEX"] = "1"
+        wheel = build_package(self.root, workspace=variant == "workspace")
+        # Only the selected variant is a real package. Leave both other inventory entries inert.
+        if variant == "core":
+            asset = self.assets[0]
+            with ZipFile(asset, "w") as archive:
+                archive.write(wheel, wheel.name)
+        else:
+            asset = self.assets[2]
+            asset.write_bytes(wheel.read_bytes())
+        self.write_checksums()
+        self.sign()
+        before = {p.name: digest(p) for p in self.directory.iterdir()}
+        venv = self.root / "private-venv"
+        args = [sys.executable, "-B", "-m", "tools.install_release", self.directory,
+                "--version", version, "--signer-key", self.key, digest(self.key), "--ssh-keygen", KEYGEN,
+                "--variant", variant, "--install-venv", venv]
+        completed = subprocess.run(args, cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=240)
+        self.assertEqual(completed.returncode, 0, completed.stderr[-512:])
+        self.assertNotIn(b"private-", completed.stdout)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["scope"], "signed-release-install")
+        self.assertEqual(result["asset"], asset.name)
+        self.assertEqual(result["release"]["signer_key_sha256"], digest(self.key))
+        self.assertEqual(result["release"]["checksums_sha256"], digest(self.checksums))
+        self.assertEqual(result["release"]["assets"][asset.name], digest(asset))
+        installed = result["installation"]
+        self.assertIs(installed["runtime_verified"], True)
+        self.assertIs(installed["venv_retained"], True)
+        self.assertEqual(installed["variant"], variant)
+        self.assertEqual(installed["wheel_sha256"], digest(wheel))
+        if variant == "core":
+            self.assertEqual(installed["core_zip_sha256"], digest(asset))
+        self.assertEqual(before, {p.name: digest(p) for p in self.directory.iterdir()})
+        launcher = venv / ("Scripts/chameleon.exe" if os.name == "nt" else "bin/chameleon")
+        checked = subprocess.run([launcher, "check-install", "--venv", venv, "--wheel-sha256", digest(wheel)],
+                                 cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertEqual(checked.returncode, 0, checked.stderr[-512:])
+        self.assertEqual(json.loads(checked.stdout)["wheel_sha256"], digest(wheel))

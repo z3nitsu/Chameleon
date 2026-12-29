@@ -34,7 +34,33 @@ python -B -m tools.verify_release $Download --version $ChameleonVersion `
 
 Require exit code zero and a receipt with `scope` equal to `signed-release-assets`. Preserve the receipt and keep the files unchanged. The verifier limits each asset to 32 MiB. It checks the signature and each file without extracting archives or running their contents. A missing signature, wrong key, wrong version, extra file or failed verifier stops the check. There is no unsigned fallback.
 
-Use the source digest in `assets` for the [extraction check](#prepare-a-source-archive), the workspace wheel digest for the [installation check](#install-and-verify) or the ZIP digest for [core installation](#install-from-a-core-zip). The signature does not establish freshness or runtime compatibility. See the [trust assumptions](THREAT_MODEL.md#assets-and-trust-boundaries).
+Use the source digest in `assets` for the [extraction check](#prepare-a-source-archive). To retain a verified installation, use the [signed installer](#install-from-a-signed-release). For separate checks use the workspace wheel digest for the [installation check](#install-and-verify) or the ZIP digest for [core installation](#install-from-a-core-zip). The signature does not establish freshness or runtime compatibility. See the [trust assumptions](THREAT_MODEL.md#assets-and-trust-boundaries).
+
+## Install from a signed release
+
+Use the five files and independent trust inputs [above](#verify-a-signed-release). Start in a separately trusted checkout of the expected version. Choose an unused virtual environment path outside both the checkout and the download, under a protected directory you own. This command verifies the complete signed inventory and passes the authenticated digest directly to the [offline installer](#keep-a-verified-installation).
+
+On Linux, for the core package, run
+
+```sh
+python -B -m tools.install_release "$DOWNLOAD" --version "$CHAMELEON_VERSION" \
+  --signer-key "$PUBLIC_KEY" "$PUBLIC_KEY_SHA256" --ssh-keygen /usr/bin/ssh-keygen \
+  --variant core --install-venv "$NEW_VENV"
+```
+
+On Windows with the system OpenSSH client, use
+
+```powershell
+python -B -m tools.install_release $Download --version $ChameleonVersion `
+  --signer-key $PublicKey $PublicKeySha256 --ssh-keygen "$env:SystemRoot\System32\OpenSSH\ssh-keygen.exe" `
+  --variant core --install-venv $NewVenv
+```
+
+For the browser workspace, [build the matching workspace assets](#build-a-local-wheel) first and select `--variant workspace`. The installer compares the workspace wheel to that build. The core variant checks the signed ZIP before reading its single wheel. No fallback to an unsigned package is available.
+
+Require exit code zero and `scope` equal to `signed-release-install`. Keep the receipt. Its `release` object identifies the signer key, checksum file, detached signature and all asset digests at verification time. Installation rechecks only the download named in `asset`. Verify the directory again before using another asset.
+
+Check that `installation.runtime_verified` and `installation.venv_retained` are true. Use `installation.wheel_sha256` for [runtime checks](#check-the-running-installation), including when the signed download was a ZIP. If installation fails, keep any partial destination unused and choose a new path for the retry.
 
 ## Prepare a source archive
 
