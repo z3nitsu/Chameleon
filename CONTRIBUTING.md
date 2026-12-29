@@ -13,6 +13,12 @@ git diff --check
 
 The [Windows CI job](.github/workflows/ci.yml) checks local file handling, offline trace inspection and evidence comparisons. Run its Python command from the repository root with `PYTHONPATH` set to `tests`. The job uses synthetic records. Windows guest qualification requires the [separate deployment checks](docs/ROADMAP.md#v08-windows-guest-analysis).
 
+The Windows evidence matrix covers CPython 3.12 and 3.13 on Windows and Ubuntu. To reproduce the trial checks, set `PYTHONPATH` to `tests` and run the following command. The portable tests check argument handling. An unprivileged Linux account also exercises [trial preparation](docs/EVIDENCE.md#prepare-a-windows-trial-copy), refusal before handoff and [journal diagnosis](docs/INSTALL.md#diagnose-an-interrupted-windows-inspection) with synthetic inputs and scripted providers.
+
+```sh
+python -B -m unittest test_windows_observation_plan test_windows_study_trial test_windows_inspection_diagnosis test_windows_provider
+```
+
 Use the release gates to plan checks on authorized, dedicated hosts. Record the command, revision, dependency versions, and outcome in the private test record. Keep lab identities, local configuration, and raw captures outside the published repository. Keep changes coherent and describe design changes in the relevant public specification. [Release gates](docs/ROADMAP.md#release-gates)
 
 ## Prepare the source distribution
