@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise paused restore lifecycles with direct Python children and local socket pairs."""
+
+from contextlib import ExitStack
+from hashlib import sha256
+import json
+import os
+import signal
+import subprocess
+import sys
+from threading import Event
+from time import monotonic
+import unittest
+from unittest.mock import patch
+
+from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
+from chameleon.windows_installer import RestoredProfile
+from test_qemu_monitor import VERSION
+from test_windows_installer import VM_UUID, inventory
+import test_windows_restored_files as restored
+
+
+def replies_for(profile):
+    replies = inventory()
+    blocks = replies["query-block"]
+    nodes = replies["query-named-block-nodes"]
+    blocks.pop()
+    del nodes[-2:]
+    for i, role in enumerate(("code", "vars", "disk")):
+        filename = f"/proc/self/fd/{getattr(profile, role + '_fd')}"
+        for node in (blocks[i]["inserted"], *nodes[2 * i:2 * i + 2]):
+            node["file"] = filename
+            node["image"].update({"filename": filename, "virtual-size": getattr(profile, role + "_bytes")})
+    return replies
+
+
+# Independent of the controller's QMP codec. The test-owned child has a hard
+# lifetime bound even if the caller leaves a gate or peer open after a failure.
+CHILD = r"""
+import json, os, signal, socket, sys
+signal.alarm(12)
+role, gate, fd, path, version, replies, fault = sys.argv[1:]
+if fault == "missing-gate":
+    signal.pause()
+try:
+    if os.read(int(gate), 1) != b"1":
+        sys.exit(21)
+finally:
+    os.close(int(gate))
+with socket.socket(fileno=int(fd)) as channel:
+    if role == "swtpm":
+        sys.exit(0 if channel.recv(1) == b"" else 22)
+
+    def send(message):
+        channel.sendall(json.dumps(message, separators=(",", ":")).encode() + b"\r\n")
+
+    version = dict(zip(("major", "minor", "micro"), json.loads(version)))
+    replies = json.loads(replies)
+    replies.update({"qmp_capabilities": {}, "query-status": {"running": False, "status": "prelaunch"}, "quit": {}})
+    send({"QMP": {"version": {"qemu": version, "package": "scripted"}, "capabilities": []}})
+    with channel.makefile("rb") as reader, open(path, "a", encoding="ascii") as log:
+        while raw := reader.readline(16385):
+            request = json.loads(raw)
+            name = request["execute"]
+            print(name, file=log, flush=True)
+            if request != {"execute": name, "id": request["id"]} or name not in replies:
+                sys.exit(23)
+            send({"id": request["id"], "return": replies[name]})
+            if name == "quit":
+                if fault == "no-exit":
+                    signal.pause()
+                sys.exit(24 if fault == "exit" else 0)
+sys.exit(25)
+"""
+
+
+class ScriptedHost:
+    kind = "scripted"
+
+    def __init__(self, test, fixture, journal, fault):
+        self.test, self.fixture, self.journal, self.fault = test, fixture, journal, fault
+        self.log = fixture.root / "commands"
+        self.children = {}
+        self.starts = []
+        self.checks = []
+
+    def commands(self):
+        return self.log.read_text(encoding="ascii").splitlines() if self.log.exists() else []
+
+    def preflight(self, plan, budget):
+        self.plan = plan
+        profile = plan.profile
+        self.test.assertIsInstance(profile, RestoredProfile)
+        self.test.assertEqual((plan.qemu.role, plan.tpm.role), ("qemu", "swtpm"))
+        self.test.assertEqual(plan.qemu.arguments, profile.qemu_arguments())
+        self.test.assertEqual(plan.qemu.pass_fds, (
+            profile.monitor_fd, profile.tpm_fd, profile.code_fd, profile.vars_fd, profile.disk_fd,
+        ))
+        self.test.assertIsInstance(plan.tpm.arguments, tuple)
+        control, state = plan.tpm.pass_fds
+        self.test.assertNotEqual(control, profile.tpm_fd)
+        self.test.assertTrue(os.path.samestat(os.fstat(state), self.fixture.state.stat()))
+        self.checks.append("preflight")
+        return 1 if self.fault == "truthy" else True
+
+    def start_guarded(self, child, release_fd, budget):
+        self.test.assertIn(child, (self.plan.qemu, self.plan.tpm))
+        self.test.assertNotIn(release_fd, child.pass_fds)
+        claim = json.loads((self.journal / "claim.json").read_bytes())
+        marker = (self.fixture.state / restored.MARKER).read_bytes()
+        self.test.assertEqual(claim["claim_sha256"], sha256(marker).hexdigest())
+        self.starts.append(child.role)
+        if self.fault == "second-start" and len(self.starts) == 2:
+            raise OSError("scripted second child start failure")
+        replies = replies_for(self.plan.profile)
+        if self.fault == "inventory":
+            replies["query-rx-filter"].append({"name": "unexpected"})
+        fds = child.pass_fds
+        if self.fault == "missing-disk" and child.role == "qemu":
+            fds = fds[:-1]
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-S", "-c", CHILD, child.role, str(release_fd), str(child.pass_fds[0]),
+             str(self.log), json.dumps(VERSION), json.dumps(replies), self.fault],
+            pass_fds=fds if self.fault == "missing-gate" else (*fds, release_fd), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.children[child.role] = process
+        self.test.addCleanup(self.stop, process)
+        if self.fault == "handoff":
+            self.stop(process)
+            raise OSError("guard initialization failed before handoff")
+        if self.fault == "start-cancel":
+            budget.cancellation.set()
+        return process
+
+    @staticmethod
+    def stop(process):
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+
+    def verify_live(self, plan, qemu_pid, tpm_pid, budget):
+        self.test.assertEqual(plan, self.plan)
+        self.test.assertEqual((qemu_pid, tpm_pid), (self.children["qemu"].pid, self.children["swtpm"].pid))
+        self.test.assertTrue(all(p.poll() is None for p in self.children.values()))
+        stage = "before" if "before" not in self.checks else "after"
+        self.checks.append(stage)
+        if stage == "before":
+            self.test.assertEqual(self.commands(), [])
+        else:
+            self.test.assertIn("query-named-block-nodes", self.commands())
+        if self.fault == "cancel":
+            budget.cancellation.set()
+        return self.fault != stage
+
+    def verify_retired(self, plan, budget):
+        self.test.assertEqual(plan, self.plan)
+        self.checks.append("retired")
+        self.test.assertTrue(all(child.returncode is not None for child in self.children.values()))
+        self.test.assertIsNone(budget.cancellation)
+        budget.check()
+        if self.fault == "state":
+            (self.fixture.state / "disk.raw").write_bytes(bytes(plan.profile.disk_bytes))
+        return self.fault != "retirement"
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
+class WindowsPausedInspectionTests(unittest.TestCase):
+    def prepare(self, fault=""):
+        self.fixture = f = restored.WindowsRestoredFileTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.journal = f.root / "journal"
+        self.journal.mkdir(mode=0o700)
+        self.active = f.registry / VM_UUID / "active.json"
+        self.host = ScriptedHost(self, f, self.journal, fault)
+
+    def inspect(self, authorized=True, seconds=8):
+        from chameleon.windows_paused_inspection import inspect_paused_restore
+
+        f = self.fixture
+        return inspect_paused_restore(
+            str(f.state), f.plan, f.pin, f.snapshot, registry=f.registry, journal=self.journal,
+            code_fd=f.fds["code_fd"], expected_version=VERSION, budget=Budget("paused-test", monotonic() + seconds, Event()),
+            host=self.host, operator_authorized=authorized,
+        )
+
+    def assert_stopped_and_reserved(self):
+        for process in self.host.children.values():
+            self.assertIsNotNone(process.returncode)
+        self.assertTrue(self.active.is_file())
+        self.assertTrue((self.fixture.state / restored.MARKER).is_file())
+        self.assertNotIn("cont", self.host.commands())
+
+    def test_inventory_then_quit_preserves_claim_and_publishes_receipt(self):
+        self.prepare()
+        receipt = self.inspect()
+        self.assert_stopped_and_reserved()
+        self.assertEqual(self.host.checks, ["preflight", "before", "after", "retired"])
+        self.assertEqual(self.host.commands(), [
+            "qmp_capabilities", "query-status", *inventory(), "query-status", "query-status", "quit",
+        ])
+        self.assertEqual({name: p.returncode for name, p in self.host.children.items()}, {"qemu": 0, "swtpm": 0})
+        raw = (self.journal / "result.json").read_bytes()
+        self.assertNotIn("ok", json.loads(raw))
+        self.assertEqual(receipt, {**json.loads(raw), "ok": True, "result_sha256": sha256(raw).hexdigest()})
+        self.assertEqual(receipt["records_sha256"], {
+            name: sha256((self.journal / name).read_bytes()).hexdigest()
+            for name in ("claim.json", "qemu.json", "swtpm.json")
+        })
+        for key, expected in (("ok", True), ("resumed", False), ("reservation_retired", False), ("unchanged", True)):
+            self.assertIs(receipt[key], expected)
+        self.assertEqual(receipt["provider_kind"], "scripted")
+        self.assertIs(receipt["execution_allowed"], False)
+        for role, child in self.host.children.items():
+            record = json.loads((self.journal / f"{role}.json").read_bytes())
+            self.assertEqual(record["pid"], child.pid)
+            self.assertEqual(record["claim_sha256"], receipt["claim_sha256"])
+            self.assertGreater(record["start_ticks"], 0)
+        for name, raw in restored.STATE.items():
+            self.assertEqual((self.fixture.state / name).read_bytes(), raw)
+
+    def test_without_explicit_authorization_neither_claims_nor_starts(self):
+        self.prepare()
+        for value in (False, None, 1):
+            with self.assertRaises(ContainmentRejected):
+                self.inspect(authorized=value)
+        self.assertEqual(self.host.starts, [])
+        self.assertFalse(self.active.exists())
+        self.assertFalse((self.fixture.state / restored.MARKER).exists())
+
+    def test_failures_reap_children_without_releasing_machine(self):
+        for fault, error in (
+            ("second-start", OSError), ("before", ContainmentRejected), ("after", ContainmentRejected),
+            ("cancel", RunCancelled), ("inventory", OSError), ("exit", RecoveryRequired),
+            ("missing-disk", (OSError, ContainmentRejected)), ("retirement", RecoveryRequired), ("state", ValueError),
+        ):
+            with self.subTest(fault=fault):
+                self.prepare(fault)
+                with self.assertRaises(error):
+                    self.inspect()
+                self.assertEqual(len(self.host.starts), 2)
+                self.assert_stopped_and_reserved()
+                self.assertEqual(self.host.checks[-1], "retired")
+                self.assertEqual(len(self.host.children), 1 if fault == "second-start" else 2)
+                if fault in ("before", "after"):
+                    self.assertIn(fault, self.host.checks)
+                elif fault == "cancel":
+                    self.assertIn("before", self.host.checks)
+                elif fault == "inventory":
+                    self.assertIn("query-named-block-nodes", self.host.commands())
+                elif fault == "exit":
+                    self.assertEqual(self.host.children["qemu"].returncode, 24)
+                elif fault in ("state", "retirement"):
+                    self.assertIn("retired", self.host.checks)
+                self.assertFalse((self.journal / "result.json").exists())
+
+    def test_preflight_requires_explicit_approval_before_spawning(self):
+        self.prepare("truthy")
+        with self.assertRaises(ContainmentRejected):
+            self.inspect()
+        self.assertEqual(self.host.starts, [])
+        self.assert_stopped_and_reserved()
+
+    def test_first_guard_failures_check_the_scope_and_preserve_the_claim(self):
+        for fault, error in (("missing-gate", (OSError, ContainmentRejected)),
+                             ("start-cancel", RunCancelled), ("handoff", OSError)):
+            with self.subTest(fault=fault):
+                self.prepare(fault)
+                with self.assertRaises(error):
+                    self.inspect()
+                self.assertEqual(self.host.starts, ["swtpm"])
+                self.assertEqual(self.host.checks, ["preflight", "retired"])
+                self.assert_stopped_and_reserved()
+                self.assertEqual([p.name for p in self.journal.iterdir()], ["claim.json"])
+
+    def test_result_sync_failure_does_not_publish_confirmed_success(self):
+        self.prepare()
+        target = self.journal / "result.json"
+        original = os.fsync
+
+        def fail_after_rename(fd):
+            if target.exists() and os.path.samestat(os.fstat(fd), self.journal.stat()):
+                raise OSError("failed directory sync")
+            original(fd)
+
+        with patch("os.fsync", side_effect=fail_after_rename), self.assertRaises(OSError):
+            self.inspect()
+        self.assert_stopped_and_reserved()
+        self.assertNotIn("ok", json.loads(target.read_bytes()))
+        self.assertEqual({p.name for p in self.journal.iterdir()},
+                         {"swtpm.json", "qemu.json", "claim.json", "result.json"})
+
+    def test_quit_ack_is_insufficient_without_exit_and_cleanup_outlasts_stage_timeout(self):
+        self.prepare("no-exit")
+        with self.assertRaises(TimeoutError):
+            self.inspect(seconds=2)
+        self.assertEqual(self.host.commands()[-1], "quit")
+        self.assertEqual(self.host.children["qemu"].returncode, -signal.SIGKILL)
+        self.assert_stopped_and_reserved()
+        self.assertFalse((self.journal / "result.json").exists())
+
+    def test_pidfd_failure_closes_guard_gate_and_reaps_without_authorizing_exec(self):
+        self.prepare()
+        with patch("os.pidfd_open", side_effect=OSError("unavailable")), self.assertRaises(RecoveryRequired):
+            self.inspect()
+        self.assertEqual(self.host.starts, ["swtpm"])
+        self.assertEqual(self.host.children["swtpm"].returncode, 21)
+        self.assert_stopped_and_reserved()
+        self.assertEqual([p.name for p in self.journal.iterdir()], ["claim.json"])
+
+    def test_nonempty_misplaced_and_unprotected_journals_refused_before_claim(self):
+        self.prepare()
+        previous = self.journal / "claim.json"
+        previous.write_bytes(b"prior")
+        shared = self.fixture.root / "public"
+        shared.mkdir()
+        shared.chmod(0o755)
+        link = self.fixture.root / "linked"
+        link.symlink_to(self.journal)
+        for directory in (self.journal, shared, link, self.fixture.registry, self.fixture.state):
+            self.journal = directory
+            with self.subTest(name=directory.name), self.assertRaises(ValueError):
+                self.inspect()
+        self.assertEqual(previous.read_bytes(), b"prior")
+        self.assertFalse(self.active.exists())
+        self.assertFalse((self.fixture.state / restored.MARKER).exists())
+        self.assertEqual(self.host.starts, [])
+
+    def test_failed_intent_sync_or_replaced_claim_keeps_reserved_copy(self):
+        for fault in ("sync", "replace"):
+            with self.subTest(fault=fault), ExitStack() as patches:
+                self.prepare()
+                original = self.host.preflight
+
+                def preflight(plan, budget):
+                    self.assertIs(original(plan, budget), True)
+                    if fault == "replace":
+                        record = self.journal / "claim.json"
+                        restored.write(self.fixture.root / "other", record.read_bytes()).replace(record)
+                    else:
+                        patches.enter_context(patch("os.fsync", side_effect=OSError("writeback")))
+                    return True
+
+                self.host.preflight = preflight
+                with self.assertRaises((OSError, ValueError)):
+                    self.inspect()
+                self.assert_stopped_and_reserved()
+                self.assertEqual(self.host.starts, [] if fault == "replace" else ["swtpm"])
+                self.assertFalse((self.journal / "result.json").exists())

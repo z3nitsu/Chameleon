@@ -119,6 +119,23 @@ class RestoredFiles:
         except (boot.BootArtifactError, OSError):
             raise ConfigurationError(_ERROR) from None
 
+    def verify_stopped(self, deployment: Path, deployment_sha256: str, snapshot_sha256: str) -> None:
+        """After both exits, reacquire disk locks and verify bytes without releasing the UUID."""
+        import fcntl
+
+        self.recheck_files()
+        plan = read_deployment(deployment, deployment_sha256)["deployment"]
+        _require(self._reservation.record == _claim_record(
+            os.fstat(self.state_fd), self._budget.run_id, plan["vm_uuid"], deployment_sha256, snapshot_sha256,
+        ))
+        for fd in (self.profile.disk_fd, self.profile.vars_fd):
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 0, 0, os.SEEK_SET)
+        _verify_bytes(self.profile.code_fd, self.profile.code_bytes, plan["inputs"]["uefi_code"]["sha256"], self._budget)
+        _, actual = cold._snapshot_manifest(self._files, plan, deployment_sha256, self._budget)
+        _require(actual == snapshot_sha256)
+        _check_layout(self._files["disk.raw"])
+        self.recheck_files()
+
 
 def _validate_claim(run_id: str, snapshot_sha256: str) -> None:
     _require(type(run_id) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id) is not None)

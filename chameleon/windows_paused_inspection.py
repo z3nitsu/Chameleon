@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Inspect a disk-only Windows restore under a trusted, fail-closed host provider."""
+
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
+from hashlib import sha256
+from inspect import iscoroutine
+import os
+from pathlib import Path
+import signal
+import socket
+from subprocess import Popen
+from time import monotonic
+from typing import Literal, Protocol
+
+from .connected_qemu_runtime import _require_caller_pid_namespace
+from .controller import Budget, ContainmentRejected, RecoveryRequired
+from .host_link_identity import _boot_id, _identity, _open_directory, _read_entry, _require_procfs
+from .qemu_guard_identity import _WAIT_SAME_THREAD
+from .qemu_monitor import open_restored_monitor
+from .qemu_runtime import _MAX_STAT, _start_ticks
+from .tap_descriptor import _native_abi
+from .windows_deployment import require_operator
+from .windows_inspection_journal import InspectionJournal
+from .windows_installer import RestoredProfile
+from .windows_installer_files import _channel, _check_budget
+from .windows_restored_files import RestoredFiles, claim_restored_files
+
+
+@dataclass(frozen=True, slots=True)
+class InspectionChild:
+    role: Literal["qemu", "swtpm"]
+    arguments: tuple[str, ...]
+    pass_fds: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class InspectionPlan:
+    run_id: str
+    profile: RestoredProfile
+    claim_sha256: str
+    expected_version: tuple[int, int, int]
+    qemu: InspectionChild
+    tpm: InspectionChild
+    # Endpoint inodes in controller, QEMU monitor, QEMU TPM and swtpm order.
+    channel_inodes: tuple[int, int, int, int]
+
+
+class InspectionHost(Protocol):
+    """The deployment owns executable pins, isolation, guarded exec and external retirement proof."""
+
+    kind: Literal["scripted", "supervised"]
+
+    def preflight(self, plan: InspectionPlan, budget: Budget) -> bool:
+        """Confirm the enrolled deployment, containment controls and available capacity."""
+        ...
+
+    def start_guarded(self, child: InspectionChild, release_fd: int, budget: Budget) -> Popen[bytes]:
+        """Return a direct guard waiting for '1'. Exit on EOF. Reap on any failure before return."""
+        ...
+
+    def verify_live(self, plan: InspectionPlan, qemu_pid: int, tpm_pid: int, budget: Budget) -> bool:
+        """Verify both processes, confinement, arguments, entire FD inventories and reciprocal peers."""
+        ...
+
+    def verify_retired(self, plan: InspectionPlan, budget: Budget) -> bool:
+        """Confirm an empty scope on every path, including partial launches and forced exits."""
+        ...
+
+
+def _require(condition: bool) -> None:
+    if condition is not True:
+        if iscoroutine(condition):
+            condition.close()
+        raise ContainmentRejected("Windows paused inspection could not verify its host or child bindings")
+
+
+def _plan(
+    claim: RestoredFiles, run_id: str, controller: int, tpm_control: int, version: tuple[int, int, int],
+) -> InspectionPlan:
+    p = claim.profile
+    channels = (_channel(controller), _channel(p.monitor_fd), _channel(p.tpm_fd), _channel(tpm_control))
+    _require(len(set(channels)) == 4)
+    qemu = InspectionChild("qemu", p.qemu_arguments(), (p.monitor_fd, p.tpm_fd, p.code_fd, p.vars_fd, p.disk_fd))
+    tpm = InspectionChild("swtpm", (
+        "socket", "--tpm2", "--tpmstate", f"dir=/proc/self/fd/{claim.state_fd},mode=0600,lock",
+        "--ctrl", f"type=unixio,clientfd={tpm_control},terminate", "--flags", "not-need-init",
+    ), (tpm_control, claim.state_fd))
+    return InspectionPlan(run_id, p, claim.claim_sha256, version, qemu, tpm,
+                          (channels[0][1], channels[1][1], channels[2][1], channels[3][1]))
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnedChild:
+    process: Popen[bytes]
+    pidfd: int
+    pid: int
+    start_ticks: int
+    inherited: dict[int, tuple[int, int]]
+
+    def check(self, proc: int, *, gate_fd: int | None = None) -> None:
+        _require(self.process.pid == self.pid and self.process.returncode is None)
+        with ExitStack() as stack:
+            process = _open_directory(stack, str(self.pid), parent=proc)
+            _require(_start_ticks(_read_entry(process, "stat", _MAX_STAT), self.pid) == self.start_ticks)
+            slots = _open_directory(stack, "fd", parent=process)
+            if gate_fd is not None:
+                _require(os.path.samestat(os.fstat(gate_fd), os.stat(str(gate_fd), dir_fd=slots)))
+            for number, identity in self.inherited.items():
+                _require(_identity(os.stat(str(number), dir_fd=slots)) == identity)
+        _require(_waitable(self.pidfd))
+
+
+def _waitable(pidfd: int) -> bool:
+    # Linux __WNOTHREAD excludes guards owned by a different controller thread.
+    status = os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT | _WAIT_SAME_THREAD)
+    return status is None
+
+
+def _start(
+    stack: ExitStack, proc: int, host: InspectionHost, spec: InspectionChild, journal: InspectionJournal,
+    plan: InspectionPlan, budget: Budget, before_release: Callable[[], None],
+) -> _OwnedChild:
+    from .qemu_native_launcher import _reap_owned_child, _retire_owned_child
+
+    budget.check()
+    inherited = {fd: _identity(os.fstat(fd)) for fd in spec.pass_fds}
+    with ExitStack() as gate:
+        reader, writer = os.pipe2(os.O_CLOEXEC)
+        gate.callback(os.close, writer)
+        gate.callback(os.close, reader)
+        child = host.start_guarded(spec, reader, budget)
+        _require(isinstance(child, Popen) and child.returncode is None)
+        try:
+            pidfd = os.pidfd_open(child.pid, 0)
+            stack.callback(os.close, pidfd)
+            alive = _waitable(pidfd)
+        except OSError as exc:
+            # No release byte was sent. Closing the writer aborts a blocked
+            # guard without ever signalling an unverified numeric PID.
+            gate.close()
+            _reap_owned_child(child)
+            raise RecoveryRequired("Could not pin the Windows inspection guard") from exc
+        if not alive:
+            _reap_owned_child(child)
+            raise ContainmentRejected("Windows inspection guard exited before authorization")
+        stack.callback(_retire_owned_child, child, pidfd)
+        with ExitStack() as handles:
+            process = _open_directory(handles, str(child.pid), parent=proc)
+            ticks = _start_ticks(_read_entry(process, "stat", _MAX_STAT), child.pid)
+        owned = _OwnedChild(child, pidfd, child.pid, ticks, inherited)
+        owned.check(proc, gate_fd=reader)
+        journal.publish(spec.role + ".json", {
+            "schema_version": 1, "kind": "windows-guard-intent", "role": spec.role,
+            "run_id": budget.run_id, "claim_sha256": plan.claim_sha256, "boot_id": _boot_id(proc),
+            "pid": child.pid, "start_ticks": ticks,
+            "arguments_sha256": sha256(b"".join(arg.encode("ascii") + b"\0" for arg in spec.arguments)).hexdigest(),
+        }, budget)
+        before_release()
+        journal.check()
+        owned.check(proc, gate_fd=reader)
+        budget.check()
+        _require(os.write(writer, b"1") == 1)
+    return owned
+
+
+def _verify_retired(host: InspectionHost, plan: InspectionPlan) -> None:
+    # This check also runs on timeout, cancellation and partial startup.
+    cleanup = Budget(plan.run_id, monotonic() + 5)
+    try:
+        _require(host.verify_retired(plan, cleanup))
+        cleanup.check()
+    except Exception as exc:
+        raise RecoveryRequired("Windows inspection scope retirement is unconfirmed") from exc
+
+
+def _inspect(
+    proc: int, host: InspectionHost, plan: InspectionPlan, journal: InspectionJournal, claim: RestoredFiles,
+    controller: socket.socket, monitor: socket.socket, link: socket.socket, control: socket.socket, budget: Budget,
+) -> None:
+    from .qemu_native_launcher import _wait_child_clean_exit
+
+    controller_id = _channel(controller.fileno())
+    _require(controller_id[1] == plan.channel_inodes[0])
+
+    def check_control() -> None:
+        _require(_identity(os.fstat(controller.fileno())) == controller_id)
+
+    def before_tpm() -> None:
+        claim.recheck()
+        check_control()
+        _require(_channel(control.fileno())[1] == plan.channel_inodes[3])
+
+    with ExitStack() as guards:
+        before_tpm()
+        guards.callback(_verify_retired, host, plan)
+        tpm = _start(guards, proc, host, plan.tpm, journal, plan, budget, before_tpm)
+        control.close()
+
+        def before_qemu() -> None:
+            claim.recheck_files()
+            check_control()
+            _require(_channel(monitor.fileno())[1] == plan.channel_inodes[1])
+            _require(_channel(link.fileno())[1] == plan.channel_inodes[2])
+            tpm.check(proc)
+
+        before_qemu()
+        qemu = _start(guards, proc, host, plan.qemu, journal, plan, budget, before_qemu)
+        monitor.close()
+        link.close()
+
+        def check_live() -> None:
+            budget.check()
+            journal.check()
+            tpm.check(proc)
+            qemu.check(proc)
+            check_control()
+            _require(host.verify_live(plan, qemu.pid, tpm.pid, budget))
+            check_control()
+            tpm.check(proc)
+            qemu.check(proc)
+            claim.recheck_files()
+            journal.check()
+            budget.check()
+
+        check_live()
+        with open_restored_monitor(
+            controller, profile=plan.profile, expected_version=plan.expected_version, budget=budget,
+            operator_authorized=True,
+        ) as qmp:
+            status = qmp.query_status(budget)
+            _require(not status.running and status.status == "prelaunch")
+            check_live()
+            qmp.request_quit(budget)
+        for owned in (qemu, tpm):
+            _wait_child_clean_exit(owned.process, owned.pidfd, owned.pid, budget)
+    budget.check()
+
+
+def inspect_paused_restore(
+    state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, *,
+    registry: Path, journal: Path, code_fd: int, expected_version: tuple[int, int, int],
+    budget: Budget, host: InspectionHost, operator_authorized: bool,
+) -> dict[str, object]:
+    """Consume one restore for a prelaunch inspection. Never continue the CPU or retire the UUID."""
+    require_operator()
+    _check_budget(budget)
+    _require(operator_authorized)
+    _require(_native_abi() and hasattr(os, "pidfd_open") and hasattr(os, "P_PIDFD")
+             and hasattr(signal, "pidfd_send_signal") and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)
+    _require(type(expected_version) is tuple and len(expected_version) == 3 and all(
+        type(part) is int and 0 <= part < 2**63 for part in expected_version
+    ))
+    kind = getattr(host, "kind", None)
+    _require(type(kind) is str and kind in ("supervised", "scripted") and all(
+        callable(getattr(host, name, None)) for name in ("preflight", "start_guarded", "verify_live", "verify_retired")
+    ))
+    with ExitStack() as stack:
+        proc = _open_directory(stack, "/proc")
+        _require_procfs(proc)
+        _require_caller_pid_namespace(proc)
+        log = InspectionJournal.open(stack, journal, state, registry)
+        controller, monitor = socket.socketpair(socket.AF_UNIX)
+        stack.enter_context(controller)
+        stack.enter_context(monitor)
+        control, link = socket.socketpair(socket.AF_UNIX)
+        stack.enter_context(control)
+        stack.enter_context(link)
+        claim = stack.enter_context(claim_restored_files(
+            state, deployment, deployment_sha256, snapshot_sha256, registry=registry, code_fd=code_fd,
+            monitor_fd=monitor.fileno(), tpm_fd=link.fileno(), budget=budget,
+        ))
+        plan = _plan(claim, budget.run_id, controller.fileno(), control.fileno(), expected_version)
+        binding = {
+            "schema_version": 1, "run_id": budget.run_id, "claim_sha256": claim.claim_sha256,
+            "vm_uuid": plan.profile.vm_uuid, "deployment_sha256": deployment_sha256,
+            "snapshot_sha256": snapshot_sha256, "qemu_version": list(expected_version), "provider_kind": kind,
+        }
+        log.publish("claim.json", {**binding, "kind": "windows-paused-claim"}, budget)
+        stage = Budget(budget.run_id, min(budget.deadline, monotonic() + 60), budget.cancellation)
+        stage.check()
+        _require(host.preflight(plan, stage))
+        log.check()
+        _inspect(proc, host, plan, log, claim, controller, monitor, link, control, stage)
+        claim.verify_stopped(deployment, deployment_sha256, snapshot_sha256)
+        result = {
+            **binding, "kind": "windows-paused-inspection", "status": "prelaunch",
+            "records_sha256": log.digests.copy(),
+            "resumed": False, "quit_acknowledged": True, "qemu_exit": 0, "swtpm_exit": 0,
+            "unchanged": True, "reservation_retired": False, "reusable": False, "execution_allowed": False,
+        }
+        log.publish("result.json", result, budget)
+        # A rename may be visible even if sync or readback failed. Only the
+        # returned receipt can confirm this publication to the caller.
+        claim.recheck_files()
+        log.check()
+        budget.check()
+        return {**result, "ok": True, "result_sha256": log.digests["result.json"]}

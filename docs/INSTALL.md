@@ -337,6 +337,19 @@ After checking the host processes, use `open_restored_monitor` in `chameleon.qem
 
 For a paused inspection, call `request_quit` without resuming. Every Windows status reply must still report `prelaunch` before an authorized first start. The monitor checks for pending traffic before sending `quit`. Until the matching acknowledgment it accepts at most one [QMP shutdown notification](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html) with `guest: false` and `reason: host-qmp-quit`. Treat unexpected activity or a missing acknowledgment as a failed check. The acknowledgment ends monitor observation. Separately verify that QEMU and the TPM process exited and check the consumed restore before reporting success.
 
+### Coordinate a paused Windows inspection
+
+The Linux library entry point [`inspect_paused_restore`](../chameleon/windows_paused_inspection.py) combines the claim, child handoff, QMP checks, shutdown and file verification. Use it **instead of** claiming the copy yourself. It requires a trusted deployment implementation of `InspectionHost`. No default guest launcher or CLI switch enables it.
+
+Pass the state directory, deployment path and two independent digests described above. Supply `registry=`, an empty private `0700` directory as `journal=` outside both registry and restore, `code_fd=`, the enrolled QEMU version tuple as `expected_version=`, `budget=`, `host=` and explicit `operator_authorized=True`. Use an unprivileged Linux controller with pidfds, procfs, default child signal handling and exclusive control of its descriptors and children. Keep the journal on trusted persistent storage.
+
+1. The controller records the consumed copy in `claim.json`. The host must confirm capacity, executable pins and isolation before starting any child. Retain the claim digest independently at this point.
+2. The host starts each direct child behind a pipe gate. The controller checks inherited descriptors and records the boot ID, PID, start time and argument digest in `swtpm.json` or `qemu.json` before releasing the gate. The host verifies the live processes and channels before and after the paused hardware checks.
+3. The controller requests `quit`, checks both exit statuses, requires the host to confirm the entire process scope is empty, and rechecks the firmware, disk, variable store, partition layout and TPM state. It never sends `cont`. The host and monitor stage has at most 60 seconds within the overall budget. Cleanup uses separate five-second budgets for each direct child and the scope check. These deadlines require cooperative providers and responsive storage.
+4. Retain the returned receipt independently. It includes `result_sha256` for the exact bytes of `result.json`, which binds the three earlier records by SHA-256. A file can become visible before directory sync or readback fails. Without the confirmed return, preserve all records and treat the outcome as uncertain. A `scripted` provider exercises the protocol with synthetic data only.
+
+The reservation remains active on success, interruption and failure after claim publication. If the controller disappears, have the external supervisor establish shutdown and reconcile the records before considering retirement. Never signal a process by a journaled PID alone.
+
 ### Check a consumed restore after a paused inspection
 
 After a paused hardware inspection, independently confirm that QEMU and the software TPM have exited. To compare the consumed copy with its original cold snapshot, run the following as the same unprivileged Linux operator. Supply the run ID from the controller journal and the original deployment and snapshot pins.
