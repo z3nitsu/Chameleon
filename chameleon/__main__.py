@@ -91,8 +91,12 @@ def _campaign(args: argparse.Namespace) -> dict[str, object]:
         schedule = read_schedule(args.schedule, "shared" if args.action.endswith("-shared") else "standalone")
     repeat = schedule["repeat"] if schedule else getattr(args, "repeat", None)
     if args.action.endswith("-shared"):
-        from .shared_campaign import plan_shared_campaign, run_shared_campaign, verify_shared_campaign
+        from .shared_campaign import (
+            plan_shared_campaign, run_shared_campaign, summarize_shared_campaign, verify_shared_campaign,
+        )
 
+        if args.action == "summarize-shared":
+            return summarize_shared_campaign(args.output, args.evidence, args.campaign_sha256)
         if args.action == "verify-shared":
             return verify_shared_campaign(args.output, args.evidence, args.campaign_sha256)
         groups = tuple(args.group)
@@ -154,7 +158,10 @@ def main(argv: list[str] | None = None) -> int:
             output = _blackout_storage(args.lab)
         elif args.command == "campaign":
             output = _campaign(args)
-            print(json.dumps(output, indent=2, sort_keys=True))
+            if args.action == "summarize-shared":
+                _write_canonical_json(output)
+            else:
+                print(json.dumps(output, indent=2, sort_keys=True))
             return 0 if output["ok"] else 1
         elif args.command == "windows":
             if args.action == "check-inspection-scope":

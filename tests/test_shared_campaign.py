@@ -34,7 +34,9 @@ from chameleon.evidence_manifest import canonical_json
 from chameleon.html_report import _verified_html
 from chameleon.linux_file_publication import rename_noreplace
 from chameleon.qemu_native_firmware import QemuNativeFirmwareError
-from chameleon.shared_campaign import plan_shared_campaign, run_shared_campaign, verify_shared_campaign
+from chameleon.shared_campaign import (
+    plan_shared_campaign, run_shared_campaign, summarize_shared_campaign, verify_shared_campaign,
+)
 from test_application_group import observation
 from test_application_outage_group import _schedule
 from test_application_roster import save
@@ -244,6 +246,47 @@ class SharedCampaignTests(unittest.TestCase):
                                      ["dns", "http", "https", "https", "https"][:len(want)])
                     if want == [None]:
                         self.assertEqual(sequence[0]["outcome"], "dropped")
+        self.check_campaign_summary(result, pin, partial)
+
+    def check_campaign_summary(self, result, pin, partial):
+        review = summarize_shared_campaign(self.output, self.evidence, result["campaign_sha256"])
+        self.assertEqual(review["plan_sha256"], pin)
+        self.assertEqual(review["campaign_sha256"], result["campaign_sha256"])
+        self.assertEqual(review["repeat"], 3)
+        self.assertEqual([{key: row[key] for key in original} for row, original in
+                          zip(review["comparisons"], result["comparisons"], strict=True)], result["comparisons"])
+        for pair in review["comparisons"]:
+            number, machine = pair["candidate_group"], pair["machine"]
+            self.assertIs(pair["policy_changed"], machine == "alpha")
+            self.assertEqual(pair["layer"], "response")
+            responses = pair["responses"]
+            expected_changes = {2: 1, 3: 1, 4: 3}.get(number, 0) if machine == "alpha" else 0
+            self.assertEqual(responses["different_code_sets"], expected_changes)
+            if expected_changes:
+                change = responses["first_difference"]
+                for side in ("baseline", "candidate"):
+                    item, = change[side]["codes"]
+                    self.assertEqual(item["observed_runs"], 3)
+                    ref = change[side]["example"]
+                    bundle = EvidenceBundle.open(self.evidence, ref["experiment_id"])
+                    event, = [event for event in bundle.verify() if event.event_id == ref["event_id"]]
+                    self.assertEqual(event.raw_ref.to_dict(), ref["raw_ref"])
+                    attempt = json.loads(bundle.inspect(event.raw_ref))
+                    self.assertEqual(attempt["code"], item["code"])
+                    self.assertEqual(attempt["protocol"], {2: "dns", 3: "http", 4: "https"}[number])
+            else:
+                self.assertIsNone(responses["first_difference"])
+            if number == 6 and machine == "alpha":
+                self.assertEqual(responses["unpaired"], 5)
+                self.assertTrue(all(run["simulator"]["dropped"] == 1 for run in pair["candidate"]["runs"]))
+            if number == 5 and machine == "alpha":
+                files = pair["findings"]["first_indeterminate"]
+                self.assertEqual(files["event_type"], "file-create")
+                self.assertEqual(files["candidate"]["indeterminate_reasons"],
+                                 {"coverage-partial": 1, "clock-domain-unqualified": 2})
+                incomplete = [run["experiment_id"] for run in pair["candidate"]["runs"]
+                              if run["file_create_coverage"] == "partial"]
+                self.assertEqual(incomplete, [partial])
 
     def check_delayed_files(self, report, machine, partial, record):
         finding, = [item for item in report["findings"] if item["event_type"] == "file-create"]
@@ -448,16 +491,24 @@ class SharedCampaignTests(unittest.TestCase):
         digest = self.start()["campaign_sha256"]
         with self.assertRaises(ConfigurationError):
             verify_shared_campaign(self.output, self.evidence, "0" * 64)
-        html = next(self.output.glob("*.html"))
+        with self.assertRaises(ConfigurationError):
+            summarize_shared_campaign(self.output, self.evidence, "0" * 64)
+        html = self.output / "comparison-02-beta.html"
         console = next(self.evidence.glob("*/artifact-application-console.raw"))
-        for target in (self.output / "campaign.json", html, html.with_suffix(".json"), console):
+        for target in (self.output / "campaign.json", self.output / "session-04.json", html,
+                       html.with_suffix(".json"), console):
             data = target.read_bytes()
             target.write_bytes(data + b" ")
             with self.subTest(target=target), self.assertRaises(ConfigurationError):
                 verify_shared_campaign(self.output, self.evidence, digest)
+            with self.subTest(target=target), self.assertRaises(ConfigurationError):
+                summarize_shared_campaign(self.output, self.evidence, digest)
             target.write_bytes(data)
         self.key.unlink()
         self.assertTrue(verify_shared_campaign(self.output, self.evidence, digest)["ok"])
+        summary = summarize_shared_campaign(self.output, self.evidence, digest)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(self.provider.call_count, 8)
         self.assertEqual(self.dispatch.call_count, 4)
 
     def test_cancellation_after_retirement_prevents_the_next_session(self):

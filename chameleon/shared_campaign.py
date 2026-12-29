@@ -226,6 +226,17 @@ def run_shared_campaign(groups: tuple[Path, ...], store: Path, *, repeat: int, k
 
 def verify_shared_campaign(output: Path, evidence: Path, campaign_sha256: str) -> dict:
     """Verify offline without opening the application store, TLS key or journals."""
+    return _verify_shared(output, evidence, campaign_sha256, summarize=False)
+
+
+def summarize_shared_campaign(output: Path, evidence: Path, campaign_sha256: str) -> dict:
+    """Review every machine only after the entire pinned campaign verifies."""
+    return _verify_shared(output, evidence, campaign_sha256, summarize=True)
+
+
+def _verify_shared(output: Path, evidence: Path, campaign_sha256: str, *, summarize: bool) -> dict:
+    from .shared_campaign_summary import SharedSummary
+
     _operator()
     output, evidence = private_path(output, "reports"), private_path(evidence, "evidence")
     try:
@@ -238,10 +249,14 @@ def verify_shared_campaign(output: Path, evidence: Path, campaign_sha256: str) -
                 raise ConfigurationError("Shared campaign digest mismatch")
             saved = decode_json_object(read_record(output / "plan.json", PLAN_LIMIT))
             plan = campaign_plan(saved["groups"], saved["repeat"])
-            index = campaign_index(output, evidence, reports[-1].fd, bundles[-1].fd, plan)
+            summary = SharedSummary() if summarize else None
+            index = campaign_index(output, evidence, reports[-1].fd, bundles[-1].fd, plan,
+                                   inspect_json=summary.collect if summary else None)
             _check_roots([reports, bundles])
             if canonical_json(index) != raw:
                 raise ConfigurationError("Shared campaign index differs from verified sessions")
+            if summary is not None:
+                return summary.finish(plan, index, campaign_sha256)
             return {"ok": True, **index, "campaign_sha256": campaign_sha256}
     except _ERRORS as exc:
         raise ConfigurationError("Shared campaign verification failed. Check the digest, records and evidence") from exc

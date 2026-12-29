@@ -80,6 +80,8 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
     shared_plan = actions.add_parser("plan-shared", help="Preview ordered shared service groups", allow_abbrev=False)
     shared_run = actions.add_parser("run-shared", help="Run reviewed shared service groups on Linux", allow_abbrev=False)
     shared_verify = actions.add_parser("verify-shared", help="Verify retained shared campaign evidence", allow_abbrev=False)
+    shared_summary = actions.add_parser("summarize-shared", allow_abbrev=False,
+                                        help="Verify a shared campaign and summarize each machine across groups")
     diagnose = actions.add_parser("diagnose", help="Inspect stopped campaign records without recovery or launch", allow_abbrev=False)
     diagnose.add_argument("--plan-sha256", action=_Once, required=True, help="Reviewed campaign plan digest")
     diagnose.add_argument("--journal", nargs=2, action="append", metavar=("MACHINE", "ROOT"),
@@ -120,7 +122,7 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
         command.add_argument("--store", type=Path, action=_Once, required=True, help="Private application store")
         command.add_argument("--repeat", type=int, action=_Once, help="Runs per world or group (2 to 8)")
         command.add_argument("--schedule", type=Path, action=_Once, help="Private workspace schedule instead of explicit repetitions and policies")
-    for command in (run, verify, shared_run, shared_verify, diagnose, rebuild, inspect):
+    for command in (run, verify, shared_run, shared_verify, shared_summary, diagnose, rebuild, inspect):
         command.add_argument("--output", type=Path, action=_Once, required=True, help="Private campaign report directory")
         command.add_argument("--evidence", type=Path, action=_Once, required=True, help="Private campaign evidence directory")
     for command in (run, shared_run):
@@ -128,7 +130,7 @@ def _campaign_options(parser: argparse.ArgumentParser) -> None:
                              help="Save the export digest in a separate private directory before writing reports")
         command.add_argument("--plan-sha256", action=_Once, required=True, help="Reviewed campaign plan digest")
         command.add_argument("--authorize-guests", action="count", required=True, help="Authorize this complete guest schedule")
-    for command in (verify, shared_verify):
+    for command in (verify, shared_verify, shared_summary):
         command.add_argument("--campaign-sha256", action=_Once, required=True, help="Independently retained campaign digest")
 
 

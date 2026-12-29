@@ -523,6 +523,30 @@ PY
 
 Recovery never launches the remaining sessions. Start any later campaign with fresh destinations.
 
+### Summarize a shared campaign
+
+Use the [same two directories and independent campaign digest](#run-a-shared-service-campaign) as the unprivileged Linux operator. Save the summary outside both directories.
+
+```bash
+python -m chameleon campaign summarize-shared "${destinations[@]}" \
+  --campaign-sha256 "$CAMPAIGN" > "$private/shared-summary.json"
+```
+
+Check the exit status before using the file. This offline command verifies every roster, sealed run, checkpoint, JSON and HTML comparison, and the campaign index. A failure anywhere withholds the whole summary. No guest, enrollment or TLS key is required. The output is private, compact JSON with a final LF and a 2 MiB limit.
+
+Each entry in `comparisons` identifies a machine and candidate group. Group 1 is always the baseline. Check `policy_changed` against the two policies, the shaping layer and the other machines in that group. An unchanged policy makes a useful control even when peers change. Compare the per-run outcomes, cleanup, evidence status, file coverage and simulator counts. Match runs by `experiment_id`, since the comparison order can differ from launch order.
+
+For the [independent service example](#change-one-service-at-a-time), inspect group 4 on alpha and beta. `responses.different_code_sets` counts requests with positive observations on both sides and different sets of codes. `unpaired` counts requests with writes on just one side. An empty trace proves no absence. A run can contribute to several codes. Equal sets can still hide a different [order of replies](COMPARISON.md#summarize-repeated-observations).
+
+Follow `responses.first_difference.source` in the comparison pinned by `report_sha256`. Each side gives the number of runs with each code and one example. Match its experiment ID to the same side's run to obtain the manifest digest. Inspect the original simulator record on both sides.
+
+```bash
+python -m chameleon evidence inspect "$private/shared-evidence" "$RUN_ID" "$EVENT_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Check the returned raw reference against the example. A simulator write alone cannot establish guest delivery. Check `findings.first_indeterminate` for limits on absence claims and follow its source pointer for per-run details. Counts cover retained findings only. Review `findings.omitted` and `omitted_scopes` before interpreting an empty result.
+
 ### Diagnose an interrupted campaign
 
 Confirm the controller has stopped. Keep all original directories private. As the unprivileged Linux operator, supply the reviewed campaign `plan_sha256` and the two directories used for launch. This works for standalone and shared campaigns once the controller has saved `plan.json`.

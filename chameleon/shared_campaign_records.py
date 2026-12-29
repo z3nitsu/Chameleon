@@ -165,8 +165,16 @@ def assemble_shared(output: Path, evidence: Path, evidence_fd: int | Path, plan:
 
 
 def campaign_index(output: Path, evidence: Path, reports_fd: int | Path, evidence_fd: int | Path, plan: dict,
-                   *, published: list[dict] | None = None, cancel: Event | None = None) -> dict:
-    emit = _verify_report if published is None else _publish_report
+                   *, published: list[dict] | None = None, cancel: Event | None = None,
+                   inspect_json: Callable[[bytes], None] | None = None) -> dict:
+    def verify(path: Path, content: bytes) -> None:
+        _verify_report(path, content)
+        if inspect_json is not None and path.suffix == ".json":
+            # Project the reproduced bytes while both roots are locked. Never
+            # reopen a report path after it has passed verification.
+            inspect_json(content)
+
+    emit = verify if published is None else _publish_report
     index, files = assemble_shared(output, evidence, evidence_fd, plan, emit, published=published, cancel=cancel)
     if published is None:
         files.add("campaign.json")
