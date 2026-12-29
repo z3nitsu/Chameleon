@@ -36,7 +36,8 @@ class WindowsArchiveTests(unittest.TestCase):
         self.pin = digest(self.raw)
 
     def test_shared_readers_allowed_but_no_writer_during_render(self):
-        def render(path):
+        def render(path, *, include_registry_values):
+            self.assertIs(include_registry_values, True)
             self.assertEqual(path, self.path)
             self.assertEqual(path.read_bytes(), self.raw)
             with self.assertRaises(PermissionError), path.open("r+b"):
@@ -44,7 +45,7 @@ class WindowsArchiveTests(unittest.TestCase):
             return b"<Events/>"
 
         with patch("chameleon.windows_event_reader.read_sysmon_xml", side_effect=render) as reader:
-            self.assertEqual(render_archive(self.path, sha256_pin=self.pin), b"<Events/>")
+            self.assertEqual(render_archive(self.path, sha256_pin=self.pin, include_registry_values=True), b"<Events/>")
             reader.assert_called_once()
         self.path.write_bytes(b"closed")
 
@@ -58,8 +59,9 @@ class WindowsArchiveTests(unittest.TestCase):
             state.st_ctime_ns += 2 if changed else 1
             return state
 
-        def render(path):
+        def render(path, *, include_registry_values):
             nonlocal changed
+            self.assertIs(include_registry_values, False)
             changed = True
             return b"<Events/>"
 
@@ -120,6 +122,34 @@ class WindowsArchiveTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.path.write_bytes(b"closed")
 
+    def test_real_file_lock_with_synthetic_event_api_preserves_value_record_and_query_pin(self):
+        from chameleon.windows_bundle import select_saved_archive
+        from test_windows_event_reader import SyntheticEvents, rendered
+        from test_windows_sysmon import sysmon_context, sysmon_event
+        from test_windows_trace import line
+
+        write = sysmon_event(13, 22, EventType="SetValue", TargetObject=r"HKU\Demo\Mode", Details="private-value")
+        start = sysmon_event(1, 7)
+        for extended in (False, True):
+            rows = [start, write] if extended else [start]
+            api = SyntheticEvents([rendered(row) for row in rows])
+            metadata = {"registry_views": {"22": "64-bit"}, "registry_value_names": {"22": "Mode"}} if extended else {}
+            context = line(sysmon_context(self.raw, source_format="sysmon-evtx", **metadata))
+            with (
+                patch("chameleon.windows_event_reader._wevtapi", return_value=api),
+                patch("chameleon.windows_event_reader._last_error", new=lambda: api.error),
+            ):
+                selection = select_saved_archive(context, self.path, context_sha256=digest(context))
+            self.assertEqual(len(api.queries), 1)
+            self.assertEqual("EventID=13" in api.queries[0][2], extended)
+            expected = b"<Events>" + b"".join(rows) + b"</Events>"
+            self.assertEqual(selection.trace, expected)
+            self.assertEqual(selection.rendered_xml_sha256, digest(expected))
+            self.assertEqual(selection.source_trace_sha256, self.pin)
+            self.assertEqual(selection.include_registry_values, extended)
+            self.assertNotIn("private-", str(selection.receipt(None)))
+        self.path.write_bytes(b"closed")
+
     def test_native_query_refuses_a_pinned_non_archive_without_disclosing_its_path(self):
         from chameleon.windows_event_reader import read_sysmon_xml
 
@@ -128,7 +158,7 @@ class WindowsArchiveTests(unittest.TestCase):
             self.assertRaises(EvidenceError) as rejected,
         ):
             render_archive(self.path, sha256_pin=self.pin)
-        reader.assert_called_once_with(self.path)
+        reader.assert_called_once_with(self.path, include_registry_values=False)
         self.assertNotIn("private-", str(rejected.exception))
         self.assertIn("archive", str(rejected.exception))
         self.path.write_bytes(b"closed")

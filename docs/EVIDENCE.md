@@ -151,9 +151,9 @@ chameleon evidence find-windows-processes source.xml \
   --windows-application "$APPLICATION" "$APPLICATION_SHA256"
 ```
 
-Use the same bounded XML and event IDs as [mixed export selection](#select-one-process-from-a-mixed-sysmon-export). On Windows, supply a [saved archive](#read-a-saved-sysmon-evtx-archive-on-windows) and add `--saved-evtx` to use the fixed file query instead. The source digest then covers the EVTX file. The response also reports the digest of the rendered XML.
+Use the same bounded XML and event IDs as [mixed export selection](#select-one-process-from-a-mixed-sysmon-export). On Windows, supply a [saved archive](#read-a-saved-sysmon-evtx-archive-on-windows) and add `--saved-evtx` to query that file. To include registry value writes in the lookup, add `--include-registry-values` alongside `--saved-evtx`. This returns a version 3 receipt with `archive_policy` set to `sysmon-saved-evtx-values`. The source digest covers the EVTX file. The response also reports the digest of the rendered XML. Use the same query for import.
 
-The read-only lookup returns `candidates` in start-record order. Each contains the matching `root_process_guid`, PID, guest UTC start time, start record number, any recorded exit number and a list of registry record numbers. Multiple launches of the same image remain separate, including reused PIDs. Compare the candidates with the independent run record. Choose the matching GUID explicitly and determine each registry view from the deployment. If attribution remains ambiguous, leave the export unassigned.
+The read-only lookup returns `candidates` in start-record order. Each contains the matching `root_process_guid`, PID, guest UTC start time, start record number, any recorded exit number and a list of registry record numbers. Multiple launches of the same image remain separate, including reused PIDs. Compare the candidates with the independent run record. Choose the matching GUID explicitly and determine each registry view and value name from the deployment. If attribution remains ambiguous, leave the export unassigned.
 
 `starts_without_sha256` counts starts without a usable SHA-256 field. Malformed or repeated SHA-256 entries fail lookup. An empty candidate list cannot establish that an application never ran. Lookup checks framing and identity. [Preview the selected process](#preview-a-windows-import) for operation-specific validation before import.
 
@@ -166,7 +166,7 @@ chameleon evidence find-windows-processes source.xml \
   --windows-invocation invocation.json "$INVOCATION_SHA256"
 ```
 
-This option changes the lookup response from version 1 to version 2. It adds `invocation_sha256` and keeps every candidate with the reviewed executable digest. Each candidate has an `invocation_status` based on its process creation record.
+This option returns version 2 for XML and the default archive query. With `--include-registry-values`, the receipt stays at version 3 and retains the archive policy. In both versions the invocation check adds `invocation_sha256` and keeps every candidate with the reviewed executable digest. Each candidate has an `invocation_status` based on its process creation record.
 
 | Status | Meaning |
 | --- | --- |
@@ -344,7 +344,16 @@ python -B -m chameleon evidence import-windows-trace $EvidenceRoot context.json 
   --context-sha256 $ContextDigest --saved-evtx
 ```
 
-The reader checks the binary digest before and after a [file-only Windows query](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtquery). It requests Sysmon IDs 1, 3, 5, 11, 12, 23 and 26 in forward order. It uses [Windows event XML rendering](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtrender) and wraps the rendered UTF-8 records in `<Events>`. The XML size and record limits apply to that entire result before process selection. `source_records` counts queried records. Events outside the query are excluded from all counts.
+The reader checks the binary digest before and after a [file-only Windows query](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtquery). The pinned context determines which query runs during preview, import and later source verification.
+
+| Context | Selection policy | Sysmon event IDs |
+| --- | --- | --- |
+| Without `registry_value_names` | `sysmon-saved-evtx` | 1, 3, 5, 11, 12, 23, 26 |
+| With `registry_value_names`, including `{}` | `sysmon-saved-evtx-values` | 1, 3, 5, 11, 12, 13, 23, 26 |
+
+For value writes and deletions, supply the [independent name map](#import-selected-sysmon-xml-records). An empty map requests the extended query and fails if the selected process has value records. Both queries include ID 12. A selected value deletion without its name fails import. Retain the original context for each study. Changing the query can change the rendered digest and offsets even if only unrelated processes contributed additional records.
+
+Both queries read forward, use [Windows event XML rendering](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtrender) and wrap the rendered UTF-8 records in `<Events>`. The XML size and record limits apply to that entire result before process selection. `source_records` counts queried records. Events outside the query are excluded from all counts.
 
 Keep the archive, the input context and the selection receipt together. `selection.source_trace_sha256` identifies the archive. `selection.rendered_xml_sha256` identifies the wrapped query result. The top-level digests identify the selected XML and derived context in the portable bundle. With `--sequence`, `rendered_xml_ref` locates the event within the rendered XML and `event.raw_ref` locates it in the selected XML. Neither offset addresses the binary archive. The preview returns the rendered element in `raw_base64`.
 

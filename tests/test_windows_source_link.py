@@ -95,6 +95,28 @@ class WindowsSourceLinkTests(unittest.TestCase):
             render.return_value = self.xml.replace(self.other, self.other.replace(b"443", b"444"))
             self.invoke(*self.pinned, *link, expected=1)
 
+    def test_archive_value_selection_reproduces_the_requested_query_and_exact_ranges(self):
+        value = sysmon_event(13, 22, EventType="SetValue", TargetObject=r"HKU\Example\Mode", Details="sensitive")
+        self.xml = sysmon_trace(self.start, self.other, value)
+        link = self.prepare(b"synthetic archive", archive=True, registry_views={"22": "shared"},
+                            registry_value_names={"22": "Mode"})
+        with patch("chameleon.windows_evtx.render_archive", return_value=self.xml) as render:
+            receipt = self.seal("--saved-evtx")
+            self.assertEqual(receipt["selection"]["policy"], "sysmon-saved-evtx-values")
+            self.check_link(receipt, link, "rendered_xml_ref")
+            self.assertTrue(all(c.kwargs["include_registry_values"] is True for c in render.call_args_list))
+            render.return_value = self.xml.replace(b"sensitive", b"different")
+            self.invoke(*self.pinned, *link, expected=1)
+
+    def test_empty_value_map_enables_query_and_never_discards_unmapped_writes(self):
+        self.prepare(b"synthetic archive", archive=True, registry_value_names={})
+        value = sysmon_event(13, 22, EventType="SetValue", TargetObject=r"HKU\Example\Mode")
+        with patch("chameleon.windows_evtx.render_archive", return_value=sysmon_trace(self.start, value)) as render:
+            self.invoke("import-windows-trace", str(self.root), str(self.context), str(self.source),
+                        "--context-sha256", digest(self.context.read_bytes()), "--saved-evtx", expected=1)
+            self.assertIs(render.call_args.kwargs["include_registry_values"], True)
+        self.assertFalse((self.root / RUN).exists())
+
     def test_rejects_unpinned_inputs_and_valid_but_different_selections(self):
         link = self.prepare(self.xml)
         self.seal("--select-process")

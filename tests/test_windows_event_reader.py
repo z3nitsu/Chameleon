@@ -76,7 +76,7 @@ class SyntheticEvents:
 
 
 class WindowsEventReaderTests(unittest.TestCase):
-    def read(self, api, path=_PATH, *, platform="win32"):
+    def read(self, api, path=_PATH, *, platform="win32", include_registry_values=False):
         with (
             patch.object(reader.sys, "platform", platform),
             patch.object(reader, "_wevtapi", return_value=api),
@@ -84,7 +84,7 @@ class WindowsEventReaderTests(unittest.TestCase):
             patch.object(reader.time, "monotonic", new=lambda: api.now),
         ):
             try:
-                return reader.read_sysmon_xml(path)
+                return reader.read_sysmon_xml(path, include_registry_values=include_registry_values)
             finally:
                 query = [_QUERY_HANDLE] if api.queries and api.fault != "query" else []
                 self.assertEqual(api.closed, api.issued + query)
@@ -96,6 +96,17 @@ class WindowsEventReaderTests(unittest.TestCase):
         self.assertEqual(self.read(api, path), b"<Events>" + b"".join(records) + b"</Events>")
         self.assertEqual(api.queries, [(None, str(path), _QUERY, 0x102)])
         self.assertEqual(api.rendered, [1, 2])
+
+    def test_registry_writes_are_opt_in_for_the_fixed_file_query(self):
+        record = sysmon_event(13, 26, EventType="SetValue", TargetObject=r"HKU\Example\Mode")
+        api = SyntheticEvents([rendered(record)])
+        self.assertEqual(self.read(api, include_registry_values=True), b"<Events>" + record + b"</Events>")
+        extended = _QUERY.replace("EventID=12 or ", "EventID=12 or EventID=13 or ")
+        self.assertEqual(api.queries, [(None, str(_PATH), extended, 0x102)])
+        api = SyntheticEvents([])
+        with self.assertRaises(EvidenceError):
+            self.read(api, include_registry_values="false")
+        self.assertEqual(api.queries, [])
 
     def test_refuses_nonlocal_or_ambiguous_sources_before_querying(self):
         for name in (

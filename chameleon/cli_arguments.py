@@ -844,6 +844,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     lookup.add_argument("--trace-sha256", action=_Once, required=True, help="Whole-file digest of the saved source")
     lookup.add_argument("--computer", action=_Once, required=True, help="Expected guest computer name in every record")
     lookup.add_argument("--saved-evtx", action=_Once, nargs=0, help="On Windows, query a saved Sysmon archive")
+    lookup.add_argument("--include-registry-values", action=_Once, nargs=0,
+                        help="Include Sysmon value writes (ID 13) when querying a saved EVTX archive")
     windows = operations.add_parser(
         "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",
     )

@@ -185,7 +185,7 @@ class WindowsImportPreviewTests(unittest.TestCase):
         def run(*args, **kwargs):
             with patch("chameleon.windows_evtx.render_archive", return_value=rendered) as render:
                 result = self.preview(context, archive, "--saved-evtx", *args, **kwargs)
-                render.assert_called_once_with(self.trace, sha256_pin=digest(archive))
+                render.assert_called_once_with(self.trace, sha256_pin=digest(archive), include_registry_values=False)
                 return result
 
         xml_preview = self.preview(line(sysmon_context(rendered)), rendered, "--select-process", "--sequence", "22")
@@ -249,7 +249,7 @@ class WindowsImportPreviewTests(unittest.TestCase):
                 render.assert_not_called()
                 render.return_value = sysmon_trace(sysmon_event(1, 10), sysmon_event(5, 12, ProcessId="999"))
                 self.preview(context, archive, flag, seal=seal, expected=1)
-                render.assert_called_once_with(self.trace, sha256_pin=digest(archive))
+                render.assert_called_once_with(self.trace, sha256_pin=digest(archive), include_registry_values=False)
 
     def test_selection_requires_pinned_v2_and_rejects_ambiguous_sources_before_writes(self):
         start = sysmon_event(1, 10)

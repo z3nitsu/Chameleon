@@ -69,12 +69,13 @@ def _check_contents(fd: int, path: Path, original: os.stat_result, opened: os.st
         raise EvidenceError(_ERROR)
 
 
-def render_archive(path: Path, *, sha256_pin: str) -> bytes:
+def render_archive(path: Path, *, sha256_pin: str, include_registry_values: bool = False) -> bytes:
     """Only a saved file is eligible. Never accept a channel, query or remote session."""
     if sys.platform != "win32":
         raise EvidenceError("Saved EVTX rendering requires Windows. Use a pinned XML export on other systems")
     if (
-        not isinstance(path, Path) or path.suffix.lower() != ".evtx" or ".." in path.parts
+        type(include_registry_values) is not bool
+        or not isinstance(path, Path) or path.suffix.lower() != ".evtx" or ".." in path.parts
         or type(sha256_pin) is not str or not re.fullmatch("[0-9a-f]{64}", sha256_pin)
     ):
         raise EvidenceError(_ERROR)
@@ -90,7 +91,7 @@ def render_archive(path: Path, *, sha256_pin: str) -> bytes:
             if _file_identity(original) != _file_identity(opened):
                 raise EvidenceError(_ERROR)
             _check_contents(fd, absolute, original, opened, sha256_pin)
-            xml = read_sysmon_xml(absolute)
+            xml = read_sysmon_xml(absolute, include_registry_values=include_registry_values)
             _check_contents(fd, absolute, original, opened, sha256_pin)
             return xml
         finally:

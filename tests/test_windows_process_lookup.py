@@ -162,7 +162,7 @@ class WindowsProcessLookupTests(unittest.TestCase):
                 self.lookup(archive, "--saved-evtx", *self.invocation(invalid), expected=1)
             render.assert_not_called()
             result = self.lookup(archive, "--saved-evtx", *self.invocation())
-            render.assert_called_once_with(self.trace, sha256_pin=digest(archive))
+            render.assert_called_once_with(self.trace, sha256_pin=digest(archive), include_registry_values=False)
         self.assertEqual(result["source_trace_sha256"], digest(archive))
         self.assertEqual(result["rendered_xml_sha256"], digest(raw))
         candidate, = result["candidates"]
@@ -244,6 +244,28 @@ class WindowsProcessLookupTests(unittest.TestCase):
         self.lookup(raw, "--windows-application", "private-extra", self.pin, expected=2)
         self.lookup(raw, "--trace-sha256", "private-pin", expected=2)
 
+    def test_extended_lookup_reports_registry_sequences_without_names_or_data(self):
+        value = sysmon_event(13, 99, EventType="SetValue", TargetObject=r"HKU\private-key\Mode", Details="private-data")
+        raw = sysmon_trace(sysmon_event(1, 7, **self.fields), value)
+        flag = "--include-registry-values"
+        self.lookup(raw, flag, expected=1)
+        self.trace.rename(self.trace.with_suffix(".evtx"))
+        self.trace = self.trace.with_suffix(".evtx")
+        self.lookup(raw, "--saved-evtx", flag, flag, expected=2)
+        archive = b"synthetic archive"
+        with patch("chameleon.windows_evtx.render_archive", return_value=raw) as render:
+            result = self.lookup(archive, "--saved-evtx", flag)
+            render.assert_called_once_with(self.trace, sha256_pin=digest(archive), include_registry_values=True)
+            checked = self.lookup(archive, "--saved-evtx", flag, *self.invocation())
+        for receipt in (result, checked):
+            self.assertEqual(receipt["archive_policy"], "sysmon-saved-evtx-values")
+            self.assertEqual(receipt["schema_version"], 3)
+            self.assertEqual(receipt["rendered_xml_sha256"], digest(raw))
+            self.assertEqual(receipt["candidates"][0]["registry_sequences"], [99])
+        self.assertNotIn("invocation_sha256", result)
+        self.assertEqual(checked["invocation_sha256"], digest(self.launch_bytes))
+        self.assertEqual(checked["candidates"][0]["invocation_status"], "matching")
+
     def test_saved_archive_uses_archive_pin_and_same_candidate_shape(self):
         rendered = sysmon_trace(self.start)
         expected = self.lookup(rendered)["candidates"]
@@ -252,7 +274,7 @@ class WindowsProcessLookupTests(unittest.TestCase):
         archive = b"ElfFile\x00\xffprivate-archive"
         with patch("chameleon.windows_evtx.render_archive", return_value=rendered) as render:
             result = self.lookup(archive, "--saved-evtx")
-            render.assert_called_once_with(self.trace, sha256_pin=digest(archive))
+            render.assert_called_once_with(self.trace, sha256_pin=digest(archive), include_registry_values=False)
         self.assertEqual(result["candidates"], expected)
         self.assertEqual(result["source_trace_sha256"], digest(archive))
         self.assertEqual(result["rendered_xml_sha256"], digest(rendered))

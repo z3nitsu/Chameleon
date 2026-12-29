@@ -16,6 +16,7 @@ from .evidence_manifest import (
 from .local_input import read_local_input
 
 
+EVTX_VALUE_POLICY = "sysmon-saved-evtx-values"
 _FIELDS = {"schema_version", "experiment_id", "source_sequence", "timestamp", "event_type", "payload"}
 
 
@@ -144,12 +145,14 @@ def read_windows_invocation(application_sha256: str, path: Path, expected_sha256
 
 def find_windows_processes(
     trace: Path, trace_sha256: str, computer: str, application: Path, application_sha256: str, *, archive: bool,
-    invocation: tuple[Path, str] | None = None,
+    invocation: tuple[Path, str] | None = None, include_registry_values: bool = False,
 ) -> dict[str, object]:
     """Inspect a pinned acquisition before preparing the context for a specific process."""
     from .windows_application import inspect_application
     from .windows_sysmon import find_processes, validate_computer
 
+    if type(include_registry_values) is not bool or (include_registry_values and not archive):
+        raise EvidenceError("Registry value query selection requires a saved EVTX archive")
     validate_computer(computer)
     check = inspect_application(application, sha256_pin=application_sha256)
     result = {
@@ -167,7 +170,9 @@ def find_windows_processes(
     if archive:
         from .windows_evtx import render_archive
 
-        raw = render_archive(trace, sha256_pin=trace_sha256)
+        raw = render_archive(trace, sha256_pin=trace_sha256, include_registry_values=include_registry_values)
+        if include_registry_values:
+            result.update(schema_version=3, archive_policy=EVTX_VALUE_POLICY)
         trace_sha256 = sha256(raw).hexdigest()
         result["rendered_xml_sha256"] = trace_sha256
     else:
