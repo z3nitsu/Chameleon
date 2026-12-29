@@ -23,6 +23,12 @@ def wire(message):
     return json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\r\n"
 
 
+def greeting_frame(*, version=VERSION, capabilities=()):
+    return wire({"QMP": {"version": {
+        "qemu": dict(zip(("major", "minor", "micro"), version, strict=True)), "package": "scripted",
+    }, "capabilities": list(capabilities)}})
+
+
 class FragmentedSocket(socket.socket):
     def recv(self, bufsize, flags=0):
         # Preserve the real socket while forcing multiple client reads per record.
@@ -37,10 +43,7 @@ class ScriptedMonitor:
         self.next_id = 1
 
     def greeting(self, *, version=VERSION, capabilities=(), fragments=False):
-        greeting = wire({"QMP": {"version": {
-            "qemu": dict(zip(("major", "minor", "micro"), version, strict=True)), "package": "scripted",
-        }, "capabilities": list(capabilities)}})
-        self.send(greeting, fragments=fragments)
+        self.send(greeting_frame(version=version, capabilities=capabilities), fragments=fragments)
 
     def send(self, raw, *, fragments=False):
         if not fragments:

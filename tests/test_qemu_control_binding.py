@@ -110,10 +110,28 @@ class QemuControlBindingTests(unittest.TestCase):
         peer.status("paused")
         peer.reply(peer.command("cont"))
 
-    @staticmethod
-    def no_commands(peer):
-        peer.greeting()
-        peer.expect_closed()
+    @contextmanager
+    def untouched_monitor(self):
+        # Closing a socketpair with an unread greeting can abort the peer on
+        # Windows. Drain both directions after refusal and verify exact bytes.
+        channel, peer = socket.socketpair()
+        with channel, peer:
+            peer.settimeout(4)
+            greeting = qmp_fixture.greeting_frame()
+            peer.sendall(greeting)
+            yield channel
+            channel.settimeout(4)
+            peer.shutdown(socket.SHUT_WR)
+            with channel.makefile("rb") as reader:
+                self.assertEqual(reader.read(len(greeting) + 1), greeting, "QMP greeting consumed")
+            channel.shutdown(socket.SHUT_WR)
+            self.assertEqual(peer.recv(1), b"", "Unexpected QMP command")
+
+    def test_untouched_monitor_detects_partial_reads_and_writes(self):
+        with self.assertRaisesRegex(AssertionError, "QMP greeting consumed"), self.untouched_monitor() as channel:
+            self.assertEqual(channel.recv(1), b"{")
+        with self.assertRaisesRegex(AssertionError, "Unexpected QMP command"), self.untouched_monitor() as channel:
+            channel.sendall(b"{")
 
     def test_real_qmp_advances_only_matching_durable_phases_and_verified_exit(self):
         def scenario(peer):
@@ -162,7 +180,7 @@ class QemuControlBindingTests(unittest.TestCase):
             ({"start_intent": replace(self.start, owner=replace(self.owner, launch_id="0" * 32))}, RecoveryRequired),
             ({"operator_authorized": False}, ContainmentRejected),
         ):
-            with self.subTest(changes=changes), self.script(self.no_commands) as channel:
+            with self.subTest(changes=changes), self.untouched_monitor() as channel:
                 with self.assertRaises(error), self.open(channel, **changes):
                     self.fail("Stale or foreign enrollment exposed a QMP control")
                 self.assertGreaterEqual(channel.fileno(), 0)
@@ -177,7 +195,7 @@ class QemuControlBindingTests(unittest.TestCase):
             ("wrong slot", replace(genuine, monitor_fd=MONITOR_FD + 1), self.local_monitor),
             ("broker drift", genuine, replace(self.local_monitor, identity=self.ethernet.pair.broker)),
         ):
-            with self.subTest(label=label), self.script(self.no_commands) as channel:
+            with self.subTest(label=label), self.untouched_monitor() as channel:
                 self.inspect_monitor.return_value = monitor
                 self.observe_monitor.return_value = endpoint
                 with self.assertRaises(ContainmentRejected), self.open(channel):
@@ -193,7 +211,7 @@ class QemuControlBindingTests(unittest.TestCase):
             {"candidate": replace(native, profile=replace(profile, active_id=2))},
             {"candidate": native, "expected_version": (10, 2, 1)},
         ):
-            with self.subTest(changes=changes), self.script(self.no_commands) as channel:
+            with self.subTest(changes=changes), self.untouched_monitor() as channel:
                 with self.assertRaises(ContainmentRejected), self.open(channel, **changes):
                     self.fail("An incompatible native binding reached a monitor session")
         self.pin_open.assert_not_called()
@@ -268,7 +286,7 @@ class QemuControlBindingTests(unittest.TestCase):
         self.inspect_monitor.side_effect = self.monitor_after_backend_disconnect
         native = self.native_candidate()
         self.backend_connected = False
-        with self.script(self.no_commands) as channel:
+        with self.untouched_monitor() as channel:
             with self.assertRaises(QemuStreamAttachmentError), self.open(channel, candidate=native):
                 self.fail("Missing backend exposed a QMP session at startup")
         self.assertEqual(self.state().pending, self.start)
