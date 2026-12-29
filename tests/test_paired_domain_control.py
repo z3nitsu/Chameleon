@@ -34,8 +34,6 @@ from test_virtualization import DOMAIN_INFO, DOMAIN_UUID
 
 class PairedDomainControlTests(unittest.TestCase):
     def setUp(self):
-        self.state = Path(self.enterContext(TemporaryDirectory()))
-        self.budget = Budget(a.RUN_ID, monotonic() + 15)
         self.sim_dir = LogIdentity(9, 34)
         self.sim_boot = replace(s.BOOT_FILES, directory_filesystem_device=self.sim_dir.device, directory_inode=self.sim_dir.inode)
         a_storage = capacity(a.BOOT.directory, a.BOOT.directory_owner_uid, a._DIRECTORY, 31, 64 * 1024 * 1024)
@@ -55,6 +53,9 @@ class PairedDomainControlTests(unittest.TestCase):
         ))
 
     def configure(self, role=LinkRole.ANALYSIS):
+        # Each simulated deployment owns its journal and one deadline through cleanup.
+        self.state = Path(self.enterContext(TemporaryDirectory()))
+        self.budget = Budget(a.RUN_ID, monotonic() + 15)
         self.role = role
         self.writes, self.gates, self.queries = [], [], []
         self.serial_executable = EXECUTABLE
@@ -470,7 +471,6 @@ class PairedDomainControlTests(unittest.TestCase):
                 paused = self.prepare()
                 self.log.return_value = replace(self.provider, config=replace(self.provider.config, config_mtime_ns=100))
                 self.assert_local_refusal(paused, refusal)
-        self.state = Path(self.enterContext(TemporaryDirectory()))
         self.configure()
         paused = self.prepare()
         self.attachment = replace(self.attachment, role=LinkRole.SIMULATOR)
@@ -486,8 +486,6 @@ class PairedDomainControlTests(unittest.TestCase):
             for between, errors in ((True, sample), (False, complete)):
                 for mixed, refusal in enumerate(errors):
                     with self.subTest(role=role, sample=between, mixed=mixed):
-                        self.state = Path(self.enterContext(TemporaryDirectory()))
-                        self.budget = replace(self.budget, deadline=monotonic() + 15)
                         self.configure(role)
                         paused = self.prepare()
                         original = self.attachment
