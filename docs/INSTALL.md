@@ -55,6 +55,8 @@ git add --force -- pyproject.toml README.md LICENSE chameleon
 
 Use this procedure only on a fresh extraction. Adding files from an existing development tree could include local modules. Continue with the build below, or verify a matching core wheel directly. For a supplied workspace wheel, build the browser assets before verification. Keep the extracted directory while running the checks.
 
+The wheel verifier compares each Python file with the exact bytes on disk. Git can report a clean checkout when it has converted line endings. If verification reports a difference between CRLF and LF, run `git ls-files --eol chameleon` and look for `w/crlf` or `w/mixed` next to `i/lf`. Verify the wheel again from a fresh extraction of the matching, independently verified source archive. Keep the original checkout intact. The diagnostic does not change any file or relax the byte check.
+
 ## Build a local wheel
 
 Use the reviewed repository checkout with Git, pip, and setuptools 77.0.3 or newer already available in the build environment. Build the browser assets with Node.js 22 or later for a wheel that serves the workspace. [Setuptools packaging configuration](https://setuptools.pypa.io/en/latest/userguide/pyproject_config.html) · [Dependency inventory](DEPENDENCIES.md)

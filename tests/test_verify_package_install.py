@@ -190,7 +190,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
             (assets / Path(name).name).write_bytes(value)
         wheel = root / _WHEEL
         with (
-            patch.object(verify, "_ROOT", checkout), patch.object(verify, "_checkout_modules", return_value=_MODULES),
+            patch.object(verify, "_ROOT", checkout), patch.object(verify, "_checkout_modules", return_value=(_MODULES, {})),
             patch.object(verify, "_run_step", side_effect=AssertionError("Mismatched assets reached installation")) as run,
         ):
             for name, value in originals.items():
@@ -288,7 +288,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
             name: sha256(raw).digest() for name, raw in _members(workspace=True).items()
             if name.startswith("chameleon/_workspace/")
         }
-        self.enterContext(patch.object(verify, "_checkout_modules", return_value=_MODULES))
+        self.enterContext(patch.object(verify, "_checkout_modules", return_value=(_MODULES, {})))
         self.enterContext(patch.object(verify, "_checkout_workspace_assets", return_value=assets))
         for name in ("load_world", "gettempdir", "TemporaryDirectory", "_reserve_venv", "_run_step", "_run_installed_cli"):
             self.enterContext(patch.object(verify, name, side_effect=AssertionError(f"Archive verification called {name}")))
@@ -318,6 +318,41 @@ class VerifyPackageInstallTests(unittest.TestCase):
                 self.assertEqual(err.getvalue(), "")
                 self.assertEqual(json.loads(out.getvalue()), expected | {"wheel_sha256_pinned": True})
                 self.assertEqual(list(wheel.parent.iterdir()), [wheel])
+
+    def test_archive_only_diagnoses_line_endings_without_accepting_different_bytes(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        checkout = root / "checkout"
+        (checkout / "chameleon").mkdir(parents=True)
+        (checkout / "pyproject.toml").write_bytes((verify._ROOT / "pyproject.toml").read_bytes())
+        (checkout / "LICENSE").write_bytes(_LICENSE)
+        self.enterContext(patch.object(verify, "_ROOT", checkout))
+        self.enterContext(patch.object(verify, "_tracked_files", return_value=tuple(_MODULES)))
+        wheel = root / _WHEEL
+        lf = b"# private_marker\npass\n"
+        variants = {"lf": lf, "crlf": lf.replace(b"\n", b"\r\n"), "mixed": lf.replace(b"\n", b"\r\n", 1)}
+        for packaged, data in variants.items():
+            raw = _wheel(_members() | {"chameleon/__main__.py": data})
+            wheel.write_bytes(raw)
+            pin = sha256(raw).hexdigest()
+            cases = variants | {
+                "edited": b"# private_edit\r\npass\n",
+                "second_module": lf if packaged != "lf" else variants["crlf"],
+            }
+            for working, source in cases.items():
+                with self.subTest(packaged=packaged, working=working):
+                    (checkout / "chameleon/__main__.py").write_bytes(source)
+                    init = b"# private_edit\n" if working == "second_module" else b""
+                    (checkout / "chameleon/__init__.py").write_bytes(init)
+                    if packaged == working:
+                        result = verify.verify_package_install(wheel, archive_only=True, wheel_sha256=pin)
+                        self.assertEqual(result["wheel_sha256"], pin)
+                        continue
+                    with self.assertRaises(verify.PackageVerificationError) as refused:
+                        verify.verify_package_install(wheel, archive_only=True, wheel_sha256=pin)
+                    message = str(refused.exception)
+                    self.assertEqual("line endings" in message, working in variants, message)
+                    self.assertNotIn(root.name, message)
+                    self.assertNotIn("private_", message)
 
     def test_archive_only_checks_record_checkout_and_variant_even_with_matching_pin(self):
         wheel, _ = self.archive_fixture()
@@ -515,7 +550,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
             target.mkdir()
             marker = target / "keep"
             marker.write_bytes(b"untouched")
-            with patch.object(verify, "_checkout_modules", return_value=_MODULES):
+            with patch.object(verify, "_checkout_modules", return_value=(_MODULES, {})):
                 for selected in (target, root / "missing" / "venv", verify._ROOT / "forbidden-venv"):
                     with self.subTest(selected=selected), self.assertRaises(verify.PackageVerificationError):
                         verify.verify_package_install(path, wheel_sha256=pin, install_venv=selected)
@@ -532,7 +567,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
             target.rename(root / "original")
             target.mkdir()
 
-        with patch.object(verify, "_checkout_modules", return_value=_MODULES), \
+        with patch.object(verify, "_checkout_modules", return_value=(_MODULES, {})), \
                 patch.object(verify, "_run_step", side_effect=replace) as run, \
                 self.assertRaisesRegex(verify.PackageVerificationError, "directory changed"):
             verify.verify_package_install(path, wheel_sha256=sha256(path.read_bytes()).hexdigest(), install_venv=target)
@@ -549,7 +584,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
             (target / "unfinished").write_bytes(b"partial")
             raise OSError("private-marker")
 
-        with patch.object(verify, "_checkout_modules", return_value=_MODULES), \
+        with patch.object(verify, "_checkout_modules", return_value=(_MODULES, {})), \
                 patch.object(verify, "_run_step", side_effect=fail) as run:
             for _ in range(2):
                 with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
@@ -627,7 +662,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"PYTHONPATH": "foreign", "PYTHONHOME": "foreign", "PIP_INDEX_URL": "foreign", "VIRTUAL_ENV": "foreign"}),
-            patch.object(verify, "_checkout_modules", return_value=_MODULES),
+            patch.object(verify, "_checkout_modules", return_value=(_MODULES, {})),
             patch.object(verify, "_run_step", side_effect=step),
             patch.object(verify.subprocess, "run", side_effect=validate) as launch,
         ):

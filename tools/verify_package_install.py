@@ -121,7 +121,7 @@ def _check_record(archive: ZipFile, record: str, actual: dict[str, tuple[str, st
 
 def _verify_archive(
     raw: bytes, *, distribution: str, version: str, license_bytes: bytes, modules: dict[str, bytes],
-    workspace_assets: dict[str, bytes] | None,
+    workspace_assets: dict[str, bytes] | None, checkout_lf: dict[str, bytes] | None = None,
 ) -> None:
     dist = f"{distribution.replace('-', '_')}-{version}.dist-info"
     required = {*modules, *(f"{dist}/{name}" for name in _REQUIRED_DIST_FILES)}
@@ -134,6 +134,8 @@ def _verify_archive(
             raise PackageVerificationError("The wheel exceeds the archive member or expanded byte budget")
         known_names: set[str] = set()
         actual = {}
+        changed = False
+        only_line_endings = True
         for info in members:
             name = info.filename
             if (
@@ -147,15 +149,28 @@ def _verify_archive(
                 actual[name] = "", ""
                 continue
             content = archive.read(info)
-            actual[name] = _record_digest(sha256(content).digest()), str(len(content))
+            digest = sha256(content).digest()
+            actual[name] = _record_digest(digest), str(len(content))
+            if name in modules and digest != modules[name]:
+                changed = True
+                # LF equivalence can explain a rejection, never authorize installation.
+                normalized = sha256(content.replace(b"\r\n", b"\n")).digest()
+                if checkout_lf is None or normalized != checkout_lf.get(name, modules[name]):
+                    only_line_endings = False
         if not required <= actual.keys():
             raise PackageVerificationError("The wheel is missing required distribution files or workspace assets")
         _check_record(archive, record, actual)
         top_level = f"{dist}/top_level.txt"
         if top_level in actual and archive.read(top_level).splitlines() != [b"chameleon"]:
             raise PackageVerificationError("Wheel top-level module names differ from the Chameleon package")
-        if any(actual[name][0] != _record_digest(digest) for name, digest in modules.items()):
-            raise PackageVerificationError("Wheel Python sources differ from the tracked checkout files")
+        if changed:
+            message = "Wheel Python sources differ from the tracked checkout files"
+            if only_line_endings:
+                message += (
+                    ". The differing Python files match only after converting CRLF line endings to LF. "
+                    "Verify against a fresh extraction of the matching source archive"
+                )
+            raise PackageVerificationError(message)
         _check_headers(archive.read(f"{dist}/METADATA"), {
             "Metadata-Version": ("2.4", "2.5", "2.6"),
             "Name": distribution, "Version": version, "Requires-Python": ">=3.12",
@@ -254,11 +269,16 @@ def _record_digest(digest: bytes) -> str:
     return "sha256=" + urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
-def _checkout_modules() -> dict[str, bytes]:
-    return {
-        name: sha256(_read_input(_ROOT / name)).digest()
-        for name in _tracked_files(_ROOT) if _MODULE.fullmatch(name)
-    }
+def _checkout_modules() -> tuple[dict[str, bytes], dict[str, bytes]]:
+    """Hash original bytes and any LF equivalents from the same bounded read."""
+    modules, checkout_lf = {}, {}
+    for name in _tracked_files(_ROOT):
+        if _MODULE.fullmatch(name):
+            raw = _read_input(_ROOT / name)
+            modules[name] = sha256(raw).digest()
+            if b"\r\n" in raw:
+                checkout_lf[name] = sha256(raw.replace(b"\r\n", b"\n")).digest()
+    return modules, checkout_lf
 
 
 def _checkout_workspace_assets() -> dict[str, bytes]:
@@ -386,9 +406,9 @@ def verify_package_install(
         if wheel_sha256 is not None and digest != wheel_sha256:
             raise PackageVerificationError("The selected wheel does not match the recorded SHA-256")
         workspace_assets = _checkout_workspace_assets() if workspace else None
-        modules = _checkout_modules()
+        modules, checkout_lf = _checkout_modules()
         _verify_archive(raw, distribution=distribution, version=version, workspace_assets=workspace_assets,
-                        license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=modules)
+                        license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=modules, checkout_lf=checkout_lf)
         report: dict[str, object] = {
             "ok": True, "variant": "workspace" if workspace else "core", "distribution": distribution,
             "version": version, "wheel_sha256": digest, "wheel_sha256_pinned": wheel_sha256 is not None,
