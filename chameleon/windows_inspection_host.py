@@ -91,6 +91,7 @@ class _LinuxHost:
         self.resources = resources
         self.namespace = resources.namespace
         self.plan: InspectionPlan | None = None
+        self.checks_started = False
         self.admitted = False
         self.guards: list[Popen[bytes]] = []
         self.approved = 0
@@ -107,11 +108,12 @@ class _LinuxHost:
 
     def preflight(self, plan: InspectionPlan, budget: Budget) -> bool:
         _require(self.plan is None and not self.retired)
+        self.plan = plan
         provider = _provider_for(plan)
         _require(provider.provider_sha256 == self.policy.provider_sha256)
         provider.recheck()
-        self.plan = plan
         self._observe(budget, admit=True)
+        self.checks_started = True
         _require(self.checks.preflight(plan, budget))
         self._observe(budget, admit=True)
         self.admitted = True
@@ -151,6 +153,10 @@ class _LinuxHost:
     def verify_retired(self, plan: InspectionPlan, budget: Budget) -> bool:
         _require(not self.retired and self.plan is plan and budget.run_id == plan.run_id)
         self.retired = True
+        if not self.checks_started:
+            # Local checks failed before the independent supervisor acquired anything.
+            _require(not self.admitted and not self.guards)
+            return True
         # Even if a child failed to reap, notify the independent supervisor.
         _require(self.checks.verify_retired(plan, budget))
         _require(all(child.returncode is not None for child in self.guards))

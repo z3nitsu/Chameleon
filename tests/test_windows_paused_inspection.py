@@ -113,6 +113,7 @@ class ScriptedHost:
 
     def preflight(self, plan, budget):
         self.plan = plan
+        self.stage = budget
         profile = plan.profile
         self.test.assertIsInstance(profile, RestoredProfile)
         self.test.assertEqual((plan.qemu.role, plan.tpm.role), ("qemu", "swtpm"))
@@ -125,6 +126,12 @@ class ScriptedHost:
         self.test.assertNotEqual(control, profile.tpm_fd)
         self.test.assertTrue(os.path.samestat(os.fstat(state), self.fixture.state.stat()))
         self.checks.append("preflight")
+        if self.fault == "preflight-error":
+            raise OSError("deployment preflight failed")
+        if self.fault == "approval-cancel":
+            budget.cancellation.set()
+        if self.fault in ("refused", "refused-retirement"):
+            return False
         return 1 if self.fault == "truthy" else True
 
     def start_guarded(self, child, release_fd, budget):
@@ -222,12 +229,14 @@ class ScriptedHost:
         self.test.assertEqual(plan, self.plan)
         self.checks.append("retired")
         self.test.assertTrue(all(child.returncode is not None for child in self.children.values()))
+        self.test.assertIsNot(budget, self.stage)
+        self.test.assertEqual(budget.run_id, plan.run_id)
         self.test.assertIsNone(budget.cancellation)
         budget.check()
         if self.fault == "state":
             (self.fixture.state / "disk.raw").write_bytes(bytes(plan.profile.disk_bytes))
         # The synthetic provider never issues a successful supervised receipt.
-        return self.fault not in ("retirement", "native-pairs")
+        return self.fault not in ("retirement", "refused-retirement", "native-pairs")
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
@@ -340,12 +349,30 @@ class WindowsPausedInspectionTests(unittest.TestCase):
                     case.assert_stopped_and_reserved()
                     self.assertFalse((case.journal / f"{role}.json").exists())
 
-    def test_preflight_requires_explicit_approval_before_spawning(self):
-        self.prepare("truthy")
-        with self.assertRaises(ContainmentRejected):
+    def test_claim_publication_failure_before_preflight_has_no_host_to_retire(self):
+        self.prepare()
+        with patch("chameleon.windows_inspection_journal.InspectionJournal.publish",
+                   side_effect=OSError("claim publication failed")), self.assertRaises(OSError):
             self.inspect()
+        self.assertEqual(self.host.checks, [])
         self.assertEqual(self.host.starts, [])
         self.assert_stopped_and_reserved()
+        self.assertEqual(list(self.journal.iterdir()), [])
+
+    def test_preflight_entry_requires_retirement_even_without_a_child(self):
+        for fault, error in (
+            ("refused", ContainmentRejected), ("truthy", ContainmentRejected),
+            ("preflight-error", OSError), ("approval-cancel", RunCancelled),
+            ("refused-retirement", RecoveryRequired),
+        ):
+            with self.subTest(fault=fault):
+                self.prepare(fault)
+                with self.assertRaises(error):
+                    self.inspect()
+                self.assertEqual(self.host.checks, ["preflight", "retired"])
+                self.assertEqual(self.host.starts, [])
+                self.assert_stopped_and_reserved()
+                self.assertEqual([p.name for p in self.journal.iterdir()], ["claim.json"])
 
     def test_first_guard_failures_check_the_scope_and_preserve_the_claim(self):
         for fault, error in (("missing-gate", (OSError, ContainmentRejected)),
@@ -434,4 +461,5 @@ class WindowsPausedInspectionTests(unittest.TestCase):
                     self.inspect()
                 self.assert_stopped_and_reserved()
                 self.assertEqual(self.host.starts, [] if fault == "replace" else ["swtpm"])
+                self.assertEqual(self.host.checks, ["preflight", "retired"])
                 self.assertFalse((self.journal / "result.json").exists())

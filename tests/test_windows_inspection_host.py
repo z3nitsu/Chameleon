@@ -87,13 +87,29 @@ class LinuxHostTests(unittest.TestCase):
                     subject.preflight(self.plan, self.budget)
                 with self.assertRaises(ContainmentRejected):
                     subject.start_guarded(self.plan.tpm, 30, self.budget)
+                self.assertTrue(subject.verify_retired(self.plan, self.budget))
+        self.assertEqual(self.checks.verify_retired.call_count, 4)
         self.spawn.assert_not_called()
 
     def test_lost_capacity_after_external_preflight_aborts_before_spawn(self):
-        self.resources.observe.side_effect = [None, ContainmentRejected("capacity changed")]
+        self.resources.observe.side_effect = [None, ContainmentRejected("capacity changed"), None]
         with self.assertRaisesRegex(ContainmentRejected, "capacity changed"):
             self.subject.preflight(self.plan, self.budget)
         self.checks.preflight.assert_called_once()
+        with self.assertRaises(ContainmentRejected):
+            self.subject.start_guarded(self.plan.tpm, 30, self.budget)
+        self.assertTrue(self.subject.verify_retired(self.plan, self.budget))
+        self.checks.verify_retired.assert_called_once_with(self.plan, self.budget)
+        self.resources.observe.assert_called_with(self.budget)
+        self.spawn.assert_not_called()
+
+    def test_local_failure_does_not_retire_an_uncontacted_supervisor(self):
+        self.resources.observe.side_effect = ContainmentRejected("capacity unavailable")
+        with self.assertRaisesRegex(ContainmentRejected, "capacity unavailable"):
+            self.subject.preflight(self.plan, self.budget)
+        self.assertTrue(self.subject.verify_retired(self.plan, self.budget))
+        self.checks.preflight.assert_not_called()
+        self.checks.verify_retired.assert_not_called()
         with self.assertRaises(ContainmentRejected):
             self.subject.start_guarded(self.plan.tpm, 30, self.budget)
         self.spawn.assert_not_called()
@@ -105,9 +121,12 @@ class LinuxHostTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ContainmentRejected):
                 replace(self.policy, **{name: value})
         policy = replace(self.policy, provider_sha256="0" * 64)
+        rejected = host._LinuxHost(policy, self.checks, self.resources)
         with self.assertRaises(ContainmentRejected):
-            host._LinuxHost(policy, self.checks, self.resources).preflight(self.plan, self.budget)
+            rejected.preflight(self.plan, self.budget)
+        self.assertTrue(rejected.verify_retired(self.plan, self.budget))
         self.checks.preflight.assert_not_called()
+        self.checks.verify_retired.assert_not_called()
 
     def test_handoffs_reject_reordered_children_wrong_identity_and_unconfirmed_retirement(self):
         self.subject.preflight(self.plan, self.budget)

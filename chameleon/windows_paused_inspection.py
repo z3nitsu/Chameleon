@@ -77,7 +77,7 @@ class InspectionChecks(Protocol):
         ...
 
     def verify_retired(self, plan: InspectionPlan, budget: Budget) -> bool:
-        """Confirm an empty scope on every path, including partial launches and forced exits."""
+        """Confirm retirement after any preflight attempt, even a refusal before launch."""
         ...
 
 
@@ -367,7 +367,6 @@ def _inspect(
 
     with ExitStack() as guards:
         before_tpm()
-        guards.callback(_verify_retired, host, plan)
         tpm = _start(guards, proc, host, plan.tpm, journal, plan, budget, before_tpm, namespace)
         control.close()
 
@@ -425,7 +424,6 @@ def _inspect(
             qmp.request_quit(budget)
         for owned in (qemu, tpm):
             _wait_child_clean_exit(owned.process, owned.pidfd, owned.pid, budget)
-    budget.check()
 
 
 def inspect_paused_restore(
@@ -497,9 +495,16 @@ def inspect_paused_restore(
         log.publish("claim.json", {**binding, "kind": "windows-paused-claim"}, budget)
         stage = Budget(budget.run_id, min(budget.deadline, monotonic() + 60), budget.cancellation)
         stage.check()
-        _require(host.preflight(plan, stage))
-        log.check()
-        _inspect(proc, host, plan, log, claim, controller, monitor, link, control, stage, original)
+        # A supervisor can reserve resources before returning its preflight decision.
+        # Unwind any child guards before checking the scope, while the claim is still held.
+        try:
+            _require(host.preflight(plan, stage))
+            stage.check()
+            log.check()
+            _inspect(proc, host, plan, log, claim, controller, monitor, link, control, stage, original)
+        finally:
+            _verify_retired(host, plan)
+        stage.check()
         claim.verify_stopped(deployment, deployment_sha256, snapshot_sha256)
         if provider is not None:
             provider.recheck()
