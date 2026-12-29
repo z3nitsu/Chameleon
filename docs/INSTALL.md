@@ -350,6 +350,19 @@ Pass the state directory, deployment path and two independent digests described 
 
 The reservation remains active on success, interruption and failure after claim publication. If the controller disappears, have the external supervisor establish shutdown and reconcile the records before considering retirement. Never signal a process by a journaled PID alone.
 
+### Verify a paused inspection journal
+
+As the unprivileged Linux operator, check a closed journal using the deployment receipt, the original snapshot and claim digests, and the result digest from the controller's confirmed return. Use the run ID recorded before launch. Never derive the expected result digest from the journal under review.
+
+```sh
+chameleon windows verify-paused-inspection "$JOURNAL" --run-id "$RUN_ID" \
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --snapshot-sha256 "$SNAPSHOT_SHA256" --claim-sha256 "$CLAIM_SHA256" \
+  --result-sha256 "$RESULT_SHA256"
+```
+
+The reader requires exactly four private records. It rejects an active writer, incomplete or altered records, inconsistent process identities and any result that describes a resumed guest. `records_verified: true` confirms consistency with the supplied pins. Check `provider_kind` to distinguish scripted runs. The command reads no guest disks or process tables and leaves reservations unchanged. It cannot establish containment, current shutdown or custody of the expected digests. If the controller never returned a confirmed receipt, keep the copy and reservation out of service pending an independent investigation.
+
 ### Check a consumed restore after a paused inspection
 
 After a paused hardware inspection, independently confirm that QEMU and the software TPM have exited. To compare the consumed copy with its original cold snapshot, run the following as the same unprivileged Linux operator. Supply the run ID from the controller journal and the original deployment and snapshot pins.

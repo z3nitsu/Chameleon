@@ -182,6 +182,13 @@ def main(argv: list[str] | None = None) -> int:
                     args.destination, args.deployment, args.deployment_sha256, media=args.media,
                     uefi_code=args.uefi_code, uefi_vars=args.uefi_vars,
                 )
+            elif args.action == "verify-paused-inspection":
+                from .windows_inspection_review import verify_paused_inspection
+
+                output = verify_paused_inspection(
+                    args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
+                    claim_sha256=args.claim_sha256, result_sha256=args.result_sha256,
+                )
             elif args.action == "verify-claimed-restore":
                 from .windows_restored_files import verify_claimed_restore
 
