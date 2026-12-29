@@ -142,22 +142,27 @@ def check_retained_invocation(
     return _invocation_receipt(start, expected_sha256)
 
 
+def retained_sysmon_context(bundle: EvidenceBundle) -> dict:
+    """Read the pinned selection context. Verify the underlying trace separately."""
+    if bundle.manifest.run.fixture_id != WINDOWS_FIXTURE or bundle.manifest.run.collectors != ((WINDOWS_TRACE, "2"),):
+        raise EvidenceError("Selection checks require a Sysmon version 2 trace")
+    pins = {a.artifact_id: a.sha256 for a in bundle.manifest.artifacts}
+    with bundle.open_artifact(WINDOWS_CONTEXT) as context:
+        data, run, ended = _context(context.read(MAX_CONFIG_BYTES + 1), pins[WINDOWS_CONTEXT])
+    if run != bundle.manifest.run or ended != bundle.manifest.ended_at or data["trace_sha256"] != pins[WINDOWS_TRACE]:
+        raise EvidenceError("Sysmon context does not belong to the selected experiment")
+    return data
+
+
 def retained_invocation_inputs(
     bundle: EvidenceBundle, path: Path, expected_sha256: str, *, verified_start: Event | None = None,
 ) -> tuple[Event, dict, dict[str, str]]:
     """Return the checked event, context and private launch fields for local analysis only."""
     from .windows_sysmon import check_start_record
 
-    if bundle.manifest.run.fixture_id != WINDOWS_FIXTURE or bundle.manifest.run.collectors != ((WINDOWS_TRACE, "2"),):
-        raise EvidenceError("Invocation checks require a Sysmon version 2 trace")
+    data = retained_sysmon_context(bundle)
     start = bundle.verify()[0] if verified_start is None else verified_start
-    pins = {a.artifact_id: a.sha256 for a in bundle.manifest.artifacts}
-    with bundle.open_artifact(WINDOWS_CONTEXT) as context:
-        data, run, _ = _context(context.read(MAX_CONFIG_BYTES + 1), pins[WINDOWS_CONTEXT])
-    if (
-        run != bundle.manifest.run or start.experiment_id != run.experiment_id
-        or start.raw_ref.artifact_id != WINDOWS_TRACE or data["trace_sha256"] != pins[WINDOWS_TRACE]
-    ):
+    if start.experiment_id != bundle.manifest.run.experiment_id or start.raw_ref.artifact_id != WINDOWS_TRACE:
         raise EvidenceError("Sysmon start does not belong to the selected experiment")
     required = _read_invocation(data, path, expected_sha256)
     check_start_record(bundle.inspect(start.raw_ref), start, data, required)

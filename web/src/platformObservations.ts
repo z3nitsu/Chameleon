@@ -30,7 +30,7 @@ interface Cohort {
 }
 
 export interface PlatformObservationReport {
-  schema_version: 1;
+  schema_version: 1 | 2;
   scope: "descriptive-platform-observations";
   baseline: Cohort;
   candidate: Cohort;
@@ -126,8 +126,8 @@ export function isPlatformObservationReport(value: unknown): value is PlatformOb
   if (!fields(value, "schema_version", "scope", "baseline", "candidate", "limitations")) return false;
   const report = value as PlatformObservationReport;
   const seen = new Set<string>();
-  return report.schema_version === 1 && report.scope === "descriptive-platform-observations"
-    && Array.isArray(report.limitations) && report.limitations.length === 5
+  return (report.schema_version === 1 || report.schema_version === 2) && report.scope === "descriptive-platform-observations"
+    && Array.isArray(report.limitations) && report.limitations.length === (report.schema_version === 1 ? 5 : 6)
     && report.limitations.every(text => typeof text === "string" && text.length <= 512 && text.trim().length > 0)
     && validCohort(report.baseline, "linux", seen) && validCohort(report.candidate, "windows", seen);
 }

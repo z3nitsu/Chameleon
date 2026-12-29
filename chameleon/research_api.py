@@ -41,7 +41,7 @@ from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT, verify_paired_raw_coll
 from .normalization import NormalizationError
 from .observation_verification import VerifiedTimeline, read_verified_timeline
 from .packet_capture_pcap import MAX_MANAGED_PCAP_RECORDS
-from .platform_observations import report_platform_observations
+from .platform_observations import RepeatedSysmonSelection, report_platform_observations
 from .paired_packet_inspection import PacketRecordNotFound, inspect_paired_packets
 from .process_tree import MAX_PROCESS_PAGE, file_activity_page, process_tree_page
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
@@ -1041,6 +1041,8 @@ class ResearchAPI:
             report = describe(before_bundles, after_bundles)
         except ComparisonLimitError:
             raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, f"{label} report exceeds its supported budget.") from None
+        except RepeatedSysmonSelection as exc:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, str(exc)) from None
         except ComparisonError:
             raise ResearchAPIError(
                 ResearchProblem.INCOMPATIBLE, f"The experiments are incompatible with {label.lower()} reporting."

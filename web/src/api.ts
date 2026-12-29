@@ -2425,7 +2425,7 @@ export class ResearchClient {
 
   async platformObservations(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<PlatformObservationReport>> {
     const result = await this.requestReport<PlatformObservationReport>('/platform-observations', signal, { baseline, candidate });
-    if (!isPlatformObservationReport(result.report)) {
+    if (!isPlatformObservationReport(result.report) || result.report.schema_version !== 2) {
       throw new ResearchError('response', 'The platform observation report is inconsistent.');
     }
     return result;

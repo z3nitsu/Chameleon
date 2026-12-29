@@ -13,7 +13,7 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
 from .fixture_profile_report import report_fixture_profiles
 from .normalization import BLACKOUT_NORMALIZATION_VERSION, NORMALIZATION_VERSION, NormalizationError
-from .platform_observations import report_platform_observations
+from .platform_observations import _reproduce_platform_observations
 from .saved_report import SavedReportTooLarge, read_saved_report
 if TYPE_CHECKING:
     from .research_api import _EvidenceRoot
@@ -106,8 +106,8 @@ def _report_kind(report: dict[str, object]) -> ReportKind:
         and normalization in (NORMALIZATION_VERSION, BLACKOUT_NORMALIZATION_VERSION)
     ):
         return "strict"
-    if schema_version == 1 and "normalization_version" not in report:
-        if report.get("scope") == "descriptive-fixture-profiles":
+    if "normalization_version" not in report:
+        if schema_version == 1 and report.get("scope") == "descriptive-fixture-profiles":
             return "fixture-profiles"
         if report.get("scope") == "descriptive-platform-observations":
             return "platform-observations"
@@ -176,7 +176,7 @@ def _recompute_saved_report(
                 before, after, report_schema_version=saved.schema_version, normalization_version=saved.normalization_version,
             ).to_dict()
         elif selection.kind == "platform-observations":
-            expected = report_platform_observations(before, after)
+            expected = _reproduce_platform_observations(before, after, schema_version=saved.schema_version)
         else:
             expected = report_fixture_profiles(before, after)
         if saved.canonical != canonical_json(expected):

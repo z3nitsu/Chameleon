@@ -1939,12 +1939,12 @@ if (sys.prefix == sys.base_prefix or not spec or not spec.origin
     const path = reportRoute(request);
     if (path) reportPosts.push(path);
   });
-  async function compareReport(path) {
+  async function compareReport(path, status = 200) {
     requestedReports.push(path);
     const pending = page.waitForResponse(response => reportRoute(response.request()) === path);
     await comparison.getByRole('button', { name: 'Compare', exact: true }).click();
     const response = await pending;
-    assert.equal(response.status(), 200);
+    assert.equal(response.status(), status);
     return response.body();
   }
   async function compareAfterPinMismatch(path, cohort) {
@@ -3637,6 +3637,7 @@ sys.stdout.buffer.write(canonical_json(result.to_dict()))
   const linuxRun = '001a'.repeat(8);
   const windowsRun = '001b'.repeat(8);
   const nonSysmon = '001c'.repeat(8);
+  const reimport = '001d'.repeat(8);
   const platforms = spawnSync(python, ['-B', '-c', `
 import sys
 from pathlib import Path
@@ -3650,9 +3651,10 @@ from chameleon.windows_bundle import import_windows_trace
 primary, secondary = map(Path, sys.argv[1:3])
 write_bundle(primary, console(b"delete 9007199254740993 61", finish=b"9007199254740994 0 0 partial"), run_id=sys.argv[3])
 selection(secondary, sys.argv[4])
+selection(secondary, sys.argv[6])
 context, trace = sources(sys.argv[5])
 import_windows_trace(secondary, context, trace, context_sha256=digest(context))
-`, primaryRoot, candidateRoot, linuxRun, windowsRun, nonSysmon], { ...pythonOptions, timeout: 15000 });
+`, primaryRoot, candidateRoot, linuxRun, windowsRun, nonSysmon, reimport], { ...pythonOptions, timeout: 15000 });
   assert.equal(platforms.status, 0, platforms.error?.message ?? platforms.stderr?.toString('utf8'));
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
   await compareMode.selectOption('platform-observations');
@@ -3660,7 +3662,23 @@ import_windows_trace(secondary, context, trace, context_sha256=digest(context))
   await candidate.getByRole('checkbox', { name: new RegExp(windowsRun) }).check();
   assert.equal(await candidate.getByRole('checkbox', { name: new RegExp(nonSysmon) }).count(), 0);
   const platformRoute = '/api/v1/platform-observations';
+  const duplicateRun = candidate.getByRole('checkbox', { name: new RegExp(reimport) });
+  await duplicateRun.check();
+  await compareReport(platformRoute, 409);
+  await comparison.getByRole('alert').filter({ hasText: 'Choose only one Windows selection per computer and process GUID.' }).waitFor();
+  assert.equal(await exportReport.count(), 0);
+  await duplicateRun.uncheck();
+  function earlierReport(report) {
+    report.schema_version = 1;
+    report.limitations.pop();
+    return report;
+  }
+  function parsePlatformReport(text) {
+    return JSON.parse(text, (_, value, context) =>
+      typeof value === 'number' && !Number.isSafeInteger(value) ? JSON.rawJSON(context.source) : value);
+  }
   for (const change of [
+    earlierReport,
     report => { report.candidate.summary['root-exit'].observed_runs++; },
     report => { report.baseline.runs[0].observations['root-start'].example.experiment_id = windowsRun; },
     report => { report.baseline.runs[0].observations['file-removal'].example.raw_ref.offset = 0; },
@@ -3668,8 +3686,7 @@ import_windows_trace(secondary, context, trace, context_sha256=digest(context))
   ]) {
     await page.route(url => url.origin === session.origin && url.pathname === platformRoute, async route => {
       const response = await route.fetch();
-      const report = JSON.parse(await response.text(), (_, value, context) =>
-        typeof value === 'number' && !Number.isSafeInteger(value) ? JSON.rawJSON(context.source) : value);
+      const report = parsePlatformReport(await response.text());
       change(report);
       await route.fulfill({ response, body: JSON.stringify(report) });
     }, { times: 1 });
@@ -3692,8 +3709,16 @@ import_windows_trace(secondary, context, trace, context_sha256=digest(context))
   await assertReportExport(platformBytes, 'chameleon-platform-observations');
   await compareMode.selectOption('fixture-profiles');
   await exportReport.waitFor({ state: 'hidden' });
+  const originalVersion = Buffer.from(JSON.stringify(earlierReport(parsePlatformReport(platformBytes.toString('utf8')))));
+  await verifiedSavedReport(await submitSavedReport('platforms-v1.json', originalVersion),
+    originalVersion, 'platform-observations', 'candidate');
+  const warning = comparison.getByText(/can count the same Sysmon process more than once/);
+  await warning.waitFor();
+  await assertReportExport(originalVersion, 'chameleon-platform-observations');
   const platformReport = await verifiedSavedReport(await submitSavedReport('platforms.json', platformBytes),
     platformBytes, 'platform-observations', 'candidate');
+  assert.equal(platformReport.schema_version, 2);
+  assert.equal(await warning.count(), 0);
   assert.equal(await compareMode.inputValue(), 'platform-observations');
   await assertReportExport(platformBytes, 'chameleon-platform-observations');
   for (const [table, source, group, operation, artifact, root] of [

@@ -133,6 +133,10 @@ python -m chameleon verify-report "$private/platforms.json" "$linux_root" --cand
 
 Each side keeps its own application digest, deployment binding, collector version, required coverage and world fixed. The Windows side requires the Sysmon selection format (collector version 2). Check the tasks, arguments and inputs yourself. Matching binary hashes within a group do not guarantee matching launches. Strict comparisons still reject mixed platforms.
 
+Platform report version 2 accepts one selection per Windows computer and process GUID pair. The check ignores case and uses the retained Sysmon context. Importing another slice of the same launch under a fresh experiment ID can otherwise count that launch twice. If the identity repeats, inspect the original records and select one representative import or collect a distinct launch. PID reuse alone is allowed. The report omits computer names and process GUIDs. Distinct identities cannot establish that trials were independent.
+
+You can still verify saved version 1 reports against their original bundles. That version checked only the experiment IDs for duplicates. Recreate the report from the same runs to apply the selection check.
+
 For each side, the report counts runs with a root process start, a root exit and a file removal. Each category contributes at most one observation per run. Each example points to the original event and raw byte range. Unknowns stay in the denominator, even when a collector reports complete coverage within its own scope. Inspect the recorded outcome and cleanup state alongside each observation.
 
 Linux excludes child starts and exits. Top-level `/tmp` notifications can coalesce, include moves out of the directory and lack writer attribution. Windows deletions belong to the selected process. The report keeps paths, clocks, process IDs and exit statuses separate. It cannot establish absence, equivalent workloads or a platform effect. Use `verify-report` for reproduction. Statistical summaries and HTML export require strict comparisons.

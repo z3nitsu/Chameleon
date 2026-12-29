@@ -19,7 +19,10 @@ export function PlatformObservationResults({ report, candidateSource, onEvidence
       <h3>Platform observations</h3>
       <button className="button" type="button" onClick={onExport}>Export report JSON</button>
     </div>
-    <p>Each count shows how many runs recorded the operation at least once. The Linux and Windows groups are independent.</p>
+    <p>Each count shows how many runs recorded the operation at least once. Linux and Windows runs are counted separately.</p>
+    {report.schema_version === 1 && <p role="status">
+      This earlier report can count the same Sysmon process more than once. Recompute it to check for repeated selections.
+    </p>}
     <table className="data-table" aria-label="Observed runs by platform">
       <thead><tr>
         <th scope="col">Operation</th><th scope="col">Linux</th><th scope="col">Windows</th>

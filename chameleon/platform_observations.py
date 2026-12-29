@@ -7,6 +7,8 @@ from .comparison import MAX_REPORT_BYTES, ComparisonError, ComparisonLimitError,
 from .events import Event, EventType, ProcessExit, ProcessStart
 from .evidence import EvidenceBundle
 from .evidence_manifest import SYSMON_COLLECTOR, WINDOWS_FIXTURE, WINDOWS_NOTICE, EvidenceError, canonical_json
+from .windows_bundle import retained_sysmon_context
+from .windows_sysmon import validate_selection_context
 
 
 _OPERATIONS = {
@@ -24,6 +26,17 @@ _LIMITATIONS = (
     "Windows deletions are attributed to the selected Sysmon process.",
     WINDOWS_NOTICE,
 )
+_SELECTION_NOTICE = (
+    "Each Windows selection has a distinct computer and process GUID pair within this report. "
+    "Distinct pairs cannot establish independent executions."
+)
+
+
+class RepeatedSysmonSelection(ComparisonError):
+    """More than one import refers to the same selected process identity."""
+
+    def __init__(self) -> None:
+        super().__init__("Choose only one Windows selection per computer and process GUID.")
 
 
 def _examples(events: tuple[Event, ...], *, linux: bool) -> dict[EventType, Event]:
@@ -96,11 +109,33 @@ def report_platform_observations(
     baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle],
 ) -> dict[str, object]:
     """Recheck both original sources before summarizing each platform separately."""
+    return _reproduce_platform_observations(baseline, candidate, schema_version=2)
+
+
+def _reproduce_platform_observations(
+    baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle], *, schema_version: int,
+) -> dict[str, object]:
+    """Reserve the original run-ID-only semantics for reproducing saved version 1 reports."""
+    if type(schema_version) is not int or schema_version not in (1, 2):
+        raise ComparisonError("Unsupported platform observation schema")
     _check_cohort_limits(baseline, candidate)
+    linux = _cohort(baseline, linux=True)
+    windows = _cohort(candidate, linux=False)
+    limitations = list(_LIMITATIONS)
+    if schema_version == 2:
+        # A process can be selected from multiple overlapping exports. Neither
+        # the experiment ID nor the trace digest distinguishes those launches.
+        seen = set()
+        for bundle in candidate:
+            computer, guid = validate_selection_context(retained_sysmon_context(bundle))
+            key = computer.casefold(), guid.casefold()
+            if key in seen:
+                raise RepeatedSysmonSelection()
+            seen.add(key)
+        limitations.append(_SELECTION_NOTICE)
     report = {
-        "schema_version": 1, "scope": "descriptive-platform-observations",
-        "baseline": _cohort(baseline, linux=True), "candidate": _cohort(candidate, linux=False),
-        "limitations": list(_LIMITATIONS),
+        "schema_version": schema_version, "scope": "descriptive-platform-observations",
+        "baseline": linux, "candidate": windows, "limitations": limitations,
     }
     if len(canonical_json(report)) > MAX_REPORT_BYTES:
         raise ComparisonLimitError("Platform observations exceed the comparison report budget")

@@ -14,24 +14,26 @@ from chameleon.application_guest import plan_settings
 from chameleon.comparison_verification import ReportVerificationError, verify_comparison_report
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import canonical_json
-from chameleon.research_api import ResearchAPI, ResearchAPIError
+from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.windows_bundle import import_windows_trace
 from test_application_console_v2 import console
 from test_application_forks import _PIN, _RUN, _console
 from test_application_trace import write_bundle
 from test_windows_bundle import digest
 from test_windows_comparison import BEFORE, sources
-from test_windows_sysmon import FILE, sysmon_context, sysmon_event, sysmon_trace
+from test_windows_sysmon import FILE, GUID, sysmon_context, sysmon_event, sysmon_trace
 from test_windows_trace import line
 
 
 LINUX, WINDOWS = "11" * 16, "22" * 16
+OTHER_GUID = GUID.replace("0123", "abcd")
 FIELDS = ("experiment_id", "event_id", "source_sequence", "observed_at", "raw_ref", "event_type")
 
 
-def selection(root, run_id, *records):
+def selection(root, run_id, *records, guid=GUID, computer="LAB.example"):
     trace = sysmon_trace(sysmon_event(1, 7), *records)
-    context = line(sysmon_context(trace, experiment_id=run_id))
+    trace = trace.replace(GUID.encode(), guid.encode()).replace(b"LAB.example", computer.encode())
+    context = line(sysmon_context(trace, experiment_id=run_id, root_process_guid=guid, computer=computer))
     import_windows_trace(root, context, trace, context_sha256=digest(context))
     return EvidenceBundle.open(root, run_id)
 
@@ -59,8 +61,8 @@ class PlatformObservationTests(unittest.TestCase):
                 windows = selection(self.root, run_id, sysmon_event(3, 8), sysmon_event(kind, 15), sysmon_event(5, 16))
                 launched, _, deleted, exited = windows.verify()
                 report = api.platform_observations([_RUN], [run_id])
-                self.assertEqual((report["schema_version"], report["scope"]), (1, "descriptive-platform-observations"))
-                self.assertTrue(report["limitations"])
+                self.assertEqual((report["schema_version"], report["scope"]), (2, "descriptive-platform-observations"))
+                self.assertEqual(len(report["limitations"]), 6)
                 for side, platform, bundle, coverage, events in (
                     ("baseline", "linux", linux, "complete", (start, end, removal)),
                     ("candidate", "windows", windows, "partial", (launched, exited, deleted)),
@@ -82,7 +84,7 @@ class PlatformObservationTests(unittest.TestCase):
         write_bundle(self.root, console(), run_id=LINUX)
         write_bundle(self.root, console(b"delete 12 61", b"delete 13 62"), run_id=second)
         selection(self.root, WINDOWS, sysmon_event(11, 8, TargetFilename=FILE))
-        selection(self.root, other, sysmon_event(26, 9), sysmon_event(5, 10))
+        selection(self.root, other, sysmon_event(26, 9), sysmon_event(5, 10), guid=OTHER_GUID)
         api = ResearchAPI(self.root)
         report = api.platform_observations([second, LINUX], [other, WINDOWS])
         self.assertEqual(report, api.platform_observations([LINUX, second], [WINDOWS, other]))
@@ -101,6 +103,65 @@ class PlatformObservationTests(unittest.TestCase):
             self.assertEqual(observations["file-removal"], unknown)
             if side == "candidate":
                 self.assertEqual(observations["root-exit"], unknown)
+
+    def test_reimported_or_overlapping_sysmon_selections_are_not_independent_runs(self):
+        write_bundle(self.root, console(), run_id=LINUX)
+        api = ResearchAPI(self.root)
+        deletion = sysmon_event(26, 9)
+        selection(self.root, WINDOWS, deletion)
+        selection(self.root, "33" * 16, deletion)
+        selection(self.root, "44" * 16, deletion, sysmon_event(5, 10))
+        selection(self.root, "55" * 16, computer="lab.EXAMPLE")
+        selection(self.root, "66" * 16, computer="Straße.example")
+        selection(self.root, "77" * 16, computer="STRASSE.example")
+        for ids in (
+            [WINDOWS, "33" * 16], [WINDOWS, "44" * 16], [WINDOWS, "55" * 16], ["66" * 16, "77" * 16],
+        ):
+            with self.subTest(ids=ids):
+                with self.assertRaises(ResearchAPIError) as refused:
+                    api.platform_observations([LINUX], ids)
+                self.assertEqual(refused.exception.problem, ResearchProblem.INCOMPATIBLE)
+
+    def test_distinct_computer_guid_pairs_can_share_a_pid_without_publishing_private_identity(self):
+        write_bundle(self.root, console(), run_id=LINUX)
+        selection(self.root, WINDOWS)
+        selection(self.root, "33" * 16, guid=OTHER_GUID)
+        selection(self.root, "44" * 16, computer="SECOND.example")
+        api = ResearchAPI(self.root)
+        report = api.platform_observations([LINUX], [WINDOWS, "33" * 16, "44" * 16])
+        self.assertEqual(report["candidate"]["summary"]["root-start"], {"observed_runs": 3, "total_runs": 3})
+        raw = canonical_json(report)
+        for private in (GUID, OTHER_GUID, "LAB.example", "SECOND.example"):
+            self.assertNotIn(private.casefold(), raw.decode().casefold())
+        self.assertEqual(api.verify_saved_report(raw)["report"], report)
+
+    def test_saved_v1_repeated_selection_reproduces_but_cannot_be_relabelled_v2(self):
+        write_bundle(self.root, console(), run_id=LINUX)
+        other = "33" * 16
+        selection(self.root, WINDOWS)
+        selection(self.root, other)
+        api = ResearchAPI(self.root)
+        # Reconstruct the original two-run document from individually valid selections.
+        # The digest was recorded with the v1 writer at dbc9454.
+        legacy = api.platform_observations([LINUX], [WINDOWS])
+        second = api.platform_observations([LINUX], [other])
+        legacy["schema_version"] = 1
+        legacy["limitations"] = legacy["limitations"][:5]
+        legacy["candidate"]["runs"].extend(second["candidate"]["runs"])
+        legacy["candidate"]["summary"] = {
+            "root-start": {"observed_runs": 2, "total_runs": 2},
+            "root-exit": {"observed_runs": 0, "total_runs": 2},
+            "file-removal": {"observed_runs": 0, "total_runs": 2},
+        }
+        raw = canonical_json(legacy)
+        self.assertEqual(digest(raw), "fb41dfed9091f19b6907582d6590458400b892642ce4c2f9bb96a24d0ff47de6")
+        path = self.directory / "legacy.json"
+        path.write_bytes(raw)
+        self.assertEqual(verify_comparison_report(path, self.root).report_sha256, digest(raw))
+        self.assertEqual(api.verify_saved_report(raw)["report"], legacy)
+        upgraded = dict(legacy, schema_version=2, limitations=second["limitations"])
+        with self.assertRaises(ResearchAPIError):
+            api.verify_saved_report(canonical_json(upgraded))
 
     def test_strict_comparison_and_mixed_or_json_lines_profiles_stay_incompatible(self):
         write_bundle(self.root, console(), run_id=LINUX)
@@ -139,7 +200,7 @@ class PlatformObservationTests(unittest.TestCase):
         status, _, body = http.exchange("POST", route, body=cohorts)
         self.assertEqual((status, body), (200, http.api.platform_observations(**cohorts)))
         http.assert_error(http.exchange("POST", route, body=cohorts, authorize=False), 401, "unauthorized")
-        for changes in ({"root": "outside"}, {"candidate": WINDOWS}, {"baseline": []}):
+        for changes in ({"root": "outside"}, {"candidate": WINDOWS}, {"baseline": []}, {"schema_version": 1}):
             with self.subTest(changes=changes):
                 http.assert_error(http.exchange("POST", route, body={**cohorts, **changes}), 400, "invalid_request")
 
@@ -170,6 +231,8 @@ class PlatformObservationTests(unittest.TestCase):
         with self.assertRaises(ResearchAPIError):
             api.verify_saved_report(raw, candidate_source="primary")
 
+        with self.assertRaises(ResearchAPIError):
+            api.verify_saved_report(canonical_json(dict(report, schema_version=1)))
         changed = json.loads(raw)
         changed["candidate"]["runs"][0]["observations"]["root-start"]["example"]["raw_ref"]["offset"] += 1
         with self.assertRaises(ResearchAPIError):
