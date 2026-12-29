@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Opt-in side-by-side upgrade from the published v0.7.0 workspace to a fresh core wheel."""
 
+from base64 import b64decode
 from hashlib import sha256
 import json
 import os
@@ -14,6 +15,7 @@ from zipfile import ZipFile
 from chameleon.evidence_manifest import canonical_json
 from tools.build_package import build_package
 from tools.verify_package_install import _ROOT, _read_wheel, _subprocess_env, verify_package_install
+from test_windows_observation_study import CHANGE, FIRST, SECOND, SID_PIN, study_inputs, study_receipt
 
 
 _PREVIOUS = "chameleon_research-0.7.0-py3-none-any.whl"
@@ -99,3 +101,71 @@ class PackageTransitionTests(unittest.TestCase):
                 self.assertEqual(verified[key], created[key])
             self.run_command(launcher, "verify-report", altered, study / "evidence", refusal=True)
             self.assertEqual(_inventory(study), original)
+
+        self.check_windows_study(old, new)
+        self.assertEqual(_inventory(study), original)
+
+    def check_windows_study(self, old, new):
+        """Import with the new console, then switch versions with the sealed files in place."""
+        source, evidence = self.root / "sources", self.root / "windows"
+        source.mkdir(mode=0o700)
+        evidence.mkdir(mode=0o700)
+        gap = "44" * 16
+        controls, changes = [FIRST, SECOND], [CHANGE, gap]
+        receipt = study_receipt(changed_ids=changes)
+        plan = source / "study.json"
+        plan.write_bytes(canonical_json(receipt))
+        application, launches, records = study_inputs(
+            source, controls=controls, candidates=changes, edits={gap: {8: None}}, lab=receipt["plan"]["lab"],
+        )
+        options = ("--study-plan", plan, receipt["plan_sha256"], "--windows-application", *application)
+        pins = {}
+        for run, (condition, context, trace) in records.items():
+            description, xml = source / f"{run}.json", source / f"{run}.xml"
+            description.write_bytes(context)
+            xml.write_bytes(trace)
+            args = (description, xml, "--context-sha256", sha256(context).hexdigest(),
+                    *options, "--windows-invocation", *launches[condition])
+            imported = json.loads(self.run_command(new, "evidence", "import-windows-trace", evidence, *args))
+            self.assertEqual(imported["study_check"], {"plan_sha256": receipt["plan_sha256"], "condition": condition})
+            self.assertEqual(imported["experiment_id"], run)
+            self.assertEqual(imported["evidence_status"], "partial")
+            pins[run] = imported["manifest_sha256"]
+
+        report = source / "comparison.json"
+        report.write_bytes(self.run_command(new, "compare", evidence, "--baseline", *controls, "--candidate", *changes))
+        findings = json.loads(report.read_bytes())["findings"]
+        deletion, = [row for row in findings if row["event_type"] == "file-delete"
+                     and row["normalized"]["path"].endswith("\\chameleon-changed.tmp")]
+        self.assertEqual(deletion["classification"], "indeterminate")
+        self.assertEqual(deletion["candidate"]["observed_runs"], 1)
+        self.assertEqual(deletion["candidate"]["indeterminate_runs"], 1)
+        before = _inventory(source), _inventory(evidence)
+        review = (new, "evidence", "review-windows-study", evidence, *options,
+                  "--comparison", report, sha256(report.read_bytes()).hexdigest(),
+                  "--control-invocation", *launches["control"], "--changed-invocation", *launches["changed"],
+                  "--user-sid-sha256", SID_PIN)
+        original = self.run_command(*review)
+        result = json.loads(original)
+        self.assertEqual(result["profile_status"], "incomplete")
+        self.assertEqual(result["plan_sha256"], receipt["plan_sha256"])
+        self.assertIs(result["execution_allowed"], False)
+        cohorts = result["cohorts"]
+        self.assertEqual(cohorts["control"]["observed_runs"]["changed-delete"], 0)
+        self.assertEqual(cohorts["changed"]["observed_runs"]["changed-delete"], 1)
+        complete, partial = cohorts["changed"]["trials"]
+        self.assertEqual((complete["profile_status"], partial["missing"]), ("matching", ["changed-delete"]))
+        self.assertEqual({trial["experiment_id"]: trial["manifest_sha256"]
+                          for group in cohorts.values() for trial in group["trials"]}, pins)
+        observed, = [row for row in complete["observations"] if row["operation"] == "changed-delete"]
+        raw = json.loads(self.run_command(new, "evidence", "inspect", evidence, CHANGE, observed["event_id"],
+                                          "--manifest-sha256", pins[CHANGE]))
+        ref = observed["raw_ref"]
+        expected = records[CHANGE][2][ref["offset"]:ref["offset"] + ref["length"]]
+        self.assertIn(b"chameleon-changed.tmp", expected)
+        self.assertEqual(b64decode(raw["raw_base64"], validate=True), expected)
+
+        self.run_command(old, "verify-report", report, evidence, refusal=True)
+        self.assertEqual((_inventory(source), _inventory(evidence)), before)
+        self.assertEqual(self.run_command(*review), original)
+        self.assertEqual((_inventory(source), _inventory(evidence)), before)

@@ -217,7 +217,9 @@ export CHAMELEON_V070_WHEEL="/path/to/chameleon_research-0.7.0-py3-none-any.whl"
 python -B -m unittest discover -s tests -p test_package_transition.py -v
 ```
 
-Require one executed test with no skips. The trial checks the synthetic study, rejects an altered finding, exercises incorrect environment and wheel selections, and compares every saved file after each switch. It uses two temporary environments. In-place replacement, live guests, controller state migration and compatibility with newer report types remain outside this trial.
+Require one executed test with no skips. The trial checks the synthetic study, rejects an altered finding, exercises incorrect environment and wheel selections, and compares every saved file after each switch.
+
+The new console also imports four synthetic Sysmon traces under a [Windows study plan](EVIDENCE.md#plan-a-windows-observation-study). It compares two controls with two changed trials, locates a recorded deletion in the original XML and reports the other deletion as missing. The v0.7.0 console must refuse this newer report without modifying the study. Selecting the new console again must reproduce the same review bytes. The test uses two temporary environments. In-place replacement, live guests and controller state migration remain outside this trial.
 
 Windows CI also runs this trial during full test discovery so earlier changes to the process environment affect the build just as they do in a full local run. Windows Application Control must permit both generated console launchers. If either launch returns error 4551, record which version was blocked and keep the host policy in effect. A successful run on another machine qualifies only that machine's configuration.
 

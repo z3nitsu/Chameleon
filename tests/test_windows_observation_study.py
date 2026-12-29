@@ -50,15 +50,13 @@ def study_receipt(**changes):
     return _receipt(**(values | changes))
 
 
-def prepare_study(root, *, controls=(SECOND, FIRST), candidates=(CHANGE,), edits=None, computer="lab.EXAMPLE",
-                  control_computer="LAB.example", other_world=False, quoted=True, drive="C", lab=None, world=None):
-    """Seal distinct launches, save a strict comparison and retain independent review receipts."""
+def study_inputs(root, *, controls, candidates, edits=None, computer="lab.EXAMPLE", control_computer="LAB.example",
+                 other_world=False, quoted=True, drive="C", lab=None, world=None):
+    """Prepare the same synthetic sources for library and installed CLI imports."""
     app = root / "private-app.exe"
     app.write_bytes(pe_image(3))
     pin = digest(app.read_bytes())
-    report = root / "private-report.json"
-    args = ["evidence", "review-windows-study", str(root), "--windows-application", str(app), pin]
-    receipts = {}
+    invocations, records = {}, {}
     for condition, ids in (("control", controls), ("changed", candidates)):
         changed = condition == "changed"
         image = drive + IMAGE[1:] if changed else IMAGE
@@ -67,9 +65,7 @@ def prepare_study(root, *, controls=(SECOND, FIRST), candidates=(CHANGE,), edits
         invocation = root / f"private-{condition}.json"
         invocation.write_bytes(line(dict(schema_version=1, application_sha256=pin, image=image,
                                          command_line=command, current_directory=directory)))
-        launch_pin = digest(invocation.read_bytes())
-        args.extend([f"--{condition}-invocation", str(invocation), launch_pin])
-        receipts[condition] = []
+        invocations[condition] = invocation, digest(invocation.read_bytes())
         for run in sorted(ids):
             guid = GUID.replace("0123", run[:4])
             rows = {
@@ -93,12 +89,25 @@ def prepare_study(root, *, controls=(SECOND, FIRST), candidates=(CHANGE,), edits
                 data["world"] = world
             if changed and other_world:
                 data["world"] = load_world(ROOT / "examples/ghost-internet.v1.json").settings()
-            context = line(data)
-            sealed = import_windows_trace(root, context, trace, context_sha256=digest(context))
-            receipts[condition].append(review_observation(
-                root, run, manifest_sha256=sealed.sha256, application=app, application_sha256=pin,
-                invocation=invocation, invocation_sha256=launch_pin, condition=condition, user_sid_sha256=SID_PIN,
-            ))
+            records[run] = condition, line(data), trace
+    return (app, pin), invocations, records
+
+
+def prepare_study(root, *, controls=(SECOND, FIRST), candidates=(CHANGE,), **options):
+    """Seal distinct launches, save a strict comparison and retain independent review receipts."""
+    (app, pin), invocations, records = study_inputs(root, controls=controls, candidates=candidates, **options)
+    report = root / "private-report.json"
+    args = ["evidence", "review-windows-study", str(root), "--windows-application", str(app), pin]
+    receipts = {"control": [], "changed": []}
+    for condition, (invocation, launch_pin) in invocations.items():
+        args.extend([f"--{condition}-invocation", str(invocation), launch_pin])
+    for run, (condition, context, trace) in records.items():
+        invocation, launch_pin = invocations[condition]
+        sealed = import_windows_trace(root, context, trace, context_sha256=digest(context))
+        receipts[condition].append(review_observation(
+            root, run, manifest_sha256=sealed.sha256, application=app, application_sha256=pin,
+            invocation=invocation, invocation_sha256=launch_pin, condition=condition, user_sid_sha256=SID_PIN,
+        ))
     comparison = ResearchAPI(root).compare(list(controls), list(candidates)).to_dict()
     report.write_bytes(canonical_json({"ok": True, **comparison}) + b"\n")
     args.extend(["--comparison", str(report), digest(report.read_bytes()), "--user-sid-sha256", SID_PIN])
