@@ -122,12 +122,15 @@ def _check_record(archive: ZipFile, record: str, actual: dict[str, tuple[str, st
 def _verify_archive(
     raw: bytes, *, distribution: str, version: str, license_bytes: bytes, modules: dict[str, bytes],
     workspace_assets: dict[str, bytes] | None, checkout_lf: dict[str, bytes] | None = None,
-) -> None:
+) -> str:
+    """Return the verified payload digest, independent of ZIP layout and build metadata."""
     dist = f"{distribution.replace('-', '_')}-{version}.dist-info"
     required = {*modules, *(f"{dist}/{name}" for name in _REQUIRED_DIST_FILES)}
     if workspace_assets is not None:
         required.update(workspace_assets)
     record = f"{dist}/RECORD"
+    payload_names = required - {record, f"{dist}/METADATA", f"{dist}/WHEEL"}
+    files: dict[str, str] = {}
     with ZipFile(BytesIO(raw)) as archive:
         members = archive.infolist()
         if len(members) > _MAX_MEMBERS or sum(info.file_size for info in members) > _MAX_EXPANDED_BYTES:
@@ -151,6 +154,8 @@ def _verify_archive(
             content = archive.read(info)
             digest = sha256(content).digest()
             actual[name] = _record_digest(digest), str(len(content))
+            if name in payload_names:
+                files[name] = digest.hex()
             if name in modules and digest != modules[name]:
                 changed = True
                 # LF equivalence can explain a rejection, never authorize installation.
@@ -194,6 +199,8 @@ def _verify_archive(
             script = archive.read("chameleon/_workspace/workspace.js")
             if not _has_runtime_notice(script):
                 raise PackageVerificationError("The workspace JavaScript lacks the complete reviewed runtime MIT license notice")
+    manifest = {"schema_version": 1, "kind": "chameleon-wheel-payload", "files": files}
+    return sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def _subprocess_env(directory: Path) -> dict[str, str]:
@@ -407,11 +414,14 @@ def verify_package_install(
             raise PackageVerificationError("The selected wheel does not match the recorded SHA-256")
         workspace_assets = _checkout_workspace_assets() if workspace else None
         modules, checkout_lf = _checkout_modules()
-        _verify_archive(raw, distribution=distribution, version=version, workspace_assets=workspace_assets,
-                        license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=modules, checkout_lf=checkout_lf)
+        payload = _verify_archive(
+            raw, distribution=distribution, version=version, workspace_assets=workspace_assets,
+            license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=modules, checkout_lf=checkout_lf,
+        )
         report: dict[str, object] = {
             "ok": True, "variant": "workspace" if workspace else "core", "distribution": distribution,
             "version": version, "wheel_sha256": digest, "wheel_sha256_pinned": wheel_sha256 is not None,
+            "payload_sha256": payload,
         }
         if workspace_assets is not None:
             report["workspace_assets_sha256"] = {key: value.hex() for key, value in workspace_assets.items()}

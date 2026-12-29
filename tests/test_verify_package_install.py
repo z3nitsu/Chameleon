@@ -64,6 +64,16 @@ def _record(members):
 _MODULES = {name: sha256(content).digest() for name, content in _members().items() if name.startswith("chameleon/")}
 
 
+def _payload_sha256(*, workspace=False):
+    members = _members(workspace=workspace)
+    names = [*_MODULES, f"{_DIST}/entry_points.txt", f"{_DIST}/licenses/LICENSE"]
+    if workspace:
+        names.extend("chameleon/_workspace/" + file for file in ("workspace.css", "workspace.html", "workspace.js"))
+    files = {name: sha256(members[name]).hexdigest() for name in names}
+    manifest = {"schema_version": 1, "kind": "chameleon-wheel-payload", "files": files}
+    return sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _wheel(members, *, record=None, linked=None):
     raw = BytesIO()
     with ZipFile(raw, "w") as archive:
@@ -305,6 +315,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
                 expected = {
                     "ok": True, "scope": "verified-local-wheel-archive", "variant": "workspace" if workspace else "core",
                     "distribution": "chameleon-research", "version": _VERSION, "wheel_sha256": digest,
+                    "payload_sha256": _payload_sha256(workspace=workspace),
                     "wheel_sha256_pinned": False, "runtime_verified": False, "module_count": len(_MODULES),
                 }
                 options = [str(wheel), "--archive-only", "--wheel-sha256", digest]
@@ -318,6 +329,36 @@ class VerifyPackageInstallTests(unittest.TestCase):
                 self.assertEqual(err.getvalue(), "")
                 self.assertEqual(json.loads(out.getvalue()), expected | {"wheel_sha256_pinned": True})
                 self.assertEqual(list(wheel.parent.iterdir()), [wheel])
+
+    def test_payload_matches_across_backend_metadata_without_relaxing_the_wheel_pin(self):
+        wheel, _ = self.archive_fixture()
+        members = _members()
+        wheel.write_bytes(_wheel(members))
+        first = verify.verify_package_install(wheel, archive_only=True)
+        metadata, header = f"{_DIST}/METADATA", f"{_DIST}/WHEEL"
+        members[metadata] = members[metadata].replace(b"Version: 2.4", b"Version: 2.5")
+        members[header] = b"Generator: example\n" + members[header]
+        members[f"{_DIST}/top_level.txt"] = b"chameleon\n"
+        wheel.write_bytes(_wheel(dict(reversed(members.items()))))
+        second = verify.verify_package_install(wheel, archive_only=True)
+        self.assertNotEqual(first["wheel_sha256"], second["wheel_sha256"])
+        self.assertEqual(first["payload_sha256"], second["payload_sha256"])
+        for wrong_pin in (first["wheel_sha256"], second["payload_sha256"]):
+            with self.assertRaisesRegex(verify.PackageVerificationError, "recorded SHA-256"):
+                verify.verify_package_install(wheel, archive_only=True, wheel_sha256=wrong_pin)
+
+    def test_payload_binds_the_exact_verified_module_and_entry_point_bytes(self):
+        wheel, _ = self.archive_fixture()
+        for name in ("chameleon/__main__.py", f"{_DIST}/entry_points.txt"):
+            with self.subTest(name=name):
+                members = _members()
+                members[name] += b"\n"
+                wheel.write_bytes(_wheel(members))
+                modules = {key: sha256(members[key]).digest() for key in _MODULES}
+                with patch.object(verify, "_checkout_modules", return_value=(modules, {})):
+                    receipt = verify.verify_package_install(wheel, archive_only=True)
+                self.assertEqual(receipt["module_count"], len(_MODULES))
+                self.assertNotEqual(receipt["payload_sha256"], _payload_sha256())
 
     def test_archive_only_diagnoses_line_endings_without_accepting_different_bytes(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -409,6 +450,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
                     "ok": True, "scope": "verified-local-wheel-archive", "variant": "core",
                     "distribution": "chameleon-research", "version": _VERSION, "core_zip_sha256": pin,
                     "wheel_sha256": digest, "wheel_sha256_pinned": False, "runtime_verified": False,
+                    "payload_sha256": _payload_sha256(),
                     "module_count": len(_MODULES),
                 }
                 report = verify.verify_package_install(path, archive_only=True, core_zip_sha256=pin)
@@ -668,6 +710,7 @@ class VerifyPackageInstallTests(unittest.TestCase):
         ):
             report = verify.verify_package_install(path, wheel_sha256=sha256(original).hexdigest())
             self.assertIs(report["wheel_sha256_pinned"], True)
+            self.assertEqual(report["payload_sha256"], _payload_sha256())
             self.assertEqual(len(calls), 3)
             self.assertEqual(report["installed_module_count"], len(_MODULES))
             self.assertEqual(launch.call_count, 4)

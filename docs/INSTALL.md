@@ -91,6 +91,10 @@ python -B -m tools.verify_package_install "$wheel" --workspace --wheel-sha256 "$
 
 The receipt reports `wheel_sha256_pinned` as true when the independent digest was supplied and matched. A digest calculated only from a newly received file cannot establish its origin.
 
+To compare builds of the same version and variant on different systems, check `payload_sha256` in the archive or installation receipts. It covers the exact Python modules, any workspace assets, the console entry point file and the GPL license. Differences in ZIP layout, `METADATA`, `WHEEL`, `RECORD` and optional `top_level.txt` can change `wheel_sha256` without changing this value. Keep the whole-wheel pin for every installation. A payload match alone establishes neither identical archives nor equivalent runtime behavior.
+
+To reproduce the payload digest, map each included wheel path to the lowercase hexadecimal SHA-256 of its uncompressed bytes. Use full archive paths, including the versioned `.dist-info/` directory for `entry_points.txt` and `licenses/LICENSE`. Put that map in the `files` field of `{"files":{},"kind":"chameleon-wheel-payload","schema_version":1}`. Sort all object keys, serialize as compact UTF-8 JSON without whitespace or a final newline, then take its SHA-256.
+
 ### Install from a core ZIP
 
 For a release download named `chameleon-VERSION-core.zip`, use the matching reviewed checkout and the independently verified digest of the entire ZIP. Set `CORE_ZIP` to the download path. You can check the contents without unpacking the ZIP or installing the wheel.
