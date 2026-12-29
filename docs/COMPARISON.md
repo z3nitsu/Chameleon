@@ -77,6 +77,12 @@ For strict application comparisons, `summarize-report` also returns `service_seq
 
 Patterns preserve the recorded protocol, request fields, outcome and code. Timestamps, event identifiers and offsets do not affect grouping. Check the coverage of each run before interpreting a match. Partial observations can share a pattern with complete records. Runs with no recorded exchanges appear under `without_exchanges`. Unsupported collection, unavailable observations and an idle collection window can all produce an empty list.
 
+Both `summarize-report` and the [shared campaign summary](APPLICATIONS.md#summarize-a-shared-campaign) include `service_order` for application comparisons. It counts distinct patterns per cohort and patterns common to both. The two `*_without_exchanges` lists index the corresponding runs in the comparison, starting at zero.
+
+`first_consistent_difference` identifies the earliest one-based position where all baseline runs recorded the same exchange, all candidate runs recorded the same exchange and the two exchanges differ. Earlier positions may vary. Each example points to the request event in the first run on its side. Inspect the protocol and request before comparing outcomes. Different requests can occupy the same position. A recorded drop is an observation. A missing exchange cannot establish a difference.
+
+A null result can mean that traces match, that repetitions vary or that one trace ends early. Inspect the individual sequences to distinguish those cases. This comparison uses collector order only. It cannot establish timing, delivery or a causal relationship.
+
 Follow a run's `exchanges` in collector sequence order. The one-based ordinal counts recorded exchanges across protocols. A scheduled outage counts only plain HTTP requests. Use `request_ref` or `response_ref` with the run ID and manifest pin to [inspect the source event](#try-a-comparison-without-a-vm).
 
 For each HTTP or HTTPS attempt, `earlier_dns_ordinals` links to all earlier DNS questions for the same host in that run. Follow the one-based ordinals in `exchanges` to inspect their codes, outcomes and original bytes. Matching ignores ASCII case and removes the recorded HTTPS `:443` suffix. The original names and patterns stay unchanged. Even a failed or dropped query appears in this list. An empty list means the trace contains no earlier match. The ordering alone cannot prove that the application needed DNS, received an answer or used it.

@@ -6,7 +6,9 @@ from pathlib import Path
 import re
 from threading import Event
 
-from .application_campaign import ReportSink, _comparison, _digest, _inventory, _publish_report, _read, _verify_report
+from .application_campaign import (
+    ComparisonObserver, ReportSink, _comparison, _digest, _inventory, _publish_report, _read, _verify_report,
+)
 from .application_roster import _report, validate_group_plan
 from .application_trace import _artifact_bytes, shared_template
 from .comparison import MAX_RUNS_PER_COHORT
@@ -119,6 +121,7 @@ def _load_session(group: dict, raw: bytes, evidence: Path, runs: set[str]) -> tu
 
 def assemble_shared(output: Path, evidence: Path, evidence_fd: int | Path, plan: dict, emit: ReportSink,
                     *, published: list[dict] | None = None, cancel: Event | None = None,
+                    observe: ComparisonObserver | None = None,
                     read_checkpoint: Callable[[Path], bytes] = _read) -> tuple[dict, set[str]]:
     """Reconstruct ordered rosters before comparing each machine across independent sessions."""
     raw = canonical_json(plan)
@@ -157,7 +160,7 @@ def assemble_shared(output: Path, evidence: Path, evidence_fd: int | Path, plan:
                 raise RunCancelled("Shared campaign comparison cancelled")
             # A machine can have several Slow Internet variants in one campaign.
             stem = f"comparison-{number:02}-{name}"
-            pins = _comparison(output / stem, baseline[name], cohort[name], emit=emit)
+            pins = _comparison(output / stem, baseline[name], cohort[name], emit=emit, observe=observe)
             files.update((stem + ".json", stem + ".html"))
             comparisons.append({"machine": name, "baseline_group": 1, "candidate_group": number, **pins})
     return {"schema_version": 1, "kind": "shared", "plan_sha256": _digest(raw),
@@ -166,16 +169,10 @@ def assemble_shared(output: Path, evidence: Path, evidence_fd: int | Path, plan:
 
 def campaign_index(output: Path, evidence: Path, reports_fd: int | Path, evidence_fd: int | Path, plan: dict,
                    *, published: list[dict] | None = None, cancel: Event | None = None,
-                   inspect_json: Callable[[bytes], None] | None = None) -> dict:
-    def verify(path: Path, content: bytes) -> None:
-        _verify_report(path, content)
-        if inspect_json is not None and path.suffix == ".json":
-            # Project the reproduced bytes while both roots are locked. Never
-            # reopen a report path after it has passed verification.
-            inspect_json(content)
-
-    emit = verify if published is None else _publish_report
-    index, files = assemble_shared(output, evidence, evidence_fd, plan, emit, published=published, cancel=cancel)
+                   observe: ComparisonObserver | None = None) -> dict:
+    emit = _verify_report if published is None else _publish_report
+    index, files = assemble_shared(output, evidence, evidence_fd, plan, emit, published=published, cancel=cancel,
+                                   observe=observe)
     if published is None:
         files.add("campaign.json")
     _inventory(reports_fd, files)

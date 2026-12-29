@@ -2,12 +2,12 @@
 """Bounded projections of reproduced shared campaign comparisons."""
 
 from collections import Counter
-from hashlib import sha256
-import json
 
+from .application_sequences import compare_service_order, service_sequences
 from .application_services import RESPONSE_FIELDS, SHAPING_FIELDS
 from .comparison import MAX_REPORT_BYTES
 from .config import ConfigurationError
+from .evidence import EvidenceBundle
 from .evidence_manifest import canonical_json
 
 
@@ -97,11 +97,18 @@ class SharedSummary:
     def __init__(self) -> None:
         self._reports: dict[str, dict] = {}
 
-    def collect(self, reproduced: bytes) -> None:
-        report = json.loads(reproduced)
-        self._reports[sha256(reproduced).hexdigest()] = {
+    def collect(self, digest: str, report: dict, baseline: list[EvidenceBundle], candidate: list[EvidenceBundle]) -> None:
+        # The cohort lists follow the session schedule. Resolve pattern indexes
+        # against the exact experiment and manifest order of the strict report.
+        def ordered(side: str, bundles: list[EvidenceBundle]) -> tuple[EvidenceBundle, ...]:
+            by_pin = {(b.manifest.run.experiment_id, b.manifest.sha256): b for b in bundles}
+            return tuple(by_pin[r["experiment_id"], r["manifest_sha256"]] for r in report[side]["runs"])
+
+        sequences = service_sequences(ordered("baseline", baseline), ordered("candidate", candidate))
+        self._reports[digest] = {
             "baseline": _cohort(report, "baseline"), "candidate": _cohort(report, "candidate"),
             "responses": _responses(report["application_responses"]), "findings": _findings(report),
+            "service_order": compare_service_order(sequences),
             "omitted_scopes": report["omitted_scopes"],
         }
 
@@ -128,6 +135,7 @@ class SharedSummary:
                 "Policy changes are local to each machine. Peers may differ even when this policy is unchanged.",
                 "Code sets describe simulator writes. Unpaired observations and missing events cannot prove absence.",
                 "A run may contribute to several codes. Writes do not prove guest delivery or causality.",
+                "Order compares recorded exchanges, including partial traces. Missing exchanges cannot prove a change.",
                 "Only retained findings are counted. Follow source pointers in the pinned JSON comparison.",
             ],
         }

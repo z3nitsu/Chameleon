@@ -198,6 +198,7 @@ def _records(output: Path, evidence: Path, plan: dict,
 
 
 ReportSink = Callable[[Path, bytes], None]
+ComparisonObserver = Callable[[str, dict, list[EvidenceBundle], list[EvidenceBundle]], None]
 
 
 def _verify_report(path: Path, content: bytes) -> None:
@@ -210,7 +211,8 @@ def _publish_report(path: Path, content: bytes) -> None:
     _verify_report(path, content)
 
 
-def _comparison(path: Path, baseline: list[EvidenceBundle], candidate: list[EvidenceBundle], *, emit: ReportSink) -> dict:
+def _comparison(path: Path, baseline: list[EvidenceBundle], candidate: list[EvidenceBundle], *, emit: ReportSink,
+                observe: ComparisonObserver | None = None) -> dict:
     """Strict comparison replays the application trace verifier for every bundle."""
     report = compare_bundles(baseline, candidate).to_dict()
     data = canonical_json(report)
@@ -218,6 +220,8 @@ def _comparison(path: Path, baseline: list[EvidenceBundle], candidate: list[Evid
     html = _render(report, digest)
     emit(path.with_suffix(".json"), data)
     emit(path.with_suffix(".html"), html)
+    if observe is not None:
+        observe(digest, report, baseline, candidate)
     return {"report_sha256": digest, "html_sha256": _digest(html)}
 
 

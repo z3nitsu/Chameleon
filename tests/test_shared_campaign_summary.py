@@ -37,7 +37,7 @@ class SharedSummaryTests(unittest.TestCase):
         pair = {"baseline_group": 1, "candidate_group": 2, "machine": "alpha",
                 "report_sha256": sha256(raw).hexdigest(), "html_sha256": "d" * 64}
         summary = SharedSummary()
-        summary.collect(raw)
+        summary.collect(pair["report_sha256"], report, before, after)
         result = summary.finish({"groups": groups, "repeat": len(before)},
                                 {"plan_sha256": "e" * 64, "comparisons": [pair]}, "f" * 64)
         self.assertIs(result["execution_allowed"], False)
@@ -50,6 +50,8 @@ class SharedSummaryTests(unittest.TestCase):
         before = [shared_bundle(self.root, BASE, None, http_codes=(200, 200)) for _ in range(2)]
         after = [shared_bundle(self.root, policy, None, http_codes=codes) for codes in ((200,), (200, 503, 200))]
         row = self.project(before[::-1], after, policy)
+        # Both candidate runs have a 200 first. Only one has a second reply.
+        self.assertIsNone(row["service_order"]["first_consistent_difference"])
         self.assertEqual(row["candidate"]["policy"]["http_outage"], {"first": 2, "count": 1})
         example = row["responses"]["first_difference"]
         self.assertEqual(example["candidate"]["codes"],
@@ -78,6 +80,9 @@ class SharedSummaryTests(unittest.TestCase):
         self.assertIsNone(row["findings"]["first_indeterminate"])
         runs = row["candidate"]["runs"]
         self.assertCountEqual([run["simulator"]["dropped"] for run in runs], [0, 1])
+        idle = next(i for i, run in enumerate(runs) if run["simulator"]["requests"] == 0)
+        self.assertEqual(row["service_order"]["candidate_without_exchanges"], [idle])
+        self.assertIsNone(row["service_order"]["first_consistent_difference"])
         for run in runs:
             self.assertIsNone(run["file_create_coverage"])
             self.assertEqual(run["file_create_absence_blocked_by"], "scope-not-retained")

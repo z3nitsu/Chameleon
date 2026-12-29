@@ -538,7 +538,7 @@ Each entry in `comparisons` identifies a machine and candidate group. Group 1 is
 
 For the [independent service example](#change-one-service-at-a-time), inspect group 4 on alpha and beta. `responses.different_code_sets` counts requests with positive observations on both sides and different sets of codes. `unpaired` counts requests with writes on just one side. An empty trace proves no absence. A run can contribute to several codes. Equal sets can still hide a different [order of replies](COMPARISON.md#summarize-repeated-observations).
 
-Follow `responses.first_difference.source` in the comparison pinned by `report_sha256`. Each side gives the number of runs with each code and one example. Match its experiment ID to the same side's run to obtain the manifest digest. Inspect the original simulator record on both sides.
+Follow `responses.first_difference.source` in the comparison pinned by `report_sha256`. Each side gives the number of runs with each code and one example. Check `service_order.first_consistent_difference` for a recorded exchange that differs at the same position across all repetitions. For example, group 6 on alpha can show an explicit DNS drop even though there is no candidate response code. Match the example's experiment ID to the same side's run to obtain the manifest digest. Inspect the original simulator record on both sides.
 
 ```bash
 python -m chameleon evidence inspect "$private/shared-evidence" "$RUN_ID" "$EVENT_ID" \

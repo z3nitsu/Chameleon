@@ -10,6 +10,7 @@ import unittest
 
 from chameleon.application_guest import plan_settings
 from chameleon.application_packets import PacketScheduler
+from chameleon.application_sequences import compare_service_order
 from chameleon.comparison import compare_bundles
 from chameleon.comparison_verification import summarize_report
 from chameleon.evidence_manifest import canonical_json
@@ -36,11 +37,34 @@ class ApplicationSequenceTests(unittest.TestCase):
         self.saved.write_bytes(raw)
         result = summarize_report(self.saved, self.root, report_sha256=sha256(raw).hexdigest())
         sequences = result["service_sequences"]
+        self.assertEqual(result["service_order"], compare_service_order(sequences))
         self.assertEqual(sequences["version"], 1)
         for side in ("baseline", "candidate"):
             self.assertEqual([(row["experiment_id"], row["manifest_sha256"]) for row in sequences[side]["runs"]],
                              [(row["experiment_id"], row["manifest_sha256"]) for row in report[side]["runs"]])
         return sequences
+
+    def assert_order(self, sequences, counts, ordinal=None):
+        difference = None
+        if ordinal is not None:
+            difference = {"ordinal": ordinal}
+            for side in ("baseline", "candidate"):
+                run = sequences[side]["runs"][0]
+                item = run["exchanges"][ordinal - 1]
+                request = item["request_ref"]
+                difference[side] = {
+                    "experiment_id": run["experiment_id"], "event_id": request["event_id"],
+                    "raw_ref": request["raw_ref"], "protocol": item["protocol"], "request": item["request"],
+                    "outcome": item["outcome"], "code": item["code"],
+                }
+        before = canonical_json(sequences)
+        self.assertEqual(compare_service_order(sequences), {
+            "baseline_patterns": counts[0], "candidate_patterns": counts[1], "shared_patterns": counts[2],
+            "baseline_without_exchanges": sequences["baseline"]["without_exchanges"],
+            "candidate_without_exchanges": sequences["candidate"]["without_exchanges"],
+            "first_consistent_difference": difference,
+        })
+        self.assertEqual(canonical_json(sequences), before)
 
     def assert_records(self, run, bundle, coverage):
         self.assertEqual(run["experiment_id"], bundle.manifest.run.experiment_id)
@@ -137,6 +161,7 @@ class ApplicationSequenceTests(unittest.TestCase):
         early, late = (503, 200, 200), (200, 503, 200)
         baseline, candidate = cohort(1, early), cohort(2, late)
         sequences = self.summarize(baseline, candidate)
+        self.assert_order(sequences, (1, 1, 0), ordinal=1)
         for side, bundles, expected in (("baseline", baseline, early), ("candidate", candidate, late)):
             self.assertEqual([pattern["run_indexes"] for pattern in sequences[side]["patterns"]], [[0, 1]])
             pattern, = sequences[side]["patterns"]
@@ -169,6 +194,27 @@ class ApplicationSequenceTests(unittest.TestCase):
         empty, = sequences["candidate"]["runs"]
         self.assert_records(empty, idle, "unavailable")
         self.assertEqual((empty["exchanges"], sequences["candidate"]["patterns"]), ([], []))
+        self.assert_order(sequences, (1, 0, 0))
+        written = shared_bundle(self.root, BASE, "dns")
+        self.assert_order(self.summarize([dropped], [written]), (1, 1, 0), ordinal=1)
+
+    def test_only_ordinals_present_and_consistent_in_every_repeat_can_distinguish_cohorts(self):
+        def guest(char, *targets):
+            exchanges = b"".join(f"HTTP 12 fixture.test /{target} 200\n".encode() for target in targets)
+            return write_bundle(self.root, world_console(exchanges=exchanges), run_id=char * 32,
+                                **plan_settings("ghost-internet"))
+
+        baseline = [guest("a", "one", "same", "left"), guest("b", "two", "same", "left")]
+        candidate = [guest("c", "three", "same", "right"), guest("d", "three", "same", "right")]
+        self.assert_order(self.summarize(baseline, candidate), (2, 1, 0), ordinal=3)
+        short = guest("1", "three", "same")
+        self.assert_order(self.summarize(baseline, [candidate[0], short]), (2, 2, 0))
+        idle = guest("e")
+        mixed = self.summarize([idle, *baseline], candidate)
+        self.assertEqual(mixed["baseline"]["without_exchanges"], [2])
+        self.assert_order(mixed, (2, 1, 0))
+        shared = guest("f", "one", "same", "left")
+        self.assert_order(self.summarize([baseline[0]], [shared, *candidate]), (1, 2, 1))
 
     def test_packet_queue_drops_do_not_turn_an_https_write_into_a_response_drop(self):
         scheduler = PacketScheduler(None)
@@ -207,6 +253,7 @@ class ApplicationSequenceTests(unittest.TestCase):
         disabled = write_bundle(self.root, world_console("blackout"), **plan_settings("blackout"))
         idle = write_bundle(self.root, world_console(exchanges=b""), **plan_settings("ghost-internet"))
         sequences = self.summarize([disabled], [idle])
+        self.assert_order(sequences, (0, 0, 0))
         for side, bundle, status in (("baseline", disabled, "unsupported"), ("candidate", idle, "complete")):
             run, = sequences[side]["runs"]
             self.assert_records(run, bundle, status)

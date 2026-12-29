@@ -129,3 +129,36 @@ def service_sequences(baseline: tuple[EvidenceBundle, ...], candidate: tuple[Evi
         ],
         "baseline": _cohort(baseline), "candidate": _cohort(candidate),
     }
+
+
+def compare_service_order(sequences: dict) -> dict:
+    """Find the first ordinal with two different, unanimous recorded exchanges."""
+    before, after = sequences["baseline"], sequences["candidate"]
+
+    def patterns(cohort: dict) -> set[bytes]:
+        return {canonical_json(pattern["sequence"]) for pattern in cohort["patterns"]}
+
+    def example(cohort: dict, index: int, step: dict) -> dict:
+        run = cohort["runs"][0]
+        ref = run["exchanges"][index]["request_ref"]
+        return {**step, "experiment_id": run["experiment_id"], "event_id": ref["event_id"],
+                "raw_ref": ref["raw_ref"]}
+
+    left, right = patterns(before), patterns(after)
+    difference = None
+    # Stop at the shortest trace, including empty runs. A missing exchange
+    # cannot stand in for a different response or an intentional drop.
+    runs = before["runs"] + after["runs"]
+    common = min((len(run["exchanges"]) for run in runs), default=0)
+    for i in range(common):
+        a = [pattern["sequence"][i] for pattern in before["patterns"]]
+        b = [pattern["sequence"][i] for pattern in after["patterns"]]
+        if a[0] != b[0] and all(item == a[0] for item in a) and all(item == b[0] for item in b):
+            difference = {"ordinal": i + 1, "baseline": example(before, i, a[0]), "candidate": example(after, i, b[0])}
+            break
+    return {
+        "baseline_patterns": len(left), "candidate_patterns": len(right), "shared_patterns": len(left & right),
+        "baseline_without_exchanges": before["without_exchanges"],
+        "candidate_without_exchanges": after["without_exchanges"],
+        "first_consistent_difference": difference,
+    }

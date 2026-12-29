@@ -226,6 +226,7 @@ class SharedCampaignTests(unittest.TestCase):
         control = [0, 200, 200, 200, 200]
         changes = [[3, 200, 200, 200, 200], [0, 503, 200, 200, 200], [0, 200, 503, 503, 503], control, [None]]
         partial = result["sessions"][12]["machines"]["alpha"]["run_id"]
+        service_order = {}
         for number, codes in enumerate(changes, 2):
             for machine in ("alpha", "beta"):
                 path = self.output / f"comparison-{number:02}-{machine}.json"
@@ -236,6 +237,7 @@ class SharedCampaignTests(unittest.TestCase):
                     rows = json.loads(path.read_bytes())["application_responses"]
                     self.assertEqual(sum(row["observed_codes_differ"] for row in rows), 3 if machine == "alpha" else 0)
                 summary = summarize_report(path, self.evidence, report_sha256=sha256(path.read_bytes()).hexdigest())
+                service_order[number, machine] = summary["service_order"]
                 for side in ("baseline", "candidate"):
                     pattern, = summary["service_sequences"][side]["patterns"]
                     self.assertEqual(pattern["run_indexes"], [0, 1, 2])
@@ -246,9 +248,9 @@ class SharedCampaignTests(unittest.TestCase):
                                      ["dns", "http", "https", "https", "https"][:len(want)])
                     if want == [None]:
                         self.assertEqual(sequence[0]["outcome"], "dropped")
-        self.check_campaign_summary(result, pin, partial)
+        self.check_campaign_summary(result, pin, partial, service_order)
 
-    def check_campaign_summary(self, result, pin, partial):
+    def check_campaign_summary(self, result, pin, partial, service_order):
         review = summarize_shared_campaign(self.output, self.evidence, result["campaign_sha256"])
         self.assertEqual(review["plan_sha256"], pin)
         self.assertEqual(review["campaign_sha256"], result["campaign_sha256"])
@@ -257,6 +259,11 @@ class SharedCampaignTests(unittest.TestCase):
                           zip(review["comparisons"], result["comparisons"], strict=True)], result["comparisons"])
         for pair in review["comparisons"]:
             number, machine = pair["candidate_group"], pair["machine"]
+            self.assertEqual(pair["service_order"], service_order[number, machine])
+            difference = pair["service_order"]["first_consistent_difference"]
+            expected = {2: 1, 3: 2, 4: 3, 6: 1}.get(number) if machine == "alpha" else None
+            self.assertEqual(difference and difference["ordinal"], expected)
+            self.assertEqual(pair["service_order"]["shared_patterns"], int(expected is None))
             self.assertIs(pair["policy_changed"], machine == "alpha")
             self.assertEqual(pair["layer"], "response")
             responses = pair["responses"]
@@ -279,6 +286,14 @@ class SharedCampaignTests(unittest.TestCase):
             if number == 6 and machine == "alpha":
                 self.assertEqual(responses["unpaired"], 5)
                 self.assertTrue(all(run["simulator"]["dropped"] == 1 for run in pair["candidate"]["runs"]))
+                dropped = difference["candidate"]
+                self.assertIsNone(dropped["code"])
+                self.assertEqual(dropped["outcome"], "dropped")
+                self.assertEqual(dropped["experiment_id"], pair["candidate"]["runs"][0]["experiment_id"])
+                bundle = EvidenceBundle.open(self.evidence, dropped["experiment_id"])
+                event, = [e for e in bundle.verify() if e.event_id == dropped["event_id"]]
+                self.assertEqual(event.raw_ref.to_dict(), dropped["raw_ref"])
+                self.assertEqual(json.loads(bundle.inspect(event.raw_ref))["outcome"], "dropped")
             if number == 5 and machine == "alpha":
                 files = pair["findings"]["first_indeterminate"]
                 self.assertEqual(files["event_type"], "file-create")

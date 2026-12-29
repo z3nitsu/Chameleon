@@ -240,6 +240,7 @@ def verify_comparison_report(path: Path, root: Path, *, candidate_root: Path | N
 
 def summarize_report(path: Path, root: Path, *, report_sha256: str, candidate_root: Path | None = None) -> dict:
     """Derive repetition statistics only from the verified comparison selected by the operator."""
+    from .application_sequences import compare_service_order
     from .finding_variability import finding_variability
 
     if type(report_sha256) is not str or not _SHA256.fullmatch(report_sha256):
@@ -258,5 +259,7 @@ def summarize_report(path: Path, root: Path, *, report_sha256: str, candidate_ro
         "normalization_version": report["normalization_version"],
         "limitations": report["limitations"],
         "variability": finding_variability(report),
-        **({"service_sequences": verified.service_sequences} if verified.service_sequences is not None else {}),
+        **({"service_sequences": verified.service_sequences,
+            "service_order": compare_service_order(verified.service_sequences)}
+           if verified.service_sequences is not None else {}),
     }

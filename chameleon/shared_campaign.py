@@ -251,7 +251,7 @@ def _verify_shared(output: Path, evidence: Path, campaign_sha256: str, *, summar
             plan = campaign_plan(saved["groups"], saved["repeat"])
             summary = SharedSummary() if summarize else None
             index = campaign_index(output, evidence, reports[-1].fd, bundles[-1].fd, plan,
-                                   inspect_json=summary.collect if summary else None)
+                                   observe=summary.collect if summary else None)
             _check_roots([reports, bundles])
             if canonical_json(index) != raw:
                 raise ConfigurationError("Shared campaign index differs from verified sessions")
