@@ -11,7 +11,7 @@ export function OfflineWindowsNotice({ collector }: { collector?: Collector }) {
   if (collector?.id !== 'windows-trace') return null;
   return <p>
     <strong>Offline Windows evidence</strong> · {isSysmon(collector)
-      ? 'Sysmon XML for one selected process. Registry views come from the import context.'
+      ? 'Sysmon XML for one selected process. Registry views and value names come from the import context. Comparisons exclude value data.'
       : 'Imported JSON Lines trace.'}
     {' '}Execution, containment and cleanup are unverified. Missing records cannot establish absence.
   </p>;

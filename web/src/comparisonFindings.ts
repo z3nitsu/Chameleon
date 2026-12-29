@@ -44,17 +44,16 @@ export function validRegistryFinding(kind: string, fields: Record<string, unknow
 
 const MAX_EVENTS = 20_000;
 const outcomes = new Set(['completed', 'rejected', 'failed', 'cancelled', 'timed-out', 'interrupted']);
+const registryEventTypes = ['registry-key-create', 'registry-key-delete', 'registry-value-set', 'registry-value-delete'];
 const windowsEventTypes = new Set([
   'process-start', 'process-exit', 'file-create', 'file-modify', 'file-delete',
-  'registry-key-create', 'registry-key-delete', 'registry-value-set', 'registry-value-delete',
-  'connection-attempt', 'connection-outcome',
+  ...registryEventTypes, 'connection-attempt', 'connection-outcome',
 ]);
 // Each optional operation adds a scope only if observed in at least one selection.
 const optionalSysmonKinds = new Set([SYSMON_FILE_WRITE, 'connection-inbound']);
 const extendedSysmonScopes = new Set([...windowsEventTypes, ...optionalSysmonKinds]);
 const sysmonEventTypes = new Set([
-  'process-start', 'process-exit', 'connection-attempt', 'registry-key-create', 'registry-key-delete', 'file-delete',
-  ...optionalSysmonKinds,
+  'process-start', 'process-exit', 'connection-attempt', 'file-delete', ...registryEventTypes, ...optionalSysmonKinds,
 ]);
 const eventTypes = new Set([
   ...windowsEventTypes, 'dns-query', 'dns-response', 'http-request', 'http-response', 'ethernet-exchange',

@@ -191,17 +191,22 @@ test('offline Windows comparisons require the single trace profile and no execut
 });
 
 test('Windows trace v2 accepts only Sysmon observations, including when scopes are omitted', () => {
-  for (const kind of ['process-exit', 'connection-attempt', 'registry-key-create', 'registry-key-delete', 'file-delete']) {
+  for (const kind of ['process-exit', 'connection-attempt', 'registry-key-create', 'registry-key-delete',
+    'registry-value-set', 'registry-value-delete', 'file-delete']) {
     const input = windowsReport('2', kind);
     assert.equal(input.scopes.length, 11);
     assert.ok(validComparisonFindings(input), kind);
+    const scopeOnly = structuredClone(input);
+    scopeOnly.findings.pop();
+    scopeOnly.omitted_findings++;
+    assert.ok(validComparisonFindings(scopeOnly), kind);
     input.scopes = [];
     input.omitted_scopes = 11;
     assert.ok(validComparisonFindings(input), kind);
     input.comparison_identity.collectors.push({ id: 'windows-trace', version: '1' });
     assert.equal(validComparisonFindings(input), false);
   }
-  for (const kind of ['connection-outcome', 'file-create', 'file-modify', 'registry-value-set', 'registry-value-delete']) {
+  for (const kind of ['connection-outcome', 'file-create', 'file-modify']) {
     const input = windowsReport('1', kind);
     assert.ok(validComparisonFindings(input), kind);
     input.comparison_identity.collectors[0].version = '2';

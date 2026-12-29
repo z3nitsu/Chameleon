@@ -3434,32 +3434,48 @@ sys.path.insert(0, 'tests')
 from chameleon.evidence_manifest import canonical_json
 from chameleon.research_api import ResearchAPI
 from chameleon.windows_bundle import import_windows_trace
-from test_windows_sysmon import FILE, GUID, digest, line, sysmon_context, sysmon_event, sysmon_trace
+from test_windows_sysmon import FILE, GUID, KEY, digest, line, sysmon_context, sysmon_event, sysmon_trace
 root = Path(sys.argv[1])
 before, after = "ae" * 16, "be" * 16
 inbound = sysmon_event(3, 230, Initiated="false", Protocol="udp", SourceIp="2001:db8::A",
                        SourcePort="53000", DestinationIp="2001:db8::b", DestinationPort="53")
 write = sysmon_event(11, 240, TargetFilename=FILE)
 deletion = sysmon_event(26, 250)
+value_set = sysmon_event(13, 225, EventType="SetValue", TargetObject=KEY + r"\\Mode", Details="private-value-bytes")
+value_delete = sysmon_event(12, 226, EventType="DeleteValue", TargetObject=KEY + r"\\(Default)")
 for run_id, guid in ((before, GUID.replace("0123", "abcd")), (after, GUID)):
     rows = [sysmon_event(1, 205, ProcessGuid=guid), sysmon_event(12, 224, ProcessGuid=guid)]
+    views = {"224": "64-bit"}
+    metadata = {}
     if run_id == after:
-        rows.extend((inbound, write, deletion))
+        rows.extend((value_set, value_delete, inbound, write, deletion))
+        views.update({"225": "64-bit", "226": "shared"})
+        metadata["registry_value_names"] = {"225": "Mode", "226": ""}
     trace = sysmon_trace(*rows, sysmon_event(5, 277, ProcessGuid=guid))
-    context = line(sysmon_context(trace, experiment_id=run_id, root_process_guid=guid, registry_views={"224": "64-bit"}))
+    context = line(sysmon_context(trace, experiment_id=run_id, root_process_guid=guid, registry_views=views, **metadata))
     import_windows_trace(root, context, trace, context_sha256=digest(context))
 report = ResearchAPI(root).compare([before], [after]).to_dict()
 sys.stdout.buffer.write(canonical_json({"report": b64encode(canonical_json(report)).decode("ascii"),
+                                        "value_set": value_set.decode("utf-8"),
                                         "write": write.decode("utf-8"),
                                         "deletion": deletion.decode("utf-8")}))
 `, primaryRoot], { ...pythonOptions, timeout: 15000 });
   assert.equal(sysmon.status, 0, sysmon.error?.message ?? sysmon.stderr?.toString('utf8'));
   const sysmonFixture = JSON.parse(sysmon.stdout.toString('utf8'));
   const sysmonBytes = Buffer.from(sysmonFixture.report, 'base64');
+  assert.equal(sysmonBytes.includes('private-value-bytes'), false);
   const sysmonReport = await verifiedSavedReport(await submitSavedReport('sysmon.json', sysmonBytes),
     sysmonBytes, 'strict', 'primary');
   await comparison.locator('p').filter({ hasText: 'Sysmon XML' }).locator('strong')
     .filter({ hasText: /^Offline Windows evidence$/ }).waitFor();
+  for (const [kind, name, id] of [['registry-value-set', 'Mode', 'windows-225'], ['registry-value-delete', '', 'windows-226']]) {
+    const value = sysmonReport.findings.find(item => item.event_type === kind);
+    assert.equal(value.classification, 'indeterminate');
+    assert.equal(value.normalized.value_name, name);
+    assert.equal(value.baseline.runs[0].observed_count, null);
+    assert.equal(value.candidate.runs[0].references[0].event_id, id);
+    await findings.getByRole('button').filter({ hasText: kind.replaceAll('-', ' ') }).waitFor();
+  }
   const sysmonWrite = sysmonReport.findings.find(item => item.event_type === 'file-create-or-overwrite');
   assert.equal(sysmonWrite.classification, 'indeterminate');
   assert.equal(sysmonWrite.baseline.runs[0].comparison_limited_by, 'coverage-missing');
@@ -3497,6 +3513,16 @@ sys.stdout.buffer.write(canonical_json({"report": b64encode(canonical_json(repor
   const deletionPreview = sysmonInspector.locator('pre.run-preview-text:visible');
   await deletionPreview.filter({ hasText: '筆記 &amp; notes.txt' }).waitFor();
   assert.equal(await deletionPreview.textContent(), sysmonFixture.deletion);
+  const timelineKind = sysmonPane.getByRole('combobox', { name: 'Kind', exact: true });
+  await timelineKind.selectOption('registry-value-set');
+  const selectedTimeline = sysmonPane.getByRole('table', { name: 'Timeline observations' });
+  await selectedTimeline.getByRole('button', { name: /64-bit view · Value "Mode"/ }).click();
+  await sysmonInspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
+  assert.equal(await sysmonInspector.locator('pre.run-preview-text:visible').textContent(), sysmonFixture.value_set);
+  await timelineKind.selectOption('registry-value-delete');
+  await selectedTimeline.getByRole('button', { name: /shared view · Unnamed value/ }).waitFor();
+  await timelineKind.selectOption('file-delete');
+  await selectedTimeline.getByRole('button').click();
   await sysmonInspector.getByRole('button', { name: 'Open file history' }).click();
   const sysmonFiles = sysmonPane.getByRole('region', { name: 'File activity', exact: true });
   const writeEdge = sysmonFiles.getByRole('listitem').filter({ hasText: 'create or overwrite' });
