@@ -416,6 +416,8 @@ Passing these checks grants no authorization. Independently verify the AppArmor 
 
 ### Coordinate a paused Windows inspection
 
+After both children exit and the supervisor confirms retirement, the controller reacquires the disk and variable store locks. If the TPM left an empty private `.lock` file, the controller must also obtain exclusive nonblocking file and byte-range locks on it. It pins the entry or its absence through publication of the result. A competing lock or a changed entry prevents confirmed success. Preserve the state and reservation for independent investigation. Never remove a lock file to force the check to pass.
+
 The Linux library entry point [`inspect_paused_restore`](../chameleon/windows_paused_inspection.py) combines the claim, child handoff, QMP checks, shutdown and file verification. Use it **instead of** claiming the copy yourself. It requires a trusted deployment implementation of `InspectionHost`. Supervised implementations must now confirm each waiting guard through `verify_waiting(child, pid, budget)` before release. No CLI switch starts a guest.
 
 For a dedicated x86-64 Linux controller with AppArmor and cgroup v2, [`inspect_linux_restore`](../chameleon/windows_inspection_host.py) supplies the host implementation. It takes the same machine inputs and executable pins, plus `policy=` and `checks=` in place of `host=` and `expected_namespace=`. The supervisor runs only on the main controller thread. It never configures a namespace, installs a profile or moves processes.
@@ -533,6 +535,8 @@ Keep the marker and any partial evidence after success or failure. Use a new res
 
 Use the Linux CLI as an unprivileged operator. Confirm independently that the VM is powered off, its software TPM has shut down cleanly and no process can change its storage. A paused or suspended machine does not meet this requirement. Keep the original files, snapshot, restored state and receipts private. The commands never boot a machine.
 
+Storage checks require Linux [open file description locks](https://man7.org/linux/man-pages/man2/fcntl_locking.2.html) (`F_OFD_SETLK`) and `flock` on the state filesystem. Opening and closing the same file separately cannot release the controller's byte-range lock. These locks are advisory. Continue to exclude other writers independently.
+
 Use a dedicated mode `0700` directory with exactly these operator-owned, single-link files in mode `0600`. Supply a raw disk with no backing chain. The size checks do not identify the file format.
 
 | Name | Contents | Limit |
@@ -541,7 +545,7 @@ Use a dedicated mode `0700` directory with exactly these operator-owned, single-
 | `uefi-vars.fd` | Machine's current UEFI variables after power-off | 16 MiB |
 | `tpm2-00.permall` | Persistent state of the machine's software TPM | 16 MiB |
 
-Capture accepts an additional empty, unlocked `.lock` file in mode `0600` left by the TPM. It omits that file from the snapshot. Do not discard unexpected files to fit this layout. A deployment that needs volatile state, separate keys or other state files requires separate support.
+Capture accepts an additional empty, unlocked `.lock` file in mode `0600` left by the TPM. It omits that file from the snapshot. Cold inspection, capture and claimed-restore checks need read/write access to this file for exclusive locking. They leave its contents unchanged. Do not discard unexpected files to fit this layout. A deployment that needs volatile state, separate keys or other state files requires separate support.
 
 For a version 2 snapshot, supply the saved [deployment plan](#plan-a-disconnected-windows-deployment) and its independently retained `DEPLOYMENT_SHA256` for every operation. Use canonical absolute paths and a new destination under an existing private `0700` parent for each copy. Keep the plan outside the machine state directory.
 

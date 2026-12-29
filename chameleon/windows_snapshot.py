@@ -9,6 +9,7 @@ from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
 import stat
+from struct import pack
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
@@ -79,6 +80,39 @@ def _check_set(directory: int, files: dict[str, _File]) -> None:
         item.check(directory, name)
 
 
+def _tpm_lock_info(directory: int) -> os.stat_result:
+    info = boot._entry_stat(".lock", directory)
+    _require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+             and info.st_uid == os.geteuid() and info.st_dev == os.fstat(directory).st_dev
+             and info.st_nlink == 1 and info.st_size == 0)
+    return info
+
+
+def _range_lock(fd: int, kind: int) -> None:
+    """Apply a nonblocking whole-file lock to this open description on Linux."""
+    import fcntl
+
+    # A process-owned lock would disappear on close of any other open of the
+    # same file. Use native flock fields, a zero PID and a range through EOF.
+    _require(hasattr(fcntl, "F_OFD_SETLK"))
+    record = pack("@hhqqi0q", kind, os.SEEK_SET, 0, 0, 0)
+    fcntl.fcntl(fd, fcntl.F_OFD_SETLK, record)
+
+
+def _pin_tpm_lock(stack: ExitStack, directory: int, flags: int) -> _File:
+    """Require an idle swtpm lock file and pin it without creating or truncating it."""
+    import fcntl
+
+    info = _tpm_lock_info(directory)
+    fd = _open(stack, directory, ".lock", (flags & ~os.O_ACCMODE) | os.O_RDWR)
+    lock = _File(fd, info)
+    lock.check(directory, ".lock")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    _range_lock(fd, fcntl.F_WRLCK)
+    lock.check(directory, ".lock")
+    return lock
+
+
 def _open_state(
     stack: ExitStack, directory: int, flags: int, mode: int, *, capture: bool, exclusive: bool = False,
     claim: bytes | None = None,
@@ -96,15 +130,15 @@ def _open_state(
     _require(names == required or ((capture or claimed) and names == required | {".lock"}))
     files = {}
     for name in sorted(names):
+        if name == ".lock":
+            files[name] = _pin_tpm_lock(stack, directory, flags)
+            continue
         info = boot._entry_stat(name, directory)
         expected_mode = 0o400 if name == _CLAIM else mode
         _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
                  and info.st_dev == os.fstat(directory).st_dev and stat.S_IMODE(info.st_mode) == expected_mode)
         if name == _CLAIM:
             _require(claim is not None and info.st_size == len(claim))
-        elif name == ".lock":
-            # swtpm leaves an empty lock file after a cold shutdown. Never clone it.
-            _require(info.st_size == 0)
         else:
             _require(0 < info.st_size <= _LIMITS[name] and (name != "disk.raw" or info.st_size % 512 == 0))
         writable = exclusive and name in ("disk.raw", "uefi-vars.fd")
@@ -112,7 +146,7 @@ def _open_state(
         files[name] = _File(fd, info)
         files[name].check(directory, name)
         fcntl.flock(fd, lock | fcntl.LOCK_NB)
-        fcntl.lockf(fd, (fcntl.LOCK_EX if writable else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        _range_lock(fd, fcntl.F_WRLCK if writable else fcntl.F_RDLCK)
     if claim is not None:
         _require(os.pread(files[_CLAIM].fd, len(claim) + 1, 0) == claim)
         files[_CLAIM].check(directory, _CLAIM)

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 from stat import S_IMODE
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -420,6 +421,65 @@ class WindowsRestoredFileTests(unittest.TestCase):
             lock.write_bytes(b"x")
             with self.assertRaises(ConfigurationError):
                 claimed.recheck_files()
+
+    def test_live_lock_allowed_but_contended_shutdown_rejected_until_release(self):
+        import fcntl
+
+        with self.claim() as claimed:
+            lock = write(self.state / ".lock", b"")
+            with lock.open("rb") as holder:
+                fcntl.flock(holder, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                claimed.recheck_files()
+                with self.assertRaises(ConfigurationError):
+                    claimed.verify_stopped(self.plan, self.pin, self.snapshot)
+            claimed.verify_stopped(self.plan, self.pin, self.snapshot)
+            claimed.recheck_files()
+            # Probe from an independent process as well as the controller.
+            child = """
+import fcntl, sys
+with open(sys.argv[1], "rb") as handle:
+    try:
+        fcntl.lockf(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(37)
+"""
+            args = [sys.executable, "-I", "-B", "-c", child, lock]
+            self.assertEqual(subprocess.run(args, timeout=10).returncode, 37)
+        self.assertEqual(subprocess.run(args, timeout=10).returncode, 0)
+        self.assertTrue((self.registry / VM_UUID / "active.json").is_file())
+
+    def test_disk_and_variable_locks_allow_provider_handoff_then_survive_unrelated_closes(self):
+        import fcntl
+
+        paths = [self.state / name for name in ("disk.raw", "uefi-vars.fd")]
+        with self.claim() as claimed:
+            for path in paths:
+                with path.open("r+b") as provider:
+                    fcntl.lockf(provider, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            claimed.verify_stopped(self.plan, self.pin, self.snapshot)
+            for path in paths:
+                for _ in range(2):
+                    with path.open("rb") as contender, self.assertRaises(BlockingIOError):
+                        fcntl.lockf(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        for path in paths:
+            with path.open("r+b") as provider:
+                fcntl.lockf(provider, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_shutdown_pins_both_lock_identity_and_absence(self):
+        for fault in ("added", "removed", "replaced"):
+            with self.subTest(fault=fault):
+                self.isolated_fault_copy(fault)
+                with self.claim() as claimed:
+                    lock = self.state / ".lock"
+                    if fault != "added":
+                        write(lock, b"")
+                    claimed.verify_stopped(self.plan, self.pin, self.snapshot)
+                    if fault != "added":
+                        lock.rename(self.root / (fault + ".old"))
+                    if fault != "removed":
+                        write(lock, b"")
+                    with self.assertRaises(ConfigurationError):
+                        claimed.recheck_files()
 
     def refresh_ctime(self, path):
         # A same-mode chmod can land in the same filesystem clock tick as the restore.

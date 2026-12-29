@@ -14,6 +14,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
+from chameleon.config import ConfigurationError
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.windows_installer import RestoredProfile
 from test_qemu_monitor import VERSION
@@ -303,6 +304,74 @@ class WindowsPausedInspectionTests(unittest.TestCase):
         self.assertEqual(self.host.starts, [])
         self.assertFalse(self.active.exists())
         self.assertFalse((self.fixture.state / restored.MARKER).exists())
+
+    def prepare_tpm_lock(self, *, busy):
+        import fcntl
+
+        self.prepare()
+        lock = self.fixture.state / ".lock"
+        retired = self.host.verify_retired
+
+        def leave_lock(plan, budget):
+            approved = retired(plan, budget)
+            self.assertEqual({role: p.returncode for role, p in self.host.children.items()}, {"qemu": 0, "swtpm": 0})
+            restored.write(lock, b"")
+            if busy:
+                holder = self.enterContext(lock.open("r+b"))
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return approved
+
+        self.host.verify_retired = leave_lock
+        return lock
+
+    def test_busy_tpm_lock_after_clean_exits_prevents_result_publication(self):
+        lock = self.prepare_tpm_lock(busy=True)
+        with self.assertRaises(ConfigurationError):
+            self.inspect()
+        self.assertTrue(lock.is_file())
+        self.assertEqual(self.host.commands()[-1], "quit")
+        self.assert_stopped_and_reserved()
+        self.assertFalse((self.journal / "result.json").exists())
+
+    def test_stopped_tpm_lock_is_held_through_result_publication(self):
+        import fcntl
+        from chameleon.windows_inspection_journal import InspectionJournal
+
+        lock = self.prepare_tpm_lock(busy=False)
+        publish = InspectionJournal.publish
+        check = InspectionJournal.check
+        observed = []
+
+        def check_lock():
+            with lock.open("r+b") as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Closing a separate descriptor must not release the range lock.
+            with lock.open("rb") as contender, self.assertRaises(BlockingIOError):
+                fcntl.lockf(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            observed.append((self.journal / "result.json").exists())
+
+        def checked_publish(journal, name, receipt, budget):
+            if name == "result.json":
+                check_lock()
+            publish(journal, name, receipt, budget)
+            if name == "result.json":
+                check_lock()
+
+        def checked_journal(journal):
+            check(journal)
+            if "result.json" in journal.digests:
+                check_lock()
+
+        with patch.object(InspectionJournal, "publish", checked_publish), \
+                patch.object(InspectionJournal, "check", checked_journal):
+            receipt = self.inspect()
+        self.assertEqual(observed, [False, True, True])
+        self.assertIs(receipt["ok"], True)
+        self.assertIs(receipt["resumed"], False)
+        self.assert_stopped_and_reserved()
+        with lock.open("r+b") as contender:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_failures_reap_children_without_releasing_machine(self):
         for fault, error in (

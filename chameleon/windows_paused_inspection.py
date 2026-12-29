@@ -517,6 +517,7 @@ def inspect_paused_restore(
             "resumed": False, "quit_acknowledged": True, "qemu_exit": 0, "swtpm_exit": 0,
             "unchanged": True, "reservation_retired": False, "reusable": False, "execution_allowed": False,
         }
+        claim.recheck_files()
         log.publish("result.json", result, budget)
         # A rename may be visible even if sync or readback failed. Only the
         # returned receipt can confirm this publication to the caller.

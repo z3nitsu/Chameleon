@@ -39,6 +39,33 @@ def _channels(profile: RestoredProfile) -> tuple[tuple[int, int], tuple[int, int
     return channels
 
 
+@dataclass(slots=True)
+class _StoppedTPM:
+    """After retirement keep the exact lock entry, or its absence, through publication."""
+
+    lifetime: ExitStack
+    pinned: bool = False
+    lock: cold._File | None = None
+
+    def pin(self, directory: int, present: bool) -> None:
+        _require(not self.pinned)
+        if present:
+            _, flags = boot._linux_flags()
+            with ExitStack() as pending:
+                self.lock = cold._pin_tpm_lock(pending, directory, flags)
+                self.lifetime.enter_context(pending.pop_all())
+        self.pinned = True
+
+    def check(self, directory: int, present: bool) -> None:
+        if self.pinned:
+            _require(present == (self.lock is not None))
+            if self.lock is not None:
+                self.lock.check(directory, ".lock")
+        elif present:
+            # A live swtpm may legitimately hold the lock before retirement.
+            cold._tpm_lock_info(directory)
+
+
 @dataclass(frozen=True, slots=True)
 class RestoredFiles:
     """Keep the context open through confirmed retirement of QEMU and the TPM."""
@@ -51,6 +78,7 @@ class RestoredFiles:
     _tpm_sha256: str
     _budget: Budget
     _reservation: MachineClaim
+    _stopped: _StoppedTPM
 
     @property
     def claim_sha256(self) -> str:
@@ -62,7 +90,7 @@ class RestoredFiles:
         """Directory descriptor for the TPM child's inherited state directory."""
         return self._chain[-1].fd
 
-    def _check(self, *, handoff: bool) -> None:
+    def _check(self, *, handoff: bool, stopping: bool = False) -> None:
         import fcntl
 
         self._budget.check()
@@ -71,11 +99,10 @@ class RestoredFiles:
         boot._check_chain(self._chain, exact_private=False)
         names = cold._inventory(directory, extra=cold._CLAIM)
         tpm_locked = handoff and ".lock" in names
+        if stopping:
+            self._stopped.pin(directory, tpm_locked)
+        self._stopped.check(directory, tpm_locked)
         if tpm_locked:
-            lock = boot._entry_stat(".lock", directory)
-            _require(stat.S_ISREG(lock.st_mode) and stat.S_IMODE(lock.st_mode) == 0o600
-                     and lock.st_uid == os.geteuid() and lock.st_dev == os.fstat(directory).st_dev
-                     and lock.st_nlink == 1 and lock.st_size == 0)
             names.remove(".lock")
         _require(names == self._files.keys())
         for name, item in self._files.items():
@@ -97,6 +124,8 @@ class RestoredFiles:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not handoff:
             _require(_channels(self.profile) == self._peers)
+        if self._stopped.pinned:
+            self._stopped.check(directory, ".lock" in cold._inventory(directory, extra=cold._CLAIM))
         self._reservation.check()
         self._budget.check()
 
@@ -119,16 +148,21 @@ class RestoredFiles:
             raise ConfigurationError(_ERROR) from None
 
     def verify_stopped(self, deployment: Path, deployment_sha256: str, snapshot_sha256: str) -> None:
-        """After both exits, reacquire disk locks and verify bytes without releasing the UUID."""
+        """After both exits, hold the TPM and disk locks and verify bytes without releasing the UUID."""
         import fcntl
 
-        self.recheck_files()
+        try:
+            self._check(handoff=True, stopping=True)
+        except TimeoutError:
+            raise
+        except (boot.BootArtifactError, OSError):
+            raise ConfigurationError(_ERROR) from None
         plan = read_deployment(deployment, deployment_sha256)["deployment"]
         _require(self._reservation.record == _claim_record(
             os.fstat(self.state_fd), self._budget.run_id, plan["vm_uuid"], deployment_sha256, snapshot_sha256,
         ))
         for fd in (self.profile.disk_fd, self.profile.vars_fd):
-            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 0, 0, os.SEEK_SET)
+            cold._range_lock(fd, fcntl.F_WRLCK)
         _verify_bytes(self.profile.code_fd, self.profile.code_bytes, plan["inputs"]["uefi_code"]["sha256"], self._budget)
         _, actual = cold._snapshot_manifest(self._files, plan, deployment_sha256, self._budget)
         _require(actual == snapshot_sha256)
@@ -269,13 +303,14 @@ def _claim(
     _require(info.st_nlink == 1 and os.pread(fd, len(record) + 1, 0) == record)
     files[cold._CLAIM] = cold._File(fd, info)
     reservation = slot.publish(stack, record, budget)
-    pinned = RestoredFiles(profile, chain, files, states, peers, manifest["files"][_TPM]["sha256"], budget, reservation)
+    pinned = RestoredFiles(profile, chain, files, states, peers, manifest["files"][_TPM]["sha256"],
+                           budget, reservation, _StoppedTPM(stack))
 
     # QEMU acquires its own byte-range locks. Retain the exclusive flock on
     # the restore directory and every original file until both children exit.
     for file in (profile.disk_fd, profile.vars_fd):
         os.lseek(file, 0, os.SEEK_SET)
-        fcntl.lockf(file, fcntl.LOCK_UN)
+        cold._range_lock(file, fcntl.F_UNLCK)
     pinned.recheck()
     budget.check()
     return pinned

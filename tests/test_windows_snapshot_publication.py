@@ -154,14 +154,19 @@ cold.windows_snapshot('restore-snapshot', sys.argv[1], destination=sys.argv[2],
             self.assertEqual((self.dest / name).read_bytes(), raw)
             self.assertEqual((target / name).read_bytes(), raw)
 
-    def test_refuse_exclusive_writer_in_another_process(self):
+    def test_refuse_contended_tpm_lock_or_exclusive_disk_writer_in_another_process(self):
         import fcntl
 
         lock = self.source / ".lock"
         lock.touch(mode=0o600)
-        for path in (lock, self.source / "disk.raw"):
-            with self.subTest(file=path.name), path.open("r+b") as holder:
-                fcntl.lockf(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for path, acquire, mode in (
+            (lock, fcntl.flock, fcntl.LOCK_SH),
+            (lock, fcntl.lockf, fcntl.LOCK_SH),
+            (lock, fcntl.lockf, fcntl.LOCK_EX),
+            (self.source / "disk.raw", fcntl.lockf, fcntl.LOCK_EX),
+        ):
+            with self.subTest(file=path.name, acquire=acquire, mode=mode), path.open("r+b") as holder:
+                acquire(holder, mode | fcntl.LOCK_NB)
                 process = subprocess.run(
                     [sys.executable, "-B", "-m", "chameleon", "windows", "capture-snapshot",
                      self.source, self.dest, "--deployment-sha256", _DEPLOYMENT],
