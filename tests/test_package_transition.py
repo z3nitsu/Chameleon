@@ -158,10 +158,15 @@ class PackageTransitionTests(unittest.TestCase):
         self.assertEqual({trial["experiment_id"]: trial["manifest_sha256"]
                           for group in cohorts.values() for trial in group["trials"]}, pins)
         observed, = [row for row in complete["observations"] if row["operation"] == "changed-delete"]
+        reference, = deletion["candidate"]["runs"][0]["references"]
+        self.assertEqual((reference["experiment_id"], reference["event_id"]), (CHANGE, "windows-8"))
+        self.assertEqual(observed["event_id"], reference["event_id"])
+        self.assertEqual(observed["raw_ref"], reference["raw_ref"])
         raw = json.loads(self.run_command(new, "evidence", "inspect", evidence, CHANGE, observed["event_id"],
                                           "--manifest-sha256", pins[CHANGE]))
         ref = observed["raw_ref"]
         expected = records[CHANGE][2][ref["offset"]:ref["offset"] + ref["length"]]
+        self.assertIn(b"<EventID>23</EventID><EventRecordID>8</EventRecordID>", expected)
         self.assertIn(b"chameleon-changed.tmp", expected)
         self.assertEqual(b64decode(raw["raw_base64"], validate=True), expected)
 
