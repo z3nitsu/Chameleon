@@ -218,10 +218,20 @@ def _write_file(
     return _File(fd, final)
 
 
+def _copy_identity(parent: int, directory: int, files: dict[str, _File]) -> str:
+    """Bind a local copy separately from the portable digest of its contents."""
+    identity = {
+        "parent": boot._identity(os.fstat(parent)),
+        "directory": boot._state(os.fstat(directory), exact=True),
+        "files": {name: boot._state(item.info, exact=True) for name, item in files.items()},
+    }
+    return sha256(canonical_json(identity)).hexdigest()
+
+
 def _publish(
     stack: ExitStack, destination: PurePosixPath, mode: int, outputs: dict[str, _Output], budget: Budget,
     *, source: tuple[list[boot._Directory], dict[str, _File]] | None = None,
-) -> dict[str, dict]:
+) -> tuple[dict[str, dict], str]:
     """Publish a new machine directory only after reading every file back through its own descriptor."""
     import fcntl
 
@@ -286,9 +296,10 @@ def _publish(
         rename_noreplace(parent.fd, temporary, destination.name)
         os.fsync(parent.fd)
         recheck(destination.name)
+        copy_id = _copy_identity(parent.fd, directory, copies)
     except (OSError, boot.BootArtifactError, ConfigurationError):
         raise ConfigurationError("Windows state publication unconfirmed. Preserve both directories and verify before reuse") from None
-    return inventory
+    return inventory, copy_id
 
 
 def prepare_install(
@@ -309,7 +320,7 @@ def prepare_install(
     }
     try:
         with ExitStack() as stack:
-            inventory = _publish(stack, target, 0o600, outputs, budget)
+            inventory, _ = _publish(stack, target, 0o600, outputs, budget)
     except TimeoutError:
         raise ConfigurationError("Windows installation preparation timed out. Preserve private staging files") from None
     except (boot.BootArtifactError, OSError):
@@ -341,7 +352,7 @@ def windows_snapshot(
     action: Literal["inspect-state", "capture-snapshot", "restore-snapshot", "verify-snapshot"], source: str, *,
     deployment_sha256: str, deployment: Path | None = None, destination: str | None = None,
     snapshot_sha256: str | None = None, require_state_sha256: str | None = None,
-    restored: bool = False, inspect_gpt: bool = False,
+    restored: bool = False, inspect_gpt: bool = False, study_vm_uuid: str | None = None,
 ) -> dict[str, object]:
     """Bind one cold state to a reviewed deployment. No guest admission is implied."""
     _require(action in ("inspect-state", "capture-snapshot", "restore-snapshot", "verify-snapshot"))
@@ -351,6 +362,8 @@ def windows_snapshot(
     _require(read_only == (destination is None))
     if type(inspect_gpt) is not bool or (inspect_gpt and (not read_only or deployment is None)):
         raise ConfigurationError("GPT inspection requires a read-only check with a pinned deployment plan")
+    if study_vm_uuid is not None:
+        _require(deployment is not None and (action == "restore-snapshot" or restored))
     if (action == "inspect-state" or require_state_sha256 is not None) and deployment is None:
         raise ConfigurationError("Windows state inspection and pinned capture require a deployment plan")
     if require_state_sha256 is not None and (
@@ -372,6 +385,8 @@ def windows_snapshot(
 
     require_operator()
     plan = read_deployment(deployment, deployment_sha256)["deployment"] if deployment is not None else None
+    if study_vm_uuid is not None and (plan is None or plan["vm_uuid"] != study_vm_uuid):
+        raise ConfigurationError("Windows deployment machine differs from the study plan")
     budget = Budget(uuid4().hex, monotonic() + 7200)
     try:
         dirs, flags = boot._linux_flags()
@@ -380,6 +395,10 @@ def windows_snapshot(
             chain = boot._directory_chain(str(path), uid, dirs, stack)
             root = chain[-1]
             _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
+            if study_vm_uuid is not None and restored:
+                parent = chain[-2].initial
+                _require(parent.st_uid == uid and stat.S_IMODE(parent.st_mode) == 0o700
+                         and parent.st_dev == root.initial.st_dev)
             files = _open_state(stack, root.fd, flags, 0o600 if stopped or restored else 0o400, capture=stopped)
             manifest, digest = _snapshot_manifest(files, plan, deployment_sha256, budget)
             _check_set(root.fd, files)
@@ -391,12 +410,16 @@ def windows_snapshot(
                 inspection["required_state_sha256"] = require_state_sha256
             if not stopped and snapshot_sha256 != digest:
                 raise ConfigurationError("Windows state differs from the pinned snapshot or deployment")
-            if inspect_gpt:
+            if inspect_gpt or study_vm_uuid is not None:
                 disk = files["disk.raw"]
-                inspection["gpt"] = {
-                    "sector_bytes": windows_gpt.SECTOR_BYTES, "disk_sha256": manifest["files"]["disk.raw"]["sha256"],
-                    "partitions": windows_gpt.inspect_gpt(disk.fd, disk.info.st_size),
-                }
+                partitions = windows_gpt.inspect_gpt(disk.fd, disk.info.st_size)
+                if study_vm_uuid is not None and not windows_gpt.has_windows_partitions(partitions):
+                    raise ConfigurationError("The Windows study disk requires EFI and Microsoft Basic Data partitions")
+                if inspect_gpt:
+                    inspection["gpt"] = {
+                        "sector_bytes": windows_gpt.SECTOR_BYTES, "disk_sha256": manifest["files"]["disk.raw"]["sha256"],
+                        "partitions": partitions,
+                    }
                 _check_set(root.fd, files)
                 boot._check_chain(chain)
                 budget.check()
@@ -407,7 +430,11 @@ def windows_snapshot(
                     for name in _LIMITS
                 }
                 mode = 0o400 if action == "capture-snapshot" else 0o600
-                _publish(stack, target, mode, outputs, budget, source=(chain, files))
+                _, copy_id = _publish(stack, target, mode, outputs, budget, source=(chain, files))
+            elif study_vm_uuid is not None:
+                copy_id = _copy_identity(chain[-2].fd, root.fd, files)
+            if study_vm_uuid is not None:
+                inspection["copy_sha256"] = copy_id
     except TimeoutError:
         raise ConfigurationError("Windows state operation timed out. Preserve private staging files") from None
     except (boot.BootArtifactError, OSError):

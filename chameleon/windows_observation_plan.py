@@ -160,6 +160,15 @@ def read_observation_plan(path: Path, expected_sha256: str) -> dict:
     return rebuilt["plan"]
 
 
+def trial_condition(plan: dict, trial_id: str) -> str:
+    """Resolve assignments exclusively from the verified plan."""
+    if trial_id in plan["control_ids"]:
+        return "control"
+    if trial_id in plan["changed_ids"]:
+        return "changed"
+    raise EvidenceError("Trial is outside the Windows study plan")
+
+
 def check_planned_import(
     context: bytes, context_sha256: str, *, archive: bool, study_plan: tuple[Path, str],
     application: tuple[Path, str], invocation: tuple[Path, str],
@@ -175,12 +184,7 @@ def check_planned_import(
         raise EvidenceError("A planned Windows study requires Sysmon observations")
     if archive and "collector_window" not in data:
         raise EvidenceError("A planned Windows archive import requires the Sysmon collector window")
-    if run.experiment_id in plan["control_ids"]:
-        condition = "control"
-    elif run.experiment_id in plan["changed_ids"]:
-        condition = "changed"
-    else:
-        raise EvidenceError("Trial is outside the Windows study plan")
+    condition = trial_condition(plan, run.experiment_id)
     inputs = plan["inputs"]
     if (
         data["lab"] != plan["lab"] or run.to_dict()["world_sha256"] != plan["world_sha256"]

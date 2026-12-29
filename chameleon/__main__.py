@@ -190,6 +190,20 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action in ("prepare-study-trial", "verify-study-trial"):
+                from .evidence_manifest import EvidenceError
+                from .windows_study_trial import study_trial
+
+                application, control, changed = args.trial_files
+                try:
+                    output = study_trial(
+                        args.trials, study_plan=_pinned_input(args.study_plan), deployment=args.deployment,
+                        experiment_id=args.experiment_id, application=application, control=control, changed=changed,
+                        collector=args.collector, collector_config=args.collector_config,
+                        cold=getattr(args, "cold", None), trial_sha256=getattr(args, "trial_sha256", None),
+                    )
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-study-collector":
                 from .evidence_manifest import EvidenceError
                 from .windows_study_collector import verify_study_collector

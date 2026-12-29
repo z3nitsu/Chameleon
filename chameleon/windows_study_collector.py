@@ -35,6 +35,17 @@ def verify_study_collector(
 ) -> dict[str, object]:
     """Check staged files only. No publisher, installed service or active policy is attested."""
     inputs = read_observation_plan(*study_plan)["inputs"]
+    return {
+        "ok": True, "action": "verify-study-collector", "plan_sha256": study_plan[1],
+        **check_collector_files(inputs, collector, collector_config, control, changed),
+        "live_verified": False, "guest_started": False, "execution_allowed": False,
+    }
+
+
+def check_collector_files(
+    inputs: dict, collector: Path, collector_config: Path, control: tuple[Path, str], changed: tuple[Path, str],
+) -> dict:
+    """Bind the exact profile and both launch records to one plan's inputs."""
     if control[1] != inputs["control_invocation_sha256"] or changed[1] != inputs["changed_invocation_sha256"]:
         raise EvidenceError("Launch records differ from the Windows study plan")
     binary_pin = inputs["collector_sha256"]
@@ -55,8 +66,6 @@ def verify_study_collector(
     if descriptor["subsystem"] != "console":
         raise EvidenceError("Expected an x64 console executable for the Windows collector")
     return {
-        "ok": True, "action": "verify-study-collector", "plan_sha256": study_plan[1],
         "collector_sha256": binary_pin, "collector_config_sha256": config_pin,
         "profile": "windows-observation-sysmon-v1", "collector_bytes": descriptor["bytes"],
-        "live_verified": False, "guest_started": False, "execution_allowed": False,
     }

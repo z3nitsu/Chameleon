@@ -283,6 +283,26 @@ The profile uses [Sysmon schema 4.90](https://github.com/microsoft/SysmonCommon/
 
 Retain the receipt with the plan. Success covers file identity and profile shape only. A different console executable with its own matching pin can pass. Independently verify publisher, version, installed bytes, active rules, service health and event delivery for each trial. The receipt always leaves `live_verified`, `guest_started` and `execution_allowed` false. An offline study review can still match without this check.
 
+### Prepare a Windows trial copy
+
+On an unprivileged Linux account, choose one ID from the [study plan](#plan-a-windows-observation-study). Use the [powered-off snapshot](INSTALL.md#capture-and-restore-a-powered-off-windows-guest) and allow space for a separate copy of the whole disk, firmware variables and TPM state. Create a private parent directory once. This example uses Bash.
+
+```bash
+mkdir -m 700 "$TRIALS"
+inputs=(--study-plan study.json "$PLAN_SHA256" --deployment "$DEPLOYMENT"
+        --experiment-id "$CONTROL_1" --trial-files "$APPLICATION" control.json changed.json
+        --collector "$SYSMON_EXE" --collector-config "$SYSMON_XML")
+chameleon windows prepare-study-trial "$COLD" "$TRIALS" "${inputs[@]}"
+```
+
+Check the returned `condition` and `invocation_sha256` against your assignment. The command checks the deployment, machine UUID, partition layout, cold snapshot, application and [collector inputs](#check-the-staged-sysmon-files) before publishing a new directory named for the ID. It refuses to overwrite existing state. Keep the receipt private and retain its `trial_sha256` separately. Repeat with the next ID for each control and changed trial.
+
+```bash
+chameleon windows verify-study-trial "$TRIALS" "${inputs[@]}" --trial-sha256 "$TRIAL_SHA256"
+```
+
+Recheck an unclaimed copy with the same arguments and the independently retained digest. The trial digest binds the plan, assignment and staged inputs to a local `copy_sha256` covering the parent identity, directory and file metadata. Replacing the copy with an identical restore invalidates that pin. Preserve unexpected changes for investigation. This check cannot prove prior usage or verify the live provider, guest or collector. Neither command starts a VM or authorizes execution.
+
 ### Review a Windows observation trial
 
 Use this offline review after importing the [Windows observation fixture](../fixtures/README.md#windows-observation-control) as a version 2 Sysmon bundle. Keep a separate manifest digest and [invocation record](#verify-a-windows-invocation) for each trial. Use the independently reviewed console executable. Obtain the disposable account's SID from the guest provisioning record. Set `USER_SID_SHA256` to the SHA-256 of the exact ASCII SID without whitespace, a byte order mark or a line ending. Do not take the expected SID from the trace being checked.

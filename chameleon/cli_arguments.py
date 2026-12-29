@@ -20,6 +20,7 @@ _PRIVATE_IDENTITIES = {
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
+    "--trial-files", "--trial-sha256", "--experiment-id",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
@@ -196,6 +197,23 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     collector.add_argument("--collector", type=Path, action=_Once, required=True, help="Reviewed x64 console executable")
     collector.add_argument("--collector-config", type=Path, action=_Once, required=True, help="Fixture Sysmon XML profile")
     _study_invocations(collector)
+    for action, description in (
+        ("prepare-study-trial", "Restore one Windows study trial without launching a guest"),
+        ("verify-study-trial", "Recheck an unclaimed Windows trial against its preparation digest"),
+    ):
+        trial = operations.add_parser(action, help=description, allow_abbrev=False)
+        if action == "prepare-study-trial":
+            trial.add_argument("cold", help="Private read-only Windows snapshot directory")
+        else:
+            trial.add_argument("--trial-sha256", action=_Once, required=True, help="Independent preparation digest")
+        trial.add_argument("trials", help="Existing private parent of the trial directories")
+        trial.add_argument("--study-plan", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"))
+        trial.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private deployment receipt")
+        trial.add_argument("--experiment-id", action=_Once, required=True, help="Planned control or changed ID")
+        trial.add_argument("--trial-files", type=Path, action=_Once, nargs=3, required=True,
+                           metavar=("APPLICATION", "CONTROL_INVOCATION", "CHANGED_INVOCATION"))
+        trial.add_argument("--collector", type=Path, action=_Once, required=True, help="Staged Sysmon executable")
+        trial.add_argument("--collector-config", type=Path, action=_Once, required=True, help="Staged Sysmon profile")
     provider = operations.add_parser(
         "verify-inspection-provider", help="Verify QEMU and swtpm executables on Linux without starting them",
         allow_abbrev=False,
