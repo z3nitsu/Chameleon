@@ -15,6 +15,25 @@ The [Windows CI job](.github/workflows/ci.yml) checks local file handling, offli
 
 Use the release gates to plan checks on authorized, dedicated hosts. Record the command, revision, dependency versions, and outcome in the private test record. Keep lab identities, local configuration, and raw captures outside the published repository. Keep changes coherent and describe design changes in the relevant public specification. [Release gates](docs/ROADMAP.md#release-gates)
 
+## Prepare the source distribution
+
+Use a trusted full checkout at the reviewed commit. Choose a fresh directory outside the checkout for `DOWNLOAD`. Supply the approved 40-character Git commit ID in `RELEASE_COMMIT` and the distribution version without a leading `v` in `CHAMELEON_VERSION`.
+
+```sh
+set -eu
+umask 077
+version=${CHAMELEON_VERSION:?missing version}
+archive="${DOWNLOAD:?missing directory}/chameleon-$version.tar.gz"
+test ! -e "$archive"
+git -c tar.umask=0002 archive --format=tar.gz --prefix="chameleon-$version/" \
+  --output="$archive" "${RELEASE_COMMIT:?missing reviewed commit}"
+source_sha=$(sha256sum "$archive" | cut -d ' ' -f 1)
+python -B -m tools.verify_release_source "$archive" --version "$version" \
+  --commit "$RELEASE_COMMIT" --source-sha256 "$source_sha"
+```
+
+Require a successful receipt with `scope` equal to `verified-release-source`. Check the file count, commit and digest before recording the result. The command reproduces the exact archive, compares the member names, modes and contents to Git, and applies the committed ignore rules. Review tracked changes for sensitive data and licensing separately. The digest computed here records the build output. For an independent [download check](docs/INSTALL.md#prepare-a-source-archive), use the digest from the authenticated inventory.
+
 ## Sign a release inventory
 
 Only the authorized release maintainer signs the reviewed assets. Use a dedicated offline Ed25519 signing key and distribute the exact public key file digest through a separate trusted channel. Keep private keys outside the checkout, builds, CI and downloads.

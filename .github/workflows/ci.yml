@@ -33,6 +33,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
+      - name: Reproduce the source archive and match every tracked file
+        run: |
+          umask 077
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          archive="$RUNNER_TEMP/chameleon-$version.tar.gz"
+          git -c tar.umask=0002 archive --format=tar.gz --prefix="chameleon-$version/" --output="$archive" "$GITHUB_SHA"
+          python -B -m tools.verify_release_source "$archive" --version "$version" --commit "$GITHUB_SHA" \
+            --source-sha256 "$(sha256sum "$archive" | cut -d ' ' -f 1)"
       - run: python -B -m unittest discover -s tests
 
   windows-evidence:

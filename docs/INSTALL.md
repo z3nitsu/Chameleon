@@ -66,6 +66,15 @@ Check that `installation.runtime_verified` and `installation.venv_retained` are 
 
 A Git checkout already has the index used by the builder and installation verifier. For a Chameleon source tarball, start in the directory containing the archive. Obtain its SHA-256 independently and set `EXPECTED_SOURCE_SHA256` to the 64 lowercase hex digits. The adjacent checksum list helps detect copying errors but cannot establish provenance on its own.
 
+For distributions made with the [Git archive procedure](../CONTRIBUTING.md#prepare-the-source-distribution), verify the download from a separate trusted checkout before extraction. Set `DOWNLOAD` to the absolute private download directory and `RELEASE_COMMIT` to the approved full commit ID. For a signed inventory, use its verified source asset digest.
+
+```sh
+python -B -m tools.verify_release_source "$DOWNLOAD/chameleon-$CHAMELEON_VERSION.tar.gz" \
+  --version "$CHAMELEON_VERSION" --commit "$RELEASE_COMMIT" --source-sha256 "$EXPECTED_SOURCE_SHA256"
+```
+
+The check requires a clean, full checkout at that commit, an ordinary Git index and a matching Git archive implementation. Different compressors or archive settings can change the bytes. Stop on a mismatch and compare the build environment with the release producer. The current format supports up to 4,096 regular files, 64 MiB of tracked contents and a 32 MiB compressed archive. It excludes links, submodules, case collisions and files covered by committed ignore rules.
+
 On Linux, set `CHAMELEON_VERSION` to the exact distribution version in the archive name, without a leading `v`. Verify the archive before extracting it into a fresh private directory. Create an index there for the package inputs only. No commit or remote is needed.
 
 ```sh
