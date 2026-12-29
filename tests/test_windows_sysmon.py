@@ -167,6 +167,23 @@ class SysmonBundleTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.reject(sysmon_trace(start, sysmon_event(3, 5, **fields)))
 
+    def test_selected_and_excluded_records_use_the_same_process_identity_checks(self):
+        other = GUID.replace("0123", "2345")
+        for fields in ({"Image": "  "}, {"Image": " - "}, {"ParentProcessGuid": GUID.upper()},
+                       {"ParentProcessGuid": "invalid"}, {"ParentProcessId": "42"}):
+            with self.subTest(fields=fields):
+                start = sysmon_event(1, 1, **fields)
+                self.reject(sysmon_trace(start))
+                for selected, mixed in ((GUID, sysmon_trace(start)),
+                                        (other, sysmon_trace(start, sysmon_event(1, 2, ProcessGuid=other)))):
+                    context = line(sysmon_context(mixed, root_process_guid=selected))
+                    with self.assertRaises(EvidenceError):
+                        select_windows_process(context, mixed, context_sha256=digest(context))
+        for parent in (None, "-", "{00000000-0000-0000-0000-000000000000}", other.upper()):
+            trace = sysmon_trace(sysmon_event(1, 1, ParentProcessGuid=parent))
+            context = line(sysmon_context(trace))
+            self.assertEqual(select_windows_process(context, trace, context_sha256=digest(context)).source_records, 1)
+
     def test_incomplete_ambiguous_and_unsupported_observations(self):
         for name in ("Initiated", "Protocol", "DestinationIp", "DestinationPort"):
             with self.subTest(missing=name):

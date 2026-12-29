@@ -229,9 +229,17 @@ class _Record:
     def check_identity(self) -> None:
         if (
             self.kind not in (1, 3, 5, 11, 12, 23, 26) or not _GUID.fullmatch(self.process)
-            or not self.process.strip("{}0-") or not 1 <= self.pid <= MAX_PID or not self.fields["Image"].strip()
+            or not self.process.strip("{}0-") or not 1 <= self.pid <= MAX_PID or self.fields["Image"].strip() in ("", "-")
         ):
             raise ValueError
+        if self.kind == 1:
+            parent = self.fields.get("ParentProcessGuid", "").lower()
+            if parent not in ("", "-") and (not _GUID.fullmatch(parent) or parent == self.process):
+                raise ValueError
+            if "ParentProcessId" in self.fields:
+                pid = _number(self.fields["ParentProcessId"])
+                if pid > MAX_PID or pid == self.pid:
+                    raise ValueError
         datetime.fromisoformat(self.fields["UtcTime"])
 
 
@@ -304,7 +312,9 @@ def _walk_xml(raw: bytes, computer: str, visit: Callable[[_Record], None]) -> in
         process = fields["ProcessGuid"].lower()
         if not _TIME.fullmatch(fields["UtcTime"]):
             raise ValueError
-        visit(_Record(kind, sequence, fields, pid, process, offset, length))
+        record = _Record(kind, sequence, fields, pid, process, offset, length)
+        record.check_identity()
+        visit(record)
         records += 1
 
     parser.StartElementHandler = start
@@ -334,10 +344,9 @@ def _parse(
             # Only explicit selection can discard records. PIDs may be reused.
             if not mixed:
                 raise ValueError
-            record.check_identity()
             return
         if not events:
-            if kind != 1 or fields["ParentProcessId"] == fields["ProcessId"]:
+            if kind != 1:
                 raise ValueError
             digest = _application_hash(fields["Hashes"])
             if digest is None or digest != context["application_sha256"]:
@@ -390,13 +399,9 @@ def find_processes(
 
     def observe(record: _Record) -> None:
         nonlocal missing
-        record.check_identity()
         process, fields = record.process, record.fields
         if record.kind == 1:
-            if process in seen:
-                raise ValueError
-            parent = _number(fields["ParentProcessId"])
-            if parent > MAX_PID or parent == record.pid:
+            if process in seen or "ParentProcessId" not in fields:
                 raise ValueError
             digest = _application_hash(fields.get("Hashes", ""))
             if digest is None:

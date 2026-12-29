@@ -209,6 +209,14 @@ class WindowsProcessLookupTests(unittest.TestCase):
                 with self.subTest(reader=reader.__name__, value=value), self.assertRaises(EvidenceError):
                     reader(raw, sysmon_context(raw, application_sha256=None))
 
+    def test_missing_image_or_self_parenting_never_produces_a_candidate(self):
+        for fields in ({"Image": "  "}, {"Image": "-"}, {"ParentProcessGuid": GUID.upper()},
+                       {"ParentProcessId": "42"}, {"ParentProcessId": None}):
+            with self.subTest(fields=fields):
+                self.lookup(sysmon_trace(sysmon_event(1, 1, Hashes=self.hashes, **fields)), expected=1)
+        valid = sysmon_event(1, 1, Hashes=self.hashes, ParentProcessGuid=OTHER.upper())
+        self.assertEqual(len(self.lookup(sysmon_trace(valid))["candidates"]), 1)
+
     def test_invalid_tail_or_ambiguous_identity_never_returns_partial_candidates(self):
         for tail in (
             sysmon_event(1, 8, Hashes=self.hashes), sysmon_event(5, 8, ProcessId="99"),
