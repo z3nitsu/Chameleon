@@ -18,7 +18,7 @@ _WINDOWS_INPUTS = {
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
-    "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment",
+    "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
@@ -162,6 +162,10 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     )
     scope.add_argument("--include-enrollment", action=_Once, nargs=0,
                        help="Include private scope identifiers only after all scope checks pass")
+    scope.add_argument("--probe-transport", action=_Once, metavar="CONTROLLER_PROFILE",
+                       help="Check private sockets and shared descriptor tables under the enrolled AppArmor profile")
+    scope.add_argument("--operator-authorized", action=_Once, nargs=0,
+                       help="Confirm permission to start one inert child for --probe-transport")
     observation = operations.add_parser(
         "plan-observation-study", help="Bind Sysmon trial IDs and reviewed inputs to a verified Linux-hosted cold snapshot",
         allow_abbrev=False,

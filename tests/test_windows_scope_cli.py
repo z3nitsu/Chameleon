@@ -4,19 +4,29 @@
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
+import signal
+import socket
+import sys
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 import test_cgroup_resources as cgroups
 from chameleon import windows_inspection_scope as scope
+from chameleon import qemu_transport_preflight as transport
 from chameleon.__main__ import main
+from chameleon.config import ConfigurationError
+from chameleon.controller import Budget
 from chameleon.link_topology import NetworkNamespaceIdentity
+from chameleon.qemu_transport_preflight import NativeTransportReadinessError
 from chameleon.route_netlink import LoopbackInventoryMismatch, RouteNetlinkError
 from test_windows_deployment import invoke
 
 
 COMMAND = "check-inspection-scope"
 PRIVATE = "--include-enrollment"
+PROFILE = "chameleon-private-controller"
+PROBE = ("--probe-transport", PROFILE, "--operator-authorized")
 
 
 class InspectionScopeTests(unittest.TestCase):
@@ -40,15 +50,18 @@ class InspectionScopeTests(unittest.TestCase):
         self.open = self.enterContext(patch.object(scope, "open_current_cgroup", return_value=nullcontext(self.group)))
         self.network = self.enterContext(patch("chameleon.windows_paused_inspection.require_loopback_only"))
         self.descriptors = self.enterContext(patch("chameleon.windows_inspection_capacity.require_descriptor_headroom"))
+        self.transport = self.enterContext(patch.object(scope, "require_native_transport_access", return_value=None))
 
-    def refusal(self):
+    def refusal(self, *args, stage=None):
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            self.assertEqual(main(["windows", COMMAND, PRIVATE]), 1)
+            self.assertEqual(main(["windows", COMMAND, PRIVATE, *args]), 1)
         self.assertEqual(out.getvalue(), "")
         for token in ("private-", self.group.boot_id, self.group.scope_sha256, "1001", "1048576"):
             self.assertNotIn(token, err.getvalue())
         result = json.loads(err.getvalue())
+        if stage is not None:
+            self.assertEqual(result.pop("failed_transport_stage"), stage)
         self.assertEqual(set(result), {"checks", "ok", "execution_allowed", "guest_started", "live_containment_verified"})
         for key in ("ok", "execution_allowed", "guest_started", "live_containment_verified"):
             self.assertIs(result[key], False)
@@ -70,6 +83,122 @@ class InspectionScopeTests(unittest.TestCase):
         })
         self.assertEqual(public, private)
         self.assertNotIn("enrollment", scope.check_inspection_scope(include_enrollment=1))
+        self.assertNotIn("transport", public["checks"])
+        self.transport.assert_not_called()
+
+    def test_transport_requires_a_valid_profile_and_explicit_authorization_before_inspection(self):
+        for args in (PROBE[:2], PROBE[2:], (PROBE[0], "private-label", PROBE[2]),
+                     (PROBE[0], PROFILE + "/other", PROBE[2])):
+            with self.subTest(args=args):
+                invoke(COMMAND, *args, expected=1)
+        for repeated in (PROBE[:2], PROBE[2:]):
+            invoke(COMMAND, *PROBE, *repeated, expected=2)
+        for profile, authorized in ((PROFILE, False), (None, True), ("unconfined", True), (PROFILE, 1)):
+            with self.subTest(profile=profile, authorized=authorized), self.assertRaises(ConfigurationError):
+                scope.check_inspection_scope(probe_transport=profile, operator_authorized=authorized)
+        self.operator.assert_not_called()
+        self.pin.assert_not_called()
+        self.transport.assert_not_called()
+
+    def test_authorized_probe_checks_shared_tables_without_authorizing_execution(self):
+        public = invoke(COMMAND, *PROBE)
+        self.assertEqual(public["checks"]["transport"], "PASS")
+        self.assertIs(public["live_containment_verified"], False)
+        self.assertNotIn("enrollment", public)
+        self.assertNotIn("failed_transport_stage", public)
+        budget = self.transport.call_args.args[1]
+        self.assertIsInstance(budget, Budget)
+        self.transport.assert_called_once_with(self.namespace, budget, source_uid=1001,
+                                               apparmor_profile=PROFILE, require_shared_files=True)
+        private = invoke(COMMAND, *PROBE, PRIVATE)
+        self.assertEqual(private.pop("enrollment")["cgroup_sha256"], self.group.scope_sha256)
+        self.assertEqual(private, public)
+        self.assertEqual(self.transport.call_count, 2)
+
+    def test_failed_scope_never_starts_authorized_probe(self):
+        self.processes.return_value = b"27\n99\n"
+        checks = self.refusal(*PROBE)
+        self.assertEqual((checks["controller_only"], checks["transport"]), ("FAIL", "NOT EXERCISED"))
+        self.transport.assert_not_called()
+
+    def test_transport_denial_or_timeout_rechecks_scope_without_disclosing_enrollment(self):
+        for stage, error in (
+            ("kcmp_files", NativeTransportReadinessError("kcmp_files", PermissionError("private-kernel"))),
+            (None, TimeoutError("private-deadline")),
+        ):
+            with self.subTest(stage=stage):
+                def deny(*args, **kwargs):
+                    self.processes.reset_mock()
+                    self.network.reset_mock()
+                    raise error
+
+                self.transport.side_effect = deny
+                checks = self.refusal(*PROBE, stage=stage)
+                self.assertEqual(checks["transport"], "BLOCKED")
+                self.network.assert_called()
+                self.processes.assert_called()
+
+    def test_successful_transport_cannot_hide_roster_or_memory_drift(self):
+        for field, reader, changed in (("controller_only", self.processes, b"27\n99\n"),
+                                       ("memory_limit", self.entries["memory.max"].read, b"1048577\n")):
+            with self.subTest(field=field):
+                original = reader.return_value
+                self.transport.side_effect = lambda *a, **kw: setattr(reader, "return_value", changed)
+                checks = self.refusal(*PROBE)
+                self.assertEqual(checks["transport"], "PASS")
+                self.assertNotEqual(checks[field], "PASS")
+                reader.return_value = original
+
+    def test_changed_links_do_not_hide_leftover_children_after_refusal(self):
+        def deny(*args, **kwargs):
+            self.processes.return_value = b"27\n99\n"
+            self.network.side_effect = LoopbackInventoryMismatch("private-link")
+            raise NativeTransportReadinessError("cleanup", ValueError("private-child"))
+
+        self.transport.side_effect = deny
+        checks = self.refusal(*PROBE, stage="cleanup")
+        self.assertEqual(checks["loopback_only"], "FAIL")
+        self.assertEqual(checks["controller_only"], "BLOCKED")
+        self.assertEqual(checks["stable_scope"], "BLOCKED")
+
+    def test_cancelled_transport_finishes_scope_checks_without_reusing_cancelled_budget(self):
+        def cancel(namespace, budget, **kwargs):
+            budget.cancellation.set()
+            budget.check()
+
+        self.transport.side_effect = cancel
+        checks = self.refusal(*PROBE)
+        self.assertEqual(checks["transport"], "BLOCKED")
+        self.assertEqual(checks["stable_scope"], "PASS")
+        self.assertEqual(self.network.call_count, 2)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() and hasattr(os, "pidfd_open")
+                         and os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1",
+                         "Unprivileged Linux owned child test requires private socket opt-in")
+    def test_sigterm_reaps_the_owned_child_and_restores_the_signal_handler(self):
+        # Use the synthetic scope above, but keep the real handshake, signal and cleanup.
+        original = signal.getsignal(signal.SIGTERM)
+        children = []
+
+        def interrupt(namespace, budget, **kwargs):
+            left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            with (left, right, transport._hold_child(
+                right, os.geteuid(), os.getegid(), budget, threaded=True,
+            ) as (pid, _)):
+                children.append(pid)
+                self.assertTrue(callable(signal.getsignal(signal.SIGTERM)))
+                self.assertIsNot(signal.getsignal(signal.SIGTERM), original)
+                signal.raise_signal(signal.SIGTERM)
+                budget.check()
+                self.fail("Cancellation did not reach the transport probe")
+
+        self.transport.side_effect = interrupt
+        checks = self.refusal(*PROBE)
+        self.assertEqual((checks["transport"], checks["stable_scope"]), ("BLOCKED", "PASS"))
+        self.assertIs(signal.getsignal(signal.SIGTERM), original)
+        self.assertEqual(len(children), 1)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(children[0], os.WNOHANG)
 
     def test_duplicate_abbreviated_or_misplaced_options_do_not_inspect(self):
         for args in ((PRIVATE, PRIVATE), ("--include-enrol",), (PRIVATE + "=private-path",), ("private-path",)):

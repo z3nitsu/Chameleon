@@ -392,7 +392,18 @@ The JSON report checks the operator, loopback-only link inventory, exclusive pro
 
 For private enrollment, add `--include-enrollment`. Only a successful check includes the UID, workload cgroup digest, memory limit in bytes and network namespace boot ID, device and inode. Keep these identifiers private and compare them with the independent deployment inventory. Preserve the provisioned leaf and namespaces between checks and inspection. Recreating a service with the same name can change their identities.
 
-This command opens no guest files and starts no children. Passing these checks grants no authorization. Independently verify the AppArmor policy, provider access, capacity for the actual machine, containment and supervision before any inspection.
+The default check opens no guest files and starts no children. To check the controller's access to the kernel facilities needed for [private channels](#verify-the-private-monitor-and-tpm-channels), run the following in the same provisioned scope. Use the exact enforcing AppArmor profile from the deployment inventory. The command never applies a profile.
+
+```sh
+chameleon windows check-inspection-scope \
+  --probe-transport "$CONTROLLER_PROFILE" --operator-authorized
+```
+
+Supply both options only when authorized to start one inert child. The initial scope checks run first. The transport check uses a private Unix socket pair, a fixed two-thread Python child and a cooperative deadline of 60 seconds including the initial checks. After the probe the controller uses a fresh five-second budget to recheck the namespace, links, membership and memory controls. No virtual machine or provider executable starts.
+
+Read `checks.transport` together with `ok`. A failed prerequisite leaves the probe `NOT EXERCISED`. When available, `failed_transport_stage` identifies a blocked operation. For example, `kcmp_file` compares individual socket descriptions and `kcmp_files` compares the threads' complete descriptor tables. If `cleanup` is reported, confirm retirement independently before retrying. Keep a failed scope out of service, even when the socket checks passed. Enrollment output requires all requested checks to pass.
+
+Passing these checks grants no authorization. Independently verify the AppArmor policy, provider access, capacity for the actual machine, containment and supervision before any inspection.
 
 ### Coordinate a paused Windows inspection
 

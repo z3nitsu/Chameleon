@@ -160,7 +160,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.action == "check-inspection-scope":
                 from .windows_inspection_scope import check_inspection_scope
 
-                output = check_inspection_scope(include_enrollment=args.include_enrollment is True)
+                output = check_inspection_scope(
+                    include_enrollment=args.include_enrollment is True, probe_transport=args.probe_transport,
+                    operator_authorized=args.operator_authorized is True,
+                )
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stdout if output["ok"] else sys.stderr)
                 return 0 if output["ok"] else 1
             if args.action == "plan-observation-study":

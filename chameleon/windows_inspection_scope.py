@@ -1,17 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read-only Linux scope diagnostics for a paused Windows inspection."""
+"""Linux scope diagnostics and an optional owned transport probe for a paused Windows inspection."""
 
+from contextlib import nullcontext
 import os
 from threading import get_native_id
 from time import monotonic
 
 from .cgroup_counters import parse_memory_control
 from .cgroup_resources import observe_workload_cgroup, open_current_cgroup
-from .controller import Budget, ContainmentRejected
+from .config import ConfigurationError
+from .controller import Budget, ContainmentRejected, RunCancelled
 from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .qemu_descriptor_capacity import InsufficientDescriptorHeadroom
-from .qemu_transport_preflight import _require_platform
+from .qemu_native_launcher import _APPARMOR_NAME
+from .qemu_transport_preflight import (
+    NativeTransportReadinessError, _MANAGED_DIAGNOSTICS, _require_platform, require_native_transport_access,
+)
 from .route_netlink import LoopbackInventoryMismatch
+from .run_cancellation import cancellation_signals
 from .windows_deployment import require_operator
 from .windows_inspection_capacity import require_inspection_descriptors
 from .windows_inspection_threads import require_inspection_groups
@@ -26,7 +32,27 @@ def _network_status(namespace: PinnedNetworkNamespace, budget: Budget) -> str:
     return "PASS"
 
 
-def _observe(checks: dict[str, str], budget: Budget) -> dict[str, object] | None:
+def _probe(
+    namespace: PinnedNetworkNamespace, budget: Budget, uid: int, profile: str, details: dict[str, str],
+) -> str:
+    try:
+        require_native_transport_access(
+            namespace, budget, source_uid=uid, apparmor_profile=profile, require_shared_files=True,
+        )
+        budget.check()
+    except NativeTransportReadinessError as exc:
+        if exc.stage in _MANAGED_DIAGNOSTICS:
+            details["failed_transport_stage"] = exc.stage
+    except (OSError, ValueError, ContainmentRejected, RunCancelled):
+        pass
+    else:
+        return "PASS"
+    return "BLOCKED"
+
+
+def _observe(
+    checks: dict[str, str], budget: Budget, profile: str | None, details: dict[str, str],
+) -> dict[str, object] | None:
     checks["operator"] = "BLOCKED"
     require_operator()
     uid, _ = _require_platform()
@@ -66,16 +92,21 @@ def _observe(checks: dict[str, str], budget: Budget) -> dict[str, object] | None
                 return None
 
             checks["stable_scope"] = "BLOCKED"
-            checks["loopback_only"] = "BLOCKED"
-            checks["loopback_only"] = _network_status(namespace, budget)
-            if checks["loopback_only"] != "PASS":
-                return None
+            final = budget
+            if profile is not None:
+                checks["transport"] = _probe(namespace, budget, uid, profile, details)
+                # Recheck the original leaf even if the child probe exhausted its own budget.
+                final = Budget(budget.run_id, monotonic() + 5)
             checks["controller_only"] = checks["memory_limit"] = "BLOCKED"
+            checks["loopback_only"] = "BLOCKED"
+            checks["loopback_only"] = _network_status(namespace, final)
             last = observe_workload_cgroup(
-                group, namespace, budget, roster, previous=first, required_leaf_memory_bytes=limit,
+                group, namespace, final, roster, previous=first, required_leaf_memory_bytes=limit,
             )
             after = parse_memory_control(last["raw"])
             checks["controller_only"] = checks["memory_limit"] = "PASS"
+            if checks["loopback_only"] != "PASS":
+                return None
             if any(before.summary_through(after)["events_delta"].values()):
                 checks["stable_scope"] = "FAIL"
                 return None
@@ -86,27 +117,43 @@ def _observe(checks: dict[str, str], budget: Budget) -> dict[str, object] | None
             }
         checks["loopback_only"] = "BLOCKED"
     # Publish only after leaving both pinned contexts, including the final namespace check.
-    budget.check()
+    final.check()
     checks["loopback_only"] = "PASS"
     checks["stable_scope"] = "PASS"
     return enrollment
 
 
-def check_inspection_scope(*, include_enrollment: bool = False) -> dict[str, object]:
+def check_inspection_scope(
+    *, include_enrollment: bool = False, probe_transport: str | None = None, operator_authorized: bool = False,
+) -> dict[str, object]:
     """Check the calling controller's scope. Never claim a restore or authorize execution."""
+    requested = probe_transport is not None
+    if operator_authorized is not requested:
+        raise ConfigurationError("Supply --probe-transport and --operator-authorized together")
+    if probe_transport is not None and (
+        type(probe_transport) is not str or not _APPARMOR_NAME.fullmatch(probe_transport)
+    ):
+        raise ConfigurationError("Supply the enrolled Chameleon controller AppArmor profile")
     checks = dict.fromkeys(
         ("operator", "loopback_only", "controller_only", "memory_limit", "descriptor_headroom", "stable_scope"),
         "NOT EXERCISED",
     )
+    details: dict[str, str] = {}
+    if requested:
+        checks["transport"] = "NOT EXERCISED"
     try:
-        enrollment = _observe(checks, Budget("inspection-scope", monotonic() + 10))
-    except (OSError, ValueError, ContainmentRejected):
+        with cancellation_signals() if requested else nullcontext() as cancel:
+            budget = Budget("inspection-scope", monotonic() + (60 if requested else 10), cancel)
+            enrollment = _observe(checks, budget, probe_transport, details)
+        if cancel is not None and cancel.is_set():
+            checks["transport"] = "BLOCKED"
+    except (OSError, ValueError, ContainmentRejected, RunCancelled):
         # Keep paths, process details and kernel diagnostics out of the public result.
         enrollment = None
     ok = enrollment is not None and all(status == "PASS" for status in checks.values())
     result = {
         "ok": ok, "checks": checks, "execution_allowed": False, "guest_started": False,
-        "live_containment_verified": False,
+        "live_containment_verified": False, **details,
     }
     if ok and include_enrollment is True:
         result["enrollment"] = enrollment
