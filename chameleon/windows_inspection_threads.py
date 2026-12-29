@@ -12,10 +12,9 @@ from .host_link_identity import PinnedNetworkNamespace, _open_directory, _read_e
 from .qemu_guard_identity import _require_apparmor, _require_guest_namespace, _require_no_launch_capabilities
 from .qemu_runtime import QemuProcessPolicy, _MAX_STAT, _MAX_STATUS, _check_status, _start_ticks
 from .qemu_transport_preflight import _syscall
-from .tap_descriptor import _SYS_KCMP
+from .tap_descriptor import _KCMP_FILES, _SYS_KCMP
 
 
-_KCMP_FILES = 2  # Linux UAPI, compare entire descriptor tables.
 ThreadGenerations = tuple[tuple[int, int], ...]
 
 

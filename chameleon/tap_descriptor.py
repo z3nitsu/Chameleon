@@ -33,6 +33,7 @@ _REVIEWED_FLAGS = 0x5802
 _SYS_KCMP = 312
 _SYS_PIDFD_GETFD = 438
 _KCMP_FILE = 0
+_KCMP_FILES = 2  # Linux UAPI, compare entire descriptor tables.
 
 
 class TapDescriptorError(LinkTopologyError):

@@ -177,17 +177,36 @@ class LinuxHostTests(unittest.TestCase):
         self.enterContext(patch.object(host, "require_inspection_groups"))
         self.enterContext(patch.object(host, "get_native_id", return_value=host.os.getpid()))
         self.enterContext(patch.object(host, "InspectionResources", return_value=self.resources))
-        namespace = self.enterContext(patch.object(host, "pin_network_namespace", side_effect=lambda **kw: nullcontext(Mock())))
+        pinned = Mock()
+        namespace = self.enterContext(patch.object(host, "pin_network_namespace", side_effect=lambda **kw: nullcontext(pinned)))
         cgroup = self.enterContext(patch.object(host, "open_current_cgroup", side_effect=lambda **kw: nullcontext(Mock())))
         access = self.enterContext(patch.object(host, "require_native_transport_access"))
         inspect = self.enterContext(patch.object(host, "inspect_paused_restore"))
         access.side_effect = ContainmentRejected("no private transport")
         with self.assertRaisesRegex(ContainmentRejected, "no private transport"):
             self.invoke()
+        access.assert_called_once_with(pinned, self.budget, source_uid=self.policy.capacity.uid,
+                                       apparmor_profile=self.policy.controller_profile, require_shared_files=True)
         inspect.assert_not_called()
         namespace.assert_called_once_with(expected=self.policy.namespace)
         cgroup.assert_called_once_with(budget=self.budget, workload_controls=True)
+        access.side_effect = TimeoutError("shared files deadline")
+        with self.assertRaisesRegex(TimeoutError, "shared files deadline"):
+            self.invoke()
+        self.assertEqual(self.resources.observe.call_count, 4)
+        cleanup, = self.resources.observe.call_args.args
+        self.assertEqual(cleanup.run_id, self.budget.run_id)
+        self.assertIsNone(cleanup.cancellation)
+        self.assertLessEqual(cleanup.deadline, monotonic() + 5)
+        inspect.assert_not_called()
+        self.checks.preflight.assert_not_called()
         access.side_effect = None
+        self.resources.observe.side_effect = (None, ContainmentRejected("unexpected process"))
+        with self.assertRaisesRegex(ContainmentRejected, "unexpected process"):
+            self.invoke(budget=Budget(self.budget.run_id, monotonic() + 600))
+        self.assertLessEqual(access.call_args.args[1].deadline, monotonic() + 60)
+        inspect.assert_not_called()
+        self.resources.observe.side_effect = None
         inspect.side_effect = ValueError("deployment mismatch")
         with self.assertRaisesRegex(ValueError, "deployment mismatch"):
             self.invoke()

@@ -479,6 +479,8 @@ Socket diagnostics require evidence that the kernel already exposes the transpor
 
 The optional transport diagnostic exercises the same Unix socket and descriptor checks on an anonymous pair and a single inert child owned by the controller. It accepts no process ID, socket path, or file descriptor from the operator, and it reaps its child before returning. Its result covers that sample in the caller's current scope. The live provider still independently verifies the enrolled QEMU process and both of its private sockets. [Native host checks](INSTALL.md#native-udp-peer-probe)
 
+The [paused Windows inspection](INSTALL.md#verify-the-private-monitor-and-tpm-channels) also exercises `KCMP_FILES` on a worker in its own probe child. It checks the worker generation and thread roster around the comparison. `KCMP_FILE` alone checks a single open file description and cannot show that two threads share their entire table. Permissions under the controller profile can differ from those for QEMU or swtpm.
+
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
 ### Controller measurements

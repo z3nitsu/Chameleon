@@ -426,6 +426,8 @@ The reservation remains active on success, interruption and failure after claim 
 
 For a `supervised` inspection, use a controller with access to existing Linux Unix socket diagnostics, `pidfd_getfd`, `KCMP_FILE` and `KCMP_FILES` for its own direct children. Keep all three processes in the same isolated network namespace. Construct the independently enrolled [network identity](../chameleon/link_topology.py) using `NetworkNamespaceIdentity(boot_id=boot_id, device=device, inode=inode)`. The controller checks the namespace before claiming the restore. Stop if the enrollment is stale or checks are unavailable. The controller does not load modules or change host permissions.
 
+Before consuming the restore, `inspect_linux_restore` checks a private socket and compares the descriptor tables of two threads in one inert child. The probe has at most 60 seconds within the controller budget. After the child cleanup attempt, the controller uses a fresh five-second budget to check that it is alone in the enrolled cgroup, including on refusal or timeout. Failure stops inspection before a claim. A successful probe covers the controller profile only. Keep the separate thread checks under each live provider profile.
+
 Configure a dedicated namespace with exactly one plain loopback interface. Remove unrelated services from that namespace before enrollment. Even a disabled second interface blocks inspection. Keep the network configuration fixed throughout the operation. The controller reads the link inventory before consuming a restore, before each guard starts and receives its release byte, around live channel checks and before recording a successful outcome.
 
 Each waiting guard must be single-threaded, in the enrolled namespace and have only the sockets passed in its launch plan. A supervised guard now requires `stdout=PIPE`. After applying its restrictions, it writes one ASCII `R` and replaces that output with the null device. The controller requires the byte and EOF under the launch deadline before recording the guard intent. The guard accepts exactly one ASCII `1` followed by EOF on its separate release pipe. Use the null device for all three standard descriptors at provider exec. Unlisted socket slots, including duplicates, block release. The controller checks the TPM process and its threads again before releasing QEMU.
@@ -438,6 +440,7 @@ To test kernel access with two inert Python children on an authorized Linux host
 
 ```sh
 CHAMELEON_TEST_WINDOWS_CHANNELS=1 PYTHONPATH=tests python -B -m unittest \
+  test_qemu_transport_preflight.NativeOwnedTransportChildTests \
   test_windows_inspection_channels test_windows_channel_binding test_windows_inspection_scope \
   test_windows_exec_guard test_windows_guard_parent_death
 ```

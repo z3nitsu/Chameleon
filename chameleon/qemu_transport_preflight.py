@@ -17,7 +17,7 @@ from time import monotonic
 from uuid import uuid4
 
 from .config import ConfigurationError
-from .connected_qemu_runtime import _require_caller_pid_namespace
+from .connected_qemu_runtime import _require_caller_pid_namespace, _thread_ids
 from .controller import Budget, ContainmentRejected, RunCancelled
 from .host_link_identity import PinnedNetworkNamespace, _descend, _identity, _open_directory, _read_entry, pin_network_namespace
 from .link_topology import LinkTopologyError
@@ -26,11 +26,11 @@ from .qemu_guard_identity import (
     _require_no_launch_capabilities, read_qemu_guard_identity, require_current_qemu_guard_identity,
 )
 from .qemu_guard_retirement import _require_recoverable_scope
-from .qemu_runtime import _MAX_STATUS
+from .qemu_runtime import _MAX_STAT, _MAX_STATUS, _start_ticks
 from .qemu_stream_attachment import _adopt_sample, _require_process_anchor, _socket_inode
 from .route_netlink import require_loopback_only
 from .smoke_cli import _cancellation_signals
-from .tap_descriptor import _KCMP_FILE, _SYS_KCMP, _SYS_PIDFD_GETFD, _native_abi
+from .tap_descriptor import _KCMP_FILE, _KCMP_FILES, _SYS_KCMP, _SYS_PIDFD_GETFD, _native_abi
 from .unix_diag_capability import hold_unix_diag_capability
 from .unix_stream_peer import _observe_stream, inspect_unix_stream_pair
 
@@ -50,6 +50,7 @@ _MANAGED_DIAGNOSTICS = {
     "owned_child_apparmor": "The native transport probe requires its owned child to retain the enrolled enforcing AppArmor profile.",
     "pidfd_getfd": "The native transport probe could not sample the owned child's private socket descriptor.",
     "kcmp_file": "The native transport probe could not verify the same private socket description with KCMP_FILE.",
+    "kcmp_files": "The native transport probe could not verify a shared descriptor table with KCMP_FILES.",
     "cleanup": "The native transport probe could not verify clean retirement of its owned child.",
 }
 _CHILD = """\
@@ -59,10 +60,13 @@ import stat
 import sys
 
 try:
-    parent, uid, gid, stream = map(int, sys.argv[1:])
+    parent, uid, gid, stream, threaded = map(int, sys.argv[1:])
     if os.getppid() != parent or os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3:
         os._exit(126)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if threaded:
+        import threading
+        threading.Thread(target=threading.Event().wait, daemon=True).start()
     if not stat.S_ISSOCK(os.fstat(stream).st_mode) or os.write(1, b"R") != 1:
         os._exit(126)
     os.close(1)
@@ -175,7 +179,9 @@ def _reap_child(child: subprocess.Popen[bytes], owned_pidfd: int | None) -> int:
 
 
 @contextmanager
-def _hold_child(peer: socket.socket, uid: int, gid: int, budget: Budget) -> Iterator[tuple[int, int]]:
+def _hold_child(
+    peer: socket.socket, uid: int, gid: int, budget: Budget, *, threaded: bool = False,
+) -> Iterator[tuple[int, int]]:
     """Own one inert process. Closing the exclusively owned writer releases it."""
     slot = peer.fileno()
     if slot < 3:
@@ -189,7 +195,8 @@ def _hold_child(peer: socket.socket, uid: int, gid: int, budget: Budget) -> Iter
         inherited.callback(os.close, ready_writer)
         budget.check()
         child = subprocess.Popen(
-            ("python3", "-I", "-S", "-B", "-c", _CHILD, str(os.getpid()), str(uid), str(gid), str(slot)),
+            ("python3", "-I", "-S", "-B", "-c", _CHILD, str(os.getpid()), str(uid), str(gid), str(slot),
+             "1" if threaded else "0"),
             executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(slot,),
             stdin=hold_reader, stdout=ready_writer, stderr=subprocess.DEVNULL,
         )
@@ -234,9 +241,34 @@ def _syscall_error(operation: str) -> _TransportProbeError:
     return _TransportSyscallError(f"{operation} {reason} ({errorcode.get(number, 'unknown errno')}).", number)
 
 
+def _check_shared_files(process: int, pid: int, budget: Budget) -> None:
+    """Exercise the cross-thread comparison on the pinned child before consuming a restore."""
+    budget.check()
+    with ExitStack() as held:
+        tasks = _open_directory(held, "task", parent=process)
+        threads = _thread_ids(tasks, pid)
+        if len(threads) != 2:
+            raise _TransportProbeError("Expected exactly one worker in the owned transport child.")
+        tid, = (item for item in threads if item != pid)
+        worker = _open_directory(held, str(tid), parent=tasks)
+        start = _start_ticks(_read_entry(worker, "stat", _MAX_STAT), tid)
+        budget.check()
+        comparison = _syscall()(
+            _SYS_KCMP, ctypes.c_int(pid), ctypes.c_int(tid), ctypes.c_int(_KCMP_FILES),
+            ctypes.c_ulong(0), ctypes.c_ulong(0),
+        )
+        if comparison < 0:
+            raise _syscall_error("KCMP_FILES for the owned inert child")
+        if comparison != 0:
+            raise _TransportProbeError("The owned child threads did not share a descriptor table.")
+        if _start_ticks(_read_entry(worker, "stat", _MAX_STAT), tid) != start or _thread_ids(tasks, pid) != threads:
+            raise _TransportProbeError("The owned transport child thread group changed during inspection.")
+        budget.check()
+
+
 def _observe_owned_pair(
     namespace: PinnedNetworkNamespace, uid: int, gid: int, budget: Budget, checks: dict[str, object],
-    *, apparmor_profile: str | None = None,
+    *, apparmor_profile: str | None = None, require_shared_files: bool = False,
 ) -> None:
     stage = "reciprocal_sock_diag"
     try:
@@ -248,7 +280,7 @@ def _observe_owned_pair(
             inspect_unix_stream_pair(broker, peer, namespace=namespace, budget=budget, operator_authorized=True)
             checks[stage] = True
             stage = "owned_child"
-            with _hold_child(peer, uid, gid, budget) as (pid, pidfd), ExitStack() as held:
+            with _hold_child(peer, uid, gid, budget, threaded=require_shared_files) as (pid, pidfd), ExitStack() as held:
                 namespace.recheck()
                 proc = namespace._proc_fd
                 process = _open_directory(held, str(pid), parent=proc)
@@ -293,6 +325,10 @@ def _observe_owned_pair(
                     raise _syscall_error("KCMP_FILE for the owned inert child")
                 if comparison != 0 or watcher.poll(0):
                     raise _TransportProbeError("KCMP_FILE did not confirm the same private socket description.")
+                if require_shared_files:
+                    stage = "kcmp_files"
+                    _check_shared_files(process, pid, budget)
+                    stage = "kcmp_file"
                 _require_process_anchor(proc, pid, process, process)
                 _require_guest_namespace(process, namespace)
                 if apparmor_profile is not None:
@@ -308,6 +344,8 @@ def _observe_owned_pair(
                 namespace.recheck()
                 budget.check()
                 checks[stage] = True
+                if require_shared_files:
+                    checks["kcmp_files"] = True
     except _STAGE_ERRORS as exc:
         if isinstance(exc, _ChildCleanupError):
             stage = "cleanup"
@@ -322,7 +360,7 @@ class _FailedStage(Exception):
 
 def _check_transport_access(
     namespace: PinnedNetworkNamespace, uid: int, gid: int, budget: Budget, checks: dict[str, object],
-    *, apparmor_profile: str | None = None,
+    *, apparmor_profile: str | None = None, require_shared_files: bool = False,
 ) -> None:
     stage = "scope"
     try:
@@ -339,7 +377,10 @@ def _check_transport_access(
         with hold_unix_diag_capability(namespace) as capability:
             capability.recheck()
             checks[stage] = capability.source
-            _observe_owned_pair(namespace, uid, gid, budget, checks, apparmor_profile=apparmor_profile)
+            _observe_owned_pair(
+                namespace, uid, gid, budget, checks, apparmor_profile=apparmor_profile,
+                require_shared_files=require_shared_files,
+            )
         stage = "scope"
         _require_scope(namespace, budget)
         if apparmor_profile is not None:
@@ -354,12 +395,14 @@ def _check_transport_access(
 
 def require_native_transport_access(
     namespace: PinnedNetworkNamespace, budget: Budget, *, source_uid: int, apparmor_profile: str,
+    require_shared_files: bool = False,
 ) -> None:
     """Prove current enrolled transport access before reserving any QEMU guest.
 
     Use the original controller namespace and deadline. The inert child holds
-    only a private socket and its handshake pipes. Actual QEMU admission must
-    still verify its own process, confinement and endpoints.
+    only a private socket and its handshake pipes. For threaded providers,
+    compare the child's descriptor tables while its worker is blocked.
+    Actual QEMU admission must still verify its own process, confinement and endpoints.
     """
     try:
         budget.check()
@@ -370,7 +413,10 @@ def require_native_transport_access(
             or not apparmor_profile.isascii()
         ):
             raise _TransportProbeError("The transport probe requires the enrolled caller and AppArmor profile.")
-        _check_transport_access(namespace, uid, gid, budget, {}, apparmor_profile=apparmor_profile)
+        _check_transport_access(
+            namespace, uid, gid, budget, {}, apparmor_profile=apparmor_profile,
+            require_shared_files=require_shared_files,
+        )
     except _FailedStage as exc:
         if isinstance(exc.error, (RunCancelled, TimeoutError)):
             raise exc.error from None

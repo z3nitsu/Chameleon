@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from errno import EACCES, ENOSYS, EPERM
 import os
 import socket
@@ -71,8 +71,9 @@ class QemuTransportPreflightTests(unittest.TestCase):
         self.enterContext(patch.object(probe.select, "poll", create=True, return_value=Mock(poll=Mock(return_value=[]))))
 
     @contextmanager
-    def _held(self, peer, uid, gid, budget):
+    def _held(self, peer, uid, gid, budget, *, threaded=False):
         self.assertEqual((peer, uid, gid), (self.peer, 1000, 1000))
+        self.threaded = threaded
         try:
             yield 333, 21
         finally:
@@ -134,6 +135,7 @@ class QemuTransportPreflightTests(unittest.TestCase):
 
     def test_success_observes_only_the_known_socket_and_child(self):
         status, report = self.check()
+        self.assertIs(self.threaded, False)
         self.assertEqual((status, report), (0, {
             "ok": True, "scope": "native-transport-primitives", "live_containment_verified": False,
             "checks": {"scope": True, "controller_guard_identity": True,
@@ -175,9 +177,9 @@ class QemuTransportPreflightTests(unittest.TestCase):
         self.assertNotIn("kcmp_file", report["checks"])
         self.assertEqual(self.exited, ["child", self.peer, self.broker])
 
-    def managed(self, budget, *, source_uid=1000):
+    def managed(self, budget, *, source_uid=1000, **options):
         return probe.require_native_transport_access(
-            self.namespace, budget, source_uid=source_uid, apparmor_profile="chameleon-transport-test",
+            self.namespace, budget, source_uid=source_uid, apparmor_profile="chameleon-transport-test", **options,
         )
 
     def observe_apparmor(self):
@@ -191,6 +193,7 @@ class QemuTransportPreflightTests(unittest.TestCase):
         label.side_effect = lambda stack, fd, profile: samples.append((fd, profile, self.compare.call_count))
         budget = Budget("1" * 32, monotonic() + 10)
         self.assertIsNone(self.managed(budget))
+        self.assertIs(self.threaded, False)
         self.assertEqual(samples, [
             (22, "chameleon-transport-test", 0), (18, "chameleon-transport-test", 0),
             (18, "chameleon-transport-test", 2), (22, "chameleon-transport-test", 2),
@@ -198,6 +201,39 @@ class QemuTransportPreflightTests(unittest.TestCase):
         self.assertEqual(self.scope.call_args_list, [call(self.namespace, budget)] * 2)
         self.controller_guard.assert_called_once_with(self.namespace, budget)
         self.assertEqual(self.platform.call_count, 2)
+        self.assertEqual(self.exited, ["child", self.peer, self.broker])
+
+    def test_shared_files_probe_runs_after_socket_comparison_before_child_cleanup(self):
+        self.observe_apparmor()
+        budget = Budget("1" * 32, monotonic() + 10)
+
+        def shared(process, pid, active):
+            self.assertEqual((process, pid, active), (18, 333, budget))
+            self.assertIs(self.threaded, True)
+            self.assertEqual(self.compare.call_count, 2)
+            self.assertEqual(self.exited, [])
+
+        with patch.object(probe, "_check_shared_files", side_effect=shared) as check:
+            self.assertIsNone(self.managed(budget, require_shared_files=True))
+        check.assert_called_once()
+        self.assertEqual(self.exited, ["child", self.peer, self.broker])
+
+    def test_shared_files_denial_releases_child_and_reports_fixed_stage(self):
+        self.observe_apparmor()
+        with (patch.object(probe, "_check_shared_files", side_effect=probe._TransportProbeError("private detail")),
+              self.assertRaises(probe.NativeTransportReadinessError) as denied):
+            self.managed(Budget("1" * 32, monotonic() + 10), require_shared_files=True)
+        self.assertEqual(denied.exception.stage, "kcmp_files")
+        self.assertNotIn("private detail", str(denied.exception))
+        self.assertEqual(self.exited, ["child", self.peer, self.broker])
+
+    def test_shared_files_timeout_releases_child_without_reclassifying_failure(self):
+        self.observe_apparmor()
+        expired = TimeoutError("existing deadline")
+        with (patch.object(probe, "_check_shared_files", side_effect=expired),
+              self.assertRaises(TimeoutError) as failed):
+            self.managed(Budget("1" * 32, monotonic() + 10), require_shared_files=True)
+        self.assertIs(failed.exception, expired)
         self.assertEqual(self.exited, ["child", self.peer, self.broker])
 
     def test_managed_wrong_enrolled_uid_or_controller_label_opens_no_probe_resources(self):
@@ -263,8 +299,8 @@ class QemuTransportPreflightTests(unittest.TestCase):
         self.observe_apparmor()
 
         @contextmanager
-        def held(*args):
-            with self._held(*args) as child:
+        def held(*args, **kwargs):
+            with self._held(*args, **kwargs) as child:
                 yield child
                 raise probe._ChildCleanupError("private detail")
 
@@ -275,6 +311,52 @@ class QemuTransportPreflightTests(unittest.TestCase):
         self.assertNotIn("private detail", str(denied.exception))
         self.assertEqual(self.compare.call_count, 2)
         self.assertEqual(self.exited, ["child", self.peer, self.broker])
+
+
+class SharedFilesTests(unittest.TestCase):
+    def setUp(self):
+        self.budget = Budget("1" * 32, monotonic() + 10)
+        self.enterContext(patch.object(probe, "_open_directory", return_value=19))
+        self.tasks = self.enterContext(patch.object(probe, "_thread_ids", return_value=(333, 444)))
+        self.enterContext(patch.object(probe, "_read_entry", return_value=b"worker"))
+        self.ticks = self.enterContext(patch.object(probe, "_start_ticks", return_value=100))
+        self.compare = self.enterContext(patch.object(probe, "_syscall")).return_value
+        self.compare.return_value = 0
+
+    def test_stable_worker_shares_the_leader_table(self):
+        probe._check_shared_files(18, 333, self.budget)
+        self.compare.assert_called_once()
+        number, *args = self.compare.call_args.args
+        self.assertEqual((number, tuple(arg.value for arg in args)), (probe._SYS_KCMP, (333, 444, 2, 0, 0)))
+        self.assertEqual(self.tasks.call_count, 2)
+        self.assertEqual(self.ticks.call_count, 2)
+
+    def test_missing_extra_or_replaced_worker_fails_closed(self):
+        for tasks in ((333,), (333, 444, 555)):
+            self.tasks.return_value = tasks
+            with self.subTest(tasks=tasks), self.assertRaises(probe._TransportProbeError):
+                probe._check_shared_files(18, 333, self.budget)
+        self.compare.assert_not_called()
+        self.tasks.side_effect = ((333, 444), (333, 555))
+        with self.assertRaises(probe._TransportProbeError):
+            probe._check_shared_files(18, 333, self.budget)
+        self.tasks.side_effect = None
+        self.tasks.return_value = (333, 444)
+        self.ticks.side_effect = (100, 101)
+        with self.assertRaises(probe._TransportProbeError):
+            probe._check_shared_files(18, 333, self.budget)
+
+    def test_denied_or_split_table_is_not_readiness(self):
+        for result in (-1, 1):
+            self.compare.return_value = result
+            with (self.subTest(result=result), patch.object(probe.ctypes, "get_errno", return_value=EPERM),
+                  self.assertRaises(probe._TransportProbeError)):
+                probe._check_shared_files(18, 333, self.budget)
+
+    def test_expired_budget_prevents_comparison(self):
+        with self.assertRaises(TimeoutError):
+            probe._check_shared_files(18, 333, Budget(self.budget.run_id, monotonic() - 1))
+        self.compare.assert_not_called()
 
 
 class OwnedTransportChildTests(unittest.TestCase):
@@ -329,6 +411,18 @@ class OwnedTransportChildTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux" and getattr(os, "geteuid", lambda: 0)() != 0 and hasattr(os, "pidfd_open"),
                      "Requires an unprivileged Linux owned child and anonymous AF_UNIX sockets")
 class NativeOwnedTransportChildTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
+    def test_threaded_child_shares_files_and_is_reaped(self):
+        budget = Budget("1" * 32, monotonic() + 10)
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with (left, right, probe.pin_network_namespace() as ns,
+              probe._hold_child(right, os.geteuid(), os.getegid(), budget, threaded=True) as (pid, _),
+              ExitStack() as stack):
+            process = probe._open_directory(stack, str(pid), parent=ns._proc_fd)
+            probe._check_shared_files(process, pid, budget)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
     def test_fixture_child_handshakes_and_is_reaped_without_socket_io(self):
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         with left, right, probe._hold_child(right, os.geteuid(), os.getegid(), Budget("1" * 32, monotonic() + 10)) as (pid, fd):

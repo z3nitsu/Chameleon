@@ -187,10 +187,15 @@ def inspect_linux_restore(
         group = stack.enter_context(open_current_cgroup(budget=budget, workload_controls=True))
         resources = InspectionResources(policy.capacity, group, namespace)
         resources.observe(budget)
-        require_native_transport_access(
-            namespace, budget, source_uid=uid, apparmor_profile=policy.controller_profile,
-        )
-        resources.observe(budget)
+        probe = Budget(budget.run_id, min(budget.deadline, monotonic() + 60), budget.cancellation)
+        try:
+            require_native_transport_access(
+                namespace, probe, source_uid=uid, apparmor_profile=policy.controller_profile, require_shared_files=True,
+            )
+        finally:
+            # Check the controller is alone again even on denial, cancellation or timeout.
+            resources.observe(Budget(budget.run_id, monotonic() + 5))
+        probe.check()
         host = _LinuxHost(policy, checks, resources)
         return inspect_paused_restore(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, journal=journal,
