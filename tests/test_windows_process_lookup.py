@@ -133,6 +133,11 @@ class WindowsProcessLookupTests(unittest.TestCase):
             self.assertEqual(candidate["invocation_status"], "different")
         self.lookup(sysmon_trace(sysmon_event(1, 1, Image=None, **self.fields)), *args, expected=1)
 
+    def test_case_variants_cannot_hide_a_hash_or_an_invocation_field(self):
+        for edits in ({"Hashes": None, "hashes": self.hashes}, {"commandLine": "private-other"},
+                      {"currentdirectory": "private-other"}, {"parentProcessGuid": GUID}):
+            self.lookup(sysmon_trace(sysmon_event(1, 1, **edits)), *self.invocation(), expected=1)
+
     def test_invocation_with_no_candidates_still_checks_the_pins(self):
         raw = sysmon_trace(sysmon_event(1, 1, Hashes=None), sysmon_event(1, 2, ProcessGuid=OTHER))
         args = self.invocation()

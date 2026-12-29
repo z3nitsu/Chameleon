@@ -23,6 +23,13 @@ _SYSTEM_FIELDS = {
     "Provider", "EventID", "Version", "Level", "Task", "Opcode", "Keywords", "TimeCreated",
     "EventRecordID", "Correlation", "Execution", "Channel", "Computer", "Security",
 }
+# A case variant must never turn a contradictory optional field into missing evidence.
+_DATA_NAMES = {name.lower(): name for name in (
+    "UtcTime", "ProcessGuid", "ProcessId", "Image", "ParentProcessGuid", "ParentProcessId",
+    "Hashes", "CommandLine", "CurrentDirectory", "Initiated", "Protocol", "SourceIp", "SourcePort",
+    "SourceIsIpv6", "DestinationIp", "DestinationPort", "DestinationIsIpv6", "TargetFilename",
+    "EventType", "TargetObject",
+)}
 
 
 def _number(value: str) -> int:
@@ -53,12 +60,13 @@ def _fields(record: Element, computer: str) -> tuple[int, int, dict[str, str]]:
     names = set()
     for item in data:
         key = item.get("Name", "")
+        folded = key.lower()
         if (
             item.tag != "Data" or item.attrib.keys() != {"Name"} or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*", key)
-            or key.lower() in names
+            or folded in names or _DATA_NAMES.get(folded, key) != key
         ):
             raise ValueError
-        names.add(key.lower())
+        names.add(folded)
         values[key] = item.text or ""
     return _number(header["EventID"].text or ""), _number(header["EventRecordID"].text or ""), values
 

@@ -258,6 +258,24 @@ class SysmonBundleTests(unittest.TestCase):
         self.assertLess(len(trace), 4 * 1024 * 1024)
         self.reject(trace)
 
+    def test_misspelled_optional_fields_never_look_absent(self):
+        start = sysmon_event(1, 1)
+        for trace in (
+            sysmon_trace(sysmon_event(1, 1, ParentProcessGUID=GUID)),
+            sysmon_trace(start, sysmon_event(3, 2, SourceIsIPv6="true")),
+            sysmon_trace(start, sysmon_event(3, 2, destinationIsIpv6="true", Initiated="false",
+                                            SourceIp="192.0.2.1", SourcePort="12")),
+            sysmon_trace(start, sysmon_event(3, 2, SourceIP="192.0.2.1")),
+        ):
+            self.reject(trace)
+            context = line(sysmon_context(trace))
+            with self.assertRaises(EvidenceError):
+                select_windows_process(context, trace, context_sha256=digest(context))
+        trace = sysmon_trace(start, sysmon_event(3, 2, AdditionalField="unchanged"))
+        context = line(sysmon_context(trace))
+        selected = select_windows_process(context, trace, context_sha256=digest(context))
+        self.assertIn(b"AdditionalField", selected.trace)
+
     def test_registry_mappings_require_exact_explicit_views(self):
         start = sysmon_event(1, 1)
         trace = sysmon_trace(start, sysmon_event(12, 3))

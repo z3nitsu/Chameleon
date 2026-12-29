@@ -109,6 +109,8 @@ chameleon evidence verify "$ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
 
 The first record must be process creation (ID 1). Its `Hashes` must contain a single matching SHA-256. Every record must agree on process GUID, PID and image. Lookup, selection and import reject a blank image or a dash placeholder. A start cannot identify itself as its parent by PID or GUID. A supplied parent GUID must be in braces with hyphens, allowing either letter case. Missing, empty and dash parent GUIDs remain supported. Older selections with contradictory identities will fail verification. Preserve their original bytes for investigation.
 
+Use the exact [Sysmon manifest](https://github.com/microsoft/SysmonCommon/blob/main/manifest.xml) spelling for fields that Chameleon reads. For example, `SourceIsIpv6` may be absent, but a differently capitalized version fails validation. This also applies when rechecking older evidence. Keep the original source intact if a check fails.
+
 A selected exit (ID 5) must be last and supplies no exit code. The importer accepts only these additional operations.
 
 | Sysmon event | Observation |
