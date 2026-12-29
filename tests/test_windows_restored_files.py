@@ -37,24 +37,31 @@ def write(path, data, mode=0o600):
 class WindowsRestoredFileTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-restored-"))).resolve()
-        args = ["plan-deployment", "--vm-uuid", VM_UUID, "--machine", MACHINE, "--vcpus", "2",
-                "--memory-mib", "4096", "--disk-bytes", str(len(STATE["disk.raw"]))]
+        self.registry = self.registry_for("default")
         for role, raw in (("media", MEDIA), ("uefi-code", CODE), ("uefi-vars", VARS)):
-            args.extend(("--" + role, write(self.root / role, raw, 0o400), sha256(raw).hexdigest()))
-        plan = invoke(*args)
-        self.plan = write(self.root / "deployment.json", canonical_json(plan))
-        self.pin = plan["deployment_sha256"]
-        self.binding = ["--deployment", self.plan, "--deployment-sha256", self.pin]
-        source, self.cold = self.root / "source", self.root / "cold"
+            write(self.root / role, raw, 0o400)
+        source = self.root / "source"
         source.mkdir(mode=0o700)
         for name, raw in STATE.items():
             write(source / name, raw)
-        self.snapshot = invoke("capture-snapshot", source, self.cold, *self.binding)["snapshot_sha256"]
-        self.state = self.restore("copy")
+        self.prepare_copy("copy", VM_UUID, "2")
         self.fds = {
             "code_fd": self.enterContext((self.root / "uefi-code").open("rb")).fileno(),
             "monitor_fd": self.channel(), "tpm_fd": self.channel(),
         }
+
+    def prepare_copy(self, name, uuid, vcpus):
+        args = ["plan-deployment", "--vm-uuid", uuid, "--machine", MACHINE, "--vcpus", vcpus,
+                "--memory-mib", "4096", "--disk-bytes", str(len(STATE["disk.raw"]))]
+        for role, raw in (("media", MEDIA), ("uefi-code", CODE), ("uefi-vars", VARS)):
+            args.extend(("--" + role, self.root / role, sha256(raw).hexdigest()))
+        plan = invoke(*args)
+        self.plan = write(self.root / f"{name}.json", canonical_json(plan))
+        self.pin = plan["deployment_sha256"]
+        self.binding = ["--deployment", self.plan, "--deployment-sha256", self.pin]
+        self.cold = self.root / f"cold-{name}"
+        self.snapshot = invoke("capture-snapshot", self.root / "source", self.cold, *self.binding)["snapshot_sha256"]
+        self.state = self.restore(name)
 
     def restore(self, name):
         target = self.root / name
@@ -69,9 +76,20 @@ class WindowsRestoredFileTests(unittest.TestCase):
     def claim(self, **overrides):
         from chameleon.windows_restored_files import claim_restored_files
 
-        options = dict(self.fds, deployment_sha256=self.pin, snapshot_sha256=self.snapshot,
+        options = dict(self.fds, deployment_sha256=self.pin, snapshot_sha256=self.snapshot, registry=self.registry,
                        budget=Budget("restore-test", monotonic() + 30))
         return claim_restored_files(str(self.state), self.plan, **(options | overrides))
+
+    def registry_for(self, name):
+        registry = self.root / f"registry-{name}"
+        registry.mkdir(mode=0o700)
+        (registry / VM_UUID).mkdir(mode=0o700)
+        return registry
+
+    def isolated_fault_copy(self, name):
+        # Each destructive subcase has its own lab. Preserve all prior pending claims.
+        self.registry = self.registry_for(name)
+        self.state = self.restore(name)
 
     def reject_unclaimed(self, **overrides):
         with self.assertRaises(ConfigurationError), self.claim(**overrides):
@@ -81,6 +99,120 @@ class WindowsRestoredFileTests(unittest.TestCase):
     def verify_args(self, state=None):
         return ["verify-claimed-restore", state or self.state, *self.binding, "--snapshot-sha256", self.snapshot,
                 "--run-id", "restore-test"]
+
+    def retire_args(self, pin):
+        return ["retire-claimed-restore", *self.verify_args()[1:], "--registry", self.registry,
+                "--claim-sha256", pin, "--confirm-processes-retired"]
+
+    def test_machine_reservation_follows_uuid_across_plans_without_blocking_other_machines(self):
+        other = "23456789-1234-4234-8234-123456789abc"
+        (self.registry / other).mkdir(mode=0o700)
+        original = self.pin
+        with self.claim() as first:
+            self.prepare_copy("changed", VM_UUID, "4")
+            self.assertNotEqual(self.pin, original)
+            self.reject_unclaimed(budget=Budget("changed", monotonic() + 30))
+            self.prepare_copy("unrelated", other, "4")
+            with self.claim(monitor_fd=self.channel(), tpm_fd=self.channel(),
+                            budget=Budget("unrelated", monotonic() + 30)) as second:
+                first.recheck()
+                second.recheck()
+                self.assertNotEqual(first.claim_sha256, second.claim_sha256)
+
+    def test_machine_requires_private_preexisting_nonoverlapping_registry(self):
+        missing = self.root / "missing"
+        self.reject_unclaimed(registry=missing)
+        self.assertFalse(missing.exists())
+        missing.mkdir(mode=0o700)
+        self.reject_unclaimed(registry=missing)
+        self.assertFalse((missing / VM_UUID).exists())
+        self.reject_unclaimed(registry=self.state)
+        (self.root / VM_UUID).mkdir(mode=0o700)
+        self.reject_unclaimed(registry=self.root)
+        link = self.root / "link"
+        link.symlink_to(self.registry)
+        self.reject_unclaimed(registry=link)
+        for path in (self.registry, self.registry / VM_UUID):
+            path.chmod(0o750)
+            self.reject_unclaimed()
+            path.chmod(0o700)
+        pending = write(self.registry / VM_UUID / "active.json", b"")
+        self.reject_unclaimed()
+        self.assertEqual(pending.read_bytes(), b"")
+
+    def test_reservation_path_and_record_remain_pinned_through_handoff(self):
+        with self.claim() as claimed:
+            slot = self.registry / VM_UUID
+            moved = self.registry / "moved"
+            slot.rename(moved)
+            for check in (claimed.recheck, claimed.recheck_files):
+                with self.assertRaises(ConfigurationError):
+                    check()
+            moved.rename(slot)
+            claimed.recheck()
+            active = slot / "active.json"
+            write(self.root / "other-record", active.read_bytes()).replace(active)
+            for check in (claimed.recheck, claimed.recheck_files):
+                with self.assertRaises(ConfigurationError):
+                    check()
+
+    def test_unsafe_retirement_keeps_reservation_and_all_evidence(self):
+        from chameleon.windows_restored_files import retire_claimed_restore
+
+        with self.claim() as claimed:
+            args = self.retire_args(claimed.claim_sha256)
+        active = self.registry / VM_UUID / "active.json"
+        record = active.read_bytes()
+        invoke(*self.verify_args())
+        for value in (False, 1):
+            with self.assertRaises(ConfigurationError):
+                retire_claimed_restore(str(self.state), self.plan, self.pin, self.snapshot, "restore-test",
+                                       registry=self.registry, claim_sha256=claimed.claim_sha256,
+                                       confirm_processes_retired=value)
+        invoke(*args, "--confirm-processes-retired", expected=2)
+        invoke(*args, "--registry", self.registry, expected=2)
+        invoke(*args, "--claim-sha256", claimed.claim_sha256, expected=2)
+        tpm = self.state / "tpm2-00.permall"
+        tpm.write_bytes(bytes(tpm.stat().st_size))
+        invoke(*args, expected=1)
+        tpm.write_bytes(STATE[tpm.name])
+        collision = write(active.with_name(f"retired-{sha256(b'restore-test').hexdigest()}.json"), b"prior")
+        invoke(*args, expected=1)
+        self.assertEqual(collision.read_bytes(), b"prior")
+        self.assertEqual(active.read_bytes(), record)
+        self.assertEqual((self.state / MARKER).read_bytes(), record)
+
+    def test_registry_sync_failure_blocks_handoff_and_next_claim(self):
+        active = self.registry / VM_UUID / "active.json"
+        real_sync = os.fsync
+
+        def fail_publication(fd):
+            if active.exists() and os.path.samestat(os.fstat(fd), active.parent.stat()):
+                raise OSError("writeback failed")
+            real_sync(fd)
+
+        with patch("os.fsync", side_effect=fail_publication), self.assertRaises(ConfigurationError), self.claim():
+            self.fail("reservation yielded without sync")
+        self.assertEqual(active.read_bytes(), (self.state / MARKER).read_bytes())
+        self.state = self.restore("another")
+        self.reject_unclaimed(budget=Budget("another", monotonic() + 30))
+
+    def test_unconfirmed_retirement_sync_requires_durable_view_and_preserves_archive(self):
+        with self.claim() as claimed:
+            args = self.retire_args(claimed.claim_sha256)
+        next_copy = self.restore("next")
+        record = (self.state / MARKER).read_bytes()
+        with patch("os.fsync", side_effect=OSError("writeback failed")):
+            invoke(*args, expected=1)
+            self.state = next_copy
+            self.reject_unclaimed(budget=Budget("next", monotonic() + 30))
+        archive = self.registry / VM_UUID / f"retired-{sha256(b'restore-test').hexdigest()}.json"
+        self.assertEqual(archive.read_bytes(), record)
+        invoke(*args)
+        with self.claim(budget=Budget("next", monotonic() + 30)) as current:
+            current.recheck()
+        invoke(*args, expected=1)
+        self.assertEqual(archive.read_bytes(), record)
 
     def test_verification_requires_retirement_and_keeps_claim_consumed_with_or_without_lock(self):
         args = self.verify_args()
@@ -196,6 +328,7 @@ class WindowsRestoredFileTests(unittest.TestCase):
                 self.assertTrue(os.path.samestat(os.fstat(fd), (self.state / name).stat()))
                 self.assertEqual(os.pread(fd, len(STATE[name]), 0), STATE[name])
             marker = (self.state / MARKER).read_bytes()
+            self.assertEqual(claimed.claim_sha256, sha256(marker).hexdigest())
             record = json.loads(marker)
             self.assertEqual(record["run_id"], "restore-test")
             self.assertEqual(record["vm_uuid"], VM_UUID)
@@ -211,11 +344,17 @@ class WindowsRestoredFileTests(unittest.TestCase):
         for role, fd in self.fds.items():
             self.assertTrue(os.path.samestat(original[role], os.fstat(fd)))
         self.assertEqual(os.lseek(self.fds["code_fd"], 0, os.SEEK_CUR), 17)
-        with self.assertRaises(ConfigurationError), self.claim():
+        retired = invoke(*self.retire_args(claimed.claim_sha256))
+        self.assertIs(retired["reservation_retired"], True)
+        self.assertEqual(retired["process_retirement"], "operator-confirmed")
+        self.assertIs(retired["reusable"], False)
+        self.assertEqual(invoke(*self.retire_args(claimed.claim_sha256)), retired)
+        with self.assertRaises(ConfigurationError), self.claim(budget=Budget("next-run", monotonic() + 30)):
             self.fail("retired copy reused")
         self.assertEqual((self.state / MARKER).read_bytes(), marker)
         self.state = self.restore("fresh")
-        with self.claim() as fresh:
+        self.reject_unclaimed()  # The retired run ID cannot be reused.
+        with self.claim(budget=Budget("next-run", monotonic() + 30)) as fresh:
             fresh.recheck()
 
     def test_failed_pins_and_invalid_channels_do_not_consume_the_copy(self):
@@ -314,7 +453,7 @@ class WindowsRestoredFileTests(unittest.TestCase):
     def test_private_lock_never_permits_changed_tpm_bytes_or_permissions(self):
         for change in ("bytes", "mtime", "permissions"):
             with self.subTest(change=change):
-                self.state = self.restore(change)
+                self.isolated_fault_copy(change)
                 with self.claim() as claimed:
                     tpm = self.state / "tpm2-00.permall"
                     write(self.state / ".lock", b"")
@@ -337,7 +476,7 @@ class WindowsRestoredFileTests(unittest.TestCase):
     def test_private_lock_does_not_relax_ctime_checks_on_other_files(self):
         for index, name in enumerate(("disk.raw", "uefi-vars.fd", MARKER, "uefi-code")):
             with self.subTest(name=name):
-                self.state = self.restore(f"ctime-{index}")
+                self.isolated_fault_copy(f"ctime-{index}")
                 with self.claim() as claimed:
                     write(self.state / ".lock", b"")
                     claimed.recheck_files()
@@ -359,7 +498,7 @@ class WindowsRestoredFileTests(unittest.TestCase):
     def test_same_size_drift_or_extra_file_after_claim_blocks_resume(self):
         for i, name in enumerate((*STATE, "extra")):
             with self.subTest(name=name):
-                self.state = self.restore(f"copy-{i}")
+                self.isolated_fault_copy(f"copy-{i}")
                 with self.claim() as claimed:
                     claimed.recheck_files()
                     path = self.state / name
@@ -377,10 +516,16 @@ class WindowsRestoredFileTests(unittest.TestCase):
         self.assertFalse((self.state / MARKER).exists())
 
     def test_failed_directory_sync_preserves_claim_without_yielding(self):
-        with patch("os.fsync", side_effect=[None, OSError("writeback failed")]) as sync:
+        real_sync = os.fsync
+
+        def fail_state_directory(fd):
+            if os.path.samestat(os.fstat(fd), self.state.stat()):
+                raise OSError("writeback failed")
+            real_sync(fd)
+
+        with patch("os.fsync", side_effect=fail_state_directory):
             with self.assertRaises(ConfigurationError), self.claim():
                 self.fail("unconfirmed claim admitted")
-            self.assertEqual(sync.call_count, 2)
         self.assertTrue((self.state / MARKER).exists())
         with self.assertRaises(ConfigurationError), self.claim():
             self.fail("uncertain claim reused")
@@ -408,7 +553,7 @@ class WindowsRestoredFileTests(unittest.TestCase):
 
         for name, role in (("disk.raw", "disk_fd"), ("uefi-vars.fd", "vars_fd"), (".", "state_fd")):
             with self.subTest(role=role):
-                self.state = self.restore(role)
+                self.isolated_fault_copy(role)
                 with self.claim() as claimed:
                     fd = claimed.state_fd if role == "state_fd" else getattr(claimed.profile, role)
                     other = os.open(self.state / name, os.O_RDONLY if role == "state_fd" else os.O_RDWR)

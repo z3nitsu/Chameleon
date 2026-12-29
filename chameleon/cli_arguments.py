@@ -17,7 +17,7 @@ _WINDOWS_INPUTS = {
 }
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
-    "--vm-uuid", "--run-id",
+    "--vm-uuid", "--run-id", "--claim-sha256", "--registry", "--confirm-processes-retired",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
     "--user-sid-sha256", "--venv", "--wheel-sha256",
@@ -172,10 +172,19 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     claimed = operations.add_parser(
         "verify-claimed-restore", help="Check a consumed Windows copy after a paused inspection", allow_abbrev=False,
     )
-    claimed.add_argument("source", help="Powered-off, previously claimed restore directory")
-    claimed.add_argument("--run-id", action=_Once, required=True, help="Independently recorded claim run ID")
-    claimed.add_argument("--snapshot-sha256", action=_Once, required=True, help="Independently retained v2 snapshot digest")
-    for command in (verify, prepare, claimed):
+    retire = operations.add_parser(
+        "retire-claimed-restore", allow_abbrev=False,
+        help="Archive a Windows reservation after an unchanged paused inspection and confirmed shutdown",
+    )
+    retire.add_argument("--registry", type=Path, action=_Once, required=True, help="Shared private Windows reservation root")
+    retire.add_argument("--claim-sha256", action=_Once, required=True, help="Independent digest of the original provider claim")
+    retire.add_argument("--confirm-processes-retired", action=_Once, nargs=0, required=True,
+                        help="Confirm independent verification that QEMU and swtpm have exited")
+    for command in (claimed, retire):
+        command.add_argument("source", help="Powered-off, previously claimed restore directory")
+        command.add_argument("--run-id", action=_Once, required=True, help="Independently recorded claim run ID")
+        command.add_argument("--snapshot-sha256", action=_Once, required=True, help="Independently retained v2 snapshot digest")
+    for command in (verify, prepare, claimed, retire):
         command.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private plan-deployment receipt")
         command.add_argument("--deployment-sha256", action=_Once, required=True, help="Independently retained deployment digest")
     for option, description in _WINDOWS_INPUTS.items():

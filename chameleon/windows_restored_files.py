@@ -20,6 +20,7 @@ from .windows_deployment import read_deployment
 from .windows_gpt import inspect_gpt
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget, _file_states, _verify_bytes
+from .windows_machine import MachineClaim, MachineSlot
 
 
 _TPM = "tpm2-00.permall"
@@ -50,6 +51,12 @@ class RestoredFiles:
     _peers: tuple[tuple[int, int], tuple[int, int]]
     _tpm_sha256: str
     _budget: Budget
+    _reservation: MachineClaim
+
+    @property
+    def claim_sha256(self) -> str:
+        """Pin to retain in the controller journal before child handoff."""
+        return sha256(self._reservation.record).hexdigest()
 
     @property
     def state_fd(self) -> int:
@@ -60,6 +67,7 @@ class RestoredFiles:
         import fcntl
 
         self._budget.check()
+        self._reservation.check()
         directory = self.state_fd
         boot._check_chain(self._chain, exact_private=False)
         names = cold._inventory(directory, extra=cold._CLAIM)
@@ -90,6 +98,7 @@ class RestoredFiles:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not handoff:
             _require(_channels(self.profile) == self._peers)
+        self._reservation.check()
         self._budget.check()
 
     def recheck(self) -> None:
@@ -135,16 +144,42 @@ def verify_claimed_restore(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str,
 ) -> dict[str, object]:
     """Compare a consumed copy to its cold pin after independent shutdown verification."""
+    return _check_claimed_restore(state, deployment, deployment_sha256, snapshot_sha256, run_id)
+
+
+def retire_claimed_restore(
+    state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
+    registry: Path | str, claim_sha256: str, confirm_processes_retired: bool,
+) -> dict[str, object]:
+    """Release only an independently retired, unchanged paused restore."""
+    _require(confirm_processes_retired is True and isinstance(claim_sha256, str)
+             and boot._SHA256.fullmatch(claim_sha256) is not None)
+    return _check_claimed_restore(
+        state, deployment, deployment_sha256, snapshot_sha256, run_id, retirement=(registry, claim_sha256),
+    )
+
+
+def _check_claimed_restore(
+    state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
+    retirement: tuple[Path | str, str] | None = None,
+) -> dict[str, object]:
     _validate_claim(run_id, snapshot_sha256)
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     budget = Budget(run_id, monotonic() + 7200)
     try:
         with ExitStack() as stack:
+            slot = None if retirement is None else MachineSlot.acquire(
+                stack, retirement[0], state, plan["vm_uuid"], run_id,
+            )
             dirs, flags = boot._linux_flags()
             chain = boot._directory_chain(str(cold._path(state)), os.geteuid(), dirs, stack)
             root = chain[-1]
             _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
             record = _claim_record(root.initial, run_id, plan["vm_uuid"], deployment_sha256, snapshot_sha256)
+            reservation = None
+            if retirement is not None and slot is not None:
+                _require(sha256(record).hexdigest() == retirement[1])
+                reservation = slot.match(stack, record)
             files = cold._open_state(stack, root.fd, flags, 0o600, capture=False, claim=record)
             manifest, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
             _require(actual == snapshot_sha256)
@@ -152,21 +187,26 @@ def verify_claimed_restore(
             cold._check_set(root.fd, files)
             boot._check_chain(chain)
             budget.check()
+            if reservation is not None:
+                reservation.retire()
     except TimeoutError:
         raise ConfigurationError("Claimed restore verification timed out") from None
     except (boot.BootArtifactError, OSError, OverflowError, ValueError):
         raise ConfigurationError("Cannot verify the restore claim and unchanged machine state") from None
-    return {
+    receipt = {
         "schema_version": 1, "action": "verify-claimed-restore", "ok": True, "run_id": run_id,
         "deployment_sha256": deployment_sha256, "snapshot_sha256": actual, "files": manifest["files"],
         "claim_sha256": sha256(record).hexdigest(), "unchanged": True, "reusable": False,
         "execution_allowed": False, "guest_started": False,
     }
+    if retirement is not None:
+        receipt.update(action="retire-claimed-restore", reservation_retired=True, process_retirement="operator-confirmed")
+    return receipt
 
 
 def _claim(
     stack: ExitStack, state: str, plan: dict, deployment_sha256: str, snapshot_sha256: str,
-    code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget,
+    code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget, slot: MachineSlot,
 ) -> RestoredFiles:
     import fcntl
 
@@ -185,10 +225,13 @@ def _claim(
     _verify_bytes(code_fd, profile.code_bytes, plan["inputs"]["uefi_code"]["sha256"], budget)
     manifest, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
     _require(actual == snapshot_sha256)
-    pinned = RestoredFiles(profile, chain, files, states, peers, manifest["files"][_TPM]["sha256"], budget)
     _check_layout(files["disk.raw"])
-    pinned.recheck()
+    cold._check_set(root.fd, files)
+    _require(_file_states(profile) == states and _channels(profile) == peers)
+    for fd in (root.fd, profile.disk_fd, profile.vars_fd):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     boot._check_chain(chain)
+    slot.require_free()
     budget.check()
 
     # Consume the restore before exposing any descriptors. Even a partial marker
@@ -202,6 +245,8 @@ def _claim(
     info = os.fstat(fd)
     _require(info.st_nlink == 1 and os.pread(fd, len(record) + 1, 0) == record)
     files[cold._CLAIM] = cold._File(fd, info)
+    reservation = slot.publish(stack, record, budget)
+    pinned = RestoredFiles(profile, chain, files, states, peers, manifest["files"][_TPM]["sha256"], budget, reservation)
 
     # QEMU acquires its own byte-range locks. Retain the exclusive flock on
     # the restore directory and every original file until both children exit.
@@ -216,15 +261,17 @@ def _claim(
 @contextmanager
 def claim_restored_files(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, *,
-    code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget,
+    registry: Path | str, code_fd: int, monitor_fd: int, tpm_fd: int, budget: Budget,
 ) -> Iterator[RestoredFiles]:
-    """Consume one fresh v2 restore. The caller owns the firmware and channel FDs."""
+    """Consume a fresh v2 restore. Context exit alone never retires its UUID."""
     _check_budget(budget)
     _validate_claim(budget.run_id, snapshot_sha256)
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     with ExitStack() as stack:
         try:
-            pinned = _claim(stack, state, plan, deployment_sha256, snapshot_sha256, code_fd, monitor_fd, tpm_fd, budget)
+            slot = MachineSlot.acquire(stack, registry, state, plan["vm_uuid"], budget.run_id)
+            slot.admit()
+            pinned = _claim(stack, state, plan, deployment_sha256, snapshot_sha256, code_fd, monitor_fd, tpm_fd, budget, slot)
         except TimeoutError:
             raise
         except (boot.BootArtifactError, OSError, OverflowError, ValueError):

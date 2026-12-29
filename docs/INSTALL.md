@@ -325,9 +325,11 @@ Use the disk-only profile for a [fresh writable restore](#capture-and-restore-a-
 
 `RestoredProfile.from_deployment` in `chameleon.windows_installer` binds the machine settings to the firmware code, variable store, disk, QMP and TPM control descriptors. Its `qemu_arguments()` selects the SATA disk as the sole boot device and starts paused. No installation or answer image is accepted. The profile describes expected hardware and does not verify file contents.
 
-Use the `claim_restored_files` context manager in `chameleon.windows_restored_files` before passing descriptors to either process. Supply the fresh writable directory, private plan, independent deployment and version 2 snapshot digests, read-only firmware code descriptor, two unused control socket endpoints and a controller budget of at most two hours with a unique run ID. The provider holds the directory and three machine files, verifies their bytes together, checks the firmware code separately and requires a mirrored GPT with EFI and Microsoft Basic Data partitions. These partition types alone cannot establish guest readiness.
+Provision one persistent, private registry for all cooperating Windows restore controllers on the host. Before first use, create the registry and one direct child named for each canonical deployment UUID. Both directories must belong to the unprivileged operator with mode `0700` on the same trusted local filesystem. Keep them outside every restore and separate from the controller journal. Use the same absolute registry path and filesystem view across deployments, copies and controller restarts. Stop if an existing registry becomes unavailable. Recreating it or switching to another root would lose pending reservations.
 
-A successful claim writes and syncs a private `.chameleon-restore.json` inside the writable directory before exposing the descriptors. This consumes the copy even if a later check or process start fails. Preserve any partially written marker and restore again to a new directory. Never remove a marker to retry a launch. Keep the snapshot and the controller's own run journal separate from writable state.
+Use the `claim_restored_files` context manager in `chameleon.windows_restored_files` before passing descriptors to either process. Callers must now pass the registry root as `registry=`. Supply the fresh writable directory, private plan, independent deployment and version 2 snapshot digests, read-only firmware code descriptor, two unused control socket endpoints and a controller budget of at most two hours with a unique run ID. The provider holds the directory and three machine files, verifies their bytes together, checks the firmware code separately and requires a mirrored GPT with EFI and Microsoft Basic Data partitions. These partition types alone cannot establish guest readiness.
+
+A successful claim writes and syncs a private `.chameleon-restore.json` inside the writable directory and an `active.json` in the UUID directory before exposing the descriptors. Persist the returned `claim_sha256` in the controller journal before handoff. The first marker consumes this copy. The second blocks other restores of this UUID even after the context closes or the controller crashes. Keep partial records for investigation. Never remove a marker to retry a launch.
 
 Use the returned `profile` to build arguments. Call `recheck()` before handing off the descriptors. Give the TPM process access to the held directory through its inherited `state_fd`. In the final host preflight call `recheck_files()` and verify the child descriptor tables and channel peers separately. With a new empty private TPM lock file present, the check allows the TPM process to reapply the existing file permissions. It checks the TPM state digest again within the claim budget. Keep that budget valid through preflight. Unexpected state changes block resume. The controller owns the firmware code and control endpoints. Keep the context open until both processes have retired.
 
@@ -347,7 +349,18 @@ chameleon windows verify-claimed-restore "$USED_STATE" --run-id "$RUN_ID" \
 
 This read-only command requires the exact claim for this directory and a version 2 snapshot. It acquires nonblocking locks, checks the complete disk, UEFI variables and TPM state, and repeats the partition layout checks. It permits an empty private TPM lock file. A successful receipt includes the claim digest and reports `unchanged: true` and `reusable: false`. The comparison describes current file contents only. Confirm the earlier paused state and shutdown from independent records. The command cannot establish whether a guest ever ran.
 
-Keep the marker and any partial evidence after success or failure. Use a new restore for every subsequent launch. A guest that ran may have changed its storage legitimately.
+Verification leaves the reservation active. After independent process retirement checks and an unchanged paused inspection, use the claim digest retained **before handoff** to retire the reservation.
+
+```sh
+chameleon windows retire-claimed-restore "$USED_STATE" --run-id "$RUN_ID" \
+  --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --snapshot-sha256 "$SNAPSHOT_SHA256" --registry "$WINDOWS_REGISTRY" \
+  --claim-sha256 "$CLAIM_SHA256" --confirm-processes-retired
+```
+
+The confirmation records the operator's check. The command cannot discover running processes. It repeats the state checks under lock and releases the reservation by renaming the active record to `retired-<SHA-256 of the run ID>.json` without replacement. It then syncs and verifies the archive. An interruption or failure after the rename can leave the reservation released without a receipt. Stop scheduling and retry the same command with the original pins before any new claim. A newer active reservation blocks this retry.
+
+Keep the marker and any partial evidence after success or failure. Use a new restore and run ID for every subsequent launch. A guest that ran may have changed its storage legitimately. Changed state, uncertain shutdown, missing pins or incomplete records require separate investigation. Leave that UUID quarantined.
 
 ### Capture and restore a powered-off Windows guest
 
