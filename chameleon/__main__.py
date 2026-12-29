@@ -157,7 +157,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(output, indent=2, sort_keys=True))
             return 0 if output["ok"] else 1
         elif args.command == "windows":
-            if args.action == "inspect-application":
+            if args.action == "verify-inspection-provider":
+                from .windows_provider import verify_inspection_provider
+
+                output = verify_inspection_provider(qemu=tuple(args.qemu), swtpm=tuple(args.swtpm))
+            elif args.action == "inspect-application":
                 from .windows_application import inspect_application
 
                 output = inspect_application(args.source, sha256_pin=args.application_sha256)
@@ -188,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = verify_paused_inspection(
                     args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
                     claim_sha256=args.claim_sha256, result_sha256=args.result_sha256,
+                    provider_sha256=args.provider_sha256,
                 )
             elif args.action == "verify-claimed-restore":
                 from .windows_restored_files import verify_claimed_restore

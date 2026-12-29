@@ -337,11 +337,24 @@ After checking the host processes, use `open_restored_monitor` in `chameleon.qem
 
 For a paused inspection, call `request_quit` without resuming. Every Windows status reply must still report `prelaunch` before an authorized first start. The monitor checks for pending traffic before sending `quit`. Until the matching acknowledgment it accepts at most one [QMP shutdown notification](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html) with `guest: false` and `reason: host-qmp-quit`. Treat unexpected activity or a missing acknowledgment as a failed check. The acknowledgment ends monitor observation. Separately verify that QEMU and the TPM process exited and check the consumed restore before reporting success.
 
+### Check Windows inspection executables
+
+On x86-64 Linux, obtain the trusted whole-file SHA-256 digests for the two reviewed executables from your deployment inventory. Supply canonical absolute paths to the real files named `qemu-system-x86_64` and `swtpm`. Run as the same unprivileged operator that will perform the inspection.
+
+```sh
+chameleon windows verify-inspection-provider \
+  --qemu "$QEMU_PATH" "$QEMU_SHA256" --swtpm "$SWTPM_PATH" "$SWTPM_SHA256"
+```
+
+This command holds both files while checking root ownership, protected directories, native ELF headers, permissions, file capabilities and contents. It reads neither the guest disk nor the TPM state and starts neither executable. Retain `provider_sha256` independently for journal review. It binds the two roles to their file sizes and digests. Verify the loader, libraries, firmware and deployment policy separately. Repeat enrollment after a package change.
+
 ### Coordinate a paused Windows inspection
 
 The Linux library entry point [`inspect_paused_restore`](../chameleon/windows_paused_inspection.py) combines the claim, child handoff, QMP checks, shutdown and file verification. Use it **instead of** claiming the copy yourself. It requires a trusted deployment implementation of `InspectionHost`. No default guest launcher or CLI switch enables it.
 
 Pass the state directory, deployment path and two independent digests described above. Supply `registry=`, an empty private `0700` directory as `journal=` outside both registry and restore, `code_fd=`, the enrolled QEMU version tuple as `expected_version=`, `budget=`, `host=` and explicit `operator_authorized=True`. Use an unprivileged Linux controller with pidfds, procfs, default child signal handling and exclusive control of its descriptors and children. Keep the journal on trusted persistent storage.
+
+For `supervised` providers also supply `provider_pins=WindowsProviderPins((qemu_path, qemu_sha256), (swtpm_path, swtpm_sha256))` from [windows_provider](../chameleon/windows_provider.py). The controller opens both files before claiming the restore. Each guard must inherit its own `child.executable.fd` in the original slot in addition to `pass_fds` and its gate. Mark the executable descriptor close-on-exec before executing it by descriptor, with the pinned path as argument zero followed by `child.arguments`. The controller checks the mapped executable and exact command line around each live channel inspection. Scripted providers accept no executable pins. Use `verify_scripted_channels=True` to exercise the kernel channel checks with scripted peers.
 
 1. The controller records the consumed copy in `claim.json`. The host must confirm capacity, executable pins and isolation before starting any child. Retain the claim digest independently at this point.
 2. The host starts each direct child behind a pipe gate. The controller checks inherited descriptors and records the boot ID, PID, start time and argument digest in `swtpm.json` or `qemu.json` before releasing the gate. The host verifies the live processes and channels before and after the paused hardware checks.
@@ -373,8 +386,10 @@ As the unprivileged Linux operator, check a closed journal using the deployment 
 chameleon windows verify-paused-inspection "$JOURNAL" --run-id "$RUN_ID" \
   --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
   --snapshot-sha256 "$SNAPSHOT_SHA256" --claim-sha256 "$CLAIM_SHA256" \
-  --result-sha256 "$RESULT_SHA256"
+  --result-sha256 "$RESULT_SHA256" --provider-sha256 "$PROVIDER_SHA256"
 ```
+
+Version 2 supervised records require the independent digest from [the executable check](#check-windows-inspection-executables). For version 1 records, including scripted runs, omit `--provider-sha256`. Version 1 has no executable binding. The reader rejects a provider digest supplied for those records.
 
 The reader requires exactly four private records. It rejects an active writer, incomplete or altered records, inconsistent process identities and any result that describes a resumed guest. `records_verified: true` confirms consistency with the supplied pins. Check `provider_kind` to distinguish scripted runs. The command reads no guest disks or process tables and leaves reservations unchanged. It cannot establish containment, current shutdown or custody of the expected digests. If the controller never returned a confirmed receipt, keep the copy and reservation out of service pending an independent investigation.
 

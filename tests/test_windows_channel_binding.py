@@ -58,14 +58,13 @@ class WindowsChannelBindingTests(unittest.TestCase):
                 syscall.return_value.assert_called_once()
             self.assertEqual(set(os.listdir("/proc/self/fd")), initial)
 
-    def test_missing_kernel_observation_blocks_supervised_claim(self):
+    def test_missing_kernel_observation_blocks_claim(self):
         case = paused.WindowsPausedInspectionTests()
         self.addCleanup(case.doCleanups)
         case.prepare()
-        case.host.kind = "supervised"
         with patch("chameleon.windows_inspection_channels.inspect_unix_stream_pair", side_effect=PermissionError):
             with self.assertRaises(ContainmentRejected):
-                case.inspect()
+                case.inspect(verify_scripted_channels=True)
         self.assertFalse(case.active.exists())
         self.assertEqual(case.host.starts, [])
         self.assertFalse(list(case.journal.iterdir()))
@@ -74,11 +73,10 @@ class WindowsChannelBindingTests(unittest.TestCase):
         case = paused.WindowsPausedInspectionTests()
         self.addCleanup(case.doCleanups)
         case.prepare()
-        case.host.kind = "supervised"
         with patch.object(OriginalChannels, "observe") as observe, patch(
             "chameleon.windows_paused_inspection.inspect_windows_channels", side_effect=ContainmentRejected,
         ) as live, self.assertRaises(ContainmentRejected):
-            case.inspect()
+            case.inspect(verify_scripted_channels=True)
         observe.assert_called_once()
         live.assert_called_once()
         self.assertEqual(case.host.checks, ["preflight", "before", "retired"])
@@ -93,9 +91,8 @@ class WindowsChannelBindingTests(unittest.TestCase):
                 case = paused.WindowsPausedInspectionTests()
                 self.addCleanup(case.doCleanups)
                 case.prepare(fault)
-                case.host.kind = "supervised"
                 with self.assertRaises(error):
-                    case.inspect()
+                    case.inspect(verify_scripted_channels=True)
                 self.assertEqual(case.host.checks, ["preflight", "before", "after", "retired"])
                 self.assertEqual("quit" in case.host.commands(), fault == "native-pairs")
                 if fault == "native-pairs":

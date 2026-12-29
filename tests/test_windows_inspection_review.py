@@ -90,6 +90,28 @@ class WindowsInspectionReviewTests(unittest.TestCase):
         (self.journal / "result.json").write_bytes(b" " * 4097)
         invoke(*self.args, expected=1)
 
+    def test_v2_binds_a_supervised_provider_and_rejects_missing_or_legacy_pins(self):
+        provider = "b" * 64
+        flags = ["--provider-sha256", provider]
+        invoke(*self.args, *flags, expected=1)
+        for kind in ("scripted", "supervised"):
+            binding = {"schema_version": 2, "provider_kind": kind, "provider_sha256": provider}
+            claim = canonical_json(json.loads(self.original["claim.json"]) | binding)
+            result = json.loads(self.original["result.json"]) | binding
+            result["records_sha256"]["claim.json"] = sha256(claim).hexdigest()
+            terminal = canonical_json(result)
+            (self.journal / "claim.json").write_bytes(claim)
+            (self.journal / "result.json").write_bytes(terminal)
+            args = replace(self.args, "--result-sha256", sha256(terminal).hexdigest())
+            invoke(*args, expected=1)
+            invoke(*args, "--provider-sha256", "a" * 64, expected=1)
+            if kind == "scripted":
+                invoke(*args, *flags, expected=1)
+            else:
+                receipt = invoke(*args, *flags)
+                self.assertEqual(receipt["provider_sha256"], provider)
+                self.assertIs(receipt["containment_verified"], False)
+
     def test_private_regular_complete_inventory_is_required(self):
         path = self.journal / "qemu.json"
         for item, unsafe, safe in ((path, 0o640, 0o600), (self.journal, 0o750, 0o700)):

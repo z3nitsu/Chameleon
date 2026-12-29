@@ -135,6 +135,8 @@ class ScriptedHost:
         if self.fault == "inventory":
             replies["query-rx-filter"].append({"name": "unexpected"})
         fds = child.pass_fds
+        if child.executable is not None and self.fault != "missing-executable":
+            fds = (*fds, child.executable.fd)
         if self.fault == "missing-disk" and child.role == "qemu":
             fds = fds[:-1]
         with ExitStack() as temporary:
@@ -220,14 +222,14 @@ class WindowsPausedInspectionTests(unittest.TestCase):
         self.active = f.registry / VM_UUID / "active.json"
         self.host = ScriptedHost(self, f, self.journal, fault)
 
-    def inspect(self, authorized=True, seconds=8):
+    def inspect(self, authorized=True, seconds=8, **options):
         from chameleon.windows_paused_inspection import inspect_paused_restore
 
         f = self.fixture
         return inspect_paused_restore(
             str(f.state), f.plan, f.pin, f.snapshot, registry=f.registry, journal=self.journal,
             code_fd=f.fds["code_fd"], expected_version=VERSION, budget=Budget("paused-test", monotonic() + seconds, Event()),
-            host=self.host, operator_authorized=authorized,
+            host=self.host, operator_authorized=authorized, **options,
         )
 
     def assert_stopped_and_reserved(self):

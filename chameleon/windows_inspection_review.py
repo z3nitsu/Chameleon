@@ -100,7 +100,7 @@ def _verify(records: dict[str, bytes], binding: dict, result_sha256: str) -> Non
 
 def verify_paused_inspection(
     journal: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
-    claim_sha256: str, result_sha256: str,
+    claim_sha256: str, result_sha256: str, provider_sha256: str | None = None,
 ) -> dict[str, object]:
     """Verify historical consistency only. Never inspect processes or change reservations."""
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
@@ -128,6 +128,10 @@ def verify_paused_inspection(
                 "deployment_sha256": deployment_sha256, "snapshot_sha256": snapshot_sha256,
                 "claim_sha256": claim_sha256, "qemu_version": version, "provider_kind": provider,
             }
+            if provider_sha256 is not None:
+                _digest(provider_sha256)
+                _require(provider == "supervised")
+                binding.update(schema_version=2, provider_sha256=provider_sha256)
             _verify({name: raw for name, (_, raw) in opened.items()}, binding, result_sha256)
             for name, (item, _) in opened.items():
                 item.check(root.fd, name)

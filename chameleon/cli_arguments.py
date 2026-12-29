@@ -18,6 +18,7 @@ _WINDOWS_INPUTS = {
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
+    "--qemu", "--swtpm", "--provider-sha256",
     "--comparison", "--control-invocation", "--changed-invocation",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
@@ -148,6 +149,13 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
 
     windows = commands.add_parser("windows", help="Verify Windows inputs and manage powered-off state", allow_abbrev=False)
     operations = windows.add_subparsers(dest="action", required=True)
+    provider = operations.add_parser(
+        "verify-inspection-provider", help="Verify QEMU and swtpm executables on Linux without starting them",
+        allow_abbrev=False,
+    )
+    for option in ("--qemu", "--swtpm"):
+        provider.add_argument(option, action=_Once, required=True, nargs=2, metavar=("PATH", "SHA256"),
+                              help="Canonical executable path and independently retained file digest")
     application = operations.add_parser(
         "inspect-application", help="Check a pinned x64 Windows executable without loading it", allow_abbrev=False,
     )
@@ -181,6 +189,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     review.add_argument("source", help="Private directory containing the four completed inspection records")
     review.add_argument("--result-sha256", action=_Once, required=True,
                         help="Independent result digest from the confirmed controller return")
+    review.add_argument("--provider-sha256", action=_Once,
+                        help="Required for v2 records, from independent verify-inspection-provider output")
     retire = operations.add_parser(
         "retire-claimed-restore", allow_abbrev=False,
         help="Archive a Windows reservation after an unchanged paused inspection and confirmed shutdown",

@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline admission of two independent Windows inspection provider executables."""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from hashlib import file_digest, sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryFile
+from time import monotonic
+import unittest
+from unittest.mock import patch
+
+from chameleon.controller import Budget, ContainmentRejected
+from chameleon.evidence_manifest import canonical_json
+from chameleon.host_link_identity import _open_directory, _read_entry
+from chameleon.qemu_executable import (
+    PinnedQemuExecutable, QemuExecutableError, QemuExecutableFacts, open_qemu_launch_executable,
+)
+from chameleon.qemu_runtime import _MAX_STAT, _start_ticks
+from chameleon.windows_paused_inspection import InspectionChild, _OwnedChild
+from chameleon.windows_provider import WindowsProviderPins
+from test_windows_deployment import invoke
+import test_windows_paused_inspection as paused
+
+
+ACTION = "verify-inspection-provider"
+QEMU = ("/usr/bin/qemu-system-x86_64", "ab" * 32)
+TPM = ("/usr/bin/swtpm", "cd" * 32)
+OPENER = "chameleon.windows_provider.open_qemu_launch_executable"
+
+
+def arguments(qemu=QEMU, swtpm=TPM):
+    return [ACTION, "--qemu", *qemu, "--swtpm", *swtpm]
+
+
+class WindowsProviderSyntaxTests(unittest.TestCase):
+    def test_both_private_pairs_are_required_unique_and_unabbreviated(self):
+        args = arguments(("private-emulator", QEMU[1]), ("private-tpm", TPM[1]))
+        for i in (1, 4):
+            with self.subTest(option=args[i]):
+                invoke(*args[:i], *args[i + 3:], expected=2)
+                invoke(*args, *args[i:i + 3], expected=2)
+                invoke(*args[:i], args[i][:-1], *args[i + 1:], expected=2)
+        invoke(*args[:-1], expected=2)
+        invoke(*args, "private-extra", expected=2)
+
+    def test_unsupported_platform_refuses_before_opening_executables(self):
+        with patch(OPENER) as opener, patch.object(sys, "platform", "win32"):
+            invoke(*arguments(), expected=1)
+            opener.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
+class WindowsProviderTests(unittest.TestCase):
+    def setUp(self):
+        self.held = {}
+        self.checked = set()
+        self.opened = []
+        self.fault = ""
+        self.opener = self.enterContext(patch(OPENER, side_effect=self.open))
+
+    @contextmanager
+    def open(self, expected_sha256, budget, *, executable_path):
+        budget.check()
+        pair = executable_path, expected_sha256
+        self.assertIn(pair, (QEMU, TPM))
+        self.assertNotIn(pair, self.held)
+        if self.fault == "second-open" and self.held:
+            raise QemuExecutableError("private-open")
+        size = 101 if pair == QEMU else 73
+        inode = 10 if pair == QEMU or self.fault == "alias" else 11
+        facts = QemuExecutableFacts(executable_path, expected_sha256, 5, inode, size, 0, 0, 0o755, 1, 2)
+
+        def recheck():
+            self.assertEqual(set(self.held), {QEMU, TPM})
+            for stream in self.held.values():
+                self.assertFalse(stream.closed)
+            self.checked.add(pair)
+            if self.fault == pair:
+                raise QemuExecutableError("private-recheck")
+
+        with TemporaryFile() as stream:
+            self.opened.append(stream)
+            self.held[pair] = stream
+            try:
+                yield PinnedQemuExecutable(stream.fileno(), facts, recheck)
+            finally:
+                del self.held[pair]
+
+    def assert_released(self):
+        self.assertFalse(self.held)
+        self.assertTrue(all(stream.closed for stream in self.opened))
+
+    def test_rechecks_both_held_pins_and_reports_only_file_facts(self):
+        result = invoke(*arguments())
+        self.assertEqual(result["action"], ACTION)
+        self.assertIs(result["live_verified"], False)
+        self.assertEqual(result["executables"], {
+            "qemu": {"bytes": 101, "sha256": QEMU[1]},
+            "swtpm": {"bytes": 73, "sha256": TPM[1]},
+        })
+        self.assertEqual(self.checked, {QEMU, TPM})
+        self.assertEqual(result["provider_sha256"], sha256(canonical_json(result["executables"])).hexdigest())
+        self.assertEqual(len(self.opened), 2)
+        self.assert_released()
+        self.assertNotIn("/usr/bin/", json.dumps(result))
+
+    def test_invalid_paths_pins_and_repeated_inputs_fail_before_open(self):
+        for pair in (
+            ("private-relative", QEMU[1]), ("/usr/../private-qemu", QEMU[1]),
+            (QEMU[0], QEMU[1].upper()), (QEMU[0], QEMU[1][:-1]), (QEMU[0], "z" * 64),
+            (TPM[0], QEMU[1]), (QEMU[0], TPM[1]),
+        ):
+            with self.subTest(pair=pair):
+                invoke(*arguments(qemu=pair), expected=1)
+        invoke(*arguments(swtpm=(TPM[0], "private-pin")), expected=1)
+        self.opener.assert_not_called()
+
+    def test_inode_alias_open_failure_and_each_failed_recheck_release_every_pin(self):
+        for fault in ("alias", "second-open", QEMU, TPM):
+            with self.subTest(fault=fault):
+                self.fault = fault
+                self.checked.clear()
+                self.opened.clear()
+                invoke(*arguments(), expected=1)
+                self.assertEqual(len(self.opened), 1 if fault == "second-open" else 2)
+                if fault in (QEMU, TPM):
+                    self.assertIn(fault, self.checked)
+                self.assert_released()
+
+    def test_provider_kind_and_pin_errors_refuse_before_claim_or_launch(self):
+        case = paused.WindowsPausedInspectionTests()
+        self.addCleanup(case.doCleanups)
+        case.prepare()
+        pins = WindowsProviderPins(QEMU, TPM)
+        with self.assertRaises(ContainmentRejected):
+            case.inspect(provider_pins=pins)
+        case.host.kind = "supervised"
+        with self.assertRaises(ContainmentRejected):
+            case.inspect()
+        self.opener.assert_not_called()
+        self.fault = "second-open"
+        with self.assertRaises(ValueError):
+            case.inspect(provider_pins=pins)
+        self.assert_released()
+        self.assertFalse(case.active.exists())
+        self.assertFalse(list(case.journal.iterdir()))
+        self.assertEqual(case.host.starts, [])
+
+    def test_guard_missing_executable_descriptor_is_never_released(self):
+        case = paused.WindowsPausedInspectionTests()
+        self.addCleanup(case.doCleanups)
+        case.prepare("missing-executable")
+        case.host.kind = "supervised"
+        with patch("chameleon.windows_paused_inspection.OriginalChannels.observe"):
+            with self.assertRaises((ContainmentRejected, OSError)):
+                case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM))
+        case.assert_stopped_and_reserved()
+        self.assertEqual(case.host.starts, ["swtpm"])
+        self.assert_released()
+        self.assertEqual([p.name for p in case.journal.iterdir()], ["claim.json"])
+        claim = json.loads((case.journal / "claim.json").read_bytes())
+        self.assertEqual(claim["schema_version"], 2)
+        self.assertEqual(claim["provider_sha256"], sha256(canonical_json({
+            "qemu": {"bytes": 101, "sha256": QEMU[1]}, "swtpm": {"bytes": 73, "sha256": TPM[1]},
+        })).hexdigest())
+
+    def test_either_pin_changing_before_a_release_blocks_that_launch(self):
+        for stage in ("preflight", "swtpm", "qemu"):
+            with self.subTest(stage=stage):
+                self.fault = ""
+                case = paused.WindowsPausedInspectionTests()
+                self.addCleanup(case.doCleanups)
+                case.prepare()
+                case.host.kind = "supervised"
+                original, start = case.host.preflight, case.host.start_guarded
+
+                def preflight(plan, budget):
+                    if stage == "preflight":
+                        self.fault = QEMU
+                    return original(plan, budget)
+
+                def guarded(child, gate, budget):
+                    process = start(child, gate, budget)
+                    if child.role == stage:
+                        self.fault = TPM if stage == "qemu" else QEMU
+                    return process
+
+                case.host.preflight, case.host.start_guarded = preflight, guarded
+                with patch("chameleon.windows_paused_inspection.OriginalChannels.observe"), patch(
+                    "os.write", wraps=os.write,
+                ) as writes, self.assertRaises(QemuExecutableError):
+                    case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM))
+                self.assertEqual([c.args[1] for c in writes.call_args_list if c.args[1] == b"1"],
+                                 [b"1"] if stage == "qemu" else [])
+                self.assertEqual(case.host.starts, {"preflight": [], "swtpm": ["swtpm"],
+                                                    "qemu": ["swtpm", "qemu"]}[stage])
+                self.assertEqual(case.host.checks, ["preflight", "retired"])
+                case.assert_stopped_and_reserved()
+                self.assert_released()
+                self.assertFalse((case.journal / "result.json").exists())
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0 and
+                     os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private child observation opt-in")
+class WindowsMappedImageTests(unittest.TestCase):
+    def test_owned_inert_child_requires_exact_image_and_argv(self):
+        path = Path(sys.executable).resolve(strict=True)
+        with path.open("rb") as stream:
+            pin = file_digest(stream, "sha256").hexdigest()
+        budget = Budget("image-binding", monotonic() + 10)
+        args = ("-I", "-S", "-B", "-c", "import os,signal;signal.alarm(10);os.read(0,1)")
+        with ExitStack() as stack:
+            image = stack.enter_context(open_qemu_launch_executable(pin, budget, executable_path=str(path)))
+            spec = InspectionChild("qemu", args, (), image)
+            proc = _open_directory(stack, "/proc")
+            with subprocess.Popen([str(path), *args], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL) as process:
+                pid = process.pid
+                pidfd = os.pidfd_open(pid, 0)
+                stack.callback(os.close, pidfd)
+                directory = _open_directory(stack, str(pid), parent=proc)
+                ticks = _start_ticks(_read_entry(directory, "stat", _MAX_STAT), pid)
+                owned = _OwnedChild(process, pidfd, pid, ticks, {}, image)
+                owned.check_image(proc, spec, budget)
+                with self.assertRaises(ContainmentRejected):
+                    owned.check_image(proc, replace(spec, arguments=args[:-1]), budget)
+                wrong = replace(image, facts=replace(image.facts, inode=image.facts.inode + 1))
+                with self.assertRaises(QemuExecutableError):
+                    replace(owned, executable=wrong).check_image(proc, replace(spec, executable=wrong), budget)
+                process.stdin.close()
+                self.assertEqual(process.wait(timeout=3), 0)

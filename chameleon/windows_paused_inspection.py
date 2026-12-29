@@ -18,15 +18,18 @@ from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .host_link_identity import _boot_id, _identity, _open_directory, _read_entry, _require_procfs, pin_network_namespace
 from .qemu_console_attachment import _FD_NAME, _FDINFO, _MAX_FDS, _MAX_FDINFO
+from .qemu_executable import PinnedQemuExecutable, _recheck_qemu_executable
 from .qemu_guard_identity import _WAIT_SAME_THREAD
 from .qemu_monitor import open_restored_monitor
 from .qemu_runtime import _MAX_STAT, _start_ticks
+from .qemu_stream_attachment import _read_generation_argv
 from .tap_descriptor import _native_abi
 from .windows_deployment import require_operator
 from .windows_inspection_channels import InspectionChannels, OriginalChannels, inspect_windows_channels
 from .windows_inspection_journal import InspectionJournal
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget
+from .windows_provider import PinnedWindowsProvider, WindowsProviderPins, open_windows_provider
 from .windows_restored_files import RestoredFiles, claim_restored_files
 
 
@@ -35,6 +38,7 @@ class InspectionChild:
     role: Literal["qemu", "swtpm"]
     arguments: tuple[str, ...]
     pass_fds: tuple[int, ...]
+    executable: PinnedQemuExecutable | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +51,11 @@ class InspectionPlan:
     tpm: InspectionChild
     # Endpoint inodes in controller, QEMU monitor, QEMU TPM and swtpm order.
     channel_inodes: tuple[int, int, int, int]
+
+    def recheck_executables(self) -> None:
+        for spec in (self.qemu, self.tpm):
+            if spec.executable is not None:
+                spec.executable.recheck()
 
 
 class InspectionHost(Protocol):
@@ -80,15 +89,19 @@ def _require(condition: bool) -> None:
 
 def _plan(
     claim: RestoredFiles, run_id: str, controller: int, tpm_control: int, version: tuple[int, int, int],
+    provider: PinnedWindowsProvider | None,
 ) -> InspectionPlan:
     p = claim.profile
     channels = (_channel(controller), _channel(p.monitor_fd), _channel(p.tpm_fd), _channel(tpm_control))
     _require(len(set(channels)) == 4)
-    qemu = InspectionChild("qemu", p.qemu_arguments(), (p.monitor_fd, p.tpm_fd, p.code_fd, p.vars_fd, p.disk_fd))
+    qemu = InspectionChild(
+        "qemu", p.qemu_arguments(), (p.monitor_fd, p.tpm_fd, p.code_fd, p.vars_fd, p.disk_fd),
+        provider.qemu if provider else None,
+    )
     tpm = InspectionChild("swtpm", (
         "socket", "--tpm2", "--tpmstate", f"dir=/proc/self/fd/{claim.state_fd},mode=0600,lock",
         "--ctrl", f"type=unixio,clientfd={tpm_control},terminate", "--flags", "not-need-init",
-    ), (tpm_control, claim.state_fd))
+    ), (tpm_control, claim.state_fd), provider.swtpm if provider else None)
     return InspectionPlan(run_id, p, claim.claim_sha256, version, qemu, tpm,
                           (channels[0][1], channels[1][1], channels[2][1], channels[3][1]))
 
@@ -142,6 +155,7 @@ class _OwnedChild:
     pid: int
     start_ticks: int
     inherited: dict[int, tuple[int, int]]
+    executable: PinnedQemuExecutable | None
 
     def check(self, proc: int, *, gate: _ReleasePipe | None = None) -> None:
         _require(self.process.pid == self.pid and self.process.returncode is None)
@@ -151,9 +165,24 @@ class _OwnedChild:
             slots = _open_directory(stack, "fd", parent=process)
             if gate is not None:
                 gate.check(process, slots)
+                if self.executable is not None:
+                    self.executable.recheck()
+                    fd = self.executable.fd
+                    _require(os.path.samestat(os.fstat(fd), os.stat(str(fd), dir_fd=slots)))
             for number, identity in self.inherited.items():
                 _require(_identity(os.stat(str(number), dir_fd=slots)) == identity)
         _require(_waitable(self.pidfd))
+
+    def check_image(self, proc: int, spec: InspectionChild, budget: Budget) -> None:
+        if self.executable is None:
+            return
+        self.executable.recheck()
+        image = self.executable.facts
+        expected = b"".join(value.encode("ascii") + b"\0" for value in (image.path, *spec.arguments))
+        with ExitStack() as stack:
+            process = _open_directory(stack, str(self.pid), parent=proc)
+            _recheck_qemu_executable(process, image, budget)
+            _require(_read_generation_argv(process, self.pid, self.start_ticks) == expected)
 
 
 def _waitable(pidfd: int) -> bool:
@@ -169,6 +198,7 @@ def _start(
     from .qemu_native_launcher import _reap_owned_child, _retire_owned_child
 
     budget.check()
+    plan.recheck_executables()
     inherited = {fd: _identity(os.fstat(fd)) for fd in spec.pass_fds}
     with ExitStack() as gate:
         reader, writer = os.pipe2(os.O_CLOEXEC)
@@ -194,7 +224,7 @@ def _start(
         with ExitStack() as handles:
             process = _open_directory(handles, str(child.pid), parent=proc)
             ticks = _start_ticks(_read_entry(process, "stat", _MAX_STAT), child.pid)
-        owned = _OwnedChild(child, pidfd, child.pid, ticks, inherited)
+        owned = _OwnedChild(child, pidfd, child.pid, ticks, inherited, spec.executable)
         owned.check(proc, gate=pipe)
         journal.publish(spec.role + ".json", {
             "schema_version": 1, "kind": "windows-guard-intent", "role": spec.role,
@@ -205,6 +235,7 @@ def _start(
         before_release()
         journal.check()
         owned.check(proc, gate=pipe)
+        plan.recheck_executables()
         budget.check()
         _require(os.write(writer, b"1") == 1)
     return owned
@@ -266,6 +297,8 @@ def _inspect(
             qemu.check(proc)
             check_control()
             _require(host.verify_live(plan, qemu.pid, tpm.pid, budget))
+            qemu.check_image(proc, plan.qemu, budget)
+            tpm.check_image(proc, plan.tpm, budget)
             if original is not None:
                 current = inspect_windows_channels(
                     controller=controller, qemu_pid=qemu.pid, tpm_pid=tpm.pid,
@@ -274,6 +307,8 @@ def _inspect(
                 )
                 original.check(current, previous)
                 previous = current
+            qemu.check_image(proc, plan.qemu, budget)
+            tpm.check_image(proc, plan.tpm, budget)
             check_control()
             tpm.check(proc)
             qemu.check(proc)
@@ -299,6 +334,7 @@ def inspect_paused_restore(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, *,
     registry: Path, journal: Path, code_fd: int, expected_version: tuple[int, int, int],
     budget: Budget, host: InspectionHost, operator_authorized: bool,
+    provider_pins: WindowsProviderPins | None = None, verify_scripted_channels: bool = False,
 ) -> dict[str, object]:
     """Consume one restore for a prelaunch inspection. Never continue the CPU or retire the UUID."""
     require_operator()
@@ -313,10 +349,14 @@ def inspect_paused_restore(
     _require(type(kind) is str and kind in ("supervised", "scripted") and all(
         callable(getattr(host, name, None)) for name in ("preflight", "start_guarded", "verify_live", "verify_retired")
     ))
+    _require(type(verify_scripted_channels) is bool)
+    _require((kind == "supervised" and type(provider_pins) is WindowsProviderPins)
+             or (kind == "scripted" and provider_pins is None))
     with ExitStack() as stack:
         proc = _open_directory(stack, "/proc")
         _require_procfs(proc)
         _require_caller_pid_namespace(proc)
+        provider = None if provider_pins is None else stack.enter_context(open_windows_provider(provider_pins, budget))
         log = InspectionJournal.open(stack, journal, state, registry)
         controller, monitor = socket.socketpair(socket.AF_UNIX)
         stack.enter_context(controller)
@@ -325,7 +365,7 @@ def inspect_paused_restore(
         stack.enter_context(control)
         stack.enter_context(link)
         original = None
-        if kind == "supervised":
+        if kind == "supervised" or verify_scripted_channels:
             original = OriginalChannels.observe(
                 stack.enter_context(pin_network_namespace()), controller, monitor, link, control, budget,
                 operator_authorized=operator_authorized,
@@ -334,12 +374,15 @@ def inspect_paused_restore(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, code_fd=code_fd,
             monitor_fd=monitor.fileno(), tpm_fd=link.fileno(), budget=budget,
         ))
-        plan = _plan(claim, budget.run_id, controller.fileno(), control.fileno(), expected_version)
+        plan = _plan(claim, budget.run_id, controller.fileno(), control.fileno(), expected_version, provider)
         binding = {
             "schema_version": 1, "run_id": budget.run_id, "claim_sha256": claim.claim_sha256,
             "vm_uuid": plan.profile.vm_uuid, "deployment_sha256": deployment_sha256,
             "snapshot_sha256": snapshot_sha256, "qemu_version": list(expected_version), "provider_kind": kind,
         }
+        if provider is not None:
+            provider.recheck()
+            binding.update(schema_version=2, provider_sha256=provider.provider_sha256)
         log.publish("claim.json", {**binding, "kind": "windows-paused-claim"}, budget)
         stage = Budget(budget.run_id, min(budget.deadline, monotonic() + 60), budget.cancellation)
         stage.check()
@@ -347,6 +390,8 @@ def inspect_paused_restore(
         log.check()
         _inspect(proc, host, plan, log, claim, controller, monitor, link, control, stage, original)
         claim.verify_stopped(deployment, deployment_sha256, snapshot_sha256)
+        if provider is not None:
+            provider.recheck()
         result = {
             **binding, "kind": "windows-paused-inspection", "status": "prelaunch",
             "records_sha256": log.digests.copy(),
