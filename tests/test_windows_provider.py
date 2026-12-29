@@ -269,6 +269,24 @@ class WindowsProviderTests(unittest.TestCase):
             "qemu": {"bytes": 101, "sha256": QEMU[1]}, "swtpm": {"bytes": 73, "sha256": TPM[1]},
         })).hexdigest())
 
+    def test_bad_or_unclosed_acknowledgment_never_releases_the_guard(self):
+        ns = self.enterContext(pin_network_namespace()).identity
+        for fault, error in (("bad-ready", ContainmentRejected), ("held-ready", TimeoutError)):
+            with self.subTest(fault=fault):
+                case = paused.WindowsPausedInspectionTests()
+                self.addCleanup(case.doCleanups)
+                case.prepare(fault)
+                case.host.kind = "supervised"
+                with patch(INVENTORY), patch(PEERS), patch("os.write", wraps=os.write) as writes, self.assertRaises(error):
+                    case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns, seconds=2)
+                self.assertFalse(any(c.args[1] == b"1" for c in writes.call_args_list))
+                self.assertEqual(case.host.starts, ["swtpm"])
+                self.assertTrue(case.host.children["swtpm"].stdout.closed)
+                self.assertEqual(case.host.checks, ["preflight", "retired"])
+                self.assertEqual([p.name for p in case.journal.iterdir()], ["claim.json"])
+                case.assert_stopped_and_reserved()
+                self.assert_released()
+
     def test_either_pin_changing_before_a_release_blocks_that_launch(self):
         ns = self.enterContext(pin_network_namespace()).identity
         for stage in ("preflight", "swtpm", "qemu"):

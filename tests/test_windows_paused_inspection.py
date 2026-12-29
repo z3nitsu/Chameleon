@@ -40,7 +40,11 @@ def replies_for(profile):
 CHILD = r"""
 import json, os, signal, socket, sys
 signal.alarm(12)
-role, gate, fd, path, version, replies, fault, link_fd = sys.argv[1:]
+role, gate, fd, path, version, replies, fault, link_fd, supervised = sys.argv[1:]
+if supervised == "True":
+    os.write(1, b"RR" if fault == "bad-ready" else b"R")
+    if fault != "held-ready":
+        os.dup2(0, 1)
 if fault == "missing-gate" or (role == "swtpm" and fault in ("writer-in-reader-slot", "preloaded")):
     signal.pause()
 try:
@@ -169,9 +173,10 @@ class ScriptedHost:
             try:
                 process = subprocess.Popen(
                     [sys.executable, "-I", "-B", "-S", "-c", CHILD, child.role, str(release_fd), str(child.pass_fds[0]),
-                     str(self.log), json.dumps(VERSION), json.dumps(replies), self.fault, str(self.plan.profile.tpm_fd)],
+                     str(self.log), json.dumps(VERSION), json.dumps(replies), self.fault, str(self.plan.profile.tpm_fd),
+                     str(child.executable is not None)],
                     pass_fds=fds if self.fault == "missing-gate" else (*fds, release_fd), stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE if child.executable is not None else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
             finally:
                 if saved_reader is not None:

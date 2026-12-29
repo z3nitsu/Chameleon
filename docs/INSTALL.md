@@ -356,6 +356,8 @@ Pass the state directory, deployment path and two independent digests described 
 
 For `supervised` providers also supply `provider_pins=WindowsProviderPins((qemu_path, qemu_sha256), (swtpm_path, swtpm_sha256))` from [windows_provider](../chameleon/windows_provider.py). The controller opens both files before claiming the restore. Each guard must inherit its own `child.executable.fd` in the original slot in addition to `pass_fds` and its gate. Mark the executable descriptor close-on-exec before executing it by descriptor, with the pinned path as argument zero followed by `child.arguments`. The controller checks the mapped executable and exact command line around each live channel inspection. Scripted providers accept no executable pins. Use `verify_scripted_channels=True` to exercise the kernel channel checks with scripted peers.
 
+The [Linux Windows inspection guard](../chameleon/windows_exec_guard.py) requires x86-64 CPython with descriptor-based exec, libseccomp.so.2 and the controller's main thread. It accepts only the two compiled disk-only roles. Use independent supervisor controls to enforce capacity, the approved file set and whole-scope cleanup. The guard's per-file limit is the larger of the disk and firmware variable lengths for QEMU, and 16 MiB for swtpm. Its process limits cap CPU time at 30 seconds, open descriptors at 512 and core dumps at zero. A lower inherited file-size limit blocks launch.
+
 1. The controller records the consumed copy in `claim.json`. The host must confirm capacity, executable pins and isolation before starting any child. Retain the claim digest independently at this point.
 2. The host starts each direct child behind a pipe gate. The controller checks inherited descriptors and records the boot ID, PID, start time and argument digest in `swtpm.json` or `qemu.json` before releasing the gate. The host verifies the live processes and channels before and after the paused hardware checks.
 3. The controller requests `quit`, checks both exit statuses, requires the host to confirm the entire process scope is empty, and rechecks the firmware, disk, variable store, partition layout and TPM state. It never sends `cont`. The host and monitor stage has at most 60 seconds within the overall budget. Cleanup uses separate five-second budgets for each direct child and the scope check. These deadlines require cooperative providers and responsive storage.
@@ -369,7 +371,7 @@ For a `supervised` inspection, use a controller with access to existing Linux Un
 
 Configure a dedicated namespace with exactly one plain loopback interface. Remove unrelated services from that namespace before enrollment. Even a disabled second interface blocks inspection. Keep the network configuration fixed throughout the operation. The controller reads the link inventory before consuming a restore, before each guard starts and receives its release byte, around live channel checks and before recording a successful outcome.
 
-Each waiting guard must be single-threaded, in the enrolled namespace and have only the sockets passed in its launch plan. Use a null device for standard input and output. Unlisted socket slots, including duplicates, block release. The controller checks the TPM process and its threads again before releasing QEMU.
+Each waiting guard must be single-threaded, in the enrolled namespace and have only the sockets passed in its launch plan. A supervised guard now requires `stdout=PIPE`. After applying its restrictions, it writes one ASCII `R` and replaces that output with the null device. The controller requires the byte and EOF under the launch deadline before recording the guard intent. The guard accepts exactly one ASCII `1` followed by EOF on its separate release pipe. Use the null device for all three standard descriptors at provider exec. Unlisted socket slots, including duplicates, block release. The controller checks the TPM process and its threads again before releasing QEMU.
 
 Use the same dedicated non-root account, primary group and supplementary groups for the controller and both providers. Exclude group zero. The provider must establish its reviewed seccomp filters and no-new-privileges policy before execution. Wait for thread creation to settle before returning from `verify_live`. Each child may have up to 64 threads, including its leader. The controller checks each thread's credentials, capability sets, tracer state, filter mode, namespace and shared descriptor table around each socket inspection. A changed thread generation or membership across the two checks also blocks success. Scripted socket tests omit these thread checks.
 
@@ -379,7 +381,8 @@ To test kernel access with two inert Python children on an authorized Linux host
 
 ```sh
 CHAMELEON_TEST_WINDOWS_CHANNELS=1 PYTHONPATH=tests python -B -m unittest \
-  test_windows_inspection_channels test_windows_channel_binding test_windows_inspection_scope
+  test_windows_inspection_channels test_windows_channel_binding test_windows_inspection_scope \
+  test_windows_exec_guard test_windows_guard_parent_death
 ```
 
 Passing these tests confirms access for the test processes. Repeat the checks under the actual provider's confinement before qualification.

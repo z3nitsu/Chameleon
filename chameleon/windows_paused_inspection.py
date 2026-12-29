@@ -74,7 +74,7 @@ class InspectionHost(Protocol):
         ...
 
     def start_guarded(self, child: InspectionChild, release_fd: int, budget: Budget) -> Popen[bytes]:
-        """Return a direct guard waiting for '1'. Exit on EOF. Reap on any failure before return."""
+        """Return a direct guard. Supervised guards send 'R' and EOF on stdout before waiting for '1'."""
         ...
 
     def verify_live(self, plan: InspectionPlan, qemu_pid: int, tpm_pid: int, budget: Budget) -> bool:
@@ -133,16 +133,23 @@ def _plan(
     p = claim.profile
     channels = (_channel(controller), _channel(p.monitor_fd), _channel(p.tpm_fd), _channel(tpm_control))
     _require(len(set(channels)) == 4)
+    qemu, tpm = _inspection_children(p, claim.state_fd, tpm_control, provider)
+    return InspectionPlan(run_id, p, claim.claim_sha256, version, qemu, tpm,
+                          (channels[0][1], channels[1][1], channels[2][1], channels[3][1]))
+
+
+def _inspection_children(
+    p: RestoredProfile, state_fd: int, tpm_control: int, provider: PinnedWindowsProvider | None,
+) -> tuple[InspectionChild, InspectionChild]:
     qemu = InspectionChild(
         "qemu", p.qemu_arguments(), (p.monitor_fd, p.tpm_fd, p.code_fd, p.vars_fd, p.disk_fd),
         provider.qemu if provider else None,
     )
     tpm = InspectionChild("swtpm", (
-        "socket", "--tpm2", "--tpmstate", f"dir=/proc/self/fd/{claim.state_fd},mode=0600,lock",
+        "socket", "--tpm2", "--tpmstate", f"dir=/proc/self/fd/{state_fd},mode=0600,lock",
         "--ctrl", f"type=unixio,clientfd={tpm_control},terminate", "--flags", "not-need-init",
-    ), (tpm_control, claim.state_fd), provider.swtpm if provider else None)
-    return InspectionPlan(run_id, p, claim.claim_sha256, version, qemu, tpm,
-                          (channels[0][1], channels[1][1], channels[2][1], channels[3][1]))
+    ), (tpm_control, state_fd), provider.swtpm if provider else None)
+    return qemu, tpm
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +248,26 @@ def _waitable(pidfd: int) -> bool:
     return status is None
 
 
+def _wait_guard_ready(fd: int, budget: Budget) -> None:
+    """The guard finishes its policy checks and closes stdout before dispatch."""
+    import select
+
+    _require(stat.S_ISFIFO(os.fstat(fd).st_mode) and not os.get_inheritable(fd))
+    os.set_blocking(fd, False)
+    waiter = select.poll()
+    waiter.register(fd, select.POLLIN)
+    for expected in (b"R", b""):
+        while True:
+            budget.check()
+            events = waiter.poll(min(50, max(0, int((budget.deadline - monotonic()) * 1000))))
+            if events:
+                _require(len(events) == 1 and events[0][0] == fd
+                         and not events[0][1] & ~(select.POLLIN | select.POLLHUP))
+                _require(os.read(fd, 2) == expected)
+                break
+    budget.check()
+
+
 def _start(
     stack: ExitStack, proc: int, host: InspectionHost, spec: InspectionChild, journal: InspectionJournal,
     plan: InspectionPlan, budget: Budget, before_release: Callable[[], None], namespace: PinnedNetworkNamespace | None,
@@ -257,6 +284,8 @@ def _start(
         pipe = _ReleasePipe(reader, writer, os.fstat(reader))
         child = host.start_guarded(spec, reader, budget)
         _require(isinstance(child, Popen) and child.returncode is None)
+        if child.stdout is not None:
+            gate.callback(child.stdout.close)
         try:
             pidfd = os.pidfd_open(child.pid, 0)
             stack.callback(os.close, pidfd)
@@ -271,6 +300,9 @@ def _start(
             _reap_owned_child(child)
             raise ContainmentRejected("Windows inspection guard exited before authorization")
         stack.callback(_retire_owned_child, child, pidfd)
+        if spec.executable is not None:
+            _require(child.stdout is not None)
+            _wait_guard_ready(child.stdout.fileno(), budget)
         with ExitStack() as handles:
             process = _open_directory(handles, str(child.pid), parent=proc)
             ticks = _start_ticks(_read_entry(process, "stat", _MAX_STAT), child.pid)
