@@ -28,7 +28,9 @@ class WindowsStudyImportTests(unittest.TestCase):
         self.base = Path(self.enterContext(TemporaryDirectory(prefix="private-study-"))).resolve()
         self.root = self.base / "evidence"
         self.root.mkdir(mode=0o700)
-        receipt = study_receipt()
+        self.use_plan(study_receipt())
+
+    def use_plan(self, receipt):
         self.plan = receipt["plan"]
         self.pin = receipt["plan_sha256"]
         self.study = ["--study-plan", self.write("plan", canonical_json(receipt) + b"\n"), self.pin]
@@ -136,7 +138,22 @@ class WindowsStudyImportTests(unittest.TestCase):
         self.assertEqual(self.invoke(False, [])["collector_version"], "1")
         self.reject()
 
+    def test_profile_plan_refuses_weaker_sources_before_render_or_publication(self):
+        self.use_plan(study_receipt(require_collector_profile=True))
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            self.prepare()
+            self.reject()
+            self.source.append("--select-process")
+            self.reject()
+            data = json.loads(self.context) | {"source_format": "sysmon-evtx"}
+            self.set_source(data, b"archive", "--saved-evtx")
+            self.reject()
+            self.set_source(data | {"collector_window": "sysmon-v1"}, b"archive", "--saved-evtx")
+            self.reject()
+            render.assert_not_called()
+
     def test_archive_configuration_is_bound_to_the_plan_before_rendering(self):
+        self.use_plan(study_receipt(require_collector_profile=True))
         self.prepare()
         data = json.loads(self.context) | dict(source_format="sysmon-evtx", collector_window="sysmon-v2")
         pin = self.plan["inputs"]["collector_config_sha256"]

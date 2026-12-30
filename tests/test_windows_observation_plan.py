@@ -7,6 +7,7 @@ import sys
 import unittest
 
 from chameleon.evidence_manifest import canonical_json
+from chameleon.windows_observation_plan import read_observation_plan
 from chameleon.worlds import load_world
 from test_windows_application import pe_image
 from test_windows_bundle import digest
@@ -77,6 +78,22 @@ class WindowsObservationPlanTests(unittest.TestCase):
         self.assertRegex(inputs["computer_sha256"], r"^[0-9a-f]{64}$")
         for private in ("LAB.example", FOLDER, SID, "windows_observation.exe", "--control", "--changed"):
             self.assertNotIn(json.dumps(private)[1:-1].casefold(), json.dumps(result).casefold())
+
+    def test_require_collector_profile_is_an_explicit_single_plan_option(self):
+        args = self.base + self.launch + self.ids
+        flag = "--require-collector-profile"
+        before = self.snapshot()
+        legacy = invoke(*args)["plan"]
+        receipt = invoke(*args, flag)
+        invoke(*args, flag, flag, expected=2)
+        self.assertEqual(before, self.snapshot())
+        plan = receipt["plan"]
+        self.assertEqual(legacy["schema_version"], 1)
+        self.assertNotIn("collector_window", legacy)
+        self.assertEqual(plan, legacy | {"schema_version": 2, "collector_window": "sysmon-v2", "lab": plan["lab"]})
+        self.assertNotEqual(plan["lab"]["binding_sha256"], legacy["lab"]["binding_sha256"])
+        path = restored.write(self.fixture.root / "private-plan.json", canonical_json(receipt))
+        self.assertEqual(read_observation_plan(path, receipt["plan_sha256"]), plan)
 
     def test_check_staged_collector_against_the_cold_snapshot_plan(self):
         root = self.fixture.root

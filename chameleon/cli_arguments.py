@@ -177,6 +177,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     observation.add_argument("--world", type=Path, action=_Once, required=True, help="Blackout world file")
     observation.add_argument("--snapshot-name", action=_Once, required=True, help="Recorded snapshot label")
     observation.add_argument("--computer", action=_Once, required=True, help="Expected Sysmon computer name")
+    observation.add_argument("--require-collector-profile", action=_Once, nargs=0,
+                             help="Require saved Sysmon start and profile records for every trial")
     for option, label in (
         ("snapshot", "v2 cold snapshot"), ("provider", "inspection provider"),
         ("collector", "Sysmon executable"), ("collector-config", "Sysmon configuration"),

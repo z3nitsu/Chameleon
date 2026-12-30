@@ -23,9 +23,9 @@ from test_windows_trace import line
 
 
 class WindowsStudyArchiveTests(unittest.TestCase):
-    def prepare(self, *, missing_exit=False, profile=False):
+    def prepare(self, *, missing_exit=False, profile=False, require_profile=False):
         root = self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-study-"))).resolve()
-        receipt = study_receipt()
+        receipt = study_receipt(require_collector_profile=require_profile)
         plan = root / "private-plan.json"
         plan.write_bytes(canonical_json(receipt))
         self.plan = ["--study-plan", str(plan), receipt["plan_sha256"]]
@@ -126,6 +126,23 @@ class WindowsStudyArchiveTests(unittest.TestCase):
             self.assertIs(call.kwargs["include_collector_events"], True)
             self.assertIs(call.kwargs["include_registry_values"], CHANGE in call.args[0].name)
         self.assertEqual(self.review(*self.rows.values(), success=True), result)
+
+    def test_profile_plan_requires_matching_archives_even_when_all_trials_agree(self):
+        self.prepare(profile=True, require_profile=True)
+        self.assertIn("every planned", self.review()["error"])
+        self.render.assert_not_called()
+        result = self.review(*self.rows.values(), success=True)
+        self.assertEqual(result["archive_selections"], self.selections)
+        self.assertEqual(result["plan_sha256"], self.plan[-1])
+        self.assertIs(result["execution_allowed"], False)
+        for row in self.rows.values():
+            context = Path(row[2])
+            data = json.loads(context.read_bytes())
+            data["collector_window"] = "sysmon-v1"
+            del data["collector_config_sha256"]
+            context.write_bytes(line(data))
+            row[3] = digest(context.read_bytes())
+        self.assertIn("recorded Sysmon profile", self.review(*self.rows.values())["error"])
 
     def test_archives_must_use_one_policy_and_the_planned_profile(self):
         self.prepare(profile=True)

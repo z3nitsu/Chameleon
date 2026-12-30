@@ -254,7 +254,9 @@ Use the [Blackout world](../examples/blackout.v1.json). The command checks the d
 
 Retain `plan_sha256` separately before collection. It covers the canonical JSON of `plan`, including the sorted IDs for each condition. ID order carries no timing information. Use the exact `plan.lab` and `plan.world` objects in every [Sysmon context](#import-selected-sysmon-xml-records). The baseline digest covers the whole cold snapshot. The shared binding includes the deployment, provider, collector, account, application and both invocation digests. It also includes the digest of the UTF-8 computer name, lowercased only for all-ASCII names. Keep the receipt private.
 
-For each trial, add `--study-plan study.json "$PLAN_SHA256"` to both [preview](#preview-a-windows-import) and import. Supply `--windows-application` and `--windows-invocation` with their respective paths and digests. For example, preview a control from a mixed export with
+To require [recorded configuration evidence](#check-the-recorded-configuration-before-launch) for every trial, add `--require-collector-profile` when creating the plan. This produces a version 2 plan with `collector_window` set to `sysmon-v2`. The requirement changes both the plan digest and the lab binding. Keep the new digests with the study. Planned preview and import require `--saved-evtx` and a matching version 2 collector window. [Study review](#review-repeated-windows-observation-trials) requires every original archive, even if all the sealed process records match. Use this option only when the original archives and a Windows renderer will be available.
+
+Without the option the command preserves version 1 plans, which also support XML. For each trial, add `--study-plan study.json "$PLAN_SHA256"` to both [preview](#preview-a-windows-import) and import. Supply `--windows-application` and `--windows-invocation` with their respective paths and digests. For example, preview a control from a mixed export with
 
 ```sh
 chameleon evidence preview-windows-import context.json source.xml \

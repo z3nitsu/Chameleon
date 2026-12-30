@@ -8,7 +8,7 @@ from .comparison import MAX_REPORT_BYTES
 from .comparison_verification import ReportVerificationError, _parse_saved_report, _read_report, _reproduce
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .windows_observation import TrialArchive, _BASE, _CHANGE, _review_trial
-from .windows_observation_plan import computer_digest, read_observation_plan
+from .windows_observation_plan import check_collector_policy, computer_digest, read_observation_plan
 
 
 _OPERATIONS = _BASE + _CHANGE + ("process-exit", "loopback-inbound", "unresolved-attempt")
@@ -47,6 +47,8 @@ def review_study(
     plan = None if study_plan is None else read_observation_plan(*study_plan)
     sources = {} if archives is None else _by_trial(plan, archives)
     if plan is not None:
+        if "collector_window" in plan and archives is None:
+            raise EvidenceError("Supply every planned Windows archive to verify the recorded Sysmon profile")
         inputs = plan["inputs"]
         if (inputs["application_sha256"] != application[1] or inputs["user_sid_sha256"] != user_sid_sha256
                 or inputs["control_invocation_sha256"] != control[1] or inputs["changed_invocation_sha256"] != changed[1]):
@@ -98,14 +100,13 @@ def review_study(
                 raise EvidenceError("Keep the same computer, image, directory and command quoting across the study")
             remaining -= len(canonical_json(trial.receipt))
             if trial.selection is not None:
+                if plan is None:
+                    raise EvidenceError("Windows archive review requires a pinned study plan")
                 window = trial.selection["collector_window"]
+                check_collector_policy(plan, window["policy"], window.get("collector_config_sha256"))
                 collector_policies.add(window["policy"])
                 if len(collector_policies) != 1:
                     raise EvidenceError("Use the same Sysmon collector window policy for every trial")
-                if "collector_config_sha256" in window and (
-                    plan is None or window["collector_config_sha256"] != plan["inputs"]["collector_config_sha256"]
-                ):
-                    raise EvidenceError("Sysmon configuration differs from the Windows study plan")
                 digest = trial.selection["source_trace_sha256"]
                 if digest in archive_digests:
                     raise EvidenceError("Each planned Windows trial requires a distinct archive")

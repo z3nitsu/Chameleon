@@ -12,11 +12,11 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.__main__ import main
-from chameleon.evidence_manifest import canonical_json
+from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.research_api import ResearchAPI
 from chameleon.windows_bundle import import_windows_trace
 from chameleon.windows_observation import review_observation
-from chameleon.windows_observation_plan import _receipt
+from chameleon.windows_observation_plan import _receipt, read_observation_plan
 from chameleon.worlds import load_world
 from test_windows_application import pe_image
 from test_windows_bundle import digest
@@ -158,6 +158,41 @@ class WindowsObservationStudyTests(unittest.TestCase):
         path = self.root / "private-plan.json"
         path.write_bytes(canonical_json(receipt) if raw is None else raw)
         return [*self.args, "--study-plan", str(path), pin or receipt["plan_sha256"]]
+
+    def test_collector_profile_plan_preserves_legacy_bytes_and_binds_the_policy(self):
+        path = Path(self.enterContext(TemporaryDirectory(prefix="private-study-"))).resolve() / "plan.json"
+        legacy = study_receipt()
+        self.assertEqual(digest(canonical_json(legacy)),
+                         "04365bb4065cd6e0d89501ced3bf7595add37985560c3c02a446e8a7ad715d87")
+        self.assertEqual(legacy, study_receipt(require_collector_profile=False))
+        receipt = study_receipt(require_collector_profile=True)
+        plan = receipt["plan"]
+        self.assertEqual((plan["schema_version"], plan["collector_window"]), (2, "sysmon-v2"))
+        self.assertEqual(plan["inputs"], legacy["plan"]["inputs"])
+        self.assertNotEqual(plan["lab"]["binding_sha256"], legacy["plan"]["lab"]["binding_sha256"])
+        for saved in (legacy, receipt):
+            self.assertEqual(saved["plan_sha256"], digest(canonical_json(saved["plan"])))
+            path.write_bytes(canonical_json(saved))
+            self.assertEqual(read_observation_plan(path, saved["plan_sha256"]), saved["plan"])
+        path.write_bytes(canonical_json(legacy))
+        with self.assertRaises(EvidenceError):
+            read_observation_plan(path, receipt["plan_sha256"])
+
+    def test_rehashed_profile_plan_cannot_omit_or_replace_the_required_policy(self):
+        path = Path(self.enterContext(TemporaryDirectory(prefix="private-study-"))).resolve() / "plan.json"
+        receipt = study_receipt(require_collector_profile=True)
+        plan = receipt["plan"]
+        legacy = study_receipt()["plan"]
+        for altered in (
+            {key: value for key, value in plan.items() if key != "collector_window"},
+            plan | {"collector_window": "sysmon-v1"}, plan | {"collector_window": None},
+            plan | {"schema_version": 1}, plan | {"lab": legacy["lab"]},
+            legacy | {"collector_window": "sysmon-v2"},
+        ):
+            pin = digest(canonical_json(altered))
+            path.write_bytes(canonical_json(receipt | {"plan": altered, "plan_sha256": pin}))
+            with self.subTest(pin=pin), self.assertRaises(EvidenceError):
+                read_observation_plan(path, pin)
 
     def test_matching_plan_preserves_partial_trials_and_legacy_output(self):
         receipt = study_receipt()

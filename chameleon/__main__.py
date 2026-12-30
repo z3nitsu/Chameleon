@@ -187,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
                         application=_pinned_input(args.windows_application),
                         control=_pinned_input(args.control_invocation), changed=_pinned_input(args.changed_invocation),
                         control_ids=args.control_ids, changed_ids=args.changed_ids,
+                        require_collector_profile=args.require_collector_profile is True,
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
