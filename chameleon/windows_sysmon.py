@@ -239,7 +239,10 @@ def validate_collector_pin(pin: object) -> None:
 
 def validate_profile_options(
     pin: str | None, check_window: bool, accept_initial_pair: bool, report_final_profile: bool = False,
+    report_collector_errors: bool = False,
 ) -> None:
+    if type(report_collector_errors) is not bool or (report_collector_errors and not check_window):
+        raise EvidenceError("Reporting Sysmon errors requires a collector window")
     if type(accept_initial_pair) is not bool or (accept_initial_pair and pin is None):
         raise EvidenceError("An initial Sysmon pair requires the pinned configuration")
     if type(report_final_profile) is not bool or (report_final_profile and pin is None):
@@ -563,12 +566,14 @@ def find_processes(
     invocation: dict[str, str] | None = None, rendered: bool = False,
     check_collector_window: bool = False, collector_config_sha256: str | None = None,
     accept_initial_pair: bool = False, report_final_profile: bool = False,
+    report_collector_errors: bool = False,
 ) -> dict[str, object]:
     """List matching starts without returning unrelated paths, arguments or record bodies."""
     validate_computer(computer)
     if type(check_collector_window) is not bool or (check_collector_window and rendered is not True):
         raise EvidenceError("Collector window checks require a rendered Windows archive")
-    validate_profile_options(collector_config_sha256, check_collector_window, accept_initial_pair, report_final_profile)
+    validate_profile_options(collector_config_sha256, check_collector_window, accept_initial_pair,
+                             report_final_profile, report_collector_errors)
     if type(application_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", application_sha256):
         raise EvidenceError("Invalid Windows application digest")
     seen: set[str] = set()
@@ -609,9 +614,17 @@ def find_processes(
         seen.add(process)
 
     signals: list[int] = []
+    error_count = 0
+    first_error = last_error = None
 
     def signal(kind: int, sequence: int, fields: dict[str, str]) -> None:
+        nonlocal error_count, first_error, last_error
         signals.append(sequence)
+        if report_collector_errors and kind == 255:
+            if not error_count:
+                first_error = sequence
+            last_error = sequence
+            error_count += 1
         if collector_config_sha256 is not None:
             profile.observe(kind, sequence, fields, collector_config_sha256, accept_initial_pair)
 
@@ -631,4 +644,8 @@ def find_processes(
         result["collector_records"] = len(signals)
     if report_final_profile:
         result["profile_at_end"] = profile.snapshot()
+    if report_collector_errors:
+        result["collector_errors"] = {
+            "count": error_count, "first_sequence": first_error, "last_sequence": last_error,
+        }
     return result

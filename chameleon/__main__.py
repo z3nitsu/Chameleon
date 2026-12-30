@@ -992,6 +992,7 @@ def main(argv: list[str] | None = None) -> int:
                         collector_config_sha256=args.collector_config_sha256,
                         accept_initial_pair=args.accept_initial_collector_pair is True,
                         report_final_profile=args.report_final_profile is True,
+                        report_collector_errors=args.report_collector_errors is True,
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc

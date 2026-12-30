@@ -902,6 +902,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                         help="Check the initial installation pair with --collector-config-sha256")
     lookup.add_argument("--report-final-profile", action=_Once, nargs=0,
                         help="With --collector-config-sha256, show the recorded profile at the end of the saved query")
+    lookup.add_argument("--report-collector-errors", action=_Once, nargs=0,
+                        help="With --check-collector-window, summarize Sysmon errors across the entire saved query")
     windows = operations.add_parser(
         "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",
     )

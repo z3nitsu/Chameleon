@@ -79,6 +79,8 @@ class WindowsProcessLookupTests(unittest.TestCase):
         self.assertIs(result["ok"], expected == 0)
         if "--report-final-profile" not in args:
             self.assertNotIn("profile_at_end", result)
+        if "--report-collector-errors" not in args or expected:
+            self.assertNotIn("collector_errors", result)
         if expected:
             self.assertNotIn("candidates", result)
         else:
@@ -345,6 +347,54 @@ class WindowsProcessLookupTests(unittest.TestCase):
             "status": "missing-configuration", "service_sequence": 8, "configuration_sequence": None,
         })
         self.assertEqual((first["collector_interruptions"], second["collector_interruptions"]), (1, 0))
+
+    def test_collector_error_report_requires_archive_window_before_rendering(self):
+        flag = "--report-collector-errors"
+        window = "--check-collector-window"
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            self.lookup(sysmon_trace(self.start), window, flag, expected=1)
+            self.trace.rename(self.trace.with_suffix(".evtx"))
+            self.trace = self.trace.with_suffix(".evtx")
+            self.lookup(b"synthetic archive", "--saved-evtx", flag, expected=1)
+            self.lookup(b"synthetic archive", "--saved-evtx", window, flag, flag, expected=2)
+            render.assert_not_called()
+
+    def test_collector_error_report_without_profile_or_launch(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        args = ("--saved-evtx", "--check-collector-window", "--report-collector-errors")
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            for errors, bound in (((), None), ((collector_event(255, 13),), 13)):
+                with self.subTest(bound=bound):
+                    render.return_value = sysmon_trace(*errors, collector_event(4, 15), configuration(17))
+                    result = self.lookup(b"synthetic archive", *args)
+                    self.assertEqual((result["schema_version"], result["collector_window"]), (8, "sysmon-v1"))
+                    self.assertEqual(result["candidates"], [])
+                    self.assertEqual(result["collector_errors"], {
+                        "count": len(errors), "first_sequence": bound, "last_sequence": bound,
+                    })
+                    self.assertIs(render.call_args.kwargs["include_collector_events"], True)
+
+    def test_collector_errors_span_the_whole_query_even_after_profile_recovery(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        args = (b"synthetic archive", "--saved-evtx", "--check-collector-window",
+                "--collector-config-sha256", CONFIG_PIN, "--report-final-profile")
+        raw = sysmon_trace(
+            collector_event(255, 2), collector_event(4, 4), configuration(5), self.start,
+            collector_event(255, 9), sysmon_event(5, 10), collector_event(255, 23),
+            collector_event(4, 25), configuration(27),
+        )
+        with patch("chameleon.windows_evtx.render_archive", return_value=raw):
+            legacy = self.lookup(*args)
+            result = self.lookup(*args, "--report-collector-errors")
+        self.assertEqual((legacy["schema_version"], result["schema_version"]), (7, 8))
+        self.assertEqual(result.keys(), legacy.keys() | {"collector_errors"})
+        self.assertEqual(result["collector_errors"], {"count": 3, "first_sequence": 2, "last_sequence": 23})
+        self.assertNotIn("foo", json.dumps(result))
+        self.assertEqual(result["profile_at_end"], {
+            "status": "matching", "service_sequence": 25, "configuration_sequence": 27,
+        })
+        self.assertEqual(result["candidates"], legacy["candidates"])
+        self.assertEqual(result["candidates"][0]["collector_interruptions"], 1)
 
     def test_final_profile_requires_pinned_archive_window_before_rendering(self):
         flag = "--report-final-profile"
