@@ -161,7 +161,7 @@ python -B -m chameleon evidence find-windows-processes saved.evtx --saved-evtx -
   --windows-application $Application $ApplicationDigest
 ```
 
-The version 4 lookup receipt reports `collector_window` as `sysmon-v1`. Both [archive policies](#check-for-collector-interruptions-in-a-saved-archive) use this query. You can also request registry value writes. `collector_records` counts all service changes, configuration changes and errors in the query. Each candidate's `collector_interruptions` counts those during its lifetime, through the end of the query if its exit is missing. One record can affect multiple overlapping processes. Lookup keeps affected candidates visible. Planned import rejects any candidate with a nonzero count. Zero cannot establish uninterrupted coverage or a matching pre-launch configuration.
+The version 4 lookup receipt reports `collector_window` as `sysmon-v1`. All [collector policies](#check-for-collector-interruptions-in-a-saved-archive) use this query. You can also request registry value writes. `collector_records` counts all service changes, configuration changes and errors in the query. Each candidate's `collector_interruptions` counts those during its lifetime, through the end of the query if its exit is missing. One record can affect multiple overlapping processes. Lookup keeps affected candidates visible. Planned import rejects any candidate with a nonzero count. Zero cannot establish uninterrupted coverage or a matching pre-launch configuration.
 
 For a study using `--require-collector-profile`, add `--collector-config-sha256 $ConfigDigest` to the lookup above. Use the configuration digest from the reviewed plan. The version 5 receipt reports `collector_window` as `sysmon-v2`. Each candidate's `profile_at_start` gives the status at its own launch and the service and configuration record numbers, when available. Use these numbers to review the saved log privately.
 
@@ -171,7 +171,7 @@ For a study using `--require-collector-profile`, add `--collector-config-sha256 
 | `missing-configuration` | The service started and no configuration change followed. |
 | `unverified-configuration` | The latest configuration lacked a single usable SHA-256. |
 | `different-configuration` | The latest configuration hash differed from the supplied digest. |
-| `matching` | The latest configuration after service start matched the supplied digest. |
+| `matching` | The recorded configuration matched the supplied digest and satisfied the selected ordering rule. |
 
 For example, a configuration change between two overlapping launches can interrupt the first process and give the second a different profile. Check both `profile_at_start.status` and `collector_interruptions`. The stricter import requires `matching` and zero interruptions. Neither result establishes complete observation.
 
@@ -441,7 +441,15 @@ The sealed bundle can be verified on another platform without Windows APIs. Repr
 
 ### Check for collector interruptions in a saved archive
 
-For a [planned study](#plan-a-windows-observation-study), add `"collector_window": "sysmon-v1"` to the original EVTX context before pinning it. Other archive imports may opt in. This extends either query above with [Sysmon events](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) for service state changes (4), configuration changes (16) and errors (255). The existing queries remain available to [reproduce earlier selections](#reproduce-a-windows-selection) with their original contexts.
+Every [planned study](#plan-a-windows-observation-study) that imports a saved EVTX needs a `collector_window` in the original context. Choose the policy before pinning the context.
+
+| Study plan | Allowed `collector_window` | Required configuration evidence |
+| --- | --- | --- |
+| Version 1 | `sysmon-v1` or `sysmon-v2` | Only `sysmon-v2` requires the recorded profile and the plan's configuration digest. |
+| Version 2 | `sysmon-v2` | [Service start followed by matching configuration](#check-the-recorded-configuration-before-launch) |
+| Version 3 | `sysmon-v3` | The same sequence or the [initial installation pair](#check-an-initial-sysmon-installation) |
+
+Other archive imports may opt in. Each policy extends either query above with [Sysmon events](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) for service state changes (4), configuration changes (16) and errors (255). The existing queries remain available to [reproduce earlier selections](#reproduce-a-windows-selection) with their original contexts.
 
 Chameleon checks the provider, channel, computer and record order before process selection. A collector event after the selected start and before its exit blocks preview and import. Without an exit, the check runs through the last queried record. Retain an interrupted archive privately for investigation. A restart, even with unchanged rules, may leave a gap.
 
@@ -451,7 +459,7 @@ On success `selection.collector_window` gives the policy, start and exit record 
 
 For a study that requires a recorded service start and configuration change, set `"collector_window": "sysmon-v2"` in the original EVTX context. Add `collector_config_sha256` with the lowercase SHA-256 of the independently reviewed XML file. Pin the context before import. Planned preview, import and archive review require this digest to match the study plan. Use the same registry selection as during process lookup.
 
-In channel record order, event 4 must report `Started`, then event 16 must report the expected `ConfigurationFileHash` as a single `SHA256=<hex>` value before the selected process starts. Only the most recent configuration counts. A service change or error clears the previous observations. A new start and matching configuration are then required. Both policies reject interruptions during the process. See the [Sysmon event definitions](https://github.com/microsoft/SysmonCommon/blob/main/manifest.xml).
+In channel record order, event 4 must report `Started`, then event 16 must report the expected `ConfigurationFileHash` as a single `SHA256=<hex>` value before the selected process starts. Only the most recent configuration counts. A service change or error clears the previous observations. A new start and matching configuration are then required. All three policies reject interruptions during the process. See the [Sysmon event definitions](https://github.com/microsoft/SysmonCommon/blob/main/manifest.xml).
 
 The receipt adds `service_sequence`, `configuration_sequence` and `collector_config_sha256`. Use the two record IDs to inspect the original archive. A truncated log, missing hash or different record order can prevent verification even when the service ran. Preserve the failed source. Replaying an older `sysmon-v1` context checks interruptions only. Neither policy verifies the running binary, proves complete delivery or upgrades partial coverage.
 
@@ -461,7 +469,9 @@ Sysmon can log the configuration before its first service start. To accept that 
 
 This policy accepts the usual start followed by configuration. It also recognizes exactly two initial channel records in the opposite order. Record **1** must be event 16 with the matching configuration hash. Record **2** must be event 4 with state `Started`. Chameleon requires the second `EventData.UtcTime` to fall between zero and one second after the first, inclusive. This conservative bound is a Chameleon policy. Absolute channel IDs prevent filtered or later pairs from matching just because they appear first in a query.
 
-The initial pair cannot carry across a restart, stop or error. A later configuration supersedes the earlier one. Verify the running configuration and archive origin independently. Guest-supplied times and record numbers cannot establish freshness or rule out log replacement.
+The initial pair expires on a restart, stop or error. After a reboot, check for a matching event 16 **after the latest service start and before launch**. If the service starts again without that record, lookup reports `missing-configuration` for the launch under both `sysmon-v2` and `sysmon-v3`. A later configuration change cannot validate an earlier launch. Preserve the archive and repeat the trial only after verifying the collector. Keep the original study policy.
+
+Verify the running configuration and archive origin independently. Guest-supplied times and record numbers cannot establish freshness or rule out log replacement.
 
 ### Reproduce a Windows selection
 
