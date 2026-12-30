@@ -394,7 +394,9 @@ The comparison and plan alone leave collector windows unverified. On an isolated
 --trial-evtx "$CHANGED_1" d1.json "$D1_CONTEXT_SHA256" d1.evtx "$D1_RENDERED_SHA256"
 ```
 
-Supply each planned ID once, in any order. Each trial requires a distinct binary archive and rendering. Use the same [collector window policy](#check-for-collector-interruptions-in-a-saved-archive) for every trial. Review renders one archive at a time, checks the full query digest and reproduces both sealed artifacts. A mismatch or a recorded collector interruption during the selected lifetime fails the entire review. For earlier contexts without the window policy, use individual source verification.
+Supply each planned ID once, in any order. Each trial requires a distinct binary archive and rendering. Use the same [collector window policy](#check-for-collector-interruptions-in-a-saved-archive) and [archive query](#read-a-saved-sysmon-evtx-archive-on-windows) throughout both cohorts. Decide whether to include registry value writes before pinning the first context. To include them, supply `registry_value_names` in every context, using `{}` when a process has no value records. Otherwise omit the field throughout. The names themselves can differ by trial.
+
+Review renders one archive at a time, checks the full query digest and reproduces both sealed artifacts. A mismatch or a recorded collector interruption during the selected lifetime fails the entire review. Even an empty name map selects a different query. Mixing queries could expose an unexpected value write in only one cohort. For earlier studies with mixed queries or no window policy, keep the original contexts and [verify each source separately](#reproduce-a-windows-selection).
 
 The version 3 receipt adds `archive_selections` keyed by trial ID. Each entry gives the source digests, selection counts and `collector_window`. A missing exit leaves the interval open through the last queried record and the exit operation missing. Distinct digests cannot prove independent restores or collection without gaps. Check `profile_status` separately.
 

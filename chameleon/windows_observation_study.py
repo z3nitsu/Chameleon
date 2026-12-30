@@ -82,6 +82,7 @@ def review_study(
     selections = {}
     archive_digests = set()
     collector_policies = set()
+    archive_queries = set()
     remaining = MAX_REPORT_BYTES
     for condition, group, invocation in (("control", pins.baseline, control), ("changed", pins.candidate, changed)):
         counts = dict.fromkeys(_OPERATIONS, 0)
@@ -107,6 +108,9 @@ def review_study(
                 collector_policies.add(window["policy"])
                 if len(collector_policies) != 1:
                     raise EvidenceError("Use the same Sysmon collector window policy for every trial")
+                archive_queries.add(trial.selection["policy"])
+                if len(archive_queries) != 1:
+                    raise EvidenceError("Use the same Sysmon archive query for every trial")
                 digest = trial.selection["source_trace_sha256"]
                 if digest in archive_digests:
                     raise EvidenceError("Each planned Windows trial requires a distinct archive")

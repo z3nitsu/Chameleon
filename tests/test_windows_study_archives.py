@@ -23,9 +23,9 @@ from test_windows_trace import line
 
 
 class WindowsStudyArchiveTests(unittest.TestCase):
-    def prepare(self, *, missing_exit=False, profile=False, require_profile=False):
+    def prepare(self, *, missing_exit=False, profile=False, require_profile=False, initial=False, extended=()):
         root = self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-study-"))).resolve()
-        receipt = study_receipt(require_collector_profile=require_profile)
+        receipt = study_receipt(require_collector_profile=require_profile, accept_initial_pair=initial)
         plan = root / "private-plan.json"
         plan.write_bytes(canonical_json(receipt))
         self.plan = ["--study-plan", str(plan), receipt["plan_sha256"]]
@@ -53,14 +53,16 @@ class WindowsStudyArchiveTests(unittest.TestCase):
             if run == SECOND:
                 data["registry_views"] = {"14": "64-bit"}
                 trace = controls.replace(b"</Events>", collector_event(4, 20) + b"</Events>")
-            if run == CHANGE:
+            if run in extended:
                 data["registry_value_names"] = {}
+            if run == CHANGE:
                 self.signal = collector_event(255, 10).replace(b"LAB.example", data["computer"].encode())
                 if not missing_exit:
                     trace = trace.replace(b"</Events>", self.signal + b"</Events>")
-            if profile:
+            if profile or require_profile:
                 pin = receipt["plan"]["inputs"]["collector_config_sha256"]
-                data.update(collector_window="sysmon-v2", collector_config_sha256=pin)
+                data.update(collector_window=receipt["plan"].get("collector_window", "sysmon-v2"),
+                            collector_config_sha256=pin)
                 # Leave space for the two collector records in the same channel.
                 trace = trace.replace(b"<EventRecordID>", b"<EventRecordID>2")
                 data["registry_views"] = {"2" + key: view for key, view in data["registry_views"].items()}
@@ -124,11 +126,27 @@ class WindowsStudyArchiveTests(unittest.TestCase):
         self.assertEqual({call.args[0] for call in self.render.call_args_list}, self.xml.keys())
         for call in self.render.call_args_list:
             self.assertIs(call.kwargs["include_collector_events"], True)
-            self.assertIs(call.kwargs["include_registry_values"], CHANGE in call.args[0].name)
+            self.assertIs(call.kwargs["include_registry_values"], False)
         self.assertEqual(self.review(*self.rows.values(), success=True), result)
 
+    def test_empty_value_maps_request_the_extended_query_for_every_trial(self):
+        self.prepare(require_profile=True, initial=True, extended=(FIRST, SECOND, CHANGE))
+        result = self.review(*self.rows.values(), success=True)
+        self.assertEqual(result["archive_selections"], self.selections)
+        self.assertEqual({row["policy"] for row in self.selections.values()}, {"sysmon-saved-evtx-values"})
+        self.assertTrue(all(call.kwargs["include_registry_values"] for call in self.render.call_args_list))
+
+    def test_mixed_archive_queries_fail_across_cohorts_and_between_controls(self):
+        for version, extended in ((1, (CHANGE,)), (2, (FIRST, SECOND)), (3, (SECOND,))):
+            with self.subTest(version=version):
+                self.prepare(require_profile=version >= 2, initial=version == 3, extended=extended)
+                rows = list(self.rows.values())
+                for order in (rows, rows[::-1]):
+                    with self.subTest(first=order[0][1]):
+                        self.assertIn("same Sysmon archive query", self.review(*order)["error"])
+
     def test_profile_plan_requires_matching_archives_even_when_all_trials_agree(self):
-        self.prepare(profile=True, require_profile=True)
+        self.prepare(require_profile=True)
         self.assertIn("every planned", self.review()["error"])
         self.render.assert_not_called()
         result = self.review(*self.rows.values(), success=True)
