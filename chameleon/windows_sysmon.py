@@ -40,7 +40,7 @@ _DATA_NAMES = {name.lower(): name for name in (
     "UtcTime", "ProcessGuid", "ProcessId", "Image", "ParentProcessGuid", "ParentProcessId",
     "Hashes", "CommandLine", "CurrentDirectory", "Initiated", "Protocol", "SourceIp", "SourcePort",
     "SourceIsIpv6", "DestinationIp", "DestinationPort", "DestinationIsIpv6", "TargetFilename",
-    "EventType", "TargetObject",
+    "EventType", "TargetObject", "IsExecutable",
 )}
 _REGISTRY_OPERATIONS = {
     (12, "CreateKey"): EventType.REGISTRY_KEY_CREATE,
@@ -209,17 +209,23 @@ def check_start_record(raw: bytes, start: Event, context: dict, invocation: dict
     _check_invocation(fields, invocation)
 
 
-def retained_deletion_sha256(raw: bytes, event: Event, identity: tuple[str, str]) -> str | None:
-    """Read an optional target hash from a verified Sysmon deletion record."""
+def retained_deletion_facts(
+    raw: bytes, event: Event, identity: tuple[str, str],
+) -> tuple[str | None, bool | None]:
+    """Read the optional target digest and executable flag from one verified deletion."""
     if event.event_type != EventType.FILE_DELETE or not isinstance(event.payload, FileActivity):
         raise EvidenceError("Invalid retained Sysmon file deletion")
     fields = _retained_fields(raw, event, identity, 23, 26)
     if fields.get("TargetFilename") != event.payload.path:
         raise EvidenceError("Retained Sysmon deletion does not match the verified target")
+    flag = fields.get("IsExecutable")
+    if flag not in (None, "true", "false"):
+        raise EvidenceError("Invalid retained Sysmon deletion executable flag")
     try:
-        return _recorded_sha256(fields.get("Hashes", ""))
+        digest = _recorded_sha256(fields.get("Hashes", ""))
     except ValueError:
         raise EvidenceError("Invalid retained Sysmon deletion hashes") from None
+    return digest, None if flag is None else flag == "true"
 
 
 def retained_attempt_fields(raw: bytes, event: Event, identity: tuple[str, str]) -> dict[str, str]:

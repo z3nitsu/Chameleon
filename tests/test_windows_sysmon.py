@@ -152,6 +152,11 @@ class SysmonBundleTests(unittest.TestCase):
             with self.subTest(case=digest(invalid)):
                 self.reject(invalid)
 
+    def test_misspelled_executable_flag_cannot_hide_deletion_evidence(self):
+        for kind in (23, 26):
+            with self.subTest(deletion=kind):
+                self.reject(sysmon_trace(sysmon_event(1, 4), sysmon_event(kind, 5, isExecutable="true")))
+
     def test_one_root_process_with_increasing_record_ids_and_optional_final_exit(self):
         start = sysmon_event(1, 4)
         for records in (

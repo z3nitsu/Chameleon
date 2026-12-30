@@ -12,7 +12,7 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import WINDOWS_TRACE, EvidenceError, _SHA256
 from .observation_verification import read_verified_timeline
 from .windows_bundle import check_sysmon_application, check_sysmon_source, retained_invocation_inputs
-from .windows_sysmon import retained_attempt_fields, retained_deletion_sha256, validate_selection_context
+from .windows_sysmon import retained_attempt_fields, retained_deletion_facts, validate_selection_context
 
 
 _BASE = ("process-start", "control-create-or-overwrite", "control-delete", "registry-key-create", "loopback-attempt")
@@ -167,8 +167,8 @@ def _review_trial(
             if operation in ("control-delete", "changed-delete"):
                 # Delete-on-close can still run after a failed write. Keep the deletion in the counts.
                 source.seek(event.raw_ref.offset)
-                digest = retained_deletion_sha256(source.read(event.raw_ref.length), event, identity)
-                if digest is not None and digest != _PROBE_SHA256:
+                digest, executable = retained_deletion_facts(source.read(event.raw_ref.length), event, identity)
+                if executable is True or (digest is not None and digest != _PROBE_SHA256):
                     conflicts.add(event.event_id)
             if operation in seen or operation not in allowed:
                 conflicts.add(event.event_id)

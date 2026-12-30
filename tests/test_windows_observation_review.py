@@ -3,6 +3,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from itertools import product
 import json
 from pathlib import Path
 import subprocess
@@ -158,10 +159,16 @@ class WindowsObservationReviewTests(unittest.TestCase):
         self.assertEqual(result["unexpected"], ["windows-6"])
         self.assertEqual(result["missing"], [])
 
-    def test_deletion_hash_conflicts_preserve_the_observed_operation_and_reference(self):
-        for kind, number, path in ((26, 3, CONTROL), (23, 8, CHANGED)):
-            with self.subTest(kind=kind):
-                deletion = event(kind, number, TargetFilename=path, Hashes="SHA256=" + digest(b""))
+    def test_deletion_conflicts_preserve_the_observed_operation_and_reference(self):
+        conflicts = (
+            {"Hashes": "SHA256=" + digest(b"")},
+            {"IsExecutable": "true", "Hashes": "SHA256=" + digest(b"Chameleon\n")},
+            {"IsExecutable": "true"},
+        )
+        deletions = ((26, 3, CONTROL), (23, 8, CHANGED))
+        for (kind, number, path), fields in product(deletions, conflicts):
+            with self.subTest(kind=kind, fields=fields):
+                deletion = event(kind, number, TargetFilename=path, **fields)
                 self.prepare("changed", changes={number: deletion})
                 result = self.review()
                 self.assertEqual(result["profile_status"], "divergent")
@@ -171,7 +178,17 @@ class WindowsObservationReviewTests(unittest.TestCase):
                 self.assertEqual(row["operation"], "control-delete" if number == 3 else "changed-delete")
                 ref = row["raw_ref"]
                 self.assertEqual(self.trace[ref["offset"]:ref["offset"] + ref["length"]], deletion)
-                self.assertNotIn(digest(b""), json.dumps(result))
+                if "Hashes" in fields:
+                    self.assertNotIn(fields["Hashes"].split("=")[1], json.dumps(result))
+
+    def test_optional_deletion_executable_flag_must_be_boolean_text(self):
+        for kind in (23, 26):
+            for fields, status in (({}, 0), ({"IsExecutable": "false"}, 0), ({"IsExecutable": "private-bad"}, 1)):
+                with self.subTest(kind=kind, fields=fields):
+                    self.prepare(changes={3: event(kind, 3, TargetFilename=CONTROL, **fields)})
+                    result = self.review(status)
+                    if not status:
+                        self.assertEqual(result["profile_status"], "matching")
 
     def test_deletion_hashes_allow_matching_sha256_or_unavailable_digest(self):
         marker = digest(b"Chameleon\n").upper()
