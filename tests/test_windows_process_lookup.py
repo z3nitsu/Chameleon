@@ -77,6 +77,8 @@ class WindowsProcessLookupTests(unittest.TestCase):
         result = json.loads(output)
         self.assertNotIn(IMAGE, str(result))
         self.assertIs(result["ok"], expected == 0)
+        if "--report-final-profile" not in args:
+            self.assertNotIn("profile_at_end", result)
         if expected:
             self.assertNotIn("candidates", result)
         else:
@@ -343,6 +345,71 @@ class WindowsProcessLookupTests(unittest.TestCase):
             "status": "missing-configuration", "service_sequence": 8, "configuration_sequence": None,
         })
         self.assertEqual((first["collector_interruptions"], second["collector_interruptions"]), (1, 0))
+
+    def test_final_profile_requires_pinned_archive_window_before_rendering(self):
+        flag = "--report-final-profile"
+        window = "--check-collector-window"
+        pin = ("--collector-config-sha256", CONFIG_PIN)
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            self.lookup(sysmon_trace(self.start), window, *pin, flag, expected=1)
+            self.trace.rename(self.trace.with_suffix(".evtx"))
+            self.trace = self.trace.with_suffix(".evtx")
+            for options in ((), (window,), pin):
+                self.lookup(b"synthetic archive", "--saved-evtx", *options, flag, expected=1)
+            self.lookup(b"synthetic archive", "--saved-evtx", window, *pin, flag, flag, expected=2)
+            render.assert_not_called()
+
+    def test_final_profile_without_launch_respects_the_selected_initial_pair_policy(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        args = (b"synthetic archive", "--saved-evtx", "--check-collector-window",
+                "--collector-config-sha256", CONFIG_PIN)
+        pair = configuration(1), collector_event(4, 2)
+        with patch("chameleon.windows_evtx.render_archive", return_value=sysmon_trace(*pair)) as render:
+            for options, version, policy, status, sequence in (
+                ((), 5, "sysmon-v2", "missing-configuration", None),
+                (("--accept-initial-collector-pair",), 6, "sysmon-v3", "matching", 1),
+            ):
+                with self.subTest(policy=policy):
+                    legacy = self.lookup(*args, *options)
+                    self.assertEqual(legacy["schema_version"], version)
+                    result = self.lookup(*args, *options, "--report-final-profile")
+                    self.assertEqual((result["schema_version"], result["collector_window"]), (7, policy))
+                    self.assertEqual(result["candidates"], [])
+                    self.assertEqual(result["profile_at_end"], {
+                        "status": status, "service_sequence": 2, "configuration_sequence": sequence,
+                    })
+            render.return_value = sysmon_trace(*pair, collector_event(4, 3))
+            restarted = self.lookup(*args, "--accept-initial-collector-pair", "--report-final-profile")
+            self.assertEqual(restarted["candidates"], [])
+            self.assertEqual(restarted["profile_at_end"], {
+                "status": "missing-configuration", "service_sequence": 3, "configuration_sequence": None,
+            })
+
+    def test_final_profile_tracks_restart_and_recovery_after_process_exit(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        args = ("--saved-evtx", "--check-collector-window", "--collector-config-sha256", CONFIG_PIN,
+                "--accept-initial-collector-pair", "--report-final-profile")
+        rows = configuration(1), collector_event(4, 2), self.start, sysmon_event(5, 8), collector_event(4, 9)
+        other = digest(b"private-other-config")
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            for tail, status, service, config in (
+                ((), "missing-configuration", 9, None),
+                ((configuration(10, "SHA256=" + other),), "different-configuration", 9, 10),
+                ((configuration(10),), "matching", 9, 10),
+                ((configuration(10), collector_event(255, 11)), "missing-service-start", None, None),
+            ):
+                with self.subTest(status=status):
+                    render.return_value = sysmon_trace(*rows, *tail)
+                    result = self.lookup(b"synthetic archive", *args)
+                    self.assertNotIn(other, json.dumps(result).lower())
+                    candidate, = result["candidates"]
+                    self.assertEqual(candidate["collector_interruptions"], 0)
+                    self.assertEqual(candidate["profile_at_start"], {
+                        "status": "matching", "service_sequence": 2, "configuration_sequence": 1,
+                    })
+                    self.assertEqual(result["profile_at_end"], {
+                        "status": status, "service_sequence": service, "configuration_sequence": config,
+                    })
 
     def test_profile_lookup_snapshots_each_start_independently_of_later_interruptions(self):
         self.trace = self.trace.with_suffix(".evtx")

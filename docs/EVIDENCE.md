@@ -177,6 +177,10 @@ For example, a configuration change between two overlapping launches can interru
 
 For a plan that allows the [initial installation pair](#check-an-initial-sysmon-installation), add `--accept-initial-collector-pair` alongside the configuration digest. Lookup then returns a version 6 receipt with `collector_window` set to `sysmon-v3`. It reports the same statuses and record numbers.
 
+To inspect a saved archive before the first trial or after a reboot, add `--report-final-profile` to a lookup with `--saved-evtx --check-collector-window --collector-config-sha256 $ConfigDigest`. Keep the initial pair option consistent with the study plan. The version 7 receipt identifies the selected policy in `collector_window`. Its top-level `profile_at_end` gives the status and record numbers at the end of the query, even when `candidates` is empty. An empty query still fails.
+
+For example, a launch can have a `matching` profile and exit before the service restarts. If the archive ends with that restart, `profile_at_end.status` is `missing-configuration`. Use `profile_at_start` and `collector_interruptions` to assess each launch. A successful lookup means the archive was inspected. It cannot establish current service health or authorize execution.
+
 The read-only lookup returns `candidates` in start-record order. Each contains the matching `root_process_guid`, PID, guest UTC start time, start record number, any recorded exit number and a list of registry record numbers. Multiple launches of the same image remain separate, including reused PIDs. Compare the candidates with the independent run record. Choose the matching GUID explicitly and determine each registry view and value name from the deployment. If attribution remains ambiguous, leave the export unassigned.
 
 `starts_without_sha256` counts starts without a usable SHA-256 field. Malformed or repeated SHA-256 entries fail lookup. An empty candidate list cannot establish that an application never ran. Lookup checks framing and identity. [Preview the selected process](#preview-a-windows-import) for operation-specific validation before import.

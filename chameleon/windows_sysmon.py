@@ -237,9 +237,13 @@ def validate_collector_pin(pin: object) -> None:
         raise EvidenceError("Expected a Sysmon collector window and pinned configuration SHA-256")
 
 
-def validate_profile_options(pin: str | None, check_window: bool, accept_initial_pair: bool) -> None:
+def validate_profile_options(
+    pin: str | None, check_window: bool, accept_initial_pair: bool, report_final_profile: bool = False,
+) -> None:
     if type(accept_initial_pair) is not bool or (accept_initial_pair and pin is None):
         raise EvidenceError("An initial Sysmon pair requires the pinned configuration")
+    if type(report_final_profile) is not bool or (report_final_profile and pin is None):
+        raise EvidenceError("A final Sysmon profile requires the pinned configuration")
     if pin is not None:
         if not check_window:
             raise EvidenceError("A Sysmon configuration check requires a collector window")
@@ -558,13 +562,13 @@ def find_processes(
     raw: bytes, *, computer: str, trace_sha256: str, application_sha256: str,
     invocation: dict[str, str] | None = None, rendered: bool = False,
     check_collector_window: bool = False, collector_config_sha256: str | None = None,
-    accept_initial_pair: bool = False,
+    accept_initial_pair: bool = False, report_final_profile: bool = False,
 ) -> dict[str, object]:
     """List matching starts without returning unrelated paths, arguments or record bodies."""
     validate_computer(computer)
     if type(check_collector_window) is not bool or (check_collector_window and rendered is not True):
         raise EvidenceError("Collector window checks require a rendered Windows archive")
-    validate_profile_options(collector_config_sha256, check_collector_window, accept_initial_pair)
+    validate_profile_options(collector_config_sha256, check_collector_window, accept_initial_pair, report_final_profile)
     if type(application_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", application_sha256):
         raise EvidenceError("Invalid Windows application digest")
     seen: set[str] = set()
@@ -625,4 +629,6 @@ def find_processes(
     result = {"source_records": count, "starts_without_sha256": missing, "candidates": candidates}
     if check_collector_window:
         result["collector_records"] = len(signals)
+    if report_final_profile:
+        result["profile_at_end"] = profile.snapshot()
     return result

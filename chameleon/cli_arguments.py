@@ -891,6 +891,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                         help="Check the recorded profile at each start with --saved-evtx --check-collector-window")
     lookup.add_argument("--accept-initial-collector-pair", action=_Once, nargs=0,
                         help="Check the initial installation pair with --collector-config-sha256")
+    lookup.add_argument("--report-final-profile", action=_Once, nargs=0,
+                        help="With --collector-config-sha256, show the recorded profile at the end of the saved query")
     windows = operations.add_parser(
         "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",
     )

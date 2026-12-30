@@ -148,7 +148,7 @@ def find_windows_processes(
     trace: Path, trace_sha256: str, computer: str, application: Path, application_sha256: str, *, archive: bool,
     invocation: tuple[Path, str] | None = None, include_registry_values: bool = False,
     check_collector_window: bool = False, collector_config_sha256: str | None = None,
-    accept_initial_pair: bool = False,
+    accept_initial_pair: bool = False, report_final_profile: bool = False,
 ) -> dict[str, object]:
     """Inspect a pinned acquisition before preparing the context for a specific process."""
     from .windows_application import inspect_application
@@ -160,7 +160,7 @@ def find_windows_processes(
         raise EvidenceError("Registry value query selection requires a saved EVTX archive")
     if type(check_collector_window) is not bool or (check_collector_window and not archive):
         raise EvidenceError("Collector window checks require a saved EVTX archive")
-    validate_profile_options(collector_config_sha256, check_collector_window, accept_initial_pair)
+    validate_profile_options(collector_config_sha256, check_collector_window, accept_initial_pair, report_final_profile)
     validate_computer(computer)
     check = inspect_application(application, sha256_pin=application_sha256)
     result = {
@@ -191,6 +191,9 @@ def find_windows_processes(
                               collector_window=INITIAL_PAIR_POLICY if accept_initial_pair else PROFILE_POLICY,
                               collector_config_sha256=collector_config_sha256)
                 result["limitations"].append("Recorded profile matches cannot establish active policy or delivery.")
+                if report_final_profile:
+                    result["schema_version"] = 7
+                    result["limitations"].append("The final profile describes only the end of this saved query.")
         elif include_registry_values:
             result.update(schema_version=3, archive_policy=EVTX_VALUE_POLICY)
         trace_sha256 = sha256(raw).hexdigest()
@@ -201,5 +204,5 @@ def find_windows_processes(
         raw, computer=computer, trace_sha256=trace_sha256, application_sha256=application_sha256,
         invocation=launch, rendered=archive, check_collector_window=check_collector_window,
         collector_config_sha256=collector_config_sha256,
-        accept_initial_pair=accept_initial_pair,
+        accept_initial_pair=accept_initial_pair, report_final_profile=report_final_profile,
     )
