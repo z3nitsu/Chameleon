@@ -387,6 +387,7 @@ class OwnedTransportChildTests(unittest.TestCase):
             raise TimeoutError
         self.assertEqual(self.spawn.call_args.kwargs["pass_fds"], (17,))
         self.assertEqual(self.spawn.call_args.kwargs["executable"], "/proc/self/exe")
+        self.assertEqual(self.spawn.call_args.args[0][:5], ("/proc/self/exe", "-I", "-S", "-B", "-c"))
         self.assertEqual(self.spawn.call_args.kwargs["env"], {})
         self.assertEqual(self.calls.mock_calls, [call.close(34), call.close(31), call.close(32),
                                                  call.child.wait(timeout=1.0), call.close(21), call.close(33)])

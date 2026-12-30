@@ -108,7 +108,7 @@ class QemuExecutableVersionTests(unittest.TestCase):
     def test_version_only_passes_only_exact_executable_and_gate_to_an_owned_child(self):
         self.assertIsNone(self.require())
         self.popen.assert_called_once_with(
-            ("python3", "-I", "-S", "-B", "-c", version._VERSION_SHIM, str(_PARENT), str(_UID), str(_GID),
+            ("/proc/self/exe", "-I", "-S", "-B", "-c", version._VERSION_SHIM, str(_PARENT), str(_UID), str(_GID),
              str(_EXECUTABLE_FD), str(_READER), _QEMU_EMULATOR),
             executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(_EXECUTABLE_FD, _READER),
             stdin=version.subprocess.DEVNULL, stdout=version.subprocess.PIPE, stderr=version.subprocess.DEVNULL,
@@ -211,7 +211,7 @@ class QemuExecutableVersionTests(unittest.TestCase):
 
         queries = (("--version", "-no-user-config"), ("-no-user-config", "-accel", "help"), ("-no-user-config", "-machine", "help"))
         for launch, query in zip(self.popen.call_args_list, queries, strict=True):
-            self.assertEqual(launch.args[0][:5], ("python3", "-I", "-S", "-B", "-c"))
+            self.assertEqual(launch.args[0][:5], ("/proc/self/exe", "-I", "-S", "-B", "-c"))
             self.assertEqual(launch.kwargs, {
                 "executable": "/proc/self/exe", "cwd": "/", "env": {}, "close_fds": True,
                 "pass_fds": (_EXECUTABLE_FD, _READER), "stdin": version.subprocess.DEVNULL,

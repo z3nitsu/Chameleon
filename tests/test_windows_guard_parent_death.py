@@ -40,9 +40,9 @@ def _pipe(stack):
 def _controller(guard, gate, ready, lifetime):
     with open("/proc/self/exe", "rb", buffering=0) as executable:
         args = (
-            "python3", "-I", "-S", "-B", "-c", guard,
+            "/proc/self/exe", "-I", "-S", "-B", "-c", guard,
             str(os.getpid()), str(os.getuid()), str(os.getgid()), str(executable.fileno()), str(gate.fileno()),
-            "16777216", "python3", "-I", "-S", "-B", "-c", _PROBE, str(ready.fileno()), str(lifetime.fileno()),
+            "16777216", "/proc/self/exe", "-I", "-S", "-B", "-c", _PROBE, str(ready.fileno()), str(lifetime.fileno()),
         )
         child = subprocess.Popen(
             args, executable="/proc/self/exe", cwd="/", env={}, stdin=subprocess.DEVNULL,

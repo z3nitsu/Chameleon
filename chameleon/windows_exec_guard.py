@@ -8,6 +8,7 @@ from threading import get_native_id
 
 from .controller import Budget, ContainmentRejected
 from .host_link_identity import PinnedNetworkNamespace
+from .qemu_exec_guard import _ISOLATED_PYTHON
 from .qemu_executable import PinnedQemuExecutable
 from .qemu_runtime import _MAX_NUMBER
 from .qemu_transport_preflight import _require_platform
@@ -165,7 +166,7 @@ def _spawn_guard(
     provider.recheck()
     budget.check()
     command = (
-        "python3", "-I", "-S", "-B", "-c", _GUARD,
+        *_ISOLATED_PYTHON, _GUARD,
         str(os.getpid()), str(uid), str(gid), str(executable.fd), str(release_fd), str(extent),
         executable.facts.path, *child.arguments,
     )

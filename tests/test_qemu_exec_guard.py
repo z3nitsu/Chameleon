@@ -64,7 +64,7 @@ class GuardedQemuSpawnTests(unittest.TestCase):
         self.popen.side_effect = dispatch
         self.assertIs(self._spawn(), child)
         self.popen.assert_called_once_with(
-            ("python3", "-I", "-S", "-B", "-c", guard._EXEC_SHIM,
+            ("/proc/self/exe", "-I", "-S", "-B", "-c", guard._EXEC_SHIM,
              str(_PARENT), str(_UID), str(_GID), str(_EXEC), str(_LIMIT), str(_RELEASE), str(_FIRMWARE), *_ARGV),
             executable="/proc/self/exe", cwd="/", env={}, close_fds=True,
             pass_fds=(_EXEC, *_INHERITED, _RELEASE, _FIRMWARE),
@@ -413,10 +413,10 @@ print("denied")
             self.assertEqual(os.write(writer, b"\x01"), 1)
             child = subprocess.run(
                 (
-                    "python3", "-I", "-S", "-B", "-c", guard._EXEC_SHIM,
+                    "/proc/self/exe", "-I", "-S", "-B", "-c", guard._EXEC_SHIM,
                     str(os.getpid()), str(os.getuid()), str(os.getgid()), str(executable), str(_LIMIT),
                     str(release_fd), str(firmware_fd),
-                    "python3", "-I", "-S", "-B", "-c", probe,
+                    "/proc/self/exe", "-I", "-S", "-B", "-c", probe,
                     str(firmware_fd), str(pinned.st_dev), str(pinned.st_ino), *args,
                 ),
                 executable="/proc/self/exe", cwd="/", env={}, close_fds=True,

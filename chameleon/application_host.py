@@ -17,7 +17,7 @@ from .application_vm import _sealed
 from .config import ConfigurationError
 from .controller import Budget
 from .host_link_identity import _open_directory, _read_entry, _require_procfs, pin_network_namespace
-from .qemu_exec_guard import require_qemu_guard_preflight
+from .qemu_exec_guard import _ISOLATED_PYTHON, require_qemu_guard_preflight
 from .qemu_executable import _native_abi, open_qemu_launch_executable
 from .qemu_executable_version import _controller_gid, require_qemu_executable_profile
 from .qemu_guard_identity import _require_no_launch_capabilities, require_current_qemu_guard_identity
@@ -67,7 +67,7 @@ def _guard() -> None:
         require_current_qemu_guard_identity(namespace, _budget())
     try:
         subprocess.run(
-            ("python3", "-I", "-S", "-B", "-c", _SECCOMP_PROBE),
+            (*_ISOLATED_PYTHON, _SECCOMP_PROBE),
             executable="/proc/self/exe", cwd="/", env={}, close_fds=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=5, check=True,

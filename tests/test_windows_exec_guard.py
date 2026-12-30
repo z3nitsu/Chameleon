@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from chameleon.controller import Budget, ContainmentRejected
 from chameleon.host_link_identity import _identity, _open_directory
+from chameleon.qemu_exec_guard import _ISOLATED_PYTHON
 from chameleon.qemu_executable import PinnedQemuExecutable, QemuExecutableFacts
 from chameleon.windows_exec_guard import _GUARD, _provider_for, _spawn_guard
 from chameleon.windows_installer import RestoredProfile
@@ -123,7 +124,7 @@ class WindowsGuardDispatchTests(unittest.TestCase):
                 result = _spawn_guard(self.plan, child, self.reader, self.network, self.budget)
                 self.assertIs(result, self.spawn.return_value)
                 command, = self.spawn.call_args.args
-                self.assertEqual(command[:6], ("python3", "-I", "-S", "-B", "-c", _GUARD))
+                self.assertEqual(command[:6], ("/proc/self/exe", "-I", "-S", "-B", "-c", _GUARD))
                 self.assertEqual(command[6:12], tuple(map(str, (os.getpid(), os.getuid(), os.getgid(),
                                                               child.executable.fd, self.reader, extent))))
                 self.assertEqual(command[12:], (child.executable.facts.path, *child.arguments))
@@ -152,6 +153,21 @@ class WindowsGuardDispatchTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0 and platform.machine() == "x86_64"
                      and os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private guard opt-in")
 class WindowsGuardExecTests(unittest.TestCase):
+    def test_empty_environment_resolves_the_controllers_python_installation(self):
+        script = """
+import ctypes, os, resource, signal, socket, sys
+assert sys.executable and os.path.samefile(sys.executable, "/proc/self/exe")
+assert os.path.samefile(sys.base_prefix, sys.argv[1])
+assert os.path.samefile(sys.base_exec_prefix, sys.argv[2])
+assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
+ctypes.CDLL("libseccomp.so.2")
+"""
+        subprocess.run(
+            (*_ISOLATED_PYTHON, script, sys.base_prefix, sys.base_exec_prefix),
+            executable="/proc/self/exe", cwd="/", env={}, close_fds=True,
+            stdin=subprocess.DEVNULL, timeout=6, check=True,
+        )
+
     def test_actual_dispatch_waits_and_refuses_eof_with_reused_tpm_control_slot(self):
         # No executable or guest files are supplied. Exercise the actual
         # startup handshake and abort both roles without ever allowing exec.
@@ -205,9 +221,9 @@ class WindowsGuardExecTests(unittest.TestCase):
             with os.fdopen(writer, "wb", buffering=0) as release:
                 release.write(token)
             result = subprocess.run(
-                ("python3", "-I", "-S", "-B", "-c", _GUARD, str(parent or os.getpid()), str(os.getuid()),
+                ("/proc/self/exe", "-I", "-S", "-B", "-c", _GUARD, str(parent or os.getpid()), str(os.getuid()),
                  str(os.getgid()), str(executable), str(reader), "16777216",
-                 "python3", "-I", "-S", "-B", "-c", _PROBE, str(executable), str(reader)),
+                 "/proc/self/exe", "-I", "-S", "-B", "-c", _PROBE, str(executable), str(reader)),
                 executable="/proc/self/exe", pass_fds=(executable, reader), cwd="/", env={},
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=6,
             )

@@ -47,7 +47,7 @@ class GuardReadinessTests(unittest.TestCase):
         self.resource.setrlimit.assert_not_called()
         self.assertEqual(self.run.call_count, 2)
         argv, = self.run.call_args.args
-        self.assertEqual(argv[:5], ("python3", "-I", "-S", "-B", "-c"))
+        self.assertEqual(argv[:5], ("/proc/self/exe", "-I", "-S", "-B", "-c"))
         options = self.run.call_args.kwargs
         self.assertEqual((options["executable"], options["cwd"], options["env"]), ("/proc/self/exe", "/", {}))
         self.assertTrue(options["close_fds"] and options["check"])

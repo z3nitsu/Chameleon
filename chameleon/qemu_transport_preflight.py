@@ -21,6 +21,7 @@ from .connected_qemu_runtime import _require_caller_pid_namespace, _thread_ids
 from .controller import Budget, ContainmentRejected, RunCancelled
 from .host_link_identity import PinnedNetworkNamespace, _descend, _identity, _open_directory, _read_entry, pin_network_namespace
 from .link_topology import LinkTopologyError
+from .qemu_exec_guard import _ISOLATED_PYTHON
 from .qemu_guard_identity import (
     QemuGuardIdentityError, _WAIT_SAME_THREAD, _require_apparmor, _require_guest_namespace,
     _require_no_launch_capabilities, read_qemu_guard_identity, require_current_qemu_guard_identity,
@@ -195,7 +196,7 @@ def _hold_child(
         inherited.callback(os.close, ready_writer)
         budget.check()
         child = subprocess.Popen(
-            ("python3", "-I", "-S", "-B", "-c", _CHILD, str(os.getpid()), str(uid), str(gid), str(slot),
+            (*_ISOLATED_PYTHON, _CHILD, str(os.getpid()), str(uid), str(gid), str(slot),
              "1" if threaded else "0"),
             executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(slot,),
             stdin=hold_reader, stdout=ready_writer, stderr=subprocess.DEVNULL,

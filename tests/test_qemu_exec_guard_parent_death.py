@@ -51,10 +51,10 @@ def _run_controller(shim, firmware, ready, lifetime):
         release = descriptors.enter_context(os.fdopen(release_writer, "wb", buffering=0))
         guarded = subprocess.Popen(
             (
-                "python3", "-I", "-S", "-B", "-c", shim,
+                "/proc/self/exe", "-I", "-S", "-B", "-c", shim,
                 str(os.getpid()), str(os.getuid()), str(os.getgid()), str(executable), "131072",
                 str(release_reader), str(directory),
-                "python3", "-I", "-S", "-B", "-c", _PROBE,
+                "/proc/self/exe", "-I", "-S", "-B", "-c", _PROBE,
                 str(ready.fileno()), str(lifetime.fileno()), str(pinned.st_dev), str(pinned.st_ino),
             ),
             executable="/proc/self/exe", cwd="/", env={}, close_fds=True,

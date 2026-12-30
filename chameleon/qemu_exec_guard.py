@@ -20,6 +20,11 @@ class QemuExecGuardError(PreflightError):
     """The guarded QEMU launch request is outside the reviewed provider scope."""
 
 
+# An empty environment has no PATH. Give CPython an absolute argv[0] so
+# it can locate the same installation and native extensions after exec.
+_ISOLATED_PYTHON = ("/proc/self/exe", "-I", "-S", "-B", "-c")
+
+
 # The descriptor numbers and the previously compiled argv are data arguments.
 _EXEC_SHIM = """\
 import os
@@ -193,7 +198,7 @@ def spawn_guarded_qemu(
 
     parent = os.getpid()
     command = (
-        "python3", "-I", "-S", "-B", "-c", _EXEC_SHIM,
+        *_ISOLATED_PYTHON, _EXEC_SHIM,
         str(parent), str(source_uid), str(gid), str(executable_fd), str(serial_limit_bytes), str(release_fd),
         str(firmware_fd), *argv,
     )

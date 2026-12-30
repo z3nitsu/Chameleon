@@ -15,6 +15,7 @@ from time import monotonic
 from typing import Literal
 
 from .controller import Budget
+from .qemu_exec_guard import _ISOLATED_PYTHON
 from .qemu_executable import PinnedQemuExecutable, QemuExecutableFacts, _native_abi
 from .qemu_runtime import _MAX_NUMBER
 from .qemu_stream_launch import QemuStreamLaunchError, _native_qemu_machine
@@ -185,7 +186,7 @@ def _probe(
             raise QemuExecutableVersionError("The owned QEMU probe gate overlaps a standard descriptor.")
         budget.check()
         child = subprocess.Popen(
-            ("python3", "-I", "-S", "-B", "-c", _VERSION_SHIM, str(os.getpid()), str(uid), str(gid),
+            (*_ISOLATED_PYTHON, _VERSION_SHIM, str(os.getpid()), str(uid), str(gid),
              str(executable_fd), str(reader), executable.facts.path, *selector),
             executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(executable_fd, reader),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
