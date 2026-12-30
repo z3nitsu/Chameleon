@@ -976,6 +976,7 @@ def main(argv: list[str] | None = None) -> int:
                         invocation=_optional_pin(args.windows_invocation),
                         include_registry_values=args.include_registry_values is True,
                         check_collector_window=args.check_collector_window is True,
+                        collector_config_sha256=args.collector_config_sha256,
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc

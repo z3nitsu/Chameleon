@@ -163,6 +163,18 @@ python -B -m chameleon evidence find-windows-processes saved.evtx --saved-evtx -
 
 The version 4 lookup receipt reports `collector_window` as `sysmon-v1`. Both [archive policies](#check-for-collector-interruptions-in-a-saved-archive) use this query. You can also request registry value writes. `collector_records` counts all service changes, configuration changes and errors in the query. Each candidate's `collector_interruptions` counts those during its lifetime, through the end of the query if its exit is missing. One record can affect multiple overlapping processes. Lookup keeps affected candidates visible. Planned import rejects any candidate with a nonzero count. Zero cannot establish uninterrupted coverage or a matching pre-launch configuration.
 
+For a study using `--require-collector-profile`, add `--collector-config-sha256 $ConfigDigest` to the lookup above. Use the configuration digest from the reviewed plan. The version 5 receipt reports `collector_window` as `sysmon-v2`. Each candidate's `profile_at_start` gives the status at its own launch and the service and configuration record numbers, when available. Use these numbers to review the saved log privately.
+
+| Status | Recorded before this launch |
+| --- | --- |
+| `missing-service-start` | No start was available after the latest service stop, unknown state or error. |
+| `missing-configuration` | The service started and no configuration change followed. |
+| `unverified-configuration` | The latest configuration lacked a single usable SHA-256. |
+| `different-configuration` | The latest configuration hash differed from the supplied digest. |
+| `matching` | The latest configuration after service start matched the supplied digest. |
+
+For example, a configuration change between two overlapping launches can interrupt the first process and give the second a different profile. Check both `profile_at_start.status` and `collector_interruptions`. The stricter import requires `matching` and zero interruptions. Neither result establishes complete observation.
+
 The read-only lookup returns `candidates` in start-record order. Each contains the matching `root_process_guid`, PID, guest UTC start time, start record number, any recorded exit number and a list of registry record numbers. Multiple launches of the same image remain separate, including reused PIDs. Compare the candidates with the independent run record. Choose the matching GUID explicitly and determine each registry view and value name from the deployment. If attribution remains ambiguous, leave the export unassigned.
 
 `starts_without_sha256` counts starts without a usable SHA-256 field. Malformed or repeated SHA-256 entries fail lookup. An empty candidate list cannot establish that an application never ran. Lookup checks framing and identity. [Preview the selected process](#preview-a-windows-import) for operation-specific validation before import.

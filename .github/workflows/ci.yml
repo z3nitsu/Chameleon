@@ -102,7 +102,7 @@ jobs:
         run: >-
           python -B -m unittest
           test_windows_observation_review test_windows_observation_study test_windows_comparison_identity
-          test_windows_invocation test_windows_source_link test_windows_study_collector test_windows_study_import
+          test_windows_invocation test_windows_source_link test_windows_process_lookup test_windows_study_collector test_windows_study_import
           test_windows_study_archives test_windows_collector_profile test_windows_observation_plan test_windows_study_trial
           test_windows_inspection_diagnosis test_windows_provider
           test_windows_inbound test_windows_sysmon test_windows_comparison test_windows_process_lookup

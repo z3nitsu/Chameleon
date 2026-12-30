@@ -16,6 +16,7 @@ from chameleon.windows_sysmon import parse_sysmon, select_process
 from chameleon.windows_bundle import preview_windows_import, select_saved_archive, select_windows_process
 from test_windows_application import pe_image
 from test_windows_bundle import digest
+from test_windows_collector_profile import PIN as CONFIG_PIN, configuration
 from test_windows_source_link import collector_event
 from test_windows_sysmon import GUID, IMAGE, line, sysmon_context, sysmon_event, sysmon_trace
 
@@ -295,6 +296,105 @@ class WindowsProcessLookupTests(unittest.TestCase):
         self.assertEqual((result["source_records"], result["collector_records"]), (10, 5))
         self.assertEqual([(row["root_process_guid"], row["exit_sequence"], row["collector_interruptions"])
                           for row in result["candidates"]], [(GUID, 11, 2), (SECOND, 12, 1), (third, None, 1)])
+
+    def test_profile_lookup_validates_archive_options_and_configuration_pin_before_rendering(self):
+        flag = "--collector-config-sha256"
+        window = "--check-collector-window"
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            for options in ((), (window,)):
+                self.lookup(sysmon_trace(self.start), *options, flag, CONFIG_PIN, expected=1)
+            self.trace.rename(self.trace.with_suffix(".evtx"))
+            self.trace = self.trace.with_suffix(".evtx")
+            archive = b"synthetic archive"
+            self.lookup(archive, "--saved-evtx", flag, CONFIG_PIN, expected=1)
+            args = ("--saved-evtx", window, flag)
+            for pin in ("", "private-invalid", CONFIG_PIN[:-1], CONFIG_PIN.upper(), "g" * 64):
+                with self.subTest(pin=pin):
+                    self.lookup(archive, *args, pin, expected=1)
+            self.lookup(archive, *args, CONFIG_PIN, flag, CONFIG_PIN, expected=2)
+            render.assert_not_called()
+
+    def test_profile_lookup_snapshots_each_start_independently_of_later_interruptions(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        archive = b"synthetic archive"
+        args = ("--saved-evtx", "--check-collector-window")
+        other_digest = digest(b"other collector configuration")
+        raw = sysmon_trace(
+            collector_event(4, 1), configuration(2, "SHA256=" + CONFIG_PIN.upper()), self.start,
+            configuration(8, "SHA256=" + other_digest),
+            sysmon_event(1, 9, ProcessGuid=SECOND, ProcessId="45", Hashes=self.hashes),
+            sysmon_event(5, 10), collector_event(255, 11), collector_event(4, 12),
+        )
+        with patch("chameleon.windows_evtx.render_archive", return_value=raw) as render:
+            result = self.lookup(archive, *args, "--collector-config-sha256", CONFIG_PIN)
+            render.assert_called_once_with(self.trace, sha256_pin=digest(archive), include_registry_values=False,
+                                           include_collector_events=True)
+            legacy = self.lookup(archive, *args)
+        self.assertNotIn(other_digest, json.dumps(result).lower())
+        self.assertNotIn("collector_config_sha256", legacy)
+        self.assertTrue(all("profile_at_start" not in row for row in legacy["candidates"]))
+        first, second = legacy["candidates"]
+        self.assertEqual((first["collector_interruptions"], second["collector_interruptions"]), (1, 2))
+        self.assertEqual(result["schema_version"], 5)
+        self.assertEqual(result["collector_window"], "sysmon-v2")
+        self.assertEqual(result["collector_config_sha256"], CONFIG_PIN)
+        self.assertEqual(result["limitations"][:-1], legacy["limitations"])
+        self.assertIn("active policy", result["limitations"][-1])
+        self.assertEqual(result.keys(), legacy.keys() | {"collector_config_sha256"})
+        self.assertEqual(result["candidates"], [
+            first | {"profile_at_start": {"status": "matching", "service_sequence": 1,
+                                          "configuration_sequence": 2}},
+            second | {"profile_at_start": {"status": "different-configuration", "service_sequence": 1,
+                                           "configuration_sequence": 8}},
+        ])
+
+    def test_profile_lookup_reports_missing_and_unverified_signals_without_reusing_a_match(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        args = ("--saved-evtx", "--check-collector-window", "--collector-config-sha256", CONFIG_PIN)
+        ready = (collector_event(4, 1), configuration(2))
+        stopped = collector_event(4, 3).replace(b"Started", b"Stopped")
+        cases = [
+            ((), "missing-service-start", None, None),
+            ((*ready, stopped), "missing-service-start", None, None),
+            ((*ready, collector_event(255, 3)), "missing-service-start", None, None),
+            ((*ready, collector_event(4, 3)), "missing-configuration", 3, None),
+        ]
+        for value in ("-", "SHA256=" + CONFIG_PIN[:-1], "SHA256=" + "g" * 64,
+                      "SHA256=" + CONFIG_PIN + ",MD5=private-extra"):
+            cases.append(((*ready, configuration(3, value)), "unverified-configuration", 1, 3))
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            for index, (rows, status, service, config) in enumerate(cases):
+                with self.subTest(case=index):
+                    render.return_value = sysmon_trace(*rows, self.start)
+                    candidate, = self.lookup(b"synthetic archive", *args)["candidates"]
+                    self.assertEqual(candidate["collector_interruptions"], 0)
+                    self.assertEqual(candidate["profile_at_start"], {
+                        "status": status, "service_sequence": service, "configuration_sequence": config,
+                    })
+
+    def test_matching_profile_reproduces_selection_with_invocation_and_value_query(self):
+        self.trace = self.trace.with_suffix(".evtx")
+        archive = b"synthetic archive"
+        raw = sysmon_trace(collector_event(4, 1), configuration(2), sysmon_event(1, 7, **self.fields),
+                           sysmon_event(5, 8), collector_event(255, 9))
+        with patch("chameleon.windows_evtx.render_archive", return_value=raw) as render:
+            result = self.lookup(archive, "--saved-evtx", "--check-collector-window", "--include-registry-values",
+                                 "--collector-config-sha256", CONFIG_PIN, *self.invocation())
+            candidate, = result["candidates"]
+            self.assertEqual(candidate["invocation_status"], "matching")
+            self.assertEqual(candidate["collector_interruptions"], 0)
+            context = line(sysmon_context(
+                archive, application_sha256=self.pin, source_format="sysmon-evtx", registry_value_names={},
+                root_process_guid=candidate["root_process_guid"], collector_window=result["collector_window"],
+                collector_config_sha256=result["collector_config_sha256"],
+            ))
+            selected = select_saved_archive(context, self.trace, context_sha256=digest(context))
+            self.assertEqual(selected.rendered_xml_sha256, result["rendered_xml_sha256"])
+            for key in ("service_sequence", "configuration_sequence"):
+                self.assertEqual(candidate["profile_at_start"][key], selected.collector_window[key])
+            for call in render.call_args_list:
+                self.assertIs(call.kwargs["include_registry_values"], True)
+                self.assertIs(call.kwargs["include_collector_events"], True)
 
     def test_collector_lookup_preserves_registry_and_invocation_checks(self):
         self.trace = self.trace.with_suffix(".evtx")

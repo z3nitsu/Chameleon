@@ -17,7 +17,7 @@ from .evidence_manifest import (
     EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _SHA256, _utc, canonical_json,
 )
 from .local_input import local_evidence_root, read_local_input
-from .windows_sysmon import COLLECTOR_POLICY, PROFILE_POLICY, CollectorWindow
+from .windows_sysmon import COLLECTOR_POLICY, PROFILE_POLICY, CollectorWindow, validate_collector_pin
 from .windows_trace import (
     EVTX_POLICY, EVTX_VALUE_POLICY, MAX_TRACE_BYTES, parse_windows_trace, read_windows_invocation, selected_record,
 )
@@ -77,9 +77,7 @@ def _context(
                 raise EvidenceError("Unsupported Windows archive collector window")
             fields = fields - {"collector_window"}
             if data["collector_window"] == PROFILE_POLICY:
-                pin = data.get("collector_config_sha256")
-                if type(pin) is not str or not _SHA256.fullmatch(pin):
-                    raise EvidenceError("Expected the pinned Sysmon configuration SHA-256")
+                validate_collector_pin(data.get("collector_config_sha256"), check_window=True)
                 fields = fields - {"collector_config_sha256"}
         if type(version) is not int or not (
             not archive and version == 1 and data.keys() == _CONTEXT_FIELDS

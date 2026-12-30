@@ -13,6 +13,7 @@ from xml.parsers import expat
 from .events import MAX_PID, ConnectionAttempt, Event, EventType, FileActivity, ProcessStart
 from .evidence_manifest import (
     MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS, SYSMON_COLLECTOR, WINDOWS_TRACE, EvidenceError,
+    _SHA256,
 )
 
 
@@ -230,6 +231,35 @@ def retained_attempt_fields(raw: bytes, event: Event, identity: tuple[str, str])
     return fields
 
 
+def validate_collector_pin(pin: object, *, check_window: bool) -> None:
+    if not check_window or type(pin) is not str or not _SHA256.fullmatch(pin):
+        raise EvidenceError("Expected a Sysmon collector window and pinned configuration SHA-256")
+
+
+@dataclass(slots=True)
+class _RecordedProfile:
+    """Latest collector observations in channel order, shared by lookup and selection."""
+
+    status: str = "missing-service-start"
+    service_sequence: int | None = None
+    configuration_sequence: int | None = None
+
+    def observe(self, kind: int, sequence: int, fields: dict[str, str], pin: str) -> None:
+        # Every service transition or error invalidates earlier configuration evidence.
+        if kind != 16:
+            started = kind == 4 and fields["State"] == "Started"
+            self.service_sequence = sequence if started else None
+            self.configuration_sequence = None
+            self.status = "missing-configuration" if started else "missing-service-start"
+        elif self.service_sequence is not None:
+            self.configuration_sequence = sequence
+            digest = fields["ConfigurationFileHash"].lower()
+            if not re.fullmatch("sha256=[0-9a-f]{64}", digest):
+                self.status = "unverified-configuration"
+            else:
+                self.status = "matching" if digest == "sha256=" + pin else "different-configuration"
+
+
 @dataclass(slots=True)
 class CollectorWindow:
     """Record boundaries use channel sequence numbers, independent of the guest clock."""
@@ -238,27 +268,21 @@ class CollectorWindow:
     exit_sequence: int | None = None
     outside_records: int = 0
     collector_config_sha256: str | None = None
-    service_sequence: int | None = None
-    configuration_sequence: int | None = None
+    profile: _RecordedProfile = field(default_factory=_RecordedProfile, init=False)
+
+    def __post_init__(self) -> None:
+        if self.collector_config_sha256 is not None:
+            validate_collector_pin(self.collector_config_sha256, check_window=True)
 
     def observe(self, kind: int, sequence: int, fields: dict[str, str]) -> None:
         if self.start_sequence is not None and self.exit_sequence is None:
             raise EvidenceError(f"Sysmon collector change or error during the selected process at record {sequence}")
         self.outside_records += 1
-        if self.collector_config_sha256 is None or self.exit_sequence is not None:
-            return
-        # A restart or error invalidates the previous configuration. Never search
-        # backwards past a more recent change to find a matching profile.
-        self.configuration_sequence = None
-        if kind == 16:
-            digest = fields["ConfigurationFileHash"]
-            if self.service_sequence is not None and digest.lower() == "sha256=" + self.collector_config_sha256:
-                self.configuration_sequence = sequence
-        else:
-            self.service_sequence = sequence if kind == 4 and fields["State"] == "Started" else None
+        if self.collector_config_sha256 is not None and self.exit_sequence is None:
+            self.profile.observe(kind, sequence, fields, self.collector_config_sha256)
 
     def start(self, sequence: int) -> None:
-        if self.collector_config_sha256 is not None and self.configuration_sequence is None:
+        if self.collector_config_sha256 is not None and self.profile.status != "matching":
             raise EvidenceError("Missing Sysmon service start and matching configuration before the selected process")
         self.start_sequence = sequence
 
@@ -269,7 +293,8 @@ class CollectorWindow:
         }
         if self.collector_config_sha256 is not None:
             result.update(policy=PROFILE_POLICY, collector_config_sha256=self.collector_config_sha256,
-                          service_sequence=self.service_sequence, configuration_sequence=self.configuration_sequence)
+                          service_sequence=self.profile.service_sequence,
+                          configuration_sequence=self.profile.configuration_sequence)
         return result
 
 
@@ -502,18 +527,21 @@ class _Candidate:
 def find_processes(
     raw: bytes, *, computer: str, trace_sha256: str, application_sha256: str,
     invocation: dict[str, str] | None = None, rendered: bool = False,
-    check_collector_window: bool = False,
+    check_collector_window: bool = False, collector_config_sha256: str | None = None,
 ) -> dict[str, object]:
     """List matching starts without returning unrelated paths, arguments or record bodies."""
     validate_computer(computer)
     if type(check_collector_window) is not bool or (check_collector_window and rendered is not True):
         raise EvidenceError("Collector window checks require a rendered Windows archive")
+    if collector_config_sha256 is not None:
+        validate_collector_pin(collector_config_sha256, check_window=check_collector_window)
     if type(application_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", application_sha256):
         raise EvidenceError("Invalid Windows application digest")
     seen: set[str] = set()
     matches: dict[str, _Candidate] = {}
     launches: dict[str, dict[str, object]] = {}
     images: dict[str, str] = {}
+    profile = _RecordedProfile()
     missing = 0
 
     def observe(record: _Record) -> None:
@@ -534,6 +562,8 @@ def find_processes(
                         "invocation_status": _invocation_status(fields, invocation),
                         ref: {"offset": record.offset, "length": record.length},
                     }
+                if collector_config_sha256 is not None:
+                    launches.setdefault(process, {})["profile_at_start"] = asdict(profile)
         elif process in matches:
             match = matches[process]
             if match.exit_sequence is not None or match.pid != record.pid or fields["Image"] != images[process]:
@@ -546,8 +576,10 @@ def find_processes(
 
     signals: list[int] = []
 
-    def signal(_kind: int, sequence: int, _fields: dict[str, str]) -> None:
+    def signal(kind: int, sequence: int, fields: dict[str, str]) -> None:
         signals.append(sequence)
+        if collector_config_sha256 is not None:
+            profile.observe(kind, sequence, fields, collector_config_sha256)
 
     count = _walk(raw, computer, trace_sha256, observe, collector=signal if check_collector_window else None)
     if not count:
