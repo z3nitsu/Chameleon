@@ -21,6 +21,7 @@ from .qemu_transport_preflight import _require_controller_apparmor, _require_pla
 from .windows_deployment import require_operator
 from .windows_exec_guard import _provider_for, _spawn_guard
 from .windows_inspection_capacity import InspectionCapacity, InspectionResources
+from .windows_inspection_channels import require_provider_profiles
 from .windows_inspection_threads import InspectionThreads, require_inspection_groups
 from .windows_installer_files import _check_budget
 from .windows_paused_inspection import (
@@ -44,8 +45,10 @@ class LinuxInspectionPolicy:
     def __post_init__(self) -> None:
         _require(type(self.capacity) is InspectionCapacity and type(self.namespace) is NetworkNamespaceIdentity)
         _require(type(self.provider_sha256) is str and _SHA256.fullmatch(self.provider_sha256) is not None)
-        for label in (self.controller_profile, self.qemu_profile, self.swtpm_profile):
-            _require(type(label) is str and _APPARMOR_NAME.fullmatch(label) is not None)
+        providers = self.qemu_profile, self.swtpm_profile
+        require_provider_profiles(providers)
+        _require(type(self.controller_profile) is str and _APPARMOR_NAME.fullmatch(self.controller_profile) is not None
+                 and self.controller_profile not in providers)
 
 
 def _check_process(

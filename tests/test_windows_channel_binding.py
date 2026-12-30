@@ -59,6 +59,14 @@ class WindowsChannelBindingTests(unittest.TestCase):
                 syscall.return_value.assert_called_once()
             self.assertEqual(set(os.listdir("/proc/self/fd")), initial)
 
+    def test_invalid_provider_labels_block_live_channel_inspection(self):
+        with self.hold() as held, patch.object(_Child, "hold") as child:
+            for profiles in (("chameleon-a", "chameleon-a"), ("unconfined", "chameleon-b"),
+                             ("chameleon-a", "chameleon-*"), ("chameleon-a",), ["chameleon-a", "chameleon-b"]):
+                with self.subTest(profiles=profiles), self.assertRaises(ContainmentRejected):
+                    inspect_windows_channels(**(held | {"verify_threads": True, "profiles": profiles}))
+            child.assert_not_called()
+
     def test_missing_kernel_observation_blocks_claim(self):
         case = paused.WindowsPausedInspectionTests()
         self.addCleanup(case.doCleanups)

@@ -128,6 +128,15 @@ class LinuxHostTests(unittest.TestCase):
         self.checks.preflight.assert_not_called()
         self.checks.verify_retired.assert_not_called()
 
+    def test_controller_and_both_providers_require_distinct_profiles(self):
+        for changes in (
+            {"qemu_profile": self.policy.controller_profile},
+            {"swtpm_profile": self.policy.controller_profile},
+            {"swtpm_profile": self.policy.qemu_profile},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ContainmentRejected):
+                replace(self.policy, **changes)
+
     def test_handoffs_reject_reordered_children_wrong_identity_and_unconfirmed_retirement(self):
         self.subject.preflight(self.plan, self.budget)
         for spec in (self.plan.qemu, replace(self.plan.tpm)):

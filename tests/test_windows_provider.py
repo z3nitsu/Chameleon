@@ -177,6 +177,21 @@ class WindowsProviderTests(unittest.TestCase):
         self.assertFalse(list(case.journal.iterdir()))
         self.assertEqual(case.host.starts, [])
 
+    def test_profile_collision_precedes_channel_observation_and_restore_claim(self):
+        case = paused.WindowsPausedInspectionTests()
+        self.addCleanup(case.doCleanups)
+        case.prepare()
+        case.host.kind = "supervised"
+        ns = self.enterContext(pin_network_namespace()).identity
+        with patch(INVENTORY), patch(PEERS) as pairs, self.assertRaises(ContainmentRejected):
+            case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns,
+                         profiles=("chameleon-shared", "chameleon-shared"))
+        pairs.assert_not_called()
+        self.assertFalse(case.active.exists())
+        self.assertFalse(list(case.journal.iterdir()))
+        self.assertEqual(case.host.starts, [])
+        self.assert_released()
+
     def test_trial_binding_precedes_consumption_and_survives_preflight_refusal(self):
         from chameleon.config import ConfigurationError
         from test_windows_study_trial import FIRST, SECOND, WindowsStudyTrialTests

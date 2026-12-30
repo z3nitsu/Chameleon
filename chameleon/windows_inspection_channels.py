@@ -15,6 +15,7 @@ from .host_link_identity import PinnedNetworkNamespace, _identity, _open_directo
 from .link_topology import LinkTopologyError
 from .qemu_console_attachment import _FD_NAME
 from .qemu_guard_identity import _WAIT_SAME_THREAD, _require_guest_namespace
+from .qemu_native_launcher import _APPARMOR_NAME
 from .qemu_runtime import _MAX_NUMBER, _MAX_STAT, _start_ticks
 from .qemu_stream_attachment import _adopt_sample, _require_process_anchor, _require_same_file, _socket_inode
 from .qemu_transport_preflight import _syscall
@@ -32,6 +33,13 @@ _MAX_SLOTS = 512
 def _require(condition: bool) -> None:
     if not condition:
         raise ContainmentRejected(_ERROR)
+
+
+def require_provider_profiles(profiles: tuple[str, str]) -> None:
+    """Require separate enforcing targets for the emulator and TPM."""
+    _require(type(profiles) is tuple and len(profiles) == 2
+             and all(type(label) is str and _APPARMOR_NAME.fullmatch(label) for label in profiles)
+             and profiles[0] != profiles[1])
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +66,8 @@ class OriginalChannels:
         profiles: tuple[str, str] | None = None,
     ) -> "OriginalChannels":
         """Pin both pairs before either child can inherit an endpoint."""
+        if profiles is not None:
+            require_provider_profiles(profiles)
         try:
             return cls(namespace, *(
                 inspect_unix_stream_pair(a, b, namespace=namespace, budget=budget, operator_authorized=operator_authorized)
@@ -170,8 +180,9 @@ def inspect_windows_channels(
     _check_budget(budget)
     _require(operator_authorized is True and _native_abi() and type(namespace) is PinnedNetworkNamespace)
     _require(type(verify_threads) is bool)
-    _require(profiles is None or (verify_threads and type(profiles) is tuple and len(profiles) == 2
-                                  and all(type(label) is str and label for label in profiles)))
+    if profiles is not None:
+        _require(verify_threads)
+        require_provider_profiles(profiles)
     qemu_label, tpm_label = profiles or (None, None)
     _require(isinstance(controller, socket.socket) and controller.family == socket.AF_UNIX)
     _require(all(type(pid) is int and 1 < pid <= _MAX_NUMBER for pid in (qemu_pid, tpm_pid)) and qemu_pid != tpm_pid)
