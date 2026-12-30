@@ -186,6 +186,8 @@ def check_planned_import(
         raise EvidenceError("A planned Windows archive import requires the Sysmon collector window")
     condition = trial_condition(plan, run.experiment_id)
     inputs = plan["inputs"]
+    if "collector_config_sha256" in data and data["collector_config_sha256"] != inputs["collector_config_sha256"]:
+        raise EvidenceError("Sysmon configuration differs from the Windows study plan")
     if (
         data["lab"] != plan["lab"] or run.to_dict()["world_sha256"] != plan["world_sha256"]
         or application[1] != inputs["application_sha256"] or invocation[1] != inputs[condition + "_invocation_sha256"]

@@ -79,6 +79,7 @@ def review_study(
     cohorts = {}
     selections = {}
     archive_digests = set()
+    collector_policies = set()
     remaining = MAX_REPORT_BYTES
     for condition, group, invocation in (("control", pins.baseline, control), ("changed", pins.candidate, changed)):
         counts = dict.fromkeys(_OPERATIONS, 0)
@@ -97,6 +98,14 @@ def review_study(
                 raise EvidenceError("Keep the same computer, image, directory and command quoting across the study")
             remaining -= len(canonical_json(trial.receipt))
             if trial.selection is not None:
+                window = trial.selection["collector_window"]
+                collector_policies.add(window["policy"])
+                if len(collector_policies) != 1:
+                    raise EvidenceError("Use the same Sysmon collector window policy for every trial")
+                if "collector_config_sha256" in window and (
+                    plan is None or window["collector_config_sha256"] != plan["inputs"]["collector_config_sha256"]
+                ):
+                    raise EvidenceError("Sysmon configuration differs from the Windows study plan")
                 digest = trial.selection["source_trace_sha256"]
                 if digest in archive_digests:
                     raise EvidenceError("Each planned Windows trial requires a distinct archive")

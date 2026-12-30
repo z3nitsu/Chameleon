@@ -161,7 +161,7 @@ python -B -m chameleon evidence find-windows-processes saved.evtx --saved-evtx -
   --windows-application $Application $ApplicationDigest
 ```
 
-The version 4 receipt reports `collector_window` as `sysmon-v1`. Use that value in the archive context. You can also request registry value writes. `collector_records` counts all service changes, configuration changes and errors in the query. Each candidate's `collector_interruptions` counts those during its lifetime, through the end of the query if its exit is missing. One record can affect multiple overlapping processes. Lookup keeps affected candidates visible. Planned import rejects any candidate with a nonzero count. Zero cannot establish uninterrupted coverage.
+The version 4 lookup receipt reports `collector_window` as `sysmon-v1`. Both [archive policies](#check-for-collector-interruptions-in-a-saved-archive) use this query. You can also request registry value writes. `collector_records` counts all service changes, configuration changes and errors in the query. Each candidate's `collector_interruptions` counts those during its lifetime, through the end of the query if its exit is missing. One record can affect multiple overlapping processes. Lookup keeps affected candidates visible. Planned import rejects any candidate with a nonzero count. Zero cannot establish uninterrupted coverage or a matching pre-launch configuration.
 
 The read-only lookup returns `candidates` in start-record order. Each contains the matching `root_process_guid`, PID, guest UTC start time, start record number, any recorded exit number and a list of registry record numbers. Multiple launches of the same image remain separate, including reused PIDs. Compare the candidates with the independent run record. Choose the matching GUID explicitly and determine each registry view and value name from the deployment. If attribution remains ambiguous, leave the export unassigned.
 
@@ -374,7 +374,7 @@ The comparison and plan alone leave collector windows unverified. On an isolated
 --trial-evtx "$CHANGED_1" d1.json "$D1_CONTEXT_SHA256" d1.evtx "$D1_RENDERED_SHA256"
 ```
 
-Supply each planned ID once, in any order. Each trial requires a distinct binary archive and rendering. The original contexts must request the [collector window check](#check-for-collector-interruptions-in-a-saved-archive). Review renders one archive at a time, checks the full query digest and reproduces both sealed artifacts. A mismatch or a recorded collector interruption during the selected lifetime fails the entire review. For earlier contexts without the window policy, use individual source verification.
+Supply each planned ID once, in any order. Each trial requires a distinct binary archive and rendering. Use the same [collector window policy](#check-for-collector-interruptions-in-a-saved-archive) for every trial. Review renders one archive at a time, checks the full query digest and reproduces both sealed artifacts. A mismatch or a recorded collector interruption during the selected lifetime fails the entire review. For earlier contexts without the window policy, use individual source verification.
 
 The version 3 receipt adds `archive_selections` keyed by trial ID. Each entry gives the source digests, selection counts and `collector_window`. A missing exit leaves the interval open through the last queried record and the exit operation missing. Distinct digests cannot prove independent restores or collection without gaps. Check `profile_status` separately.
 
@@ -430,6 +430,14 @@ For a [planned study](#plan-a-windows-observation-study), add `"collector_window
 Chameleon checks the provider, channel, computer and record order before process selection. A collector event after the selected start and before its exit blocks preview and import. Without an exit, the check runs through the last queried record. Retain an interrupted archive privately for investigation. A restart, even with unchanged rules, may leave a gap.
 
 On success `selection.collector_window` gives the policy, start and exit record numbers and the count of collector events outside that interval. A missing exit is `null`. The rendered digest and source count cover all returned records. The sealed trace retains only the selected process. Keep the original context, archive and receipt for later verification. A clean interval cannot establish delivery of every event or the active configuration. XML-only imports cannot perform this archive check.
+
+#### Check the recorded configuration before launch
+
+For a study that requires a recorded service start and configuration change, set `"collector_window": "sysmon-v2"` in the original EVTX context. Add `collector_config_sha256` with the lowercase SHA-256 of the independently reviewed XML file. Pin the context before import. Planned preview, import and archive review require this digest to match the study plan. Use the same registry selection as during process lookup.
+
+In channel record order, event 4 must report `Started`, then event 16 must report the expected `ConfigurationFileHash` as a single `SHA256=<hex>` value before the selected process starts. Only the most recent configuration counts. A service change or error clears the previous observations. A new start and matching configuration are then required. Both policies reject interruptions during the process. See the [Sysmon event definitions](https://github.com/microsoft/SysmonCommon/blob/main/manifest.xml).
+
+The receipt adds `service_sequence`, `configuration_sequence` and `collector_config_sha256`. Use the two record IDs to inspect the original archive. A truncated log, missing hash or different record order can prevent verification even when the service ran. Preserve the failed source. Replaying an older `sysmon-v1` context checks interruptions only. Neither policy verifies the running binary, proves complete delivery or upgrades partial coverage.
 
 ### Reproduce a Windows selection
 

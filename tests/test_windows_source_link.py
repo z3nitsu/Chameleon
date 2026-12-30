@@ -26,7 +26,7 @@ def collector_event(kind, sequence):
     return sysmon_event(kind, sequence, ProcessId=None, ProcessGuid=None, Image=None, **fields[kind])
 
 
-class WindowsSourceLinkTests(unittest.TestCase):
+class WindowsSourceLinkCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-link-"))).resolve()
         self.context = self.root / "private-context"
@@ -88,6 +88,8 @@ class WindowsSourceLinkTests(unittest.TestCase):
         self.assertEqual(self.xml[offset:offset + length], EvidenceBundle.open(self.root, RUN).inspect(event.raw_ref))
         self.invoke(*self.pinned, *link, "--sequence", "9", expected=1)
 
+
+class WindowsSourceLinkTests(WindowsSourceLinkCase):
     def test_xml_and_application_can_be_checked_together(self):
         link = self.prepare(self.xml)
         exe = self.root / "private-input.exe"

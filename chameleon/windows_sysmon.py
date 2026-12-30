@@ -18,12 +18,14 @@ from .evidence_manifest import (
 
 _NAMESPACE = "http://schemas.microsoft.com/win/2004/08/events/event"
 COLLECTOR_POLICY = "sysmon-v1"
+PROFILE_POLICY = "sysmon-v2"
 _COLLECTOR_FIELDS = {
     4: {"UtcTime", "State", "Version", "SchemaVersion"},
     16: {"UtcTime", "Configuration", "ConfigurationFileHash"},
     255: {"UtcTime", "ID", "Description"},
 }
 COLLECTOR_EVENT_IDS = tuple(_COLLECTOR_FIELDS)
+_CollectorVisitor = Callable[[int, int, dict[str, str]], None]
 _PROVIDER = "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
 _GUID = re.compile(r"\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}")
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}")
@@ -235,18 +237,47 @@ class CollectorWindow:
     start_sequence: int | None = None
     exit_sequence: int | None = None
     outside_records: int = 0
+    collector_config_sha256: str | None = None
+    service_sequence: int | None = None
+    configuration_sequence: int | None = None
 
-    def observe(self, sequence: int) -> None:
+    def observe(self, kind: int, sequence: int, fields: dict[str, str]) -> None:
         if self.start_sequence is not None and self.exit_sequence is None:
             raise EvidenceError(f"Sysmon collector change or error during the selected process at record {sequence}")
         self.outside_records += 1
+        if self.collector_config_sha256 is None or self.exit_sequence is not None:
+            return
+        # A restart or error invalidates the previous configuration. Never search
+        # backwards past a more recent change to find a matching profile.
+        self.configuration_sequence = None
+        if kind == 16:
+            digest = fields["ConfigurationFileHash"]
+            if self.service_sequence is not None and digest.lower() == "sha256=" + self.collector_config_sha256:
+                self.configuration_sequence = sequence
+        else:
+            self.service_sequence = sequence if kind == 4 and fields["State"] == "Started" else None
+
+    def start(self, sequence: int) -> None:
+        if self.collector_config_sha256 is not None and self.configuration_sequence is None:
+            raise EvidenceError("Missing Sysmon service start and matching configuration before the selected process")
+        self.start_sequence = sequence
+
+    def receipt(self) -> dict[str, object]:
+        result: dict[str, object] = {
+            "policy": COLLECTOR_POLICY, "start_sequence": self.start_sequence,
+            "exit_sequence": self.exit_sequence, "outside_records": self.outside_records,
+        }
+        if self.collector_config_sha256 is not None:
+            result.update(policy=PROFILE_POLICY, collector_config_sha256=self.collector_config_sha256,
+                          service_sequence=self.service_sequence, configuration_sequence=self.configuration_sequence)
+        return result
 
 
 def select_process(
     raw: bytes, context: dict, *, window: CollectorWindow | None = None,
 ) -> tuple[bytes, dict[int, tuple[int, int]], int]:
     """Keep the exact selected elements and their coordinates in the pinned source."""
-    if window is not None and window != CollectorWindow():
+    if window is not None and window != CollectorWindow(collector_config_sha256=window.collector_config_sha256):
         raise EvidenceError("Use a new collector window for each Windows selection")
     events, total = _parse(raw, context, mixed=True, window=window)
     ranges = {event.source_sequence: (event.raw_ref.offset, event.raw_ref.length) for event in events}
@@ -309,7 +340,7 @@ class _Record:
 
 def _walk(
     raw: bytes, computer: str, trace_sha256: str, visit: Callable[[_Record], None],
-    *, collector: Callable[[int], None] | None = None,
+    *, collector: _CollectorVisitor | None = None,
 ) -> int:
     """Apply bounds, provider and record ordering checks to every input record."""
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_WINDOWS_TRACE_BYTES:
@@ -320,7 +351,7 @@ def _walk(
 
 
 def _walk_xml(
-    raw: bytes, computer: str, visit: Callable[[_Record], None], *, collector: Callable[[int], None] | None = None,
+    raw: bytes, computer: str, visit: Callable[[_Record], None], *, collector: _CollectorVisitor | None = None,
 ) -> int:
     # No declarations, entity definitions, processing instructions or alternate encodings.
     if any(token in raw for token in (b"\0", b"<!", b"<?")):
@@ -384,7 +415,7 @@ def _walk_xml(
             if fields.keys() != _COLLECTOR_FIELDS[kind]:
                 raise ValueError
             datetime.fromisoformat(fields["UtcTime"])
-            collector(sequence)
+            collector(kind, sequence, fields)
             records += 1
             return
         pid = _number(fields["ProcessId"])
@@ -448,7 +479,7 @@ def _parse(
 
         if window is not None:
             if kind == 1:
-                window.start_sequence = sequence
+                window.start(sequence)
             elif kind == 5:
                 window.exit_sequence = sequence
 
@@ -514,7 +545,11 @@ def find_processes(
         seen.add(process)
 
     signals: list[int] = []
-    count = _walk(raw, computer, trace_sha256, observe, collector=signals.append if check_collector_window else None)
+
+    def signal(_kind: int, sequence: int, _fields: dict[str, str]) -> None:
+        signals.append(sequence)
+
+    count = _walk(raw, computer, trace_sha256, observe, collector=signal if check_collector_window else None)
     if not count:
         raise EvidenceError("No Sysmon records to inspect")
     candidates = []

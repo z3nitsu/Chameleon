@@ -2,7 +2,7 @@
 """Seal offline Windows observations and reproduce their claims from the original bytes."""
 
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -17,7 +17,7 @@ from .evidence_manifest import (
     EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _SHA256, _utc, canonical_json,
 )
 from .local_input import local_evidence_root, read_local_input
-from .windows_sysmon import COLLECTOR_POLICY, CollectorWindow
+from .windows_sysmon import COLLECTOR_POLICY, PROFILE_POLICY, CollectorWindow
 from .windows_trace import (
     EVTX_POLICY, EVTX_VALUE_POLICY, MAX_TRACE_BYTES, parse_windows_trace, read_windows_invocation, selected_record,
 )
@@ -73,9 +73,14 @@ def _context(
         version = data.get("schema_version")
         fields = data.keys()
         if "collector_window" in fields:
-            if not archive or data["collector_window"] != COLLECTOR_POLICY:
+            if not archive or data["collector_window"] not in (COLLECTOR_POLICY, PROFILE_POLICY):
                 raise EvidenceError("Unsupported Windows archive collector window")
             fields = fields - {"collector_window"}
+            if data["collector_window"] == PROFILE_POLICY:
+                pin = data.get("collector_config_sha256")
+                if type(pin) is not str or not _SHA256.fullmatch(pin):
+                    raise EvidenceError("Expected the pinned Sysmon configuration SHA-256")
+                fields = fields - {"collector_config_sha256"}
         if type(version) is not int or not (
             not archive and version == 1 and data.keys() == _CONTEXT_FIELDS
             or version == 2 and fields in (_SYSMON_FIELDS, _SYSMON_FIELDS | {"registry_value_names"})
@@ -255,13 +260,15 @@ def _selection(data: dict, trace: bytes, context_sha256: str) -> ProcessSelectio
     rendered = sha256(trace).hexdigest() if data["source_format"] == "sysmon-evtx" else None
     xml_context = data | {"source_format": "sysmon-xml", "trace_sha256": rendered or data["trace_sha256"]}
     # Query policy belongs to the pinned source. The sealed projection contains process records only.
-    window = CollectorWindow() if xml_context.pop("collector_window", None) is not None else None
+    window = None
+    if xml_context.pop("collector_window", None) is not None:
+        window = CollectorWindow(collector_config_sha256=xml_context.pop("collector_config_sha256", None))
     selected, ranges, total = select_process(trace, xml_context, window=window)
     derived = canonical_json(xml_context | {"trace_sha256": sha256(selected).hexdigest()})
     return ProcessSelection(
         derived, selected, ranges, total, context_sha256, data["trace_sha256"], rendered,
         include_registry_values=rendered is not None and "registry_value_names" in data,
-        collector_window={"policy": COLLECTOR_POLICY, **asdict(window)} if window is not None else None,
+        collector_window=window.receipt() if window is not None else None,
     )
 
 

@@ -15,6 +15,7 @@ from chameleon.evidence_manifest import canonical_json
 from chameleon.research_api import ResearchAPI
 from chameleon.windows_bundle import import_windows_trace, select_saved_archive
 from test_windows_bundle import digest
+from test_windows_collector_profile import configuration
 from test_windows_observation import SID
 from test_windows_observation_study import CHANGE, FIRST, SECOND, SID_PIN, study_inputs, study_receipt
 from test_windows_source_link import collector_event
@@ -22,7 +23,7 @@ from test_windows_trace import line
 
 
 class WindowsStudyArchiveTests(unittest.TestCase):
-    def prepare(self, *, missing_exit=False):
+    def prepare(self, *, missing_exit=False, profile=False):
         root = self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-study-"))).resolve()
         receipt = study_receipt()
         plan = root / "private-plan.json"
@@ -57,6 +58,15 @@ class WindowsStudyArchiveTests(unittest.TestCase):
                 self.signal = collector_event(255, 10).replace(b"LAB.example", data["computer"].encode())
                 if not missing_exit:
                     trace = trace.replace(b"</Events>", self.signal + b"</Events>")
+            if profile:
+                pin = receipt["plan"]["inputs"]["collector_config_sha256"]
+                data.update(collector_window="sysmon-v2", collector_config_sha256=pin)
+                # Leave space for the two collector records in the same channel.
+                trace = trace.replace(b"<EventRecordID>", b"<EventRecordID>2")
+                data["registry_views"] = {"2" + key: view for key, view in data["registry_views"].items()}
+                prefix = collector_event(4, 1) + configuration(2, "SHA256=" + pin)
+                prefix = prefix.replace(b"LAB.example", data["computer"].encode())
+                trace = trace.replace(b"<Events>", b"<Events>" + prefix)
             self.xml[archive] = trace
             context.write_bytes(line(data))
             pin = digest(context.read_bytes())
@@ -116,6 +126,28 @@ class WindowsStudyArchiveTests(unittest.TestCase):
             self.assertIs(call.kwargs["include_collector_events"], True)
             self.assertIs(call.kwargs["include_registry_values"], CHANGE in call.args[0].name)
         self.assertEqual(self.review(*self.rows.values(), success=True), result)
+
+    def test_archives_must_use_one_policy_and_the_planned_profile(self):
+        self.prepare(profile=True)
+        result = self.review(*self.rows.values(), success=True)
+        self.assertEqual(result["archive_selections"], self.selections)
+        self.assertEqual(result["evidence_status"], "partial")
+        row = self.rows[CHANGE]
+        context, archive = Path(row[2]), Path(row[4])
+        data = json.loads(context.read_bytes())
+        legacy = data | {"collector_window": "sysmon-v1"}
+        del legacy["collector_config_sha256"]
+        context.write_bytes(line(legacy))
+        row[3] = digest(context.read_bytes())
+        self.assertIn("same Sysmon", self.review(*self.rows.values())["error"])
+        # A matching context and rendering still cannot replace the independent plan.
+        old = data["collector_config_sha256"]
+        new = "cd" * 32
+        context.write_bytes(line(data | {"collector_config_sha256": new}))
+        row[3] = digest(context.read_bytes())
+        self.xml[archive] = self.xml[archive].replace(old.encode(), new.encode())
+        row[5] = digest(self.xml[archive])
+        self.assertIn("configuration differs", self.review(*self.rows.values())["error"])
 
     def test_missing_exit_keeps_the_window_open_through_the_last_queried_record(self):
         self.prepare(missing_exit=True)

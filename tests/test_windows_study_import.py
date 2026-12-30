@@ -14,9 +14,11 @@ from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import WINDOWS_CONTEXT, WINDOWS_TRACE, canonical_json
 from test_windows_application import pe_image
 from test_windows_bundle import context_for, digest
+from test_windows_collector_profile import configuration
 from test_windows_observation import FOLDER
 from test_windows_observation_review import IMAGE, event
 from test_windows_observation_study import CHANGE, FIRST, study_receipt
+from test_windows_source_link import collector_event
 from test_windows_sysmon import GUID, sysmon_context, sysmon_trace
 from test_windows_trace import line, record
 
@@ -133,6 +135,24 @@ class WindowsStudyImportTests(unittest.TestCase):
         self.set_source(data, trace)
         self.assertEqual(self.invoke(False, [])["collector_version"], "1")
         self.reject()
+
+    def test_archive_configuration_is_bound_to_the_plan_before_rendering(self):
+        self.prepare()
+        data = json.loads(self.context) | dict(source_format="sysmon-evtx", collector_window="sysmon-v2")
+        pin = self.plan["inputs"]["collector_config_sha256"]
+        self.set_source(data | {"collector_config_sha256": "ab" * 32}, b"archive", "--saved-evtx")
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            self.reject()
+            render.assert_not_called()
+            self.set_source(data | {"collector_config_sha256": pin}, b"archive", "--saved-evtx")
+            start = self.trace.replace(b"<EventRecordID>1<", b"<EventRecordID>3<")
+            prefix = collector_event(4, 1) + configuration(2, "SHA256=" + pin)
+            render.return_value = start.replace(b"<Events>", b"<Events>" + prefix)
+            preview = self.invoke(False, self.options)
+            receipt = self.invoke(True, self.options)
+            self.assertEqual(preview["selection"], receipt["selection"])
+            self.assertEqual(receipt["selection"]["collector_window"]["collector_config_sha256"], pin)
+            self.assertEqual(receipt["evidence_status"], "partial")
 
     def test_mixed_sources_keep_both_selection_and_plan_receipts(self):
         for archive, run in ((False, FIRST), (True, CHANGE)):
