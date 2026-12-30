@@ -85,6 +85,20 @@ try:
     if libc.connect(-1, None, 0) != -1 or ctypes.get_errno() != errno.EPERM:
         os._exit(126)
 
+    # A loaded library can retain a private file until exec. Drop those
+    # references now so the controller can require an exact waiting table.
+    for fd in map(int, os.listdir("/proc/self/fd")):
+        if fd < 3 or fd == executable:
+            continue
+        try:
+            inherited = os.get_inheritable(fd)
+        except OSError as exc:
+            if exc.errno == errno.EBADF:  # listdir already closed its own fd
+                continue
+            raise
+        if not inherited:
+            os.close(fd)
+
     # A single readiness byte, then replace the pipe with the null device.
     if os.write(1, b"R") != 1:
         os._exit(126)

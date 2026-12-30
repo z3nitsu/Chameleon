@@ -35,6 +35,8 @@ TPM = ("/usr/bin/swtpm", "cd" * 32)
 OPENER = "chameleon.windows_provider.open_qemu_launch_executable"
 INVENTORY = "chameleon.windows_paused_inspection.require_loopback_only"
 PEERS = "chameleon.windows_inspection_channels.inspect_unix_stream_pair"
+SYSCALL = "chameleon.windows_paused_inspection._syscall"
+NATIVE_CHANNELS = os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1"
 
 
 def arguments(qemu=QEMU, swtpm=TPM):
@@ -66,6 +68,9 @@ class WindowsProviderTests(unittest.TestCase):
         self.opened = []
         self.fault = ""
         self.opener = self.enterContext(patch(OPENER, side_effect=self.open))
+        if not NATIVE_CHANNELS:
+            # Scripted providers also run where the kernel denies kcmp.
+            self.enterContext(patch(SYSCALL)).return_value.return_value = 0
 
     @contextmanager
     def open(self, expected_sha256, budget, *, executable_path):
@@ -326,6 +331,60 @@ class WindowsProviderTests(unittest.TestCase):
         self.assertEqual(claim["provider_sha256"], sha256(canonical_json({
             "qemu": {"bytes": 101, "sha256": QEMU[1]}, "swtpm": {"bytes": 73, "sha256": TPM[1]},
         })).hexdigest())
+
+    def test_supervised_guard_requires_the_exact_ready_descriptor_table_before_release(self):
+        self.check_faults(("file", "directory", "pipe", "stderr", "inheritable-image"))
+
+    @unittest.skipUnless(NATIVE_CHANNELS, "Private guard comparison opt-in")
+    def test_second_open_of_the_same_inode_is_not_the_inherited_description(self):
+        self.check_faults(("reopened",))
+
+    def check_faults(self, changes):
+        ns = self.enterContext(pin_network_namespace()).identity
+        for role in ("swtpm", "qemu"):
+            for change in changes:
+                fault = f"{role}:{change}"
+                with self.subTest(fault=fault), ExitStack() as stack:
+                    case = paused.WindowsPausedInspectionTests()
+                    stack.callback(case.doCleanups)
+                    case.prepare(fault)
+                    case.host.kind = "supervised"
+                    with patch(INVENTORY), patch(PEERS), patch("os.write", wraps=os.write) as writes:
+                        with self.assertRaises(ContainmentRejected):
+                            case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
+                    self.assertEqual(case.host.log.with_suffix(".fault").read_text(encoding="ascii"), fault)
+                    self.assertEqual(case.host.starts, ["swtpm", "qemu"] if role == "qemu" else ["swtpm"])
+                    self.assertEqual([c.args[1] for c in writes.call_args_list if c.args[1] == b"1"],
+                                     [b"1"] if role == "qemu" else [])
+                    self.assertEqual(case.host.checks, ["preflight", "retired"])
+                    self.assertFalse((case.journal / "result.json").exists())
+                    case.assert_stopped_and_reserved()
+                    self.assert_released()
+
+    def test_file_comparison_denied_after_intent_prevents_release(self):
+        ns = self.enterContext(pin_network_namespace()).identity
+        case = paused.WindowsPausedInspectionTests()
+        self.addCleanup(case.doCleanups)
+        case.prepare()
+        case.host.kind = "supervised"
+        intent = case.journal / "swtpm.json"
+        checks = []
+
+        def compare(*args):
+            checks.append(intent.exists())
+            return -1 if checks[-1] else 0
+
+        with patch(INVENTORY), patch(PEERS), patch(SYSCALL, return_value=compare), patch(
+            "os.write", wraps=os.write,
+        ) as writes, self.assertRaisesRegex(ContainmentRejected, "file description"):
+            case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
+        self.assertEqual(checks, [False] * 4 + [True])  # TPM control, state, executable and gate
+        self.assertFalse(any(c.args[1] == b"1" for c in writes.call_args_list))
+        self.assertEqual(case.host.starts, ["swtpm"])
+        self.assertEqual(case.host.checks, ["preflight", "retired"])
+        self.assertEqual({p.name for p in case.journal.iterdir()}, {"claim.json", "swtpm.json"})
+        case.assert_stopped_and_reserved()
+        self.assert_released()
 
     def test_bad_or_unclosed_acknowledgment_never_releases_the_guard(self):
         ns = self.enterContext(pin_network_namespace()).identity

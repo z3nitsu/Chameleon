@@ -12,10 +12,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon.controller import Budget, ContainmentRejected
+from chameleon.host_link_identity import _identity, _open_directory
 from chameleon.qemu_executable import PinnedQemuExecutable, QemuExecutableFacts
 from chameleon.windows_exec_guard import _GUARD, _provider_for, _spawn_guard
 from chameleon.windows_installer import RestoredProfile
-from chameleon.windows_paused_inspection import InspectionPlan, _inspection_children, _wait_guard_ready
+from chameleon.windows_paused_inspection import (
+    InspectionPlan, _ReleasePipe, _check_waiting_files, _inspection_children, _wait_guard_ready,
+)
 from chameleon.windows_provider import PinnedWindowsProvider
 from test_windows_installer import VM_UUID, profile
 from test_windows_provider import QEMU, TPM
@@ -167,10 +170,25 @@ class WindowsGuardExecTests(unittest.TestCase):
                         reader = control
                     gate.callback(os.close, reader)
                     budget = Budget("inert-guard", monotonic() + 5)
-                    process = _spawn_guard(plan, child, reader, Mock(), budget)
+                    # Exercise a runtime-held close-on-exec descriptor even
+                    # on systems whose loader leaves none open.
+                    guard = _GUARD
+                    if child is plan.qemu:
+                        guard = "import os; os.open(os.devnull, os.O_RDONLY)\n" + guard
+                    with patch("chameleon.windows_exec_guard._GUARD", guard):
+                        process = _spawn_guard(plan, child, reader, Mock(), budget)
                     try:
                         _wait_guard_ready(process.stdout.fileno(), budget)
                         self.assertIsNone(process.poll())
+                        pidfd = os.pidfd_open(process.pid)
+                        gate.callback(os.close, pidfd)
+                        proc = _open_directory(gate, f"/proc/{process.pid}")
+                        table = _open_directory(gate, "fd", parent=proc)
+                        inherited = {fd: _identity(os.fstat(fd)) for fd in child.pass_fds}
+                        pipe = _ReleasePipe(reader, writer, os.fstat(reader))
+                        observed = pipe.check(proc, table, inherited)
+                        _check_waiting_files(proc, table, process.pid, pidfd, observed,
+                                             inherited=inherited, reader=reader, executable=child.executable.fd)
                         gate.close()
                         self.assertEqual(process.wait(timeout=3), 126)
                     finally:

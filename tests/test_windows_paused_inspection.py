@@ -41,8 +41,43 @@ def replies_for(profile):
 CHILD = r"""
 import json, os, signal, socket, sys
 signal.alarm(12)
-role, gate, fd, path, version, replies, fault, link_fd, supervised = sys.argv[1:]
-if supervised == "True":
+role, gate, fd, path, version, replies, fault, link_fd, executable, role_fd = sys.argv[1:]
+if executable:
+    if fault != "missing-executable":
+        os.set_inheritable(int(executable), False)
+    # Change only this child's table. The controller retains the original slots.
+    fault_role, _, change = fault.partition(":")
+    if fault_role == role:
+        if change in ("file", "stderr"):
+            extra = os.open(path + ".extra", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            if change == "stderr":
+                os.dup2(extra, 2)
+                os.close(extra)
+            else:
+                os.set_inheritable(extra, True)
+        elif change == "directory":
+            extra = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+            os.set_inheritable(extra, True)
+        elif change == "pipe":
+            extra, writer = os.pipe()
+            os.close(writer)
+            os.set_inheritable(extra, True)
+        elif change == "reopened":
+            slot = int(role_fd)
+            if role == "swtpm":
+                extra = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=slot)
+            else:
+                extra = os.open(f"/proc/self/fd/{slot}", os.O_RDONLY)
+            if not os.path.samestat(os.fstat(slot), os.fstat(extra)):
+                sys.exit(29)
+            os.dup2(extra, slot)
+            os.close(extra)
+        elif change == "inheritable-image":
+            os.set_inheritable(int(executable), True)
+        else:
+            sys.exit(30)
+        with open(path + ".fault", "x", encoding="ascii") as marker:
+            marker.write(fault)
     os.write(1, b"RR" if fault == "bad-ready" else b"R")
     if fault != "held-ready":
         os.dup2(0, 1)
@@ -182,7 +217,8 @@ class ScriptedHost:
                 process = subprocess.Popen(
                     [sys.executable, "-I", "-B", "-S", "-c", CHILD, child.role, str(release_fd), str(child.pass_fds[0]),
                      str(self.log), json.dumps(VERSION), json.dumps(replies), self.fault, str(self.plan.profile.tpm_fd),
-                     str(child.executable is not None)],
+                     str(child.executable.fd) if child.executable is not None else "",
+                     str(child.pass_fds[1] if child.role == "swtpm" else self.plan.profile.code_fd)],
                     pass_fds=fds if self.fault == "missing-gate" else (*fds, release_fd), stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE if child.executable is not None else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )

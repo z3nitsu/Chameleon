@@ -26,7 +26,8 @@ from .qemu_executable import PinnedQemuExecutable, _recheck_qemu_executable
 from .qemu_guard_identity import _WAIT_SAME_THREAD, _require_guest_namespace
 from .qemu_monitor import open_restored_monitor
 from .qemu_runtime import _MAX_STAT, _start_ticks
-from .qemu_stream_attachment import _read_generation_argv
+from .qemu_stream_attachment import QemuStreamAttachmentError, _read_generation_argv, _require_same_file
+from .qemu_transport_preflight import _syscall
 from .route_netlink import require_loopback_only
 from .tap_descriptor import _native_abi
 from .windows_deployment import require_operator
@@ -166,7 +167,7 @@ class _ReleasePipe:
     writer: int
     original: os.stat_result
 
-    def check(self, process: int, slots: int, inherited: dict[int, tuple[int, int]]) -> None:
+    def check(self, process: int, slots: int, inherited: dict[int, tuple[int, int]]) -> set[int]:
         import fcntl
         import select
 
@@ -177,9 +178,13 @@ class _ReleasePipe:
             _require(fcntl.fcntl(fd, fcntl.F_GETFL) & (os.O_ACCMODE | os.O_PATH | os.O_NONBLOCK) == mode)
         name = str(self.reader)
         seen = False
+        observed = set()
         with os.scandir(slots) as entries:
             for count, entry in enumerate(entries, 1):
                 _require(count <= _MAX_FDS and _FD_NAME.fullmatch(entry.name) is not None)
+                number = int(entry.name)
+                _require(number not in observed)
+                observed.add(number)
                 try:
                     info = os.stat(entry.name, dir_fd=slots)
                 except FileNotFoundError:
@@ -190,7 +195,7 @@ class _ReleasePipe:
                 # A socket inherited from another namespace can provide
                 # connectivity that a local interface inventory cannot see.
                 if stat.S_ISSOCK(info.st_mode):
-                    _require(inherited.get(int(entry.name)) == _identity(info))
+                    _require(inherited.get(number) == _identity(info))
                 if os.path.samestat(self.original, info):
                     _require(entry.name == name and not seen)
                     seen = True
@@ -204,6 +209,43 @@ class _ReleasePipe:
         watcher = select.poll()
         watcher.register(self.reader, select.POLLIN)
         _require(not watcher.poll(0))
+        return observed
+
+
+def _check_waiting_files(
+    process: int, slots: int, pid: int, pidfd: int, observed: set[int], *,
+    inherited: dict[int, tuple[int, int]], reader: int, executable: int,
+) -> None:
+    """After the readiness pipe closes, a supervised guard has a fixed file table."""
+    import select
+
+    shared = {*inherited, reader, executable}
+    _require(len(shared) == len(inherited) + 2 and min(shared) >= 3)
+    _require(observed == {0, 1, 2, *shared})
+    watcher = select.poll()
+    watcher.register(pidfd, select.POLLIN)
+    syscall = _syscall()
+    with ExitStack() as stack:
+        fdinfo = _open_directory(stack, "fdinfo", parent=process)
+        null = os.stat(os.devnull, follow_symlinks=False)
+        _require(stat.S_ISCHR(null.st_mode) and null.st_rdev == os.makedev(1, 3))
+        for fd in observed:
+            name = str(fd)
+            info = os.stat(name, dir_fd=slots)
+            # Socket fdinfo may include extra lines after the standard fields.
+            header = _FDINFO.match(_read_entry(fdinfo, name, _MAX_FDINFO))
+            _require(header is not None and int(header[4]) == info.st_ino)
+            flags = int(header[2], 8)
+            _require(bool(flags & os.O_CLOEXEC) == (fd == executable))
+            if fd < 3:
+                _require(os.path.samestat(null, info) and flags & (os.O_ACCMODE | os.O_PATH) == os.O_RDWR)
+                continue
+            # An independent open of the same inode must not substitute for
+            # the description held by the controller, including its locks.
+            try:
+                _require_same_file(syscall, watcher, pid=pid, slot=fd, duplicate=fd)
+            except QemuStreamAttachmentError as exc:
+                raise ContainmentRejected("Windows guard file description could not be verified") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,13 +266,15 @@ class _OwnedChild:
             _require(_start_ticks(_read_entry(process, "stat", _MAX_STAT), self.pid) == self.start_ticks)
             slots = _open_directory(stack, "fd", parent=process)
             if gate is not None:
-                gate.check(process, slots, self.inherited)
+                observed = gate.check(process, slots, self.inherited)
                 if self.executable is not None:
                     if namespace is None:
                         raise ContainmentRejected("The waiting guard requires a pinned network namespace")
                     _check_guard_scope(process, self.pid, namespace)
                     self.executable.recheck()
                     fd = self.executable.fd
+                    _check_waiting_files(process, slots, self.pid, self.pidfd, observed,
+                                         inherited=self.inherited, reader=gate.reader, executable=fd)
                     _require(os.path.samestat(os.fstat(fd), os.stat(str(fd), dir_fd=slots)))
             elif self.executable is not None and namespace is not None:
                 _check_guard_scope(process, self.pid, namespace, waiting=False)
