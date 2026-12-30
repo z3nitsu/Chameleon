@@ -169,6 +169,15 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                        help="Check private sockets and shared descriptor tables under the enrolled AppArmor profile")
     scope.add_argument("--operator-authorized", action=_Once, nargs=0,
                        help="Confirm permission to start one inert child for --probe-transport")
+    records = operations.add_parser(
+        "prepare-observation-inputs", help="Write two Windows fixture launch records and a Sysmon profile offline",
+        allow_abbrev=False,
+    )
+    records.add_argument("destination", type=Path, help="Existing empty private directory")
+    records.add_argument("--windows-application", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
+                         help="Reviewed observation executable and independent digest")
+    records.add_argument("--drive-letter", action=_Once, help="Uppercase guest drive letter (default C)")
+    records.add_argument("--unquoted-image", action=_Once, nargs=0, help="Omit double quotes in both command lines")
     observation = operations.add_parser(
         "plan-observation-study", help="Bind Sysmon trial IDs and reviewed inputs to a verified Linux-hosted cold snapshot",
         allow_abbrev=False,

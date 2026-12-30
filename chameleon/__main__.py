@@ -206,6 +206,18 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action == "prepare-observation-inputs":
+                from .evidence_manifest import EvidenceError
+                from .windows_study_collector import prepare_observation_inputs
+
+                try:
+                    output = prepare_observation_inputs(
+                        args.destination, application=_pinned_input(args.windows_application),
+                        drive_letter="C" if args.drive_letter is None else args.drive_letter,
+                        unquoted_image=args.unquoted_image is True,
+                    )
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-study-collector":
                 from .evidence_manifest import EvidenceError
                 from .windows_study_collector import verify_study_collector

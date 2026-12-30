@@ -249,6 +249,19 @@ For a sealed bundle, `verify` first reproduces the complete timeline. It then ch
 
 On success `invocation_check` contains the record digest, `start_event_id` and `raw_ref` within the retained XML. Keep the launch record and digest separately for repeat verification. An existing version 2 bundle can be checked without changing its manifest. The check does not add arguments to comparison keys or establish how the application interpreted them. Coverage stays partial. Use [source verification](#select-one-process-from-a-mixed-sysmon-export) to check the original selection as well.
 
+### Prepare Windows observation inputs
+
+Choose an existing empty local directory and keep it exclusively under your control throughout preparation. Linux requires mode `0700`. On Windows, verify the directory permissions and inherited file permissions yourself before writing. The command rejects links and reparse points but does not inspect Windows access control lists. Supply the reviewed [observation fixture](../fixtures/README.md) and its independently recorded whole-file SHA-256.
+
+```sh
+chameleon windows prepare-observation-inputs "$INPUTS" \
+  --windows-application "$APPLICATION" "$APPLICATION_SHA256"
+```
+
+The command checks the x64 console image, writes `control.json`, `changed.json` and `sysmon.xml` with LF endings, and reads them back before reporting their digests. It neither copies nor runs the executable. The default records quote the full image path on drive C. Use `--drive-letter D` for another guest drive or `--unquoted-image` if both recorded launches will omit the quotes. Match the actual guest command lines exactly.
+
+Review the three files and retain their digests separately for the [study plan](#plan-a-windows-observation-study). Compare the XML digest with the exact profile staged in the guest. Preparation cannot establish which rules are active. A failed write can leave partial files. Preserve them and retry in a new empty directory.
+
 ### Plan a Windows observation study
 
 Before collection, use an unprivileged Linux account with the [verified cold snapshot](INSTALL.md#capture-and-restore-a-powered-off-windows-guest) for the disconnected guest. Keep both [invocation files](#verify-a-windows-invocation) and the reviewed console executable outside that directory. The two launches must differ only in the final argument. Choose two to eight control IDs and one to eight changed IDs. Use a fresh 32-character lowercase hexadecimal experiment ID for each trial.
