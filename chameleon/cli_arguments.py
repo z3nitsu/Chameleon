@@ -179,6 +179,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     observation.add_argument("--computer", action=_Once, required=True, help="Expected Sysmon computer name")
     observation.add_argument("--require-collector-profile", action=_Once, nargs=0,
                              help="Require saved Sysmon start and profile records for every trial")
+    observation.add_argument("--accept-initial-collector-pair", action=_Once, nargs=0,
+                             help="Also accept a pinned configuration at record 1 and service start at record 2")
     for option, label in (
         ("snapshot", "v2 cold snapshot"), ("provider", "inspection provider"),
         ("collector", "Sysmon executable"), ("collector-config", "Sysmon configuration"),
@@ -887,6 +889,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                         help="Count Sysmon collector changes and errors during each candidate in a saved EVTX archive")
     lookup.add_argument("--collector-config-sha256", action=_Once,
                         help="Check the recorded profile at each start with --saved-evtx --check-collector-window")
+    lookup.add_argument("--accept-initial-collector-pair", action=_Once, nargs=0,
+                        help="Check the initial installation pair with --collector-config-sha256")
     windows = operations.add_parser(
         "inspect-windows-trace", allow_abbrev=False, help="Inspect a pinned offline Windows JSON Lines trace",
     )

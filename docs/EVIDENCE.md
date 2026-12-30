@@ -175,6 +175,8 @@ For a study using `--require-collector-profile`, add `--collector-config-sha256 
 
 For example, a configuration change between two overlapping launches can interrupt the first process and give the second a different profile. Check both `profile_at_start.status` and `collector_interruptions`. The stricter import requires `matching` and zero interruptions. Neither result establishes complete observation.
 
+For a plan that allows the [initial installation pair](#check-an-initial-sysmon-installation), add `--accept-initial-collector-pair` alongside the configuration digest. Lookup then returns a version 6 receipt with `collector_window` set to `sysmon-v3`. It reports the same statuses and record numbers.
+
 The read-only lookup returns `candidates` in start-record order. Each contains the matching `root_process_guid`, PID, guest UTC start time, start record number, any recorded exit number and a list of registry record numbers. Multiple launches of the same image remain separate, including reused PIDs. Compare the candidates with the independent run record. Choose the matching GUID explicitly and determine each registry view and value name from the deployment. If attribution remains ambiguous, leave the export unassigned.
 
 `starts_without_sha256` counts starts without a usable SHA-256 field. Malformed or repeated SHA-256 entries fail lookup. An empty candidate list cannot establish that an application never ran. Lookup checks framing and identity. [Preview the selected process](#preview-a-windows-import) for operation-specific validation before import.
@@ -452,6 +454,14 @@ For a study that requires a recorded service start and configuration change, set
 In channel record order, event 4 must report `Started`, then event 16 must report the expected `ConfigurationFileHash` as a single `SHA256=<hex>` value before the selected process starts. Only the most recent configuration counts. A service change or error clears the previous observations. A new start and matching configuration are then required. Both policies reject interruptions during the process. See the [Sysmon event definitions](https://github.com/microsoft/SysmonCommon/blob/main/manifest.xml).
 
 The receipt adds `service_sequence`, `configuration_sequence` and `collector_config_sha256`. Use the two record IDs to inspect the original archive. A truncated log, missing hash or different record order can prevent verification even when the service ran. Preserve the failed source. Replaying an older `sysmon-v1` context checks interruptions only. Neither policy verifies the running binary, proves complete delivery or upgrades partial coverage.
+
+#### Check an initial Sysmon installation
+
+Sysmon can log the configuration before its first service start. To accept that ordering, add `--accept-initial-collector-pair` alongside `--require-collector-profile` when creating the study plan. Keep the version 3 plan and its new lab binding. Use `"collector_window": "sysmon-v3"` and the same independent `collector_config_sha256` in every original archive context. Earlier plans cannot opt in during import or review.
+
+This policy accepts the usual start followed by configuration. It also recognizes exactly two initial channel records in the opposite order. Record **1** must be event 16 with the matching configuration hash. Record **2** must be event 4 with state `Started`. Chameleon requires the second `EventData.UtcTime` to fall between zero and one second after the first, inclusive. This conservative bound is a Chameleon policy. Absolute channel IDs prevent filtered or later pairs from matching just because they appear first in a query.
+
+The initial pair cannot carry across a restart, stop or error. A later configuration supersedes the earlier one. Verify the running configuration and archive origin independently. Guest-supplied times and record numbers cannot establish freshness or rule out log replacement.
 
 ### Reproduce a Windows selection
 

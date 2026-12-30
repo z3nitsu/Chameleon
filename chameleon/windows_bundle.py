@@ -17,7 +17,7 @@ from .evidence_manifest import (
     EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _SHA256, _utc, canonical_json,
 )
 from .local_input import local_evidence_root, read_local_input
-from .windows_sysmon import COLLECTOR_POLICY, PROFILE_POLICY, CollectorWindow, validate_collector_pin
+from .windows_sysmon import COLLECTOR_POLICY, INITIAL_PAIR_POLICY, PROFILE_POLICY, CollectorWindow, validate_collector_pin
 from .windows_trace import (
     EVTX_POLICY, EVTX_VALUE_POLICY, MAX_TRACE_BYTES, parse_windows_trace, read_windows_invocation, selected_record,
 )
@@ -73,11 +73,11 @@ def _context(
         version = data.get("schema_version")
         fields = data.keys()
         if "collector_window" in fields:
-            if not archive or data["collector_window"] not in (COLLECTOR_POLICY, PROFILE_POLICY):
+            if not archive or data["collector_window"] not in (COLLECTOR_POLICY, PROFILE_POLICY, INITIAL_PAIR_POLICY):
                 raise EvidenceError("Unsupported Windows archive collector window")
             fields = fields - {"collector_window"}
-            if data["collector_window"] == PROFILE_POLICY:
-                validate_collector_pin(data.get("collector_config_sha256"), check_window=True)
+            if data["collector_window"] in (PROFILE_POLICY, INITIAL_PAIR_POLICY):
+                validate_collector_pin(data.get("collector_config_sha256"))
                 fields = fields - {"collector_config_sha256"}
         if type(version) is not int or not (
             not archive and version == 1 and data.keys() == _CONTEXT_FIELDS
@@ -259,8 +259,10 @@ def _selection(data: dict, trace: bytes, context_sha256: str) -> ProcessSelectio
     xml_context = data | {"source_format": "sysmon-xml", "trace_sha256": rendered or data["trace_sha256"]}
     # Query policy belongs to the pinned source. The sealed projection contains process records only.
     window = None
-    if xml_context.pop("collector_window", None) is not None:
-        window = CollectorWindow(collector_config_sha256=xml_context.pop("collector_config_sha256", None))
+    policy = xml_context.pop("collector_window", None)
+    if policy is not None:
+        window = CollectorWindow(collector_config_sha256=xml_context.pop("collector_config_sha256", None),
+                                 accept_initial_pair=policy == INITIAL_PAIR_POLICY)
     selected, ranges, total = select_process(trace, xml_context, window=window)
     derived = canonical_json(xml_context | {"trace_sha256": sha256(selected).hexdigest()})
     return ProcessSelection(

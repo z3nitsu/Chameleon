@@ -314,6 +314,36 @@ class WindowsProcessLookupTests(unittest.TestCase):
             self.lookup(archive, *args, CONFIG_PIN, flag, CONFIG_PIN, expected=2)
             render.assert_not_called()
 
+    def test_initial_collector_pair_is_opt_in_and_expires_on_restart(self):
+        archive = b"synthetic archive"
+        flag = "--accept-initial-collector-pair"
+        args = ("--saved-evtx", "--check-collector-window", "--collector-config-sha256", CONFIG_PIN)
+        raw = sysmon_trace(
+            configuration(1), collector_event(4, 2), self.start, collector_event(4, 8),
+            sysmon_event(1, 9, ProcessGuid=SECOND, ProcessId="45", Hashes=self.hashes),
+        )
+        with patch("chameleon.windows_evtx.render_archive", return_value=raw) as render:
+            self.lookup(raw, *args[1:], flag, expected=1)
+            self.trace.rename(self.trace.with_suffix(".evtx"))
+            self.trace = self.trace.with_suffix(".evtx")
+            self.lookup(archive, *args[:2], flag, expected=1)
+            self.lookup(archive, "--saved-evtx", *args[2:], flag, expected=1)
+            self.lookup(archive, *args, flag, flag, expected=2)
+            render.assert_not_called()
+            legacy = self.lookup(archive, *args)
+            result = self.lookup(archive, *args, flag)
+        self.assertEqual(legacy["candidates"][0]["profile_at_start"]["status"], "missing-configuration")
+        self.assertEqual((result["schema_version"], result["collector_window"]), (6, "sysmon-v3"))
+        self.assertEqual(result["collector_config_sha256"], CONFIG_PIN)
+        first, second = result["candidates"]
+        self.assertEqual(first["profile_at_start"], {
+            "status": "matching", "service_sequence": 2, "configuration_sequence": 1,
+        })
+        self.assertEqual(second["profile_at_start"], {
+            "status": "missing-configuration", "service_sequence": 8, "configuration_sequence": None,
+        })
+        self.assertEqual((first["collector_interruptions"], second["collector_interruptions"]), (1, 0))
+
     def test_profile_lookup_snapshots_each_start_independently_of_later_interruptions(self):
         self.trace = self.trace.with_suffix(".evtx")
         archive = b"synthetic archive"

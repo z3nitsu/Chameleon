@@ -152,6 +152,34 @@ class WindowsStudyImportTests(unittest.TestCase):
             self.reject()
             render.assert_not_called()
 
+    def test_initial_configuration_requires_explicit_enrollment_in_both_plan_and_archive(self):
+        with patch("chameleon.windows_evtx.render_archive") as render:
+            def source(receipt, policy):
+                self.use_plan(receipt)
+                self.prepare()
+                pin = self.plan["inputs"]["collector_config_sha256"]
+                data = json.loads(self.context) | dict(source_format="sysmon-evtx", collector_config_sha256=pin,
+                                                       collector_window=policy)
+                self.set_source(data, b"archive", "--saved-evtx")
+                return pin
+
+            current = study_receipt(require_collector_profile=True, accept_initial_pair=True)
+            for receipt, policy in ((study_receipt(), "sysmon-v3"),
+                                    (study_receipt(require_collector_profile=True), "sysmon-v3"),
+                                    (current, "sysmon-v2")):
+                source(receipt, policy)
+                self.reject()
+            render.assert_not_called()
+            pin = source(current, "sysmon-v3")
+            start = self.trace.replace(b"<EventRecordID>1<", b"<EventRecordID>3<")
+            prefix = configuration(1, "SHA256=" + pin) + collector_event(4, 2)
+            render.return_value = start.replace(b"<Events>", b"<Events>" + prefix)
+            preview = self.invoke(False, self.options)
+            receipt = self.invoke(True, self.options)
+            self.assertEqual(preview["selection"], receipt["selection"])
+            self.assertEqual(receipt["selection"]["collector_window"]["policy"], "sysmon-v3")
+            self.assertEqual(receipt["evidence_status"], "partial")
+
     def test_archive_configuration_is_bound_to_the_plan_before_rendering(self):
         self.use_plan(study_receipt(require_collector_profile=True))
         self.prepare()

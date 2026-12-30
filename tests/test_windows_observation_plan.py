@@ -95,6 +95,19 @@ class WindowsObservationPlanTests(unittest.TestCase):
         path = restored.write(self.fixture.root / "private-plan.json", canonical_json(receipt))
         self.assertEqual(read_observation_plan(path, receipt["plan_sha256"]), plan)
 
+    def test_initial_pair_is_bound_separately_and_requires_the_profile_option(self):
+        args = self.base + self.launch + self.ids
+        flag = "--accept-initial-collector-pair"
+        invoke(*args, flag, expected=1)
+        args.append("--require-collector-profile")
+        invoke(*args, flag, flag, expected=2)
+        previous = invoke(*args)["plan"]
+        receipt = invoke(*args, flag)
+        path = restored.write(self.fixture.root / "private-plan.json", canonical_json(receipt))
+        current = read_observation_plan(path, receipt["plan_sha256"])
+        self.assertEqual((current["schema_version"], current["collector_window"]), (3, "sysmon-v3"))
+        self.assertNotEqual(previous["lab"]["binding_sha256"], current["lab"]["binding_sha256"])
+
     def test_check_staged_collector_against_the_cold_snapshot_plan(self):
         root = self.fixture.root
         binary = pe_image(3) + b"collector"

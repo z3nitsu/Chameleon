@@ -4,7 +4,7 @@
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 import re
 from xml.etree.ElementTree import Element, TreeBuilder
@@ -20,6 +20,7 @@ from .evidence_manifest import (
 _NAMESPACE = "http://schemas.microsoft.com/win/2004/08/events/event"
 COLLECTOR_POLICY = "sysmon-v1"
 PROFILE_POLICY = "sysmon-v2"
+INITIAL_PAIR_POLICY = "sysmon-v3"
 _COLLECTOR_FIELDS = {
     4: {"UtcTime", "State", "Version", "SchemaVersion"},
     16: {"UtcTime", "Configuration", "ConfigurationFileHash"},
@@ -231,9 +232,18 @@ def retained_attempt_fields(raw: bytes, event: Event, identity: tuple[str, str])
     return fields
 
 
-def validate_collector_pin(pin: object, *, check_window: bool) -> None:
-    if not check_window or type(pin) is not str or not _SHA256.fullmatch(pin):
+def validate_collector_pin(pin: object) -> None:
+    if type(pin) is not str or not _SHA256.fullmatch(pin):
         raise EvidenceError("Expected a Sysmon collector window and pinned configuration SHA-256")
+
+
+def validate_profile_options(pin: str | None, check_window: bool, accept_initial_pair: bool) -> None:
+    if type(accept_initial_pair) is not bool or (accept_initial_pair and pin is None):
+        raise EvidenceError("An initial Sysmon pair requires the pinned configuration")
+    if pin is not None:
+        if not check_window:
+            raise EvidenceError("A Sysmon configuration check requires a collector window")
+        validate_collector_pin(pin)
 
 
 @dataclass(slots=True)
@@ -243,14 +253,31 @@ class _RecordedProfile:
     status: str = "missing-service-start"
     service_sequence: int | None = None
     configuration_sequence: int | None = None
+    _initial_time: datetime | None = None
 
-    def observe(self, kind: int, sequence: int, fields: dict[str, str], pin: str) -> None:
+    def snapshot(self) -> dict[str, object]:
+        return {"status": self.status, "service_sequence": self.service_sequence,
+                "configuration_sequence": self.configuration_sequence}
+
+    def observe(self, kind: int, sequence: int, fields: dict[str, str], pin: str, accept_initial_pair: bool) -> None:
+        # Installation can record the profile just before the first service start.
+        # Require absolute record IDs, even when the saved query omits other records.
+        initial, self._initial_time = self._initial_time, None
+        if accept_initial_pair and kind == 16 and sequence == 1:
+            if fields["ConfigurationFileHash"].lower() == "sha256=" + pin:
+                self._initial_time = datetime.fromisoformat(fields["UtcTime"])
+            return
         # Every service transition or error invalidates earlier configuration evidence.
         if kind != 16:
             started = kind == 4 and fields["State"] == "Started"
             self.service_sequence = sequence if started else None
             self.configuration_sequence = None
             self.status = "missing-configuration" if started else "missing-service-start"
+            if initial is not None and started and sequence == 2:
+                elapsed = datetime.fromisoformat(fields["UtcTime"]) - initial
+                if timedelta(0) <= elapsed <= timedelta(seconds=1):
+                    self.configuration_sequence = 1
+                    self.status = "matching"
         elif self.service_sequence is not None:
             self.configuration_sequence = sequence
             digest = fields["ConfigurationFileHash"].lower()
@@ -268,18 +295,18 @@ class CollectorWindow:
     exit_sequence: int | None = None
     outside_records: int = 0
     collector_config_sha256: str | None = None
+    accept_initial_pair: bool = False
     profile: _RecordedProfile = field(default_factory=_RecordedProfile, init=False)
 
     def __post_init__(self) -> None:
-        if self.collector_config_sha256 is not None:
-            validate_collector_pin(self.collector_config_sha256, check_window=True)
+        validate_profile_options(self.collector_config_sha256, True, self.accept_initial_pair)
 
     def observe(self, kind: int, sequence: int, fields: dict[str, str]) -> None:
         if self.start_sequence is not None and self.exit_sequence is None:
             raise EvidenceError(f"Sysmon collector change or error during the selected process at record {sequence}")
         self.outside_records += 1
         if self.collector_config_sha256 is not None and self.exit_sequence is None:
-            self.profile.observe(kind, sequence, fields, self.collector_config_sha256)
+            self.profile.observe(kind, sequence, fields, self.collector_config_sha256, self.accept_initial_pair)
 
     def start(self, sequence: int) -> None:
         if self.collector_config_sha256 is not None and self.profile.status != "matching":
@@ -292,7 +319,8 @@ class CollectorWindow:
             "exit_sequence": self.exit_sequence, "outside_records": self.outside_records,
         }
         if self.collector_config_sha256 is not None:
-            result.update(policy=PROFILE_POLICY, collector_config_sha256=self.collector_config_sha256,
+            result.update(policy=INITIAL_PAIR_POLICY if self.accept_initial_pair else PROFILE_POLICY,
+                          collector_config_sha256=self.collector_config_sha256,
                           service_sequence=self.profile.service_sequence,
                           configuration_sequence=self.profile.configuration_sequence)
         return result
@@ -302,7 +330,9 @@ def select_process(
     raw: bytes, context: dict, *, window: CollectorWindow | None = None,
 ) -> tuple[bytes, dict[int, tuple[int, int]], int]:
     """Keep the exact selected elements and their coordinates in the pinned source."""
-    if window is not None and window != CollectorWindow(collector_config_sha256=window.collector_config_sha256):
+    if window is not None and window != CollectorWindow(
+        collector_config_sha256=window.collector_config_sha256, accept_initial_pair=window.accept_initial_pair,
+    ):
         raise EvidenceError("Use a new collector window for each Windows selection")
     events, total = _parse(raw, context, mixed=True, window=window)
     ranges = {event.source_sequence: (event.raw_ref.offset, event.raw_ref.length) for event in events}
@@ -528,13 +558,13 @@ def find_processes(
     raw: bytes, *, computer: str, trace_sha256: str, application_sha256: str,
     invocation: dict[str, str] | None = None, rendered: bool = False,
     check_collector_window: bool = False, collector_config_sha256: str | None = None,
+    accept_initial_pair: bool = False,
 ) -> dict[str, object]:
     """List matching starts without returning unrelated paths, arguments or record bodies."""
     validate_computer(computer)
     if type(check_collector_window) is not bool or (check_collector_window and rendered is not True):
         raise EvidenceError("Collector window checks require a rendered Windows archive")
-    if collector_config_sha256 is not None:
-        validate_collector_pin(collector_config_sha256, check_window=check_collector_window)
+    validate_profile_options(collector_config_sha256, check_collector_window, accept_initial_pair)
     if type(application_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", application_sha256):
         raise EvidenceError("Invalid Windows application digest")
     seen: set[str] = set()
@@ -563,7 +593,7 @@ def find_processes(
                         ref: {"offset": record.offset, "length": record.length},
                     }
                 if collector_config_sha256 is not None:
-                    launches.setdefault(process, {})["profile_at_start"] = asdict(profile)
+                    launches.setdefault(process, {})["profile_at_start"] = profile.snapshot()
         elif process in matches:
             match = matches[process]
             if match.exit_sequence is not None or match.pid != record.pid or fields["Image"] != images[process]:
@@ -579,7 +609,7 @@ def find_processes(
     def signal(kind: int, sequence: int, fields: dict[str, str]) -> None:
         signals.append(sequence)
         if collector_config_sha256 is not None:
-            profile.observe(kind, sequence, fields, collector_config_sha256)
+            profile.observe(kind, sequence, fields, collector_config_sha256, accept_initial_pair)
 
     count = _walk(raw, computer, trace_sha256, observe, collector=signal if check_collector_window else None)
     if not count:

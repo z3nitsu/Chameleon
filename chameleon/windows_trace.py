@@ -148,19 +148,19 @@ def find_windows_processes(
     trace: Path, trace_sha256: str, computer: str, application: Path, application_sha256: str, *, archive: bool,
     invocation: tuple[Path, str] | None = None, include_registry_values: bool = False,
     check_collector_window: bool = False, collector_config_sha256: str | None = None,
+    accept_initial_pair: bool = False,
 ) -> dict[str, object]:
     """Inspect a pinned acquisition before preparing the context for a specific process."""
     from .windows_application import inspect_application
     from .windows_sysmon import (
-        COLLECTOR_POLICY, PROFILE_POLICY, find_processes, validate_collector_pin, validate_computer,
+        COLLECTOR_POLICY, INITIAL_PAIR_POLICY, PROFILE_POLICY, find_processes, validate_computer, validate_profile_options,
     )
 
     if type(include_registry_values) is not bool or (include_registry_values and not archive):
         raise EvidenceError("Registry value query selection requires a saved EVTX archive")
     if type(check_collector_window) is not bool or (check_collector_window and not archive):
         raise EvidenceError("Collector window checks require a saved EVTX archive")
-    if collector_config_sha256 is not None:
-        validate_collector_pin(collector_config_sha256, check_window=check_collector_window)
+    validate_profile_options(collector_config_sha256, check_collector_window, accept_initial_pair)
     validate_computer(computer)
     check = inspect_application(application, sha256_pin=application_sha256)
     result = {
@@ -187,7 +187,8 @@ def find_windows_processes(
                           archive_policy=EVTX_VALUE_POLICY if include_registry_values else EVTX_POLICY)
             result["limitations"].append("Zero collector interruptions cannot establish continuous observation.")
             if collector_config_sha256 is not None:
-                result.update(schema_version=5, collector_window=PROFILE_POLICY,
+                result.update(schema_version=6 if accept_initial_pair else 5,
+                              collector_window=INITIAL_PAIR_POLICY if accept_initial_pair else PROFILE_POLICY,
                               collector_config_sha256=collector_config_sha256)
                 result["limitations"].append("Recorded profile matches cannot establish active policy or delivery.")
         elif include_registry_values:
@@ -200,4 +201,5 @@ def find_windows_processes(
         raw, computer=computer, trace_sha256=trace_sha256, application_sha256=application_sha256,
         invocation=launch, rendered=archive, check_collector_window=check_collector_window,
         collector_config_sha256=collector_config_sha256,
+        accept_initial_pair=accept_initial_pair,
     )

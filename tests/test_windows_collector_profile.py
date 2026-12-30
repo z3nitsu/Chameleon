@@ -14,6 +14,7 @@ from test_windows_trace import RUN, line
 
 PIN = digest(b"private-config")
 PROFILE = {"collector_window": "sysmon-v2", "collector_config_sha256": PIN}
+INITIAL = PROFILE | {"collector_window": "sysmon-v3"}
 ARCHIVE = b"synthetic archive"
 
 
@@ -31,8 +32,9 @@ class WindowsCollectorProfileTests(WindowsSourceLinkCase):
         context = line(sysmon_context(ARCHIVE, source_format="sysmon-evtx", **options))
         return select_saved_archive(context, self.source, context_sha256=digest(context))
 
-    def test_only_v2_archives_accept_and_require_a_canonical_configuration_pin(self):
+    def test_profile_archives_require_a_canonical_configuration_pin(self):
         for options in (
+            {"collector_window": "sysmon-v3"}, INITIAL | {"collector_config_sha256": PIN.upper()},
             {"collector_window": "sysmon-v2"}, {"collector_config_sha256": PIN},
             PROFILE | {"collector_window": "sysmon-v1"},
             *(PROFILE | {"collector_config_sha256": pin} for pin in (None, True, [], PIN.upper(), PIN[:-1], "z" * 64)),
@@ -67,6 +69,40 @@ class WindowsCollectorProfileTests(WindowsSourceLinkCase):
         for index, rows in enumerate(cases):
             with self.subTest(case=index), self.assertRaises(EvidenceError):
                 self.select(*rows, sysmon_event(1, 7), **PROFILE)
+
+    def test_initial_configuration_pair_requires_exact_record_numbers_hash_and_time_bounds(self):
+        config, started, start = configuration(1), collector_event(4, 2), sysmon_event(1, 7)
+        for stamp in (b"15:00:00.125", b"14:59:59.881", b"14:59:59.125"):
+            rows = (config.replace(b"15:00:00.125", stamp), started, start)
+            self.assertEqual(self.select(*rows, **INITIAL).collector_window, {
+                "policy": "sysmon-v3", "start_sequence": 7, "exit_sequence": None, "outside_records": 2,
+                "service_sequence": 2, "configuration_sequence": 1, "collector_config_sha256": PIN,
+            })
+            with self.assertRaises(EvidenceError):
+                self.select(*rows, **PROFILE)
+        for first, second in (
+            (config.replace(b"00.125", b"00.126"), started),
+            (config.replace(b"15:00:00.125", b"14:59:59.124"), started),
+            (configuration(2), collector_event(4, 3)), (config, collector_event(4, 3)),
+            (configuration(1, "SHA256=" + "0" * 64), started), (collector_event(16, 1), started),
+            (config, started.replace(b"Started", b"Stopped")),
+        ):
+            with self.assertRaises(EvidenceError):
+                self.select(first, second, start, **INITIAL)
+
+    def test_initial_pair_cannot_survive_a_reset_or_hide_an_interruption(self):
+        pair = configuration(1), collector_event(4, 2)
+        start = sysmon_event(1, 7)
+        restart = collector_event(4, 3)
+        for signal in (restart, restart.replace(b"Started", b"Stopped"), collector_event(255, 3),
+                       configuration(3, "-")):
+            with self.assertRaises(EvidenceError):
+                self.select(*pair, signal, start, **INITIAL)
+        recovered = self.select(*pair, restart, configuration(4), start, **INITIAL).collector_window
+        self.assertEqual((recovered["service_sequence"], recovered["configuration_sequence"]), (3, 4))
+        for tail in ((), (sysmon_event(5, 9),)):
+            with self.assertRaisesRegex(EvidenceError, "record 8"):
+                self.select(*pair, start, configuration(8), *tail, **INITIAL)
 
     def test_recovery_requires_both_fresh_service_and_configuration_records(self):
         restart = collector_event(4, 3)

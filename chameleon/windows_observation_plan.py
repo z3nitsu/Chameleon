@@ -10,7 +10,7 @@ from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, _SHA256, _SNAPSHOT, canonical_json, experiment_id
 from .local_input import read_local_input
 from .windows_observation import launch_setting, study_computer
-from .windows_sysmon import PROFILE_POLICY
+from .windows_sysmon import INITIAL_PAIR_POLICY, PROFILE_POLICY
 from .worlds import validate_world
 
 
@@ -42,9 +42,12 @@ def _cohort(ids: list[str], minimum: int) -> list[str]:
 def _receipt(
     *, vm_uuid: str, snapshot_name: str, snapshot_sha256: str, world: dict, inputs: dict,
     control_ids: list[str], changed_ids: list[str], require_collector_profile: bool = False,
+    accept_initial_pair: bool = False,
 ) -> dict:
     if type(require_collector_profile) is not bool:
         raise EvidenceError("Invalid Windows study collector requirement")
+    if type(accept_initial_pair) is not bool or (accept_initial_pair and not require_collector_profile):
+        raise EvidenceError("An initial Sysmon pair requires a collector profile study")
     if (
         type(inputs) is not dict or inputs.keys() != _PINS
         or any(type(pin) is not str or not _SHA256.fullmatch(pin) for pin in (*inputs.values(), snapshot_sha256))
@@ -74,7 +77,9 @@ def _receipt(
 
     # The binding describes the shared deployment. Trial assignments belong to the plan.
     shared = {"schema_version": 1, "inputs": inputs}
-    if require_collector_profile:
+    if accept_initial_pair:
+        shared.update(schema_version=3, collector_window=INITIAL_PAIR_POLICY)
+    elif require_collector_profile:
         shared.update(schema_version=2, collector_window=PROFILE_POLICY)
     binding = {"kind": "windows-observation-binding", **shared}
     plan = {
@@ -107,6 +112,7 @@ def plan_observation_study(
     user_sid_sha256: str, world: Path, application: tuple[Path, str], control: tuple[Path, str],
     changed: tuple[Path, str], control_ids: list[str], changed_ids: list[str],
     require_collector_profile: bool = False,
+    accept_initial_pair: bool = False,
 ) -> dict:
     """Check local files as data. Provider, collector and account pins come from the operator."""
     from .windows_application import inspect_application
@@ -127,6 +133,7 @@ def plan_observation_study(
         vm_uuid=machine["vm_uuid"], snapshot_name=snapshot_name, snapshot_sha256=snapshot_sha256,
         world=settings, control_ids=control_ids, changed_ids=changed_ids,
         require_collector_profile=require_collector_profile,
+        accept_initial_pair=accept_initial_pair,
         inputs={
             "deployment_sha256": deployment_sha256, "provider_sha256": provider_sha256,
             "collector_sha256": collector_sha256, "collector_config_sha256": collector_config_sha256,
@@ -160,7 +167,8 @@ def read_observation_plan(path: Path, expected_sha256: str) -> dict:
         rebuilt = _receipt(
             vm_uuid=lab["vm_uuid"], snapshot_name=lab["snapshot_name"], snapshot_sha256=lab["baseline_sha256"],
             world=plan["world"], inputs=plan["inputs"], control_ids=plan["control_ids"], changed_ids=plan["changed_ids"],
-            require_collector_profile=plan["schema_version"] == 2,
+            require_collector_profile=plan["schema_version"] in (2, 3),
+            accept_initial_pair=plan["schema_version"] == 3,
         )
         if rebuilt["plan_sha256"] != expected_sha256 or canonical_json(rebuilt) != canonical_json(saved):
             raise ValueError
@@ -182,7 +190,9 @@ def check_collector_policy(plan: dict, policy: str | None, config_sha256: str | 
     """Apply the same plan requirement at original import and archive reproduction."""
     if "collector_window" in plan and policy != plan["collector_window"]:
         raise EvidenceError("This Windows study requires a saved archive with the recorded Sysmon profile")
-    if policy == PROFILE_POLICY and config_sha256 != plan["inputs"]["collector_config_sha256"]:
+    if policy == INITIAL_PAIR_POLICY and plan.get("collector_window") != INITIAL_PAIR_POLICY:
+        raise EvidenceError("The Windows study plan does not accept an initial Sysmon pair")
+    if policy in (PROFILE_POLICY, INITIAL_PAIR_POLICY) and config_sha256 != plan["inputs"]["collector_config_sha256"]:
         raise EvidenceError("Sysmon configuration differs from the Windows study plan")
 
 
