@@ -169,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 output = check_inspection_scope(
                     include_enrollment=args.include_enrollment is True, probe_transport=args.probe_transport,
+                    probe_guard=args.probe_guard,
                     operator_authorized=args.operator_authorized is True,
                     management_namespace=_management_namespace(args.management_namespace),
                 )

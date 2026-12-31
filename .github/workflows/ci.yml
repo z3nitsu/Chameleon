@@ -115,7 +115,7 @@ jobs:
           test "$(id -u)" -ne 0
           CHAMELEON_TEST_WINDOWS_CHANNELS=1 python -B -m unittest \
             test_qemu_transport_preflight test_windows_inspection_host test_windows_scope_cli \
-            test_windows_exec_guard \
+            test_windows_exec_guard test_windows_guard_probe \
             test_windows_provider.WindowsProviderTests.test_second_open_of_the_same_inode_is_not_the_inherited_description
           python -B -m unittest \
             test_windows_machine_reservation test_windows_restored_files \

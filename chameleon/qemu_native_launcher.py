@@ -449,6 +449,12 @@ def _wait_owned_clean_exit(owned: _OwnedNativeQemuChild, budget: Budget) -> None
 
 
 def _wait_child_clean_exit(child: subprocess.Popen[bytes], pidfd: int, expected_pid: int, budget: Budget) -> None:
+    _wait_child_exit_status(child, pidfd, expected_pid, budget, expected_status=0)
+
+
+def _wait_child_exit_status(
+    child: subprocess.Popen[bytes], pidfd: int, expected_pid: int, budget: Budget, *, expected_status: int,
+) -> None:
     if child.pid != expected_pid:
         raise RecoveryRequired("The retained native QEMU child differs from its process generation")
     try:
@@ -474,9 +480,11 @@ def _wait_child_clean_exit(child: subprocess.Popen[bytes], pidfd: int, expected_
         raise RecoveryRequired("The retained native QEMU child could not confirm its exit") from exc
     if (
         event is None or event.si_pid != expected_pid or event.si_signo != signal.SIGCHLD
-        or event.si_code != os.CLD_EXITED or event.si_status != 0
+        or event.si_code != os.CLD_EXITED or event.si_status != expected_status
     ):
-        raise RecoveryRequired("The retained native QEMU child did not exit normally with status zero")
+        if expected_status == 0:
+            raise RecoveryRequired("The retained native QEMU child did not exit normally with status zero")
+        raise RecoveryRequired("The retained direct child did not exit normally with the required status")
     budget.check()
     remaining = budget.deadline - monotonic()
     if remaining <= 0:
@@ -487,8 +495,10 @@ def _wait_child_clean_exit(child: subprocess.Popen[bytes], pidfd: int, expected_
         raise TimeoutError("The native QEMU child could not be reaped within the exit deadline") from exc
     except OSError as exc:
         raise RecoveryRequired("The retained native QEMU child could not be reaped") from exc
-    if type(code) is not int or code != 0:
-        raise RecoveryRequired("The native QEMU child reap differs from the observed clean exit")
+    if type(code) is not int or code != expected_status:
+        if expected_status == 0:
+            raise RecoveryRequired("The native QEMU child reap differs from the observed clean exit")
+        raise RecoveryRequired("The direct child reap differs from the observed exit")
 
 
 def _retire_owned_child(child: subprocess.Popen[bytes], pidfd: int) -> None:

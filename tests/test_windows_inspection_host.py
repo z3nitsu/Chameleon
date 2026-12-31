@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon import windows_inspection_host as host
-from chameleon.controller import Budget, ContainmentRejected
+from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.qemu_descriptor_capacity import InsufficientDescriptorHeadroom
@@ -224,6 +224,7 @@ class LinuxHostTests(unittest.TestCase):
         namespace = self.enterContext(patch.object(host, "pin_network_namespace", side_effect=lambda **kw: nullcontext(pinned)))
         cgroup = self.enterContext(patch.object(host, "open_current_cgroup", side_effect=lambda **kw: nullcontext(Mock())))
         access = self.enterContext(patch.object(host, "require_native_transport_access"))
+        guard = self.enterContext(patch.object(host, "require_guard_startup"))
         inspect = self.enterContext(patch.object(host, "inspect_paused_restore"))
         slots = self.enterContext(patch.object(host, "require_inspection_descriptors"))
         with patch.object(os, "supports_fd", set()), self.assertRaises(ContainmentRejected):
@@ -265,6 +266,25 @@ class LinuxHostTests(unittest.TestCase):
         with self.assertRaisesRegex(ContainmentRejected, "unexpected process"):
             self.invoke(budget=Budget(self.budget.run_id, monotonic() + 600))
         self.assertLessEqual(access.call_args.args[1].deadline, monotonic() + 60)
+        inspect.assert_not_called()
+        guard.assert_not_called()
+        self.resources.observe.side_effect = None
+        guard.side_effect = ContainmentRejected("guard could not load filter")
+        with self.assertRaisesRegex(ContainmentRejected, "guard could not load filter"):
+            self.invoke()
+        guard.assert_called_once_with(pinned, self.budget, profile=self.policy.controller_profile, operator_authorized=True)
+        self.assertIsNone(self.resources.observe.call_args.args[0].cancellation)
+        self.checks.preflight.assert_not_called()
+        inspect.assert_not_called()
+        guard.side_effect = RecoveryRequired("unconfirmed guard")
+        self.resources.observe.side_effect = (None, None, ContainmentRejected("uncertain roster"))
+        with self.assertRaisesRegex(RecoveryRequired, "retirement and controller scope"):
+            self.invoke()
+        inspect.assert_not_called()
+        guard.side_effect = None
+        self.resources.observe.side_effect = (None, None, ContainmentRejected("guard left a process"))
+        with self.assertRaisesRegex(ContainmentRejected, "guard left a process"):
+            self.invoke()
         inspect.assert_not_called()
         self.resources.observe.side_effect = None
         inspect.side_effect = ValueError("deployment mismatch")

@@ -18,7 +18,8 @@ _WINDOWS_INPUTS = {
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
-    "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--management-namespace",
+    "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--probe-guard",
+    "--management-namespace",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
     "--trial-files", "--trial-sha256", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
@@ -169,8 +170,10 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                        help="Require a different network namespace on the same Linux boot and nsfs device")
     scope.add_argument("--probe-transport", action=_Once, metavar="CONTROLLER_PROFILE",
                        help="Check private sockets and shared descriptor tables under the enrolled AppArmor profile")
+    scope.add_argument("--probe-guard", action=_Once, metavar="CONTROLLER_PROFILE",
+                       help="Check the guard filter, waiting descriptors and refusal on EOF without a provider")
     scope.add_argument("--operator-authorized", action=_Once, nargs=0,
-                       help="Confirm permission to start one inert child for --probe-transport")
+                       help="Confirm permission to start one inert child for the selected probe")
     records = operations.add_parser(
         "prepare-observation-inputs", help="Write two Windows fixture launch records and a Sysmon profile offline",
         allow_abbrev=False,

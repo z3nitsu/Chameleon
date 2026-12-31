@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Linux scope diagnostics and an optional owned transport probe for a paused Windows inspection."""
+"""Linux scope diagnostics and optional provider-free probes for a paused Windows inspection."""
 
 from contextlib import nullcontext
 import os
@@ -10,7 +10,7 @@ from .apparmor_label import _APPARMOR_NAME, observe_labels
 from .cgroup_counters import parse_memory_control
 from .cgroup_resources import observe_workload_cgroup, open_current_cgroup
 from .config import ConfigurationError
-from .controller import Budget, ContainmentRejected, RunCancelled
+from .controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .link_topology import NetworkNamespaceIdentity
 from .qemu_descriptor_capacity import InsufficientDescriptorHeadroom
@@ -20,6 +20,7 @@ from .qemu_transport_preflight import (
 from .route_netlink import LoopbackInventoryMismatch
 from .run_cancellation import cancellation_signals
 from .windows_deployment import require_operator
+from .windows_guard_probe import GuardStartupRejected, require_guard_startup
 from .windows_inspection_capacity import require_inspection_descriptors
 from .windows_inspection_threads import require_inspection_groups
 from .windows_paused_inspection import _check_network
@@ -44,6 +45,24 @@ def _probe(
     except NativeTransportReadinessError as exc:
         if exc.stage in _MANAGED_DIAGNOSTICS:
             details["failed_transport_stage"] = exc.stage
+    except (OSError, ValueError, ContainmentRejected, RunCancelled):
+        pass
+    else:
+        return "PASS"
+    return "BLOCKED"
+
+
+def _probe_guard(
+    namespace: PinnedNetworkNamespace, budget: Budget, profile: str, details: dict[str, str],
+) -> str:
+    try:
+        require_guard_startup(namespace, budget, profile=profile, operator_authorized=True)
+        budget.check()
+    except GuardStartupRejected as exc:
+        if exc.stage in ("startup", "identity", "waiting_files", "refusal"):
+            details["failed_guard_stage"] = exc.stage
+    except RecoveryRequired:
+        details["failed_guard_stage"] = "retirement"
     except (OSError, ValueError, ContainmentRejected, RunCancelled):
         pass
     else:
@@ -123,7 +142,10 @@ def _observe(
             checks["stable_scope"] = "BLOCKED"
             final = budget
             if profile is not None:
-                checks["transport"] = _probe(namespace, budget, uid, profile, details)
+                if "guard_startup" in checks:
+                    checks["guard_startup"] = _probe_guard(namespace, budget, profile, details)
+                else:
+                    checks["transport"] = _probe(namespace, budget, uid, profile, details)
                 # Recheck the original leaf even if the child probe exhausted its own budget.
                 final = Budget(budget.run_id, monotonic() + 5)
             checks["controller_only"] = checks["memory_limit"] = "BLOCKED"
@@ -158,17 +180,19 @@ def _observe(
 
 def check_inspection_scope(
     *, include_enrollment: bool = False, probe_transport: str | None = None, operator_authorized: bool = False,
-    management_namespace: NetworkNamespaceIdentity | None = None,
+    management_namespace: NetworkNamespaceIdentity | None = None, probe_guard: str | None = None,
 ) -> dict[str, object]:
     """Check the calling controller's scope. Never claim a restore or authorize execution."""
     if management_namespace is not None and type(management_namespace) is not NetworkNamespaceIdentity:
         raise ConfigurationError("Supply the management network namespace identity")
-    requested = probe_transport is not None
+    if probe_guard is not None and probe_transport is not None:
+        raise ConfigurationError("Select only one inspection probe")
+    profile = probe_guard if probe_guard is not None else probe_transport
+    stage = "guard_startup" if probe_guard is not None else "transport"
+    requested = profile is not None
     if operator_authorized is not requested:
-        raise ConfigurationError("Supply --probe-transport and --operator-authorized together")
-    if probe_transport is not None and (
-        type(probe_transport) is not str or not _APPARMOR_NAME.fullmatch(probe_transport)
-    ):
+        raise ConfigurationError("Supply one probe and --operator-authorized together")
+    if profile is not None and (type(profile) is not str or not _APPARMOR_NAME.fullmatch(profile)):
         raise ConfigurationError("Supply the enrolled Chameleon controller AppArmor profile")
     checks = dict.fromkeys(
         ("operator", "loopback_only", "controller_only", "memory_limit", "descriptor_headroom", "stable_scope"),
@@ -179,13 +203,13 @@ def check_inspection_scope(
         checks["separate_namespace"] = "NOT EXERCISED"
     if requested:
         checks["controller_apparmor"] = "NOT EXERCISED"
-        checks["transport"] = "NOT EXERCISED"
+        checks[stage] = "NOT EXERCISED"
     try:
         with cancellation_signals() if requested else nullcontext() as cancel:
             budget = Budget("inspection-scope", monotonic() + (60 if requested else 10), cancel)
-            enrollment = _observe(checks, budget, probe_transport, details, management_namespace)
+            enrollment = _observe(checks, budget, profile, details, management_namespace)
         if cancel is not None and cancel.is_set():
-            checks["transport"] = "BLOCKED"
+            checks[stage] = "BLOCKED"
     except (OSError, ValueError, ContainmentRejected, RunCancelled):
         # Keep paths, process details and kernel diagnostics out of the public result.
         enrollment = None

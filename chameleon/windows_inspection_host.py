@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """One paused Windows inspection in an enrolled Linux cgroup and network namespace."""
 
-from contextlib import ExitStack, closing
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 import os
 from pathlib import Path
 from subprocess import Popen
@@ -9,13 +10,14 @@ from threading import get_native_id
 from time import monotonic, sleep
 
 from .cgroup_resources import open_current_cgroup
-from .controller import Budget
+from .controller import Budget, RecoveryRequired
 from .host_link_identity import PinnedNetworkNamespace, _open_directory, _read_entry, pin_network_namespace
 from .qemu_executable import _recheck_qemu_executable
 from .qemu_runtime import _MAX_ARGV
 from .qemu_transport_preflight import _require_controller_apparmor, _require_platform, require_native_transport_access
 from .windows_deployment import require_operator
 from .windows_exec_guard import _provider_for, _spawn_guard
+from .windows_guard_probe import require_guard_startup
 from .windows_inspection_capacity import InspectionResources, require_inspection_descriptors
 from .windows_inspection_policy import LinuxInspectionPolicy
 from .windows_inspection_threads import InspectionThreads, require_inspection_groups
@@ -146,6 +148,25 @@ class _LinuxHost:
         return True
 
 
+@contextmanager
+def _probe_scope(resources: InspectionResources, budget: Budget) -> Iterator[None]:
+    """Always recheck the original leaf, preserving unresolved child cleanup as the primary failure."""
+    pending = False
+    try:
+        yield
+    except RecoveryRequired:
+        pending = True
+        raise
+    finally:
+        try:
+            resources.observe(Budget(budget.run_id, monotonic() + 5))
+        except Exception as exc:
+            if pending:
+                raise RecoveryRequired("Both probe retirement and controller scope remain unconfirmed") from exc
+            raise
+    budget.check()
+
+
 def inspect_linux_restore(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, *,
     registry: Path, journal: Path, code_fd: int, expected_version: tuple[int, int, int], budget: Budget,
@@ -170,14 +191,12 @@ def inspect_linux_restore(
         resources.observe(budget)
         require_inspection_descriptors(namespace, budget)
         probe = Budget(budget.run_id, min(budget.deadline, monotonic() + 60), budget.cancellation)
-        try:
+        with _probe_scope(resources, probe):
             require_native_transport_access(
                 namespace, probe, source_uid=uid, apparmor_profile=policy.controller_profile, require_shared_files=True,
             )
-        finally:
-            # Check the controller is alone again even on denial, cancellation or timeout.
-            resources.observe(Budget(budget.run_id, monotonic() + 5))
-        probe.check()
+        with _probe_scope(resources, probe):
+            require_guard_startup(namespace, probe, profile=policy.controller_profile, operator_authorized=True)
         host = _LinuxHost(policy, checks, resources)
         return inspect_paused_restore(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, journal=journal,

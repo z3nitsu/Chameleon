@@ -27,6 +27,7 @@ COMMAND = "check-inspection-scope"
 PRIVATE = "--include-enrollment"
 PROFILE = "chameleon-private-controller"
 PROBE = ("--probe-transport", PROFILE, "--operator-authorized")
+GUARD = ("--probe-guard", PROFILE, "--operator-authorized")
 MANAGEMENT = "--management-namespace"
 
 
@@ -52,9 +53,10 @@ class InspectionScopeTests(unittest.TestCase):
         self.open = self.enterContext(patch.object(scope, "open_current_cgroup", return_value=nullcontext(self.group)))
         self.network = self.enterContext(patch("chameleon.windows_paused_inspection.require_loopback_only"))
         self.descriptors = self.enterContext(patch("chameleon.windows_inspection_capacity.require_descriptor_headroom"))
+        self.guard = self.enterContext(patch.object(scope, "require_guard_startup", return_value=None))
         self.transport = self.enterContext(patch.object(scope, "require_native_transport_access", return_value=None))
 
-    def refusal(self, *args, stage=None, label=None):
+    def refusal(self, *args, stage=None, label=None, guard_stage=None):
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             self.assertEqual(main(["windows", COMMAND, PRIVATE, *args]), 1)
@@ -64,6 +66,8 @@ class InspectionScopeTests(unittest.TestCase):
         result = json.loads(err.getvalue())
         if stage is not None:
             self.assertEqual(result.pop("failed_transport_stage"), stage)
+        if guard_stage is not None:
+            self.assertEqual(result.pop("failed_guard_stage"), guard_stage)
         if label is not None:
             self.assertEqual(result.pop("controller_label"), label)
         self.assertEqual(set(result), {"checks", "ok", "execution_allowed", "guest_started", "live_containment_verified"})
@@ -198,6 +202,46 @@ class InspectionScopeTests(unittest.TestCase):
         self.assertEqual(private.pop("enrollment")["cgroup_sha256"], self.group.scope_sha256)
         self.assertEqual(private, public)
         self.assertEqual(self.transport.call_count, 2)
+
+    def test_guard_probe_requires_its_own_explicit_request_and_stable_scope(self):
+        for args in (GUARD[:2], (*PROBE, *GUARD[:2]), (GUARD[0], "private-invalid", GUARD[2])):
+            invoke(COMMAND, *args, expected=1)
+        invoke(COMMAND, *GUARD, *GUARD[:2], expected=2)
+        self.operator.assert_not_called()
+        invoke(COMMAND, *PROBE)
+        self.transport.assert_called_once()
+        self.guard.assert_not_called()
+        self.processes.return_value = b"27\n99\n"
+        self.assertEqual(self.refusal(*GUARD)["guard_startup"], "NOT EXERCISED")
+        self.guard.assert_not_called()
+        self.processes.return_value = b"27\n"
+        result = invoke(COMMAND, *GUARD)
+        self.assertEqual(result["checks"]["guard_startup"], "PASS")
+        self.assertNotIn("transport", result["checks"])
+        self.assertNotIn("enrollment", result)
+        self.assertIs(result["execution_allowed"], False)
+        self.assertIs(result["live_containment_verified"], False)
+        self.assertIs(result["guest_started"], False)
+        self.assertNotIn("failed_guard_stage", result)
+        self.guard.assert_called_once_with(self.namespace, self.guard.call_args.args[1],
+                                           profile=PROFILE, operator_authorized=True)
+        self.transport.assert_called_once()
+
+    def test_guard_probe_failure_rechecks_scope_and_limits_error_output(self):
+        for stage, error in (
+            ("waiting_files", scope.GuardStartupRejected("waiting_files")),
+            ("retirement", scope.RecoveryRequired("private-error")),
+            (None, scope.GuardStartupRejected("private-error")),
+            (None, TimeoutError("private-deadline")),
+        ):
+            with self.subTest(stage=stage):
+                self.network.reset_mock()
+                self.guard.side_effect = error
+                checks = self.refusal(*GUARD, guard_stage=stage)
+                self.assertEqual(checks["guard_startup"], "BLOCKED")
+                self.assertEqual(checks["stable_scope"], "PASS")
+                self.assertEqual(self.network.call_count, 2)
+        self.transport.assert_not_called()
 
     def test_failed_scope_never_starts_authorized_probe(self):
         self.processes.return_value = b"27\n99\n"

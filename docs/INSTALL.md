@@ -459,7 +459,18 @@ Supply both options only when authorized to start one inert child. The initial s
 
 Read `checks.transport` together with `ok`. A failed prerequisite leaves the probe `NOT EXERCISED`. When available, `failed_transport_stage` identifies a blocked operation. For example, `kcmp_file` compares individual socket descriptions and `kcmp_files` compares the threads' complete descriptor tables. If `cleanup` is reported, confirm retirement independently before retrying. Keep a failed scope out of service, even when the socket checks passed. Enrollment output requires all requested checks to pass.
 
-With `--probe-transport`, `checks.controller_apparmor` checks both the thread and process labels before namespace access. A mismatch stops the probe with `checks.transport` set to `NOT EXERCISED`. The optional `controller_label` field gives a category without revealing either label. An inaccessible or oversized observation blocks verification. A later `failed_transport_stage` of `controller_apparmor` refers to the independent check through the pinned procfs mount.
+To exercise the Windows guard before allocating a restore, obtain permission for a separate inert child in the same isolated scope. Choose one probe per invocation.
+
+```sh
+chameleon windows check-inspection-scope \
+  --probe-guard "$CONTROLLER_PROFILE" --operator-authorized
+```
+
+The guard uses the production startup code with a zero file-size limit, a read-only null device in the executable slot and no provider arguments. It loads the syscall filter, tests socket restrictions and closes its readiness pipe. The controller verifies the waiting process, label, namespace and descriptor table before closing the empty release pipe. A successful check requires both the kernel and the reaper to report the expected refusal status of 126. This check cannot execute a provider or establish guest containment.
+
+Read `checks.guard_startup` with `ok`. A blocked probe can include `failed_guard_stage` with `startup`, `identity`, `waiting_files`, `refusal` or `retirement`. Investigate an unconfirmed exit independently before retrying. A passing guard check gives no result for the separate transport probe.
+
+With either probe, `checks.controller_apparmor` checks both the thread and process labels before namespace access. A mismatch leaves the selected probe `NOT EXERCISED`. The optional `controller_label` field gives a category without revealing either label. An inaccessible or oversized observation blocks verification. A later `failed_transport_stage` of `controller_apparmor` refers to the independent check through the pinned procfs mount.
 
 If the controller profile check fails, run the standalone [label diagnostic](../chameleon/apparmor_label.py) in a separately authorized controller scope with the same profile, account and launcher settings. From a verified checkout use `python3 -I -S -B chameleon/apparmor_label.py "$CONTROLLER_PROFILE"`. A result from an ordinary login shell describes only that shell's diagnostic process.
 
@@ -494,6 +505,8 @@ Linux guard processes use `/proc/self/exe` for the executable and the interprete
 Before acknowledging readiness, a supervised guard must set close-on-exec on the provider executable and keep the role descriptors inheritable. Replace the readiness pipe with the null device immediately after sending the acknowledgement. Once the pipe closes, descriptors 0 through 2 must all refer to `/dev/null` opened for reading and writing. The controller checks the complete descriptor list twice and uses `KCMP_FILE` to match the gate, provider executable and each role descriptor to the original open file description in the controller. A denied comparison prevents release.
 
 The [Linux Windows inspection guard](../chameleon/windows_exec_guard.py) requires x86-64 CPython with descriptor-based exec, libseccomp.so.2 and the controller's main thread. It accepts only the two compiled disk-only roles. Use independent supervisor controls to enforce capacity, the approved file set and whole-scope cleanup. The guard's per-file limit is the larger of the disk and firmware variable lengths for QEMU, and 16 MiB for swtpm. Its process limits cap CPU time at 30 seconds, open descriptors at 512 and core dumps at zero.
+
+Before a supervised Linux inspection consumes a restore, the controller runs the transport and guard probes sequentially within a shared 60-second budget. Authorize both provider-free child processes as part of the inspection. The controller rechecks that it is alone in the same resource scope after each child, including failures.
 
 The Linux controller checks its inherited soft file-size limit (`RLIMIT_FSIZE`) against both roles before hashing the restore and again before claiming it. A finite limit must cover the largest required file, even when the disk is sparse. A higher hard limit alone is insufficient. A shortfall at either check leaves the restore unclaimed. The guards still enforce their individual limits at launch. If the limits change after the claim, follow the recovery procedure for a consumed copy.
 
