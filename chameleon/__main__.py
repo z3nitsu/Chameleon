@@ -188,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
                         control=_pinned_input(args.control_invocation), changed=_pinned_input(args.changed_invocation),
                         control_ids=args.control_ids, changed_ids=args.changed_ids,
                         require_collector_profile=args.require_collector_profile is True,
+                        require_prelaunch=args.require_prelaunch is True,
                         accept_initial_pair=args.accept_initial_collector_pair is True,
                     )
                 except EvidenceError as exc:

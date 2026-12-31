@@ -188,6 +188,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     observation.add_argument("--computer", action=_Once, required=True, help="Expected Sysmon computer name")
     observation.add_argument("--require-collector-profile", action=_Once, nargs=0,
                              help="Require saved Sysmon start and profile records for every trial")
+    observation.add_argument("--require-prelaunch", action=_Once, nargs=0,
+                             help="Require a pinned prelaunch archive prefix with --require-collector-profile")
     observation.add_argument("--accept-initial-collector-pair", action=_Once, nargs=0,
                              help="Also accept a pinned configuration at record 1 and service start at record 2")
     for option, label in (

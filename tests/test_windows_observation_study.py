@@ -183,11 +183,16 @@ class WindowsObservationStudyTests(unittest.TestCase):
         receipt = study_receipt(require_collector_profile=True)
         plan = receipt["plan"]
         legacy = study_receipt()["plan"]
+        strict = study_receipt(require_collector_profile=True, require_prelaunch=True)["plan"]
         for altered in (
             {key: value for key, value in plan.items() if key != "collector_window"},
             plan | {"collector_window": "sysmon-v1"}, plan | {"collector_window": None},
             plan | {"schema_version": 1}, plan | {"lab": legacy["lab"]},
             legacy | {"collector_window": "sysmon-v2"},
+            {key: value for key, value in strict.items() if key != "require_prelaunch"},
+            strict | {"require_prelaunch": 1}, strict | {"require_prelaunch": False},
+            strict | {"collector_window": "sysmon-v3"}, strict | {"lab": plan["lab"]},
+            plan | {"require_prelaunch": True},
         ):
             pin = digest(canonical_json(altered))
             path.write_bytes(canonical_json(receipt | {"plan": altered, "plan_sha256": pin}))

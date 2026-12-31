@@ -291,7 +291,9 @@ Retain `plan_sha256` separately before collection. It covers the canonical JSON 
 
 To require [recorded configuration evidence](#check-the-recorded-configuration-before-launch) for every trial, add `--require-collector-profile` when creating the plan. This produces a version 2 plan with `collector_window` set to `sysmon-v2`. The requirement changes both the plan digest and the lab binding. Keep the new digests with the study. Planned preview and import require `--saved-evtx` and a matching version 2 collector window. [Study review](#review-repeated-windows-observation-trials) requires every original archive, even if all the sealed process records match. Use this option only when the original archives and a Windows renderer will be available.
 
-Without the option the command preserves version 1 plans, which also support XML. For each trial, add `--study-plan study.json "$PLAN_SHA256"` to both [preview](#preview-a-windows-import) and import. Supply `--windows-application` and `--windows-invocation` with their respective paths and digests. For example, preview a control from a mixed export with
+To require a [prelaunch archive check](#bind-a-trial-to-a-prelaunch-archive) for every control and changed trial, add `--require-prelaunch` alongside `--require-collector-profile`. Version 4 binds this requirement and the selected collector policy to the plan and the shared lab identity. Save a fresh prelaunch lookup for each trial. Its actual digest belongs in that trial's original archive context. Omitting all the prelaunch checks still fails review under this plan.
+
+Without the profile option the command preserves version 1 plans, which also support XML. For each trial, add `--study-plan study.json "$PLAN_SHA256"` to both [preview](#preview-a-windows-import) and import. Supply `--windows-application` and `--windows-invocation` with their respective paths and digests. For example, preview a control from a mixed export with
 
 ```sh
 chameleon evidence preview-windows-import context.json source.xml \
@@ -473,6 +475,7 @@ Every [planned study](#plan-a-windows-observation-study) that imports a saved EV
 | Version 1 | `sysmon-v1` or `sysmon-v2` | Only `sysmon-v2` requires the recorded profile and the plan's configuration digest. |
 | Version 2 | `sysmon-v2` | [Service start followed by matching configuration](#check-the-recorded-configuration-before-launch) |
 | Version 3 | `sysmon-v3` | The same sequence or the [initial installation pair](#check-an-initial-sysmon-installation) |
+| Version 4 | The planned `sysmon-v2` or `sysmon-v3` | The selected policy plus a [prelaunch archive prefix](#bind-a-trial-to-a-prelaunch-archive) for each trial |
 
 Other archive imports may opt in. Each policy extends either query above with [Sysmon events](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) for service state changes (4), configuration changes (16) and errors (255). The existing queries remain available to [reproduce earlier selections](#reproduce-a-windows-selection) with their original contexts.
 
@@ -500,7 +503,7 @@ Compare `selection.collector_window.prelaunch` with your independent receipt. Th
 
 #### Check an initial Sysmon installation
 
-Sysmon can log the configuration before its first service start. To accept that ordering, add `--accept-initial-collector-pair` alongside `--require-collector-profile` when creating the study plan. Keep the version 3 plan and its new lab binding. Use `"collector_window": "sysmon-v3"` and the same independent `collector_config_sha256` in every original archive context. Earlier plans cannot opt in during import or review.
+Sysmon can log the configuration before its first service start. To accept that ordering, add `--accept-initial-collector-pair` alongside `--require-collector-profile` when creating the study plan. Keep the resulting plan and its new lab binding. The plan uses version 3, or version 4 with `--require-prelaunch`. Use `"collector_window": "sysmon-v3"` and the same independent `collector_config_sha256` in every original archive context. Earlier plans cannot opt in during import or review.
 
 This policy accepts the usual start followed by configuration. It also recognizes exactly two initial channel records in the opposite order. Record **1** must be event 16 with the matching configuration hash. Record **2** must be event 4 with state `Started`. Chameleon requires the second `EventData.UtcTime` to fall between zero and one second after the first, inclusive. This conservative bound is a Chameleon policy. Absolute channel IDs prevent filtered or later pairs from matching just because they appear first in a query.
 

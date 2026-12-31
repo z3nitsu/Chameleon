@@ -24,9 +24,10 @@ from test_windows_trace import line
 
 class WindowsStudyArchiveTests(unittest.TestCase):
     def prepare(self, *, missing_exit=False, profile=False, require_profile=False, initial=False, extended=(),
-                prelaunch=False):
+                prelaunch=False, require_prelaunch=False):
         root = self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-study-"))).resolve()
-        receipt = study_receipt(require_collector_profile=require_profile, accept_initial_pair=initial)
+        receipt = study_receipt(require_collector_profile=require_profile, accept_initial_pair=initial,
+                                require_prelaunch=require_prelaunch)
         plan = root / "private-plan.json"
         plan.write_bytes(canonical_json(receipt))
         self.plan = ["--study-plan", str(plan), receipt["plan_sha256"]]
@@ -168,6 +169,21 @@ class WindowsStudyArchiveTests(unittest.TestCase):
                 for order in (rows, rows[::-1]):
                     with self.subTest(first=order[0][1]):
                         self.assertIn("same Sysmon archive query", self.review(*order)["error"])
+
+    def test_pinned_prelaunch_plan_refuses_uniformly_stripped_archive_checks(self):
+        for initial in (False, True):
+            with self.subTest(initial=initial):
+                self.prepare(require_profile=True, initial=initial, prelaunch=True, require_prelaunch=True)
+                self.assertIn("every planned", self.review()["error"])
+                result = self.review(*self.rows.values(), success=True)
+                self.assertEqual(result["archive_selections"], self.selections)
+                for row in self.rows.values():
+                    path = Path(row[2])
+                    data = json.loads(path.read_bytes())
+                    del data["prelaunch"]
+                    path.write_bytes(line(data))
+                    row[3] = digest(path.read_bytes())
+                self.assertIn("prelaunch", self.review(*self.rows.values())["error"])
 
     def test_profile_plan_requires_matching_archives_even_when_all_trials_agree(self):
         self.prepare(require_profile=True)

@@ -180,6 +180,47 @@ class WindowsStudyImportTests(unittest.TestCase):
             self.assertEqual(receipt["selection"]["collector_window"]["policy"], "sysmon-v3")
             self.assertEqual(receipt["evidence_status"], "partial")
 
+    def check_prelaunch_import(self, policy, initial):
+        self.use_plan(study_receipt(require_collector_profile=True, require_prelaunch=True,
+                                    accept_initial_pair=initial))
+        self.assertEqual(self.plan["schema_version"], 4)
+        self.prepare()
+        pin = self.plan["inputs"]["collector_config_sha256"]
+        data = json.loads(self.context) | dict(source_format="sysmon-evtx", collector_window=policy,
+                                               collector_config_sha256=pin)
+        if initial:
+            prefix = configuration(1, "SHA256=" + pin) + collector_event(4, 2)
+        else:
+            prefix = collector_event(4, 1) + configuration(2, "SHA256=" + pin)
+        prelaunch = {"source_records": 2, "rendered_xml_sha256": digest(b"<Events>" + prefix + b"</Events>")}
+        start = self.trace.replace(b"<EventRecordID>1<", b"<EventRecordID>3<").replace(b"\r\n", b"")
+        rendered = start.replace(b"<Events>", b"<Events>" + prefix)
+        with patch("chameleon.windows_evtx.render_archive", return_value=rendered) as render:
+            self.set_source(data, b"archive", "--saved-evtx")
+            self.reject()
+            render.assert_not_called()
+
+            wrong = prelaunch | {"rendered_xml_sha256": digest(rendered)}
+            self.set_source(data | {"prelaunch": wrong}, b"archive", "--saved-evtx")
+            self.reject()
+            self.assertEqual(render.call_count, 2)
+
+            self.set_source(data | {"prelaunch": prelaunch}, b"archive", "--saved-evtx")
+            preview = self.invoke(False, self.options)
+            receipt = self.invoke(True, self.options)
+        self.assertEqual(preview["selection"], receipt["selection"])
+        self.assertEqual(receipt["study_check"], {"condition": "control", "plan_sha256": self.pin})
+        window = receipt["selection"]["collector_window"]
+        self.assertEqual(window["policy"], policy)
+        self.assertEqual(window["prelaunch"], prelaunch)
+        self.assertEqual(receipt["evidence_status"], "partial")
+
+    def test_prelaunch_plan_requires_prefix_for_service_then_configuration(self):
+        self.check_prelaunch_import("sysmon-v2", initial=False)
+
+    def test_prelaunch_plan_requires_prefix_for_initial_configuration_pair(self):
+        self.check_prelaunch_import("sysmon-v3", initial=True)
+
     def test_archive_configuration_is_bound_to_the_plan_before_rendering(self):
         self.use_plan(study_receipt(require_collector_profile=True))
         self.prepare()

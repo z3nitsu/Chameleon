@@ -42,12 +42,14 @@ def _cohort(ids: list[str], minimum: int) -> list[str]:
 def _receipt(
     *, vm_uuid: str, snapshot_name: str, snapshot_sha256: str, world: dict, inputs: dict,
     control_ids: list[str], changed_ids: list[str], require_collector_profile: bool = False,
-    accept_initial_pair: bool = False,
+    accept_initial_pair: bool = False, require_prelaunch: bool = False,
 ) -> dict:
     if type(require_collector_profile) is not bool:
         raise EvidenceError("Invalid Windows study collector requirement")
     if type(accept_initial_pair) is not bool or (accept_initial_pair and not require_collector_profile):
         raise EvidenceError("An initial Sysmon pair requires a collector profile study")
+    if type(require_prelaunch) is not bool or (require_prelaunch and not require_collector_profile):
+        raise EvidenceError("A prelaunch archive check requires a collector profile study")
     if (
         type(inputs) is not dict or inputs.keys() != _PINS
         or any(type(pin) is not str or not _SHA256.fullmatch(pin) for pin in (*inputs.values(), snapshot_sha256))
@@ -81,6 +83,8 @@ def _receipt(
         shared.update(schema_version=3, collector_window=INITIAL_PAIR_POLICY)
     elif require_collector_profile:
         shared.update(schema_version=2, collector_window=PROFILE_POLICY)
+    if require_prelaunch:
+        shared.update(schema_version=4, require_prelaunch=True)
     binding = {"kind": "windows-observation-binding", **shared}
     plan = {
         "kind": "windows-observation-study", **shared,
@@ -112,7 +116,7 @@ def plan_observation_study(
     user_sid_sha256: str, world: Path, application: tuple[Path, str], control: tuple[Path, str],
     changed: tuple[Path, str], control_ids: list[str], changed_ids: list[str],
     require_collector_profile: bool = False,
-    accept_initial_pair: bool = False,
+    accept_initial_pair: bool = False, require_prelaunch: bool = False,
 ) -> dict:
     """Check local files as data. Provider, collector and account pins come from the operator."""
     from .windows_application import inspect_application
@@ -133,7 +137,7 @@ def plan_observation_study(
         vm_uuid=machine["vm_uuid"], snapshot_name=snapshot_name, snapshot_sha256=snapshot_sha256,
         world=settings, control_ids=control_ids, changed_ids=changed_ids,
         require_collector_profile=require_collector_profile,
-        accept_initial_pair=accept_initial_pair,
+        accept_initial_pair=accept_initial_pair, require_prelaunch=require_prelaunch,
         inputs={
             "deployment_sha256": deployment_sha256, "provider_sha256": provider_sha256,
             "collector_sha256": collector_sha256, "collector_config_sha256": collector_config_sha256,
@@ -167,8 +171,9 @@ def read_observation_plan(path: Path, expected_sha256: str) -> dict:
         rebuilt = _receipt(
             vm_uuid=lab["vm_uuid"], snapshot_name=lab["snapshot_name"], snapshot_sha256=lab["baseline_sha256"],
             world=plan["world"], inputs=plan["inputs"], control_ids=plan["control_ids"], changed_ids=plan["changed_ids"],
-            require_collector_profile=plan["schema_version"] in (2, 3),
-            accept_initial_pair=plan["schema_version"] == 3,
+            require_collector_profile=plan["schema_version"] in (2, 3, 4),
+            accept_initial_pair=plan.get("collector_window") == INITIAL_PAIR_POLICY,
+            require_prelaunch=plan["schema_version"] == 4,
         )
         if rebuilt["plan_sha256"] != expected_sha256 or canonical_json(rebuilt) != canonical_json(saved):
             raise ValueError
@@ -186,7 +191,9 @@ def trial_condition(plan: dict, trial_id: str) -> str:
     raise EvidenceError("Trial is outside the Windows study plan")
 
 
-def check_collector_policy(plan: dict, policy: str | None, config_sha256: str | None) -> None:
+def check_collector_policy(
+    plan: dict, policy: str | None, config_sha256: str | None, *, has_prelaunch: bool,
+) -> None:
     """Apply the same plan requirement at original import and archive reproduction."""
     if "collector_window" in plan and policy != plan["collector_window"]:
         raise EvidenceError("This Windows study requires a saved archive with the recorded Sysmon profile")
@@ -194,6 +201,8 @@ def check_collector_policy(plan: dict, policy: str | None, config_sha256: str | 
         raise EvidenceError("The Windows study plan does not accept an initial Sysmon pair")
     if policy in (PROFILE_POLICY, INITIAL_PAIR_POLICY) and config_sha256 != plan["inputs"]["collector_config_sha256"]:
         raise EvidenceError("Sysmon configuration differs from the Windows study plan")
+    if plan.get("require_prelaunch") and not has_prelaunch:
+        raise EvidenceError("This Windows study requires a Sysmon prelaunch check for every trial")
 
 
 def check_planned_import(
@@ -213,7 +222,8 @@ def check_planned_import(
         raise EvidenceError("A planned Windows archive import requires the Sysmon collector window")
     condition = trial_condition(plan, run.experiment_id)
     inputs = plan["inputs"]
-    check_collector_policy(plan, data.get("collector_window"), data.get("collector_config_sha256"))
+    check_collector_policy(plan, data.get("collector_window"), data.get("collector_config_sha256"),
+                           has_prelaunch="prelaunch" in data)
     if (
         data["lab"] != plan["lab"] or run.to_dict()["world_sha256"] != plan["world_sha256"]
         or application[1] != inputs["application_sha256"] or invocation[1] != inputs[condition + "_invocation_sha256"]

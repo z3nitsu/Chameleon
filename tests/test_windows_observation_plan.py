@@ -108,6 +108,25 @@ class WindowsObservationPlanTests(unittest.TestCase):
         self.assertEqual((current["schema_version"], current["collector_window"]), (3, "sysmon-v3"))
         self.assertNotEqual(previous["lab"]["binding_sha256"], current["lab"]["binding_sha256"])
 
+    def test_prelaunch_is_bound_for_both_profile_policies(self):
+        args = self.base + self.launch + self.ids
+        flag = "--require-prelaunch"
+        invoke(*args, flag, expected=1)
+        args.append("--require-collector-profile")
+        invoke(*args, flag, flag, expected=2)
+        bindings = set()
+        for policy, extra in (("sysmon-v2", []), ("sysmon-v3", ["--accept-initial-collector-pair"])):
+            previous = invoke(*args, *extra)
+            receipt = invoke(*args, *extra, flag)
+            path = restored.write(self.fixture.root / f"{policy}.json", canonical_json(receipt))
+            plan = read_observation_plan(path, receipt["plan_sha256"])
+            self.assertEqual((plan["schema_version"], plan["collector_window"]), (4, policy))
+            self.assertIs(plan["require_prelaunch"], True)
+            self.assertNotIn("require_prelaunch", previous["plan"])
+            self.assertNotEqual(receipt["plan_sha256"], previous["plan_sha256"])
+            bindings.update((plan["lab"]["binding_sha256"], previous["plan"]["lab"]["binding_sha256"]))
+        self.assertEqual(len(bindings), 4)
+
     def test_check_staged_collector_against_the_cold_snapshot_plan(self):
         root = self.fixture.root
         binary = pe_image(3) + b"collector"
