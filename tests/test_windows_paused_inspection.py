@@ -39,15 +39,32 @@ def replies_for(profile):
 # Independent of the controller's QMP codec. The test-owned child has a hard
 # lifetime bound even if the caller leaves a gate or peer open after a failure.
 CHILD = r"""
-import json, os, signal, socket, sys
+import json, os, signal, socket, sys, time
 signal.alarm(12)
 role, gate, fd, path, version, replies, fault, link_fd, executable, role_fd = sys.argv[1:]
+
+def reopen_slot():
+    slot = int(role_fd)
+    if role == "swtpm":
+        extra = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=slot)
+    else:
+        extra = os.open(f"/proc/self/fd/{slot}", os.O_RDONLY)
+    if not os.path.samestat(os.fstat(slot), os.fstat(extra)):
+        sys.exit(29)
+    os.dup2(extra, slot)
+    os.close(extra)
+
+def reopen_live():
+    reopen_slot()
+    with open(path + ".ready", "xb"):
+        pass
+
 if executable:
     if fault != "missing-executable":
         os.set_inheritable(int(executable), False)
     # Change only this child's table. The controller retains the original slots.
     fault_role, _, change = fault.partition(":")
-    if fault_role == role:
+    if fault_role == role and change not in ("live-reopened", "late-reopened"):
         if change in ("file", "stderr"):
             extra = os.open(path + ".extra", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
             if change == "stderr":
@@ -63,15 +80,7 @@ if executable:
             os.close(writer)
             os.set_inheritable(extra, True)
         elif change == "reopened":
-            slot = int(role_fd)
-            if role == "swtpm":
-                extra = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=slot)
-            else:
-                extra = os.open(f"/proc/self/fd/{slot}", os.O_RDONLY)
-            if not os.path.samestat(os.fstat(slot), os.fstat(extra)):
-                sys.exit(29)
-            os.dup2(extra, slot)
-            os.close(extra)
+            reopen_slot()
         elif change == "inheritable-image":
             os.set_inheritable(int(executable), True)
         else:
@@ -88,6 +97,10 @@ try:
         sys.exit(21)
 finally:
     os.close(int(gate))
+if fault == f"{role}:live-reopened":
+    while not os.path.exists(path + ".swap"):
+        time.sleep(0.005)
+    reopen_live()
 with socket.socket(fileno=int(fd)) as channel:
     if fault in ("native-pairs", "late-alias"):
         if role == "swtpm":
@@ -125,6 +138,8 @@ with socket.socket(fileno=int(fd)) as channel:
                 sys.exit(23)
             if name == "query-named-block-nodes" and fault == "late-alias":
                 extra = data.dup()
+            if name == "query-named-block-nodes" and fault == "qemu:late-reopened":
+                reopen_live()
             send({"id": request["id"], "return": replies[name]})
             if name == "quit":
                 if fault == "no-exit":
@@ -251,7 +266,10 @@ class ScriptedHost:
         stage = "before" if "before" not in self.checks else "after"
         self.checks.append(stage)
         if stage == "before":
-            if self.fault in ("native-pairs", "late-alias"):
+            swap = self.fault in ("swtpm:live-reopened", "qemu:live-reopened")
+            if swap:
+                self.log.with_suffix(".swap").touch(exist_ok=False)
+            if swap or self.fault in ("native-pairs", "late-alias"):
                 while not self.log.with_suffix(".ready").exists():
                     budget.check()
                     sleep(0.005)

@@ -214,19 +214,28 @@ class _ReleasePipe:
         return observed
 
 
+def _check_descriptions(pid: int, pidfd: int, numbers: set[int] | tuple[int, ...]) -> None:
+    """A second open of the same inode can have different rights, offsets or locks."""
+    import select
+
+    watcher = select.poll()
+    watcher.register(pidfd, select.POLLIN)
+    syscall = _syscall()
+    for number in numbers:
+        try:
+            _require_same_file(syscall, watcher, pid=pid, slot=number, duplicate=number)
+        except QemuStreamAttachmentError as exc:
+            raise ContainmentRejected("Windows inspection file description could not be verified") from exc
+
+
 def _check_waiting_files(
     process: int, slots: int, pid: int, pidfd: int, observed: set[int], *,
     inherited: dict[int, tuple[int, int]], reader: int, executable: int,
 ) -> None:
     """After the readiness pipe closes, a supervised guard has a fixed file table."""
-    import select
-
     shared = {*inherited, reader, executable}
     _require(len(shared) == len(inherited) + 2 and min(shared) >= 3)
     _require(observed == {0, 1, 2, *shared})
-    watcher = select.poll()
-    watcher.register(pidfd, select.POLLIN)
-    syscall = _syscall()
     with ExitStack() as stack:
         fdinfo = _open_directory(stack, "fdinfo", parent=process)
         null = os.stat(os.devnull, follow_symlinks=False)
@@ -241,13 +250,7 @@ def _check_waiting_files(
             _require(bool(flags & os.O_CLOEXEC) == (fd == executable))
             if fd < 3:
                 _require(os.path.samestat(null, info) and flags & (os.O_ACCMODE | os.O_PATH) == os.O_RDWR)
-                continue
-            # An independent open of the same inode must not substitute for
-            # the description held by the controller, including its locks.
-            try:
-                _require_same_file(syscall, watcher, pid=pid, slot=fd, duplicate=fd)
-            except QemuStreamAttachmentError as exc:
-                raise ContainmentRejected("Windows guard file description could not be verified") from exc
+    _check_descriptions(pid, pidfd, shared)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +261,7 @@ class _OwnedChild:
     start_ticks: int
     inherited: dict[int, tuple[int, int]]
     executable: PinnedQemuExecutable | None
+    retained: tuple[int, ...]
 
     def check(
         self, proc: int, *, gate: _ReleasePipe | None = None, namespace: PinnedNetworkNamespace | None = None,
@@ -282,6 +286,12 @@ class _OwnedChild:
                 _check_guard_scope(process, self.pid, namespace, waiting=False)
             for number, identity in self.inherited.items():
                 _require(_identity(os.stat(str(number), dir_fd=slots)) == identity)
+            if gate is None and self.executable is not None:
+                # The controller closes its copies of the socket endpoints at
+                # handoff. Only the storage slots remain pinned in both tables.
+                for number in self.retained:
+                    _require(_identity(os.fstat(number)) == self.inherited[number])
+                _check_descriptions(self.pid, self.pidfd, self.retained)
         _require(_waitable(self.pidfd))
 
     def check_image(self, proc: int, spec: InspectionChild, budget: Budget) -> None:
@@ -330,7 +340,11 @@ def _start(
 
     budget.check()
     plan.recheck_executables()
+    profile = plan.profile
+    retained = ((plan.tpm.pass_fds[1],) if spec is plan.tpm
+                else (profile.code_fd, profile.vars_fd, profile.disk_fd))
     inherited = {fd: _identity(os.fstat(fd)) for fd in spec.pass_fds}
+    _require(all(number in inherited for number in retained))
     with ExitStack() as gate:
         reader, writer = os.pipe2(os.O_CLOEXEC)
         gate.callback(os.close, writer)
@@ -360,7 +374,7 @@ def _start(
         with ExitStack() as handles:
             process = _open_directory(handles, str(child.pid), parent=proc)
             ticks = _start_ticks(_read_entry(process, "stat", _MAX_STAT), child.pid)
-        owned = _OwnedChild(child, pidfd, child.pid, ticks, inherited, spec.executable)
+        owned = _OwnedChild(child, pidfd, child.pid, ticks, inherited, spec.executable, retained)
         owned.check(proc, gate=pipe, namespace=namespace)
         journal.publish(spec.role + ".json", {
             "schema_version": 1, "kind": "windows-guard-intent", "role": spec.role,

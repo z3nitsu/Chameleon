@@ -417,6 +417,34 @@ class WindowsProviderTests(unittest.TestCase):
     def test_second_open_of_the_same_inode_is_not_the_inherited_description(self):
         self.check_faults(("reopened",))
 
+    @unittest.skipUnless(NATIVE_CHANNELS, "Private guard comparison opt-in")
+    def test_supervised_children_reject_same_inode_reopens_after_release(self):
+        ns = self.enterContext(pin_network_namespace()).identity
+        for fault in ("swtpm:live-reopened", "qemu:live-reopened", "qemu:late-reopened"):
+            with self.subTest(fault=fault), ExitStack() as stack:
+                case = paused.WindowsPausedInspectionTests()
+                stack.callback(case.doCleanups)
+                case.prepare(fault)
+                case.host.kind = "supervised"
+                # Simulate image and network checks while retaining kernel file comparisons.
+                with patch(INVENTORY), patch(PEERS), patch.object(_OwnedChild, "check_image"), patch(
+                    "chameleon.windows_paused_inspection.inspect_windows_channels",
+                ), patch("chameleon.windows_paused_inspection.OriginalChannels.check"):
+                    with self.assertRaisesRegex(ContainmentRejected, "file description"):
+                        case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
+                self.assertTrue(case.host.log.with_suffix(".ready").is_file())
+                self.assertEqual(case.host.starts, ["swtpm", "qemu"])
+                self.assertEqual(case.host.checks[-1], "retired")
+                commands = case.host.commands()
+                if fault == "qemu:late-reopened":
+                    self.assertIn("query-named-block-nodes", commands)
+                else:
+                    self.assertEqual(commands, [])
+                self.assertNotIn("quit", commands)
+                self.assertFalse((case.journal / "result.json").exists())
+                case.assert_stopped_and_reserved()
+                self.assert_released()
+
     def check_faults(self, changes):
         ns = self.enterContext(pin_network_namespace()).identity
         for role in ("swtpm", "qemu"):
@@ -539,7 +567,7 @@ class WindowsMappedImageTests(unittest.TestCase):
                 stack.callback(os.close, pidfd)
                 directory = _open_directory(stack, str(pid), parent=proc)
                 ticks = _start_ticks(_read_entry(directory, "stat", _MAX_STAT), pid)
-                owned = _OwnedChild(process, pidfd, pid, ticks, {}, image)
+                owned = _OwnedChild(process, pidfd, pid, ticks, {}, image, ())
                 owned.check_image(proc, spec, budget)
                 with self.assertRaises(ContainmentRejected):
                     owned.check_image(proc, replace(spec, arguments=args[:-1]), budget)
