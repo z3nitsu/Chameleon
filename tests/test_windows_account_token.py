@@ -139,6 +139,22 @@ class AccountTokenTests(unittest.TestCase):
         with self.assertRaises(EvidenceError), account.current_account(_PIN):
             self.generation += 1
 
+    def test_registry_check_requires_a_verified_identity_in_both_samples(self):
+        with patch.object(account, "require_registry_access") as verify:
+            with account.current_account(_PIN):
+                pass
+            with self.assertRaises(EvidenceError), account.current_account("ab" * 32, check_registry_access=True):
+                self.fail("Registry checked for an unplanned user")
+            self.fields[20] = 1
+            with self.assertRaises(EvidenceError), account.current_account(_PIN, check_registry_access=True):
+                self.fail("Registry checked while elevated")
+            self.fields[20] = 0
+            verify.assert_not_called()
+            verify.side_effect = [None, EvidenceError("Registry changed")]
+            with self.assertRaises(EvidenceError), account.current_account(_PIN, check_registry_access=True):
+                verify.assert_called_once_with(_USER, _PIN)
+            self.assertEqual(verify.call_count, 2)
+
     def test_failed_reads_invalid_lengths_and_close_failure_are_fatal(self):
         def invalid(token, kind, buffer, limit, returned):
             returned._obj.value = limit + 1

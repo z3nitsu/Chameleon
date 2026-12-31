@@ -377,6 +377,14 @@ The directory must be directly under a fixed drive and contain only the single-l
 
 The checker opens the existing directory with file creation rights and the image with read and execute rights. It binds both [file identities](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info) to the inventory and verifies the image digest under a share lock. It checks the [owner and permissions](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getkernelobjectsecurity) again before returning. It creates no file, changes no permissions and never loads the image. Preserve unexpected entries for review.
 
+#### Check the fixture registry destination
+
+Add `--check-registry-access` to `windows check-guest-account` to check the planned user's loaded profile. You can combine this with `--check-fixture-access`. Check for a version 3 result with `registry_access_checked` true. Require `fixture_access_checked` true as well when checking both resources.
+
+For each verified token sample, the checker opens the enrolled SID under `HKEY_USERS` in the 64-bit view. It requests subkey creation rights on `Software` and checks that `ChameleonFixtureProbe` is missing. It [opens each component](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regopenkeyexw) with link inspection enabled and checks both ancestors for [link metadata](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rrp/d5ce9dcc-1f90-4f5a-b076-cc1d2c9b4195). It requests no value data and creates no keys. An unloaded hive, link marker, denied request, existing probe or uncertain handle cleanup stops the check. Preserve an unexpected key for investigation. Use a fresh verified restore for each trial.
+
+The result cannot establish whether the fixture will create a key or whether Sysmon will record it. Check the recorded SID and registry view during review.
+
 ### Review a Windows observation trial
 
 Use this offline review after importing the [Windows observation fixture](../fixtures/README.md#windows-observation-control) as a version 2 Sysmon bundle. Keep a separate manifest digest and [invocation record](#verify-a-windows-invocation) for each trial. Use the independently reviewed console executable. Obtain the disposable account's SID from the guest provisioning record. Set `USER_SID_SHA256` to the SHA-256 of the exact ASCII SID without whitespace, a byte order mark or a line ending. Do not take the expected SID from the trace being checked.

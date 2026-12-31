@@ -51,7 +51,7 @@ class GuestAccountTests(GuestChannelInputs, unittest.TestCase):
                 before = {p: p.read_bytes() for p in self.root.iterdir()}
                 result = self.check_result(args)
                 self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
-                self.current.assert_called_once_with(SID_PIN)
+                self.current.assert_called_once_with(SID_PIN, check_registry_access=False)
                 self.assertEqual(result["schema_version"], 1)
                 self.assertEqual(result["mode"], "windows-guest-account")
                 self.assertEqual(result["action"], "check-guest-account")
@@ -111,6 +111,25 @@ class GuestAccountTests(GuestChannelInputs, unittest.TestCase):
             for _ in range(2):
                 self.assertNotIn("fixture_access_checked", self.check_result(args, 1))
 
+    def test_registry_access_is_independent_and_explicit(self):
+        args = self.command() + ["--check-registry-access"]
+        self.invoke(args + ["--check-registry-access"], 2)
+        with patch.object(account, "fixture_access", return_value=nullcontext()) as fixture:
+            result = self.check_result(args)
+            self.current.assert_called_once_with(SID_PIN, check_registry_access=True)
+            fixture.assert_not_called()
+            self.assertEqual(result["schema_version"], 3)
+            self.assertIs(result["registry_access_checked"], True)
+            self.assertIs(result["fixture_access_checked"], False)
+            combined = self.check_result(args + ["--check-fixture-access"])
+            self.assertIs(combined["registry_access_checked"], True)
+            self.assertIs(combined["fixture_access_checked"], True)
+            self.assertIs(combined["execution_allowed"], False)
+            self.assertIs(combined["live_verified"], False)
+            fixture.assert_called_once()
+            self.current.side_effect = EvidenceError("Registry unavailable")
+            self.assertNotIn("registry_access_checked", self.check_result(args, 1))
+
     def test_rejected_or_lost_token_withholds_account_receipt(self):
         @contextmanager
         def lost():
@@ -126,15 +145,16 @@ class GuestAccountTests(GuestChannelInputs, unittest.TestCase):
     def test_computer_identity_must_remain_stable_during_observation(self):
         self.local.side_effect = ["lab.EXAMPLE", "other.example"]
         self.check_result(self.command(), 1)
-        self.current.assert_called_once_with(SID_PIN)
+        self.current.assert_called_once_with(SID_PIN, check_registry_access=False)
 
     def test_changed_launch_file_during_account_observation_is_rechecked(self):
         @contextmanager
-        def drift(expected_sid):
+        def drift(expected_sid, *, check_registry_access):
             self.assertEqual(expected_sid, SID_PIN)
+            self.assertIs(check_registry_access, False)
             self.changed.write_bytes(self.control.read_bytes())
             yield
 
         self.current.side_effect = drift
         self.check_result(self.command(CHANGE), 1)
-        self.current.assert_called_once_with(SID_PIN)
+        self.current.assert_called_once_with(SID_PIN, check_registry_access=False)

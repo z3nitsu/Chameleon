@@ -12,6 +12,7 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import WINDOWS_TRACE, EvidenceError, _SHA256
 from .observation_verification import read_verified_timeline
 from .windows_bundle import check_sysmon_application, check_sysmon_source, retained_invocation_inputs
+from .windows_sid import account_sid
 from .windows_sysmon import retained_attempt_fields, retained_deletion_facts, validate_selection_context
 
 
@@ -69,8 +70,7 @@ def _registry_matches(payload: RegistryActivity, sid_pin: str) -> bool:
     parts = payload.key_path.split("\\")
     if (
         len(parts) != 4 or parts[0] != "HKEY_USERS" or parts[2:] != ["Software", "ChameleonFixtureProbe"]
-        or payload.view != "64-bit" or not re.fullmatch(r"S-1-5-21(?:-(?:0|[1-9][0-9]{0,9})){4}", parts[1])
-        or any(int(number) >= 2**32 for number in parts[1].split("-")[4:])
+        or payload.view != "64-bit" or not account_sid(parts[1])
     ):
         return False
     return sha256(parts[1].encode("ascii")).hexdigest() == sid_pin

@@ -5,7 +5,7 @@ from hashlib import sha256
 from struct import Struct
 
 from .evidence_manifest import EvidenceError, _SHA256
-from .windows_sid import read_sid
+from .windows_sid import account_sid, read_sid
 
 
 _DESCRIPTOR = Struct("<BBHIIII")
@@ -50,7 +50,7 @@ def check_fixture_acl(raw: bytes, user_sid_sha256: str, *, directory: bool) -> N
             _require(sid in trusted and mask == _FULL_CONTROL and (flags == 0 or directory and flags == 3))
             trusted.remove(sid)
         else:
-            _require(sid.startswith("S-1-5-21-") and len(sid.split("-")) == 8)
+            _require(account_sid(sid))
             _require(sha256(sid.encode("ascii")).hexdigest() == user_sid_sha256 and (flags, mask) in grants)
             grants.remove((flags, mask))
         offset = next_offset

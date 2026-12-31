@@ -11,7 +11,8 @@ from struct import Struct
 import sys
 
 from .evidence_manifest import EvidenceError, _SHA256
-from .windows_sid import read_sid
+from .windows_fixture_registry import require_registry_access
+from .windows_sid import account_sid, read_sid
 
 
 _ERROR = "Cannot verify the Windows trial account"
@@ -134,7 +135,7 @@ class _Account:
         _require(self.elevation_type == 1 and self.elevated == self.ui_access == self.app_container == 0)
 
 
-def _sample(security, token) -> _Account:
+def _sample(security, token, registry_pin: str | None) -> _Account:
     def scalar(kind: int) -> int:
         raw, _ = _read(security, token, kind, _DWORD.size)
         _require(len(raw) == _DWORD.size)
@@ -149,7 +150,7 @@ def _sample(security, token) -> _Account:
     _require(len(groups) == count)
     account = _Account(
         generation=(token_id, modified), user_sha256=sha256(user.encode("ascii")).hexdigest(),
-        account_sid=user.startswith("S-1-5-21-") and len(user.split("-")) == 8,
+        account_sid=account_sid(user),
         administrators="S-1-5-32-544" in groups,
         desktop_privileges=_desktop_privileges(security, token, privileges),
         integrity=_sid(*_read(security, token, _TOKEN_INTEGRITY_LEVEL, 256), 0, _SID_ENTRY.size),
@@ -157,18 +158,21 @@ def _sample(security, token) -> _Account:
         elevated=scalar(_TOKEN_ELEVATION), ui_access=scalar(_TOKEN_UI_ACCESS),
         app_container=scalar(_TOKEN_IS_APP_CONTAINER),
     )
+    if registry_pin is not None:
+        account.require(registry_pin)
+        require_registry_access(user, registry_pin)
     _require(_read(security, token, _TOKEN_STATISTICS, _STATS.size)[0] == stats)
     return account
 
 
-def _current() -> _Account:
+def _current(*, registry_pin: str | None = None) -> _Account:
     try:
         kernel, security = _api()
         _no_impersonation(kernel, security)
         token = win.HANDLE()
         _require(bool(security.OpenProcessToken(kernel.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token))))
         try:
-            account = _sample(security, token)
+            account = _sample(security, token, registry_pin)
         finally:
             _require(bool(kernel.CloseHandle(token)))
         _no_impersonation(kernel, security)
@@ -178,10 +182,12 @@ def _current() -> _Account:
 
 
 @contextmanager
-def current_account(user_sid_sha256: str) -> Iterator[None]:
+def current_account(user_sid_sha256: str, *, check_registry_access: bool = False) -> Iterator[None]:
     """Require matching samples of a non-elevated, unsplit medium-integrity process token."""
     _require(type(user_sid_sha256) is str and _SHA256.fullmatch(user_sid_sha256) is not None)
-    account = _current()
+    _require(type(check_registry_access) is bool)
+    registry_pin = user_sid_sha256 if check_registry_access else None
+    account = _current(registry_pin=registry_pin)
     account.require(user_sid_sha256)
     yield
-    _require(_current() == account)
+    _require(_current(registry_pin=registry_pin) == account)
