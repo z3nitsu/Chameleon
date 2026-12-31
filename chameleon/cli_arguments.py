@@ -220,6 +220,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     for action, description in (
         ("prepare-study-trial", "Restore one Windows study trial without launching a guest"),
         ("verify-study-trial", "Recheck an unclaimed Windows trial against its preparation digest"),
+        ("check-guest-account", "Check the calling Windows token against a prepared observation trial"),
         ("compare-guest-prelaunch", "Compare a prepared trial's saved EVTX with the local guest Sysmon channel"),
         ("compare-guest-capture", "Compare a trial's saved process selection with the local guest Sysmon channel"),
     ):
@@ -228,12 +229,16 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             trial.add_argument("cold", help="Private read-only Windows snapshot directory")
         else:
             trial.add_argument("--trial-sha256", action=_Once, required=True, help="Independent preparation digest")
-        if action in ("compare-guest-prelaunch", "compare-guest-capture"):
+        if action in ("check-guest-account", "compare-guest-prelaunch", "compare-guest-capture"):
+            trial.add_argument("--copy-sha256", action=_Once, required=True, help="Digest from the host trial preparation")
+        if action == "check-guest-account":
+            trial.add_argument("--operator-authorized", action=_Once, nargs=0, required=True,
+                               help="Confirm permission to check the calling process's Windows account")
+        elif action in ("compare-guest-prelaunch", "compare-guest-capture"):
             capture = action == "compare-guest-capture"
             trial.add_argument("--operator-authorized", action=_Once, nargs=0, required=True,
                                help="Confirm permission to read this guest's local Sysmon channel")
             trial.add_argument("--prelaunch-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
-            trial.add_argument("--copy-sha256", action=_Once, required=True, help="Digest from the host trial preparation")
             trial.add_argument("--computer", action=_Once, required=True, help="Exact computer name in the export")
             trial.add_argument("--include-registry-values", action=_Once, nargs=0, help="Include Sysmon event 13")
             trial.add_argument("--running-collector", action=_Once, nargs=2, required=capture, metavar=("SERVICE", "IMAGE"),

@@ -342,6 +342,25 @@ chameleon windows verify-study-trial "$TRIALS" "${inputs[@]}" --trial-sha256 "$T
 
 Recheck an unclaimed copy with the same arguments and the independently retained digest. The trial digest binds the plan, assignment and staged inputs to a local `copy_sha256` covering the parent identity, directory and file metadata. Replacing the copy with an identical restore invalidates that pin. Preserve unexpected changes for investigation. This check cannot prove prior usage or verify the live provider, guest or collector. Neither command starts a VM or authorizes execution.
 
+#### Check the Windows trial account
+
+Run this read-only check in the disconnected guest as the dedicated standard user intended for the [observation fixture](../fixtures/README.md#windows-observation-control). Use the version 4 plan and digests held by the operator. The user needs read access to the reviewed files. Keep privileged Sysmon access separate. Never give the trial user write access to the staged inputs.
+
+```powershell
+chameleon windows check-guest-account --operator-authorized `
+  --study-plan .\study.json $PlanDigest --experiment-id $TrialId `
+  --copy-sha256 $CopyDigest --trial-sha256 $TrialDigest `
+  --trial-files $Application .\control.json .\changed.json `
+  --collector $CollectorCopy --collector-config .\sysmon.xml
+if ($LASTEXITCODE -ne 0) { throw "Windows trial account check failed" }
+```
+
+The check verifies the computer and preparation, compares the calling process's user SID with the plan and samples the primary token on both sides of an input recheck. It rejects thread impersonation, a split or elevated token, Administrators membership including deny-only groups, a service session, UI access, an app container or an integrity level other than medium.
+
+The fixture policy permits only `SeChangeNotifyPrivilege`, `SeShutdownPrivilege`, `SeUndockPrivilege`, `SeIncreaseWorkingSetPrivilege` and `SeTimeZonePrivilege`. Only the first may be enabled. The checker resolves these [privileges](https://learn.microsoft.com/en-us/windows/win32/secauthz/privilege-constants) locally and never adjusts the token. Treat a refusal as a reason to review the baseline.
+
+Keep the result private. It identifies the trial without reporting the username or SID. It cannot establish account provenance, directory permissions, collector readiness or the identity of a later process. It does not start the fixture or authorize execution.
+
 ### Review a Windows observation trial
 
 Use this offline review after importing the [Windows observation fixture](../fixtures/README.md#windows-observation-control) as a version 2 Sysmon bundle. Keep a separate manifest digest and [invocation record](#verify-a-windows-invocation) for each trial. Use the independently reviewed console executable. Obtain the disposable account's SID from the guest provisioning record. Set `USER_SID_SHA256` to the SHA-256 of the exact ASCII SID without whitespace, a byte order mark or a line ending. Do not take the expected SID from the trace being checked.

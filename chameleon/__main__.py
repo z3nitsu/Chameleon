@@ -16,6 +16,7 @@ from .worlds import load_world
 
 if TYPE_CHECKING:
     from .link_topology import NetworkNamespaceIdentity
+    from .windows_study_trial import StudyTrialPin
 
 
 def _managed_call[**P](
@@ -195,20 +196,25 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action == "check-guest-account":
+                from .evidence_manifest import EvidenceError
+                from .windows_guest_account import check_guest_account
+
+                try:
+                    output = check_guest_account(
+                        trial=_guest_trial(args), copy_sha256=args.copy_sha256,
+                        operator_authorized=args.operator_authorized is True,
+                    )
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action in ("compare-guest-prelaunch", "compare-guest-capture"):
                 from .evidence_manifest import EvidenceError
                 from .windows_guest_capture import GuestCapture
                 from .windows_guest_prelaunch import compare_guest_prelaunch
-                from .windows_study_trial import StudyTrialPin
 
-                application, control, changed = args.trial_files
                 try:
                     output = compare_guest_prelaunch(
-                        trial=StudyTrialPin(
-                            study_plan=_pinned_input(args.study_plan), experiment_id=args.experiment_id,
-                            trial_sha256=args.trial_sha256, application=application, control=control, changed=changed,
-                            collector=args.collector, collector_config=args.collector_config,
-                        ),
+                        trial=_guest_trial(args),
                         copy_sha256=args.copy_sha256, archive=_pinned_input(args.prelaunch_archive),
                         computer=args.computer, operator_authorized=args.operator_authorized is True,
                         include_registry_values=args.include_registry_values is True,
@@ -1328,7 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(failure), file=sys.stderr)
         return 1
     if args.command in ("compare", "summarize-report") or (
-        args.command == "windows" and args.action in ("compare-guest-prelaunch", "compare-guest-capture")
+        args.command == "windows" and args.action in ("check-guest-account", "compare-guest-prelaunch", "compare-guest-capture")
     ) or (
         args.command == "evidence" and args.action in (
             "review-windows-observation", "review-windows-study", "check-windows-prelaunch",
@@ -1423,6 +1429,17 @@ def _check_lab(path: Path, *, paused: bool, storage_policy: Path | None) -> dict
 def _pinned_input(option: list[str]) -> tuple[Path, str]:
     path, expected = option
     return Path(path), expected
+
+
+def _guest_trial(args: argparse.Namespace) -> "StudyTrialPin":
+    from .windows_study_trial import StudyTrialPin
+
+    application, control, changed = args.trial_files
+    return StudyTrialPin(
+        study_plan=_pinned_input(args.study_plan), experiment_id=args.experiment_id,
+        trial_sha256=args.trial_sha256, application=application, control=control, changed=changed,
+        collector=args.collector, collector_config=args.collector_config,
+    )
 
 
 def _optional_pin(option: list[str] | None) -> tuple[Path, str] | None:
