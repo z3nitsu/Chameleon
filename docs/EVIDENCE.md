@@ -723,6 +723,29 @@ size, archive_digest, receipt_line = inspect_frame(
 
 Use a stable, exclusively held binary recording at offset zero. The reader checks the transfer and its trial association without opening Event Log or taking filenames from the guest. Independently verify the sender result, file pins, event selection and containment. A guest can fabricate a consistent frame. A timeout during the last write can leave a complete frame with an unknown sender outcome. This interface alone neither attaches a guest device nor qualifies a live deployment.
 
+#### Export over a dedicated Windows guest serial port
+
+The experimental [COM1 sender](../chameleon/windows_serial_export.py) is for an isolated guest collector only. A live serial deployment remains unqualified. The existing paused inspection profile has no serial device. Never use a physical port, a host port or a general-purpose console. Before enabling this integration, independently verify a dedicated virtual UART with a single output-only destination, continuous host draining, exclusive collector access and a host watchdog. The sender cannot distinguish a physical UART from a virtual one.
+
+Keep one sender on one thread through the [two-phase transfer](#retain-both-exports-on-one-open-pipe). Supply a prepared trial, its copy digest and the enrolled collector service name and executable path. Each export requires its own fresh, protected guest directory. The example assumes independent host control over whether a trial may proceed.
+
+```python
+from chameleon.windows_serial_export import open_com1_export
+
+with open_com1_export(
+    trial=prepared_trial, copy_sha256=verified_copy_digest, computer=guest_name,
+    running_collector=(service_name, collector_path), include_registry_values=False,
+    operator_authorized=operator_authorized,
+) as sender:
+    before = sender.prelaunch(before_directory)
+    # Continue only after independent host retention, authorization and trial observation.
+    after = sender.after_trial(trial_directory)
+```
+
+The sender never launches an application. It holds one exclusive write-only handle from the first frame through context exit. The second export rechecks the first archive and collector receipt. Neither return value establishes successful closure. Treat any error, including a failed close after a complete frame, as an uncertain transfer. Preserve the original archives and partial recordings. Closing the guest handle cannot establish host EOF.
+
+The [Windows adapter](../chameleon/windows_guest_serial.py) requires COM1 mapped to `\Device\Serial0`. It checks binary 115200 baud, eight data bits, one stop bit, no parity and no flow control. Each synchronous write requests at most 4096 bytes with a one-second driver timeout. Each phase has 90 seconds including collection. The admission check reserves ten bits per byte, the header, a full 64 KiB receipt, the trailer and one timeout. Even with no collection overhead, an archive of 959,700 bytes or more cannot fit. Measure sustained throughput and enforce a lower limit on the actual deployment. A stalled driver still requires the external watchdog.
+
 #### Retain a guest export on Linux
 
 An authorized Linux launcher can use [receive_guest_export](../chameleon/windows_export_receiver.py) for one stream from an isolated collector. The launcher supplies the exclusive read end of a nonblocking anonymous pipe with close-on-exec set, above standard descriptors. The receiver borrows it. The launcher owns closure, must exclude other readers and writers and must independently confirm the sender identity. Never allow a return path. The paused inspection profile has no guest export device.
