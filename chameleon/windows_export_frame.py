@@ -9,6 +9,7 @@ from typing import BinaryIO
 
 from .config import MAX_CONFIG_BYTES, decode_json_object
 from .evidence_manifest import MAX_WINDOWS_TRACE_EVENTS, EvidenceError, _SHA256, canonical_json
+from .windows_dispatch_receipt import check_dispatch
 from .windows_evtx import MAX_ARCHIVE_BYTES
 from .windows_export_channel import DIGEST_BYTES, HEADER, MAGIC
 from .windows_guest_preflight import collector_claim, read_guest_receipt
@@ -44,6 +45,7 @@ def _sequences(profile: object) -> tuple[int, int]:
 
 
 def _check_before(receipt: dict, line: bytes, common: dict, plan: dict) -> None:
+    _require("dispatch" not in receipt and "dispatch_sha256" not in receipt)
     _require(all(receipt.get(key) == value for key, value in common.items()))
     _require(receipt.get("schema_version") == 2 and receipt.get("action") == "compare-guest-prelaunch"
              and receipt.get("mode") == "windows-guest-prelaunch" and receipt.get("channel_matches_archive") is True
@@ -103,7 +105,15 @@ class ExportBinding:
             return
         _require(all(receipt.get(key) == value for key, value in common.items()))
         window = receipt.get("collector_window")
-        _require(receipt.get("schema_version") == 1 and receipt.get("action") == "export-guest-trial"
+        if receipt["schema_version"] == 2:
+            report = receipt.get("dispatch")
+            _require(type(report) is dict)
+            data = canonical_json(report) + b"\n"
+            _require(sha256(data).hexdigest() == receipt.get("dispatch_sha256"))
+            check_dispatch(data, trial=self.trial, before=before, prelaunch_sha256=self.prelaunch[1])
+        else:
+            _require(receipt["schema_version"] == 1 and "dispatch" not in receipt and "dispatch_sha256" not in receipt)
+        _require(receipt.get("action") == "export-guest-trial"
                  and receipt.get("mode") == "windows-guest-trial-export" and receipt.get("coverage_status") == "partial"
                  and receipt.get("invocation_sha256") == plan["inputs"][common["condition"] + "_invocation_sha256"]
                  and receipt.get("prelaunch_receipt_sha256") == self.prelaunch[1]

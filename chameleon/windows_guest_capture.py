@@ -8,6 +8,7 @@ from pathlib import Path
 from .config import MAX_CONFIG_BYTES, decode_json_object
 from .evidence_manifest import EvidenceError, canonical_json
 from .local_input import read_local_input
+from .windows_dispatch_receipt import check_dispatch
 from .windows_bundle import check_sysmon_invocation, select_saved_archive
 from .windows_observation_plan import check_planned_import
 from .windows_study_trial import StudyTrialPin
@@ -27,6 +28,7 @@ class TrialExport:
 
     directory: Path
     prelaunch_receipt_sha256: str
+    dispatch: bytes | None = None
 
     def review(
         self, trial: StudyTrialPin, assignment: dict, before: dict, archive: tuple[Path, str], *,
@@ -50,15 +52,24 @@ class TrialExport:
         launch = trial.control if assignment["condition"] == "control" else trial.changed
         invocation = read_windows_invocation(assignment["application_sha256"], launch, assignment["invocation_sha256"])
         digest = sha256(raw).hexdigest()
+        generation = None
+        fields = {}
+        if self.dispatch is not None:
+            report, created = check_dispatch(
+                self.dispatch, trial=trial, before=before, prelaunch_sha256=self.prelaunch_receipt_sha256,
+            )
+            generation = report["pid"], created
+            fields = {"dispatch": report, "dispatch_sha256": sha256(self.dispatch).hexdigest()}
         count, window = check_trial_window(
             raw, experiment_id=trial.experiment_id, computer=computer, trace_sha256=digest,
             application_sha256=assignment["application_sha256"],
             invocation=invocation, collector_config_sha256=assignment["collector_config_sha256"],
             accept_initial_pair=before["collector_window"] == INITIAL_PAIR_POLICY,
-            prelaunch=Prelaunch.from_mapping(before["prelaunch"]),
+            prelaunch=Prelaunch.from_mapping(before["prelaunch"]), dispatch_generation=generation,
         )
         return {
-            "ok": True, "schema_version": 1, "mode": "windows-guest-trial-export", "action": "export-guest-trial",
+            "ok": True, "schema_version": 2 if fields else 1, **fields,
+            "mode": "windows-guest-trial-export", "action": "export-guest-trial",
             "experiment_id": trial.experiment_id, "plan_sha256": assignment["plan_sha256"],
             "condition": assignment["condition"], "invocation_sha256": assignment["invocation_sha256"],
             "trial_sha256": trial.trial_sha256, "copy_sha256": before["copy_sha256"],

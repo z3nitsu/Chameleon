@@ -62,6 +62,14 @@ class ExportFrameTests(unittest.TestCase):
                 self.assertEqual(digest, sha256(archive).hexdigest())
                 self.assertEqual(line, canonical_json(receipt) + b"\n")
 
+    def test_legacy_or_prelaunch_frames_cannot_carry_unchecked_dispatch_claims(self):
+        for after in (False, True):
+            with transfer(after=after) as (binding, _, archive, receipt):
+                for field, value in (("dispatch", {}), ("dispatch_sha256", "0" * 64)):
+                    line = canonical_json(receipt | {field: value}) + b"\n"
+                    with self.assertRaises(EvidenceError):
+                        inspect(frame(archive, line), binding)
+
     def test_wrong_host_assignment_registry_choice_and_missing_profile(self):
         with transfer() as (binding, data, archive, receipt):
             for wrong in (

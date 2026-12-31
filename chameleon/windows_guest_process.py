@@ -14,6 +14,7 @@ from time import monotonic
 
 from . import windows_account_token as accounts
 from . import windows_collector_process as processes
+from .events import MAX_PID
 from .evidence_manifest import EvidenceError
 from .windows_observation import launch_setting
 
@@ -142,7 +143,7 @@ def _environment(api):
 
 
 def _identity(api, job: int, proc: _Process, image: Path, sid: str) -> tuple:
-    _require(4 < proc.pid < 0xffffffff and proc.tid and api.GetProcessId(proc.process) == proc.pid
+    _require(4 < proc.pid <= MAX_PID and proc.tid and api.GetProcessId(proc.process) == proc.pid
              and api.GetProcessIdOfThread(proc.thread) == proc.pid and api.GetThreadId(proc.thread) == proc.tid)
     member = win.BOOL()
     _require(api.IsProcessInJob(proc.process, job, c.byref(member)) and member.value)

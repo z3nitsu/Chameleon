@@ -11,7 +11,7 @@ from pathlib import Path
 import stat
 
 from .boot_artifacts import _state
-from .config import ConfigurationError
+from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .local_input import local_evidence_root, read_local_input
 from .windows_export_channel import MAX_FRAME_BYTES
@@ -107,7 +107,17 @@ class StudyExport:
             _, assignment = trial.verify_inputs_for_copy(self.copy_sha256)
             xml = render_archive(root / "trial.evtx", sha256_pin=archive_pin, include_registry_values=values,
                                  include_collector_events=True)
-            export = TrialExport(directory=root, prelaunch_receipt_sha256=self.prelaunch_receipt_sha256)
+            # The original frame line and preflight are independently pinned.
+            # Reproduce the dispatch against the rendered start, including process generation.
+            framed = decode_json_object(end)
+            dispatch = None
+            if framed["schema_version"] == 2:
+                if framed["dispatch"]["preflight_sha256"] != preflight_sha256:
+                    raise EvidenceError(_ERROR)
+                dispatch = canonical_json(framed["dispatch"]) + b"\n"
+                review["dispatch_sha256"] = framed["dispatch_sha256"]
+            export = TrialExport(directory=root, prelaunch_receipt_sha256=self.prelaunch_receipt_sha256,
+                                 dispatch=dispatch)
             receipt = export.reproduce(trial, assignment, before, archive_pin, computer=computer, raw=xml)
             if (end != canonical_json(receipt) + b"\n" or first.expected() != (common, plan, None)
                     or any(receipt[key] != selection[key] for key in (

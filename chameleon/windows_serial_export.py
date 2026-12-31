@@ -80,13 +80,13 @@ class _Exports:
         self._next = "trial"
         return result
 
-    def after_trial(self, directory: Path) -> dict:
+    def after_trial(self, directory: Path, *, dispatch: bytes | None = None) -> dict:
         """Collect after a separately authorized trial. This method never dispatches it."""
         self._begin("trial")
         self._port.check()
         return self._export(
             archive=self._archive,
-            capture=TrialExport(directory=directory, prelaunch_receipt_sha256=self._receipt),
+            capture=TrialExport(directory=directory, prelaunch_receipt_sha256=self._receipt, dispatch=dispatch),
         )
 
 

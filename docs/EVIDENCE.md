@@ -535,7 +535,7 @@ Use the digest of `session.json` without a final newline, then the independently
 
 Review compares the frames with the guest lines, checks the extracted archives and reproduces the preflight review. It checks the full Sysmon query for a single planned application start, then matches the rendered digest, record count and collector window to the sealed process selection. A conflicting start or a missing trial fails the study. A missing exit remains visible.
 
-The version 6 report records `guest_exports` by trial ID. Coverage stays partial and `sender_verified` stays false. File agreement cannot establish sender identity, timing, isolation, successful execution or cleanup. Keep the report private.
+The version 6 report records `guest_exports` by trial ID. When every trial carries a [dispatch receipt](#dispatch-the-reviewed-fixture-inside-the-windows-guest), the report uses version 7 and adds `dispatch_sha256` to each entry. This review requires the original preflight digests, the matching dispatch assignment and an exact match to the recorded Sysmon start. Mixing trials with and without dispatch receipts fails review. The report omits the private receipt and process ID. Coverage stays partial and `sender_verified` stays false. File agreement cannot establish sender identity, timing, isolation, successful execution or cleanup. Keep the report private.
 
 ### Select one process from a mixed Sysmon export
 
@@ -792,6 +792,10 @@ with open_com1_export(
     # Continue only after independent host retention, authorization and trial observation.
     after = sender.after_trial(trial_directory)
 ```
+
+To retain a [guest dispatch](#dispatch-the-reviewed-fixture-inside-the-windows-guest) with its matching Sysmon window, pass the original canonical JSON bytes with one final line feed as `sender.after_trial(trial_directory, dispatch=dispatch_line)`. This produces a version 2 trial export with the dispatch receipt and its SHA-256. Omit the argument only for a version 1 export without a dispatch claim. Never retry a failed export by dropping the receipt.
+
+The collector verifies the assignment, successful guest result and preflight digest. It requires the selected process ID and UTC creation time to match the Sysmon process start. The comparison truncates Windows FILETIME to milliseconds, with no tolerance for clock differences. A mismatch blocks transmission of the second frame. Preserve any local archive for inspection. The receiver can check the receipt and transfer without rendering the archive. Reproducing the process match requires [reviewing the retained study](#review-repeated-windows-observation-trials) on Windows.
 
 The sender never launches an application. It holds one exclusive write-only handle from the first frame through context exit. The second export rechecks the first archive and collector receipt. Neither return value establishes successful closure. Treat any error, including a failed close after a complete frame, as an uncertain transfer. Preserve the original archives and partial recordings. Closing the guest handle cannot establish host EOF.
 

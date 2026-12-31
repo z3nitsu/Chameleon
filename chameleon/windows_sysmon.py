@@ -391,6 +391,7 @@ class CollectorWindow:
 def check_trial_window(
     raw: bytes, *, experiment_id: str, computer: str, trace_sha256: str, application_sha256: str, invocation: dict[str, str],
     collector_config_sha256: str, accept_initial_pair: bool, prelaunch: Prelaunch,
+    dispatch_generation: tuple[int, str] | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Check the sole planned start before an operator supplies process and registry metadata."""
     window = CollectorWindow(
@@ -408,6 +409,8 @@ def check_trial_window(
                 raise EvidenceError("Ambiguous application start in the Sysmon trial records")
             if digest == application_sha256:
                 _check_invocation(record.fields, invocation)
+                if dispatch_generation is not None and dispatch_generation != (record.pid, record.fields["UtcTime"]):
+                    raise EvidenceError("The Sysmon start differs from the Windows dispatch process")
                 window.start(record.sequence)
                 launch = record
         elif launch is not None and record.process == launch.process:

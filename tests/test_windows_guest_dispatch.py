@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from chameleon import windows_guest_dispatch as dispatch
 from chameleon.windows_boot_assignment import encode_assignment
 from chameleon.evidence_manifest import EvidenceError, canonical_json
+from chameleon.windows_dispatch_receipt import check_dispatch
 from chameleon.windows_guest_account import account_receipt
 from chameleon.windows_guest_preflight import preflight_receipt
 from chameleon.windows_study_trial import _assignment, _trial_digest
@@ -100,6 +101,10 @@ class GuestDispatchTests(unittest.TestCase):
         self.assertEqual((result["pid"], result["exit_code"]), (8174, 0))
         self.assertEqual(result["created_filetime"], "133500000000000001")
         self.assertEqual(result["prelaunch_receipt_sha256"], binding.prelaunch[1])
+        checked, _ = check_dispatch(
+            line(result), trial=trial, before=binding.expected()[2], prelaunch_sha256=binding.prelaunch[1],
+        )
+        self.assertEqual(checked, result)
         self.assertIs(result["live_verified"], False)
         self.assertIs(result["execution_allowed"], False)
 

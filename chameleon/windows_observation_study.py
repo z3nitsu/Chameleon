@@ -216,7 +216,14 @@ def review_study(
             raise EvidenceError("Incomplete Windows study export verification")
         if any(observations[run].inventory() != original for run, original in inventories.items()):
             raise EvidenceError("A retained Windows session changed during study review")
-        result.update(schema_version=6, guest_exports=guest_captures)
+        reported = sum("dispatch_sha256" in capture for capture in guest_captures.values())
+        if reported not in (0, len(guest_captures)):
+            raise EvidenceError("Use Windows dispatch reports for every trial or none")
+        result.update(schema_version=7 if reported else 6, guest_exports=guest_captures)
+        if reported:
+            result["limitations"].append(
+                "Matching guest dispatch and Sysmon records cannot independently prove application success."
+            )
         result["limitations"].append(
             "Reproduced exports cannot authenticate the sender, transfer time, service instance or live deployment."
         )

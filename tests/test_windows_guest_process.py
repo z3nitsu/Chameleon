@@ -168,6 +168,13 @@ class SupervisionTests(unittest.TestCase):
 
 
 class ChildIdentityTests(unittest.TestCase):
+    def test_out_of_range_sysmon_pid_blocks_the_suspended_child(self):
+        api = Mock()
+        proc = process._Process(52, 53, process.MAX_PID + 1, 413)
+        with self.assertRaises(EvidenceError):
+            process._identity(api, 51, proc, _IMAGE, "3" * 64)
+        api.GetProcessId.assert_not_called()
+
     def test_job_process_thread_and_account_must_all_match(self):
         api, parent, child, security = Mock(), Mock(session=5), Mock(session=5), Mock()
         api.GetProcessId.return_value = api.GetProcessIdOfThread.return_value = 412

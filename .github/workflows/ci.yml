@@ -85,7 +85,7 @@ jobs:
           test_windows_fixture_registry test_windows_guest_preflight test_windows_study_preflight test_windows_study_exports
           test_windows_guest_export test_windows_archive_output test_windows_trial_export
           test_windows_guest_machine test_windows_guest_dispatch test_windows_guest_process
-          test_windows_boot_assignment test_windows_assignment_file
+          test_windows_boot_assignment test_windows_assignment_file test_windows_dispatch_receipt
           test_windows_export_channel test_windows_export_frame test_windows_guest_serial
           test_normalization test_comparison test_research_api
 
@@ -118,7 +118,7 @@ jobs:
           test_windows_fixture_registry test_windows_guest_preflight test_windows_study_preflight test_windows_study_exports
           test_windows_guest_export test_windows_archive_output test_windows_trial_export
           test_windows_guest_machine test_windows_guest_dispatch test_windows_guest_process
-          test_windows_boot_assignment test_windows_assignment_file
+          test_windows_boot_assignment test_windows_assignment_file test_windows_dispatch_receipt
           test_windows_export_channel test_windows_export_frame test_windows_guest_serial
           test_windows_service_status test_windows_channel_status test_windows_collector_process test_windows_locked_input
           test_windows_observation_plan test_windows_study_trial test_windows_trial_reservation

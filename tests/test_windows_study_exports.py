@@ -19,14 +19,21 @@ from test_windows_observation_study import CHANGE, FIRST, SECOND
 import test_windows_study_preflight as suite
 
 
+_RUNS = (FIRST, SECOND, CHANGE)
+# test_windows_sysmon.sysmon_event uses PID 42 at 2026-12-08 15:00:00.125 UTC.
+_CREATED = 134412156001250000
+
+
 class WindowsStudyExportTests(unittest.TestCase):
     render_xml = suite.WindowsStudyPreflightTests.render_xml
     review = suite.WindowsStudyPreflightTests.review
 
-    def prepare(self, *, handoffs=(), missing_exit=False, inconsistent=False, values=False):
+    def prepare(self, *, handoffs=(), missing_exit=False, inconsistent=False, values=False,
+                dispatched=(), fault=None):
         suite.WindowsStudyPreflightTests.prepare(self, missing_exit=missing_exit, values=values)
         study = Path(self.plan[1]), self.plan[2]
         self.exports = {}
+        self.dispatch_pins = {}
         for run, row in self.rows.items():
             _, _, saved_path, saved_pin, start_pin, capture, _, trial_pin, copy_pin = self.captures[run]
             trial = StudyTrialPin(
@@ -56,12 +63,39 @@ class WindowsStudyExportTests(unittest.TestCase):
             collector = json.loads(Path(capture).read_bytes())["running_collector"]
             before = guest.prelaunch_receipt(saved, copy_pin, trial_pin, collector)
             self.assertEqual(suite.receipt_pin(before), start_pin)
-            after = TrialExport(directory=folder, prelaunch_receipt_sha256=start_pin).review(
+            dispatch = None
+            if run in dispatched:
+                condition = common["condition"]
+                receipt = {
+                    "ok": True, "schema_version": 1, "action": "dispatch-windows-observation",
+                    "experiment_id": run, "condition": condition, "pid": 42, "exit_code": 0,
+                    "created_filetime": str(_CREATED), "plan_sha256": study[1], "trial_sha256": trial_pin,
+                    "copy_sha256": copy_pin, "preflight_sha256": self.pins[run][2],
+                    "prelaunch_receipt_sha256": start_pin,
+                    "invocation_sha256": plan["inputs"][condition + "_invocation_sha256"],
+                    "application_sha256": plan["inputs"]["application_sha256"],
+                    "live_verified": False, "execution_allowed": False,
+                }
+                dispatch = canonical_json(receipt) + b"\n"
+                self.dispatch_pins[run] = digest(dispatch)
+            options = {"dispatch": dispatch} if dispatch is not None else {}
+            after = TrialExport(directory=folder, prelaunch_receipt_sha256=start_pin, **options).review(
                 trial, assignment, before, (archive, digest(archive.read_bytes())),
                 computer=computer, include_registry_values=values, initial=self.xml[archive],
             )
             if inconsistent and run == CHANGE:
                 after["rendered_xml_sha256"] = digest(b"different rendering")
+            if dispatch is not None:
+                self.assertEqual(after["schema_version"], 2)
+                self.assertEqual(after["dispatch"], json.loads(dispatch))
+                self.assertEqual(after["dispatch_sha256"], self.dispatch_pins[run])
+                if run == CHANGE and fault:
+                    # Rebuild the frame, session and external pins around the changed receipt.
+                    if fault == "pin":
+                        after["dispatch_sha256"] = digest(dispatch[:-1])
+                    else:
+                        after["dispatch"].update(fault)
+                        after["dispatch_sha256"] = suite.receipt_pin(after["dispatch"])
             for stem, receipt in (("before", before), ("trial", after)):
                 (folder / f"{stem}.json").write_bytes(canonical_json(receipt) + b"\n")
                 with (folder / f"{stem}.bin").open("wb") as stream:
@@ -97,12 +131,35 @@ class WindowsStudyExportTests(unittest.TestCase):
                     self.assertEqual(entry["session_sha256"], row[3])
                     self.assertEqual(entry["prelaunch_receipt_sha256"], row[4])
                     self.assertEqual(entry["trial_receipt_sha256"], row[5])
+                    self.assertNotIn("dispatch_sha256", entry)
                     self.assertEqual(entry["handoff_sha256"], row[8] if handoffs else None)
                     self.assertEqual(entry["preflight_sha256"], self.pins[run][2])
                     self.assertEqual(entry["account_receipt_sha256"], self.accounts[run])
                     self.assertIs(entry["exit_recorded"], bool(handoffs) or run != CHANGE)
                     self.assertEqual(entry["coverage_status"], "partial")
                     self.assertIs(entry["sender_verified"], False)
+
+    def test_dispatched_exports_reproduce_only_the_dispatch_pin(self):
+        self.prepare(dispatched=_RUNS, handoffs=_RUNS)
+        result = self.review(*self.sources, *reversed(self.exports.values()), success=True)
+        self.assertEqual(result["schema_version"], 7)
+        self.assertIs(result["execution_allowed"], False)
+        for run, pin in self.dispatch_pins.items():
+            entry = result["guest_exports"][run]
+            self.assertEqual(entry["dispatch_sha256"], pin)
+            self.assertIs(entry["sender_verified"], False)
+            for key in ("dispatch", "pid", "created_filetime"):
+                self.assertNotIn(key, entry)
+
+    def test_dispatched_exports_require_matching_sysmon_start_and_canonical_pin(self):
+        for fault in ({"pid": 43}, {"created_filetime": str(_CREATED + 10_000)}, "pin"):
+            with self.subTest(fault=fault):
+                self.prepare(dispatched=_RUNS, handoffs=_RUNS, fault=fault)
+                self.review(*self.sources, *self.exports.values())
+
+    def test_mixed_dispatch_and_legacy_receipts_fail_review(self):
+        self.prepare(dispatched=(CHANGE,), handoffs=_RUNS)
+        self.review(*self.sources, *self.exports.values())
 
     def test_exports_require_complete_distinct_assignments_and_matching_preflights(self):
         self.prepare()
