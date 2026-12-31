@@ -36,7 +36,8 @@ def plan_for(fds):
 
     provider = PinnedWindowsProvider(pin(emulator, QEMU), pin(tpm, TPM))
     qemu, swtpm = _inspection_children(machine, state, control, provider)
-    return InspectionPlan("guard-test", machine, "e" * 64, (10, 2, 0), qemu, swtpm, (1, 2, 3, 4))
+    return InspectionPlan("guard-test", machine, "e" * 64, (10, 2, 0), qemu, swtpm, (1, 2, 3, 4),
+                          claim_record_sha256="a" * 64)
 
 
 class WindowsGuardPlanTests(unittest.TestCase):

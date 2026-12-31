@@ -307,6 +307,7 @@ class WindowsProviderTests(unittest.TestCase):
         self.assertEqual(claim["provider_sha256"], PROVIDER_SHA256)
         self.assertEqual(claim["inspection_policy_sha256"], policy.inspection_policy_sha256)
         self.assertEqual(case.host.plan.inspection_policy_sha256, policy.inspection_policy_sha256)
+        self.assertEqual(case.host.plan.claim_record_sha256, sha256((case.journal / "claim.json").read_bytes()).hexdigest())
         self.assertNotIn("trial_sha256", claim)
         self.assertNotIn(policy.controller_profile, json.dumps(claim))
 

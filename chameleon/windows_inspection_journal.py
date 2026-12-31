@@ -42,22 +42,38 @@ class InspectionJournal:
         root = chain[-1]
         _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
         fcntl.flock(root.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Keep the original lease alive if its working slot is reopened.
+        stack.callback(os.close, os.dup(root.fd))
         with os.scandir(root.fd) as entries:
             _require(next(entries, None) is None)
         boot._check_chain(chain)
         return cls(path, chain, stack)
 
-    def check(self) -> None:
+    def _check_pins(self) -> None:
+        import fcntl
+
+        fcntl.flock(self.chain[-1].fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         boot._check_chain(self.chain, exact_private=False)
         for name, item in self.records.items():
             item.check(self.chain[-1].fd, name)
 
+    def check(self) -> None:
+        self._check_pins()
+        remaining = set(self.records)
+        with os.scandir(self.chain[-1].fd) as entries:
+            for entry in entries:
+                _require(entry.name in remaining)
+                remaining.remove(entry.name)
+        _require(not remaining)
+
     def publish(self, name: str, receipt: dict, budget: Budget) -> None:
         """Sync before handoff and pin the exact published bytes until the end of inspection."""
         def check(_: int) -> None:
-            self.check()
+            # The publisher can hold one temporary entry until rename.
+            self._check_pins()
             budget.check()
 
+        self.check()
         root = self.chain[-1]
         raw = canonical_json(receipt)
         with private_receipt_output(self.path / name, expected_parent=root.initial, check_parent=check) as write:

@@ -3,7 +3,7 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from inspect import iscoroutine
 import os
@@ -63,6 +63,8 @@ class InspectionPlan:
     # Endpoint inodes in controller, QEMU monitor, QEMU TPM and swtpm order.
     channel_inodes: tuple[int, int, int, int]
     inspection_policy_sha256: str | None = None
+    # Exact synchronized claim.json, distinct from the restore marker.
+    claim_record_sha256: str = field(kw_only=True)
 
     def recheck_executables(self) -> None:
         for spec in (self.qemu, self.tpm):
@@ -140,14 +142,16 @@ def _check_guard_scope(
 
 def _plan(
     claim: RestoredFiles, run_id: str, controller: int, tpm_control: int, version: tuple[int, int, int],
-    provider: PinnedWindowsProvider | None, inspection_policy_sha256: str | None,
+    provider: PinnedWindowsProvider | None, inspection_policy_sha256: str | None, claim_record_sha256: str,
 ) -> InspectionPlan:
     p = claim.profile
     channels = (_channel(controller), _channel(p.monitor_fd), _channel(p.tpm_fd), _channel(tpm_control))
     _require(len(set(channels)) == 4)
     qemu, tpm = _inspection_children(p, claim.state_fd, tpm_control, provider)
-    return InspectionPlan(run_id, p, claim.claim_sha256, version, qemu, tpm,
-                          (channels[0][1], channels[1][1], channels[2][1], channels[3][1]), inspection_policy_sha256)
+    return InspectionPlan(
+        run_id, p, claim.claim_sha256, version, qemu, tpm, tuple(inode for _, inode in channels),
+        inspection_policy_sha256, claim_record_sha256=claim_record_sha256,
+    )
 
 
 def _inspection_children(
@@ -566,10 +570,9 @@ def inspect_paused_restore(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, code_fd=code_fd,
             monitor_fd=monitor.fileno(), tpm_fd=link.fileno(), budget=budget, resources=resources, trial=trial_claim,
         ))
-        plan = _plan(claim, budget.run_id, controller.fileno(), control.fileno(), expected_version, provider, policy_sha256)
         binding = {
             "schema_version": 1, "run_id": budget.run_id, "claim_sha256": claim.claim_sha256,
-            "vm_uuid": plan.profile.vm_uuid, "deployment_sha256": deployment_sha256,
+            "vm_uuid": claim.profile.vm_uuid, "deployment_sha256": deployment_sha256,
             "snapshot_sha256": snapshot_sha256, "qemu_version": list(expected_version), "provider_kind": kind,
         }
         if provider is not None:
@@ -580,6 +583,8 @@ def inspect_paused_restore(
         if policy_sha256 is not None:
             binding.update(schema_version=4, inspection_policy_sha256=policy_sha256)
         log.publish("claim.json", {**binding, "kind": "windows-paused-claim"}, budget)
+        plan = _plan(claim, budget.run_id, controller.fileno(), control.fileno(), expected_version,
+                     provider, policy_sha256, log.digests["claim.json"])
         stage = Budget(budget.run_id, min(budget.deadline, monotonic() + 60), budget.cancellation)
         stage.check()
         # A supervisor can reserve resources before returning its preflight decision.

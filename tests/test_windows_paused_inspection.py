@@ -338,6 +338,8 @@ class WindowsPausedInspectionTests(unittest.TestCase):
             name: sha256((self.journal / name).read_bytes()).hexdigest()
             for name in ("claim.json", "qemu.json", "swtpm.json")
         })
+        self.assertEqual(self.host.plan.claim_record_sha256, receipt["records_sha256"]["claim.json"])
+        self.assertNotEqual(self.host.plan.claim_record_sha256, receipt["claim_sha256"])
         for key, expected in (("ok", True), ("resumed", False), ("reservation_retired", False), ("unchanged", True)):
             self.assertIs(receipt[key], expected)
         self.assertEqual(receipt["provider_kind"], "scripted")
@@ -563,6 +565,40 @@ class WindowsPausedInspectionTests(unittest.TestCase):
         self.assertFalse(self.active.exists())
         self.assertFalse((self.fixture.state / restored.MARKER).exists())
         self.assertEqual(self.host.starts, [])
+
+    def test_extra_record_at_handoff_or_retirement_prevents_success(self):
+        for stage in ("preflight", "verify_retired"):
+            with self.subTest(stage=stage):
+                self.prepare()
+                original = getattr(self.host, stage)
+                unexpected = self.journal / "unexpected"
+
+                def introduce_file(plan, budget):
+                    self.assertIs(original(plan, budget), True)
+                    unexpected.write_bytes(b"preserve")
+                    return True
+
+                setattr(self.host, stage, introduce_file)
+                with self.assertRaisesRegex(ConfigurationError, "private journal"):
+                    self.inspect()
+                self.assertEqual(unexpected.read_bytes(), b"preserve")
+                self.assertEqual(self.host.starts, [] if stage == "preflight" else ["swtpm", "qemu"])
+                self.assertEqual(self.host.checks[-1], "retired")
+                self.assertFalse((self.journal / "result.json").exists())
+                self.assert_stopped_and_reserved()
+
+    def test_reopening_the_same_journal_directory_cannot_replace_its_lease(self):
+        from chameleon.windows_inspection_journal import InspectionJournal
+
+        self.prepare()
+        with ExitStack() as stack:
+            journal = InspectionJournal.open(stack, self.journal, str(self.fixture.state), self.fixture.registry)
+            slot = journal.chain[-1].fd
+            other = os.open(".", os.O_DIRECTORY | os.O_RDONLY, dir_fd=slot)
+            stack.callback(os.close, other)
+            os.dup2(other, slot, inheritable=False)
+            with self.assertRaises(BlockingIOError):
+                journal.check()
 
     def test_failed_intent_sync_or_replaced_claim_keeps_reserved_copy(self):
         for fault in ("sync", "replace"):
