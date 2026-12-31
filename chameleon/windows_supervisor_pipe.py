@@ -49,8 +49,9 @@ def _pipe(fd: int, mode: int) -> tuple[int, int]:
 class _Pipes:
     """Borrow two exclusive ends. A single atomic write need not be read in one call."""
 
-    def __init__(self, reader: int, writer: int):
+    def __init__(self, reader: int, writer: int, *, controller_pidfd: int | None = None):
         self.reader, self.writer = reader, writer
+        self.controller_pidfd = controller_pidfd
         self.pid = os.getpid()
         self.buffer = bytearray()
         self.identities = self._inspect()
@@ -68,12 +69,15 @@ class _Pipes:
     def _wait(self, fd: int, event: int, budget: Budget, *, final: bool = False) -> None:
         poll = select.poll()
         poll.register(fd, event)
+        if self.controller_pidfd is not None:
+            poll.register(self.controller_pidfd, select.POLLIN)
         while True:
             budget.check()
             _require(self._inspect() == self.identities)
             ready = poll.poll(max(0, min(50, ceil((budget.deadline - monotonic()) * 1000))))
             if ready:
                 budget.check()
+                _require(len(ready) == 1 and ready[0][0] == fd)
                 flags = ready[0][1]
                 _require(flags == event or (final and flags == event | select.POLLHUP))
                 _require(self._inspect() == self.identities)
