@@ -97,10 +97,11 @@ def _inventory(commit: str) -> dict[str, tuple[int, int, str]]:
     return files
 
 
-def _verify_members(raw: bytes, files: dict[str, tuple[int, int, str]], version: str, commit: str) -> None:
+def _verify_members(raw: bytes, files: dict[str, tuple[int, int, str]], version: str, commit: str) -> dict[str, bytes]:
     prefix = f"chameleon-{version}"
     remaining = files.copy()
     rules = {}
+    inputs = {}
     directories = {prefix}
     for name in files:
         parts = name.split("/")
@@ -128,6 +129,8 @@ def _verify_members(raw: bytes, files: dict[str, tuple[int, int, str]], version:
                 raise ReleaseVerificationError("Source member contents differ from the Git tree")
             if name.rpartition("/")[2] == ".gitignore":
                 rules[name] = data
+            if name == "LICENSE" or (name.startswith("chameleon/") and name.endswith(".py")):
+                inputs[name] = data
             if name == "pyproject.toml":
                 project = tomllib.loads(data.decode("utf-8"))["project"]
                 if project["name"] != "chameleon-research" or project["version"] != version:
@@ -135,10 +138,13 @@ def _verify_members(raw: bytes, files: dict[str, tuple[int, int, str]], version:
     if remaining or directories:
         raise ReleaseVerificationError("The source distribution omits tracked files or directories")
     _check_ignore_rules(rules)
+    return inputs
 
 
-def verify_release_source(archive: Path, *, version: str, commit: str, source_sha256: str) -> dict[str, object]:
-    """Require exact bytes, then compare every member of the local reproduction with the Git tree."""
+def read_verified_source(
+    archive: Path, *, version: str, commit: str, source_sha256: str,
+) -> tuple[dict[str, object], dict[str, bytes]]:
+    """Return a receipt and the Python and license bytes from the same verified snapshot."""
     if (
         archive.name != release_assets(version)["source"]
         or type(commit) is not str or not re.fullmatch("[0-9a-f]{40}", commit)
@@ -154,16 +160,23 @@ def verify_release_source(archive: Path, *, version: str, commit: str, source_sh
         reproduced = _git("-c", "tar.umask=0002", "archive", "--format=tar.gz", f"--prefix=chameleon-{version}/", commit)
         if reproduced != raw:
             raise ReleaseVerificationError("The source archive differs from a fresh Git archive of the reviewed commit")
-        _verify_members(reproduced, files, version, commit)
+        inputs = _verify_members(reproduced, files, version, commit)
         _check_checkout(commit)
     except ReleaseVerificationError:
         raise
     except (ConfigurationError, OSError, ValueError, TypeError, KeyError, tarfile.TarError, EOFError):
         raise ReleaseVerificationError("Cannot verify the source distribution and Git inventory") from None
-    return {
+    receipt: dict[str, object] = {
         "ok": True, "scope": "verified-release-source", "commit": commit, "version": version,
         "source_sha256": source_sha256, "file_count": len(files),
     }
+    return receipt, inputs
+
+
+def verify_release_source(archive: Path, *, version: str, commit: str, source_sha256: str) -> dict[str, object]:
+    """Require exact bytes, then compare every member of the local reproduction with the Git tree."""
+    receipt, _ = read_verified_source(archive, version=version, commit=commit, source_sha256=source_sha256)
+    return receipt
 
 
 def main(argv: list[str] | None = None) -> int:

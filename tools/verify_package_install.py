@@ -31,6 +31,8 @@ from .build_package import (
     PackageBuildError, _MODULE, _ROOT, _WORKSPACE, _file_identity, _file_snapshot, _output_identity, _read_input,
     _has_runtime_notice, _tracked_files, _unlinked,
 )
+from .verify_release import ReleaseVerificationError
+from .verify_release_source import read_verified_source
 
 
 _MAX_WHEEL_BYTES = 16 * 1024 * 1024
@@ -122,6 +124,7 @@ def _check_record(archive: ZipFile, record: str, actual: dict[str, tuple[str, st
 def _verify_archive(
     raw: bytes, *, distribution: str, version: str, license_bytes: bytes, modules: dict[str, bytes],
     workspace_assets: dict[str, bytes] | None, checkout_lf: dict[str, bytes] | None = None,
+    reference: str = "the tracked checkout files",
 ) -> str:
     """Return the verified payload digest, independent of ZIP layout and build metadata."""
     dist = f"{distribution.replace('-', '_')}-{version}.dist-info"
@@ -169,11 +172,11 @@ def _verify_archive(
         if top_level in actual and archive.read(top_level).splitlines() != [b"chameleon"]:
             raise PackageVerificationError("Wheel top-level module names differ from the Chameleon package")
         if changed:
-            message = "Wheel Python sources differ from the tracked checkout files"
+            message = f"Wheel Python sources differ from {reference}"
             if only_line_endings:
                 message += (
                     ". The differing Python files match only after converting CRLF line endings to LF. "
-                    "Verify against a fresh extraction of the matching source archive"
+                    "Verify with --source-archive and independently obtained pins"
                 )
             raise PackageVerificationError(message)
         _check_headers(archive.read(f"{dist}/METADATA"), {
@@ -192,7 +195,7 @@ def _verify_archive(
         }:
             raise PackageVerificationError("The wheel console entry point differs from Chameleon")
         if archive.read(f"{dist}/licenses/LICENSE") != license_bytes:
-            raise PackageVerificationError("The wheel's GPL license differs from the checkout")
+            raise PackageVerificationError(f"The wheel's GPL license differs from {reference}")
         if workspace_assets is not None:
             if any(actual[name][0] != _record_digest(digest) for name, digest in workspace_assets.items()):
                 raise PackageVerificationError("Wheel workspace assets differ from the built checkout files")
@@ -288,6 +291,25 @@ def _checkout_modules() -> tuple[dict[str, bytes], dict[str, bytes]]:
     return modules, checkout_lf
 
 
+def _source_inputs(
+    source: tuple[Path, str, str], version: str,
+) -> tuple[dict[str, object], dict[str, bytes], bytes]:
+    if type(source) is not tuple or len(source) != 3 or not isinstance(source[0], Path):
+        raise PackageVerificationError("Supply the source archive, full Git commit and source SHA-256")
+    archive, commit, pin = source
+    try:
+        receipt, inputs = read_verified_source(archive, version=version, commit=commit, source_sha256=pin)
+    except ReleaseVerificationError as exc:
+        raise PackageVerificationError(str(exc)) from None
+    modules = {name: sha256(data).digest() for name, data in inputs.items() if _MODULE.fullmatch(name)}
+    if (
+        not inputs.get("LICENSE") or not {"chameleon/__init__.py", "chameleon/__main__.py"} <= modules.keys()
+        or len(modules) + 1 != len(inputs)
+    ):
+        raise PackageVerificationError("The verified source has missing or unsupported package inputs")
+    return receipt, modules, inputs["LICENSE"]
+
+
 def _checkout_workspace_assets() -> dict[str, bytes]:
     try:
         return {
@@ -381,7 +403,7 @@ def _reserve_venv(destination: Path) -> tuple[int, int]:
 
 def verify_package_install(
     wheel: Path, *, workspace: bool = False, wheel_sha256: str | None = None, install_venv: Path | None = None,
-    archive_only: bool = False, core_zip_sha256: str | None = None,
+    archive_only: bool = False, core_zip_sha256: str | None = None, source_archive: tuple[Path, str, str] | None = None,
 ) -> dict[str, object]:
     """Verify one wheel snapshot and, by default, test it in a fresh environment."""
     if type(archive_only) is not bool:
@@ -390,6 +412,8 @@ def verify_package_install(
         raise PackageVerificationError("Cannot combine --archive-only with --install-venv")
     if install_venv is not None and wheel_sha256 is None and core_zip_sha256 is None:
         raise PackageVerificationError("A retained installation requires --wheel-sha256 or --core-zip-sha256")
+    if source_archive is not None and wheel_sha256 is None and core_zip_sha256 is None:
+        raise PackageVerificationError("--source-archive requires --wheel-sha256 or --core-zip-sha256")
     if wheel_sha256 is not None and (type(wheel_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", wheel_sha256)):
         raise PackageVerificationError("Supply the wheel SHA-256 as 64 lowercase hexadecimal characters")
     if core_zip_sha256 is not None:
@@ -413,16 +437,25 @@ def verify_package_install(
         if wheel_sha256 is not None and digest != wheel_sha256:
             raise PackageVerificationError("The selected wheel does not match the recorded SHA-256")
         workspace_assets = _checkout_workspace_assets() if workspace else None
-        modules, checkout_lf = _checkout_modules()
+        source = None
+        if source_archive is None:
+            modules, checkout_lf = _checkout_modules()
+            license_bytes = _read_input(_ROOT / "LICENSE", nonempty=True)
+        else:
+            source, modules, license_bytes = _source_inputs(source_archive, version)
+            checkout_lf = None
         payload = _verify_archive(
             raw, distribution=distribution, version=version, workspace_assets=workspace_assets,
-            license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=modules, checkout_lf=checkout_lf,
+            license_bytes=license_bytes, modules=modules, checkout_lf=checkout_lf,
+            reference="the verified source archive" if source is not None else "the tracked checkout files",
         )
         report: dict[str, object] = {
             "ok": True, "variant": "workspace" if workspace else "core", "distribution": distribution,
             "version": version, "wheel_sha256": digest, "wheel_sha256_pinned": wheel_sha256 is not None,
             "payload_sha256": payload,
         }
+        if source is not None:
+            report["source"] = source
         if workspace_assets is not None:
             report["workspace_assets_sha256"] = {key: value.hex() for key, value in workspace_assets.items()}
         if core_zip_sha256 is not None:
@@ -498,7 +531,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("wheel", type=Path, help="Reviewed local wheel or digest-pinned core ZIP")
     parser.add_argument("--archive-only", action="count", default=0,
-                        help="Check the archive against the checkout without installing it or testing its runtime")
+                        help="Check the archive without installing it or testing its runtime")
+    parser.add_argument("--source-archive", action="append", nargs=3, metavar=("PATH", "COMMIT", "SHA256"),
+                        help="Match the Python and license bytes in a verified Git archive (requires a wheel or ZIP digest)")
     parser.add_argument("--wheel-sha256", action="append", help="Require the independently recorded SHA-256 of the complete wheel")
     parser.add_argument("--core-zip-sha256", action="append",
                         help="Read one wheel from the current core ZIP after checking the entire ZIP digest")
@@ -511,7 +546,14 @@ def main(argv: list[str] | None = None) -> int:
             raise PackageVerificationError("Supply --archive-only at most once")
         if any(values and len(values) != 1 for values in (args.install_venv, args.wheel_sha256, args.core_zip_sha256)):
             raise PackageVerificationError("Supply each digest and installation destination at most once")
+        source = None
+        if args.source_archive:
+            if len(args.source_archive) != 1:
+                raise PackageVerificationError("Supply --source-archive at most once")
+            path, commit, pin = args.source_archive[0]
+            source = Path(path), commit, pin
         result = verify_package_install(args.wheel, workspace=args.workspace, archive_only=bool(args.archive_only),
+                                        source_archive=source,
                                         core_zip_sha256=args.core_zip_sha256[0] if args.core_zip_sha256 else None,
                                         wheel_sha256=args.wheel_sha256[0] if args.wheel_sha256 else None,
                                         install_venv=args.install_venv[0] if args.install_venv else None)

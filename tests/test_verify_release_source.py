@@ -13,8 +13,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from tools import verify_release_source as source
+from tools import verify_package_install as package, verify_release_source as source
 from tools.verify_release import ReleaseVerificationError
+from test_verify_package_install import _DIST, _WHEEL, _members, _wheel
 
 
 VERSION = "0.8.0.dev0"
@@ -89,6 +90,36 @@ class ReleaseSourceTests(unittest.TestCase):
                     self.export(prefix="other/"), original + b"extra"):
             self.archive.write_bytes(raw)
             self.assertRaises(ReleaseVerificationError, self.verify)
+
+    def test_wheel_uses_one_verified_snapshot_even_with_clean_checkout_line_conversions(self):
+        self.enterContext(patch.object(package, "_ROOT", self.repo))
+        (self.repo / ".gitattributes").write_bytes(b"*.py text eol=lf\nLICENSE text eol=lf\n")
+        main = self.repo / "chameleon/__main__.py"
+        main.write_bytes(b"# synthetic fixture\r\n")
+        (self.repo / "LICENSE").write_bytes(b"fixture\r\n")
+        self.git("add", ".")
+        self.commit_archive()
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+        self.assertIn(b"\r\n", main.read_bytes())
+        wheel = self.repo.parent / _WHEEL
+        members = _members() | {f"{_DIST}/licenses/LICENSE": b"fixture\n"}
+        wheel.write_bytes(_wheel(members))
+        source_pin = self.archive, self.head, sha256(self.archive.read_bytes()).hexdigest()
+        pin = sha256(wheel.read_bytes()).hexdigest()
+        with self.assertRaises(package.PackageVerificationError):
+            package.verify_package_install(wheel, archive_only=True, wheel_sha256=pin)
+        with patch.object(source, "read_local_input", wraps=source.read_local_input) as reader:
+            result = package.verify_package_install(wheel, archive_only=True, wheel_sha256=pin, source_archive=source_pin)
+            reader.assert_called_once()
+        self.assertEqual(result["source"], self.verify())
+        self.assertIs(result["runtime_verified"], False)
+        wheel.write_bytes(_wheel(members | {"chameleon/__main__.py": main.read_bytes()}))
+        destination = self.repo.parent / "unused"
+        with self.assertRaisesRegex(package.PackageVerificationError, "verified source archive"):
+            package.verify_package_install(
+                wheel, wheel_sha256=sha256(wheel.read_bytes()).hexdigest(), source_archive=source_pin, install_venv=destination,
+            )
+        self.assertFalse(destination.exists())
 
     def test_only_current_literal_head_exact_basename_and_independent_digest_pass(self):
         for commit in ("HEAD", self.head[:12], "a" * 40, self.head + "^{}"):

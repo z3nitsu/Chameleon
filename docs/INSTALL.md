@@ -90,7 +90,21 @@ git add --force -- pyproject.toml README.md LICENSE chameleon
 
 Use this procedure only on a fresh extraction. Adding files from an existing development tree could include local modules. Continue with the build below, or verify a matching core wheel directly. For a supplied workspace wheel, build the browser assets before verification. Keep the extracted directory while running the checks.
 
-The wheel verifier compares each Python file with the exact bytes on disk. Git can report a clean checkout when it has converted line endings. If verification reports a difference between CRLF and LF, run `git ls-files --eol chameleon` and look for `w/crlf` or `w/mixed` next to `i/lf`. Verify the wheel again from a fresh extraction of the matching, independently verified source archive. Keep the original checkout intact. The diagnostic does not change any file or relax the byte check.
+### Verify a wheel against a source archive
+
+By default the wheel verifier compares each Python file with the exact bytes on disk. Git can report a clean checkout when it has converted line endings. To diagnose a difference between CRLF and LF, run `git ls-files --eol chameleon` and look for `w/crlf` or `w/mixed` next to `i/lf`.
+
+From the clean, trusted checkout at `RELEASE_COMMIT`, use `--source-archive` to check the wheel against the original source bytes without extracting the download. Set `wheel` to the core wheel path and obtain the wheel and source SHA-256 values independently.
+
+```sh
+python -B -m tools.verify_package_install "$wheel" --archive-only \
+  --wheel-sha256 "$EXPECTED_WHEEL_SHA256" \
+  --source-archive "$DOWNLOAD/chameleon-$CHAMELEON_VERSION.tar.gz" "$RELEASE_COMMIT" "$EXPECTED_SOURCE_SHA256"
+```
+
+This runs the full source archive check above. Each Python module and the license must match the verified archive byte for byte. The receipt includes the verified commit and digest under `source`. With `--workspace`, the three web assets must still match your local build. For a core ZIP, supply the ZIP path and `--core-zip-sha256` with the independent ZIP digest in place of the wheel and its digest.
+
+Remove `--archive-only` for a temporary offline installation and runtime checks. To retain the verified installation, also supply `--install-venv` with a new destination. Keep the source pins on each invocation.
 
 ## Build a local wheel
 

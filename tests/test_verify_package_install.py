@@ -305,6 +305,78 @@ class VerifyPackageInstallTests(unittest.TestCase):
         self.enterContext(patch.object(verify.subprocess, "run", side_effect=AssertionError("Unexpected subprocess")))
         return root / _WHEEL, assets
 
+    def source_fixture(self):
+        wheel, _ = self.archive_fixture()
+        source = (wheel.with_name("private-source.zip"), "ab" * 20, "cd" * 32)
+        receipt = {"commit": source[1], "source_sha256": source[2]}
+        files = {"LICENSE": _LICENSE + b"\n", "chameleon/__init__.py": b"", "chameleon/__main__.py": b"# source\n"}
+        members = _members() | {name: files[name] for name in _MODULES}
+        members[f"{_DIST}/licenses/LICENSE"] = files["LICENSE"]
+        reader = self.enterContext(patch.object(verify, "read_verified_source", return_value=(receipt, files)))
+        verify._checkout_modules.side_effect = AssertionError("Read checkout modules")
+        return wheel, source, members, reader
+
+    def test_source_archive_pins_core_zip_and_preserves_local_workspace_checks(self):
+        wheel, source, members, reader = self.source_fixture()
+        bundle = wheel.with_name(_CORE_ZIP)
+        raw = _core_zip(_wheel(members))
+        bundle.write_bytes(raw)
+        report = verify.verify_package_install(
+            bundle, archive_only=True, core_zip_sha256=sha256(raw).hexdigest(), source_archive=source,
+        )
+        reader.assert_called_once_with(source[0], version=_VERSION, commit=source[1], source_sha256=source[2])
+        self.assertEqual(report["source"], reader.return_value[0])
+        self.assertEqual(report["module_count"], len(_MODULES))
+        self.assertIs(report["runtime_verified"], False)
+
+        reader.reset_mock()
+        workspace = _members(workspace=True) | members
+        raw = _wheel(workspace)
+        wheel.write_bytes(raw)
+        args = [str(wheel), "--workspace", "--archive-only", "--wheel-sha256", sha256(raw).hexdigest(),
+                "--source-archive", *map(str, source)]
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            self.assertEqual(verify.main(args), 0, err.getvalue())
+        reader.assert_called_once_with(source[0], version=_VERSION, commit=source[1], source_sha256=source[2])
+        self.assertEqual(json.loads(out.getvalue())["source"], report["source"])
+        raw = _wheel(workspace | {"chameleon/_workspace/workspace.css": b"changed"})
+        wheel.write_bytes(raw)
+        with self.assertRaisesRegex(verify.PackageVerificationError, "built checkout"):
+            verify.verify_package_install(
+                wheel, workspace=True, wheel_sha256=sha256(raw).hexdigest(), source_archive=source,
+            )
+
+    def test_source_archive_requires_a_package_pin_and_cannot_be_repeated(self):
+        wheel, source, members, reader = self.source_fixture()
+        raw = _wheel(members)
+        wheel.write_bytes(raw)
+        with self.assertRaises(verify.PackageVerificationError):
+            verify.verify_package_install(wheel, archive_only=True, source_archive=source)
+        option = ["--source-archive", *map(str, source)]
+        for extra in ([], ["--wheel-sha256", sha256(raw).hexdigest(), *option]):
+            with self.subTest(extra=extra), redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                self.assertEqual(verify.main([str(wheel), "--archive-only", *option, *extra]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertNotIn(str(source[0]), err.getvalue())
+        reader.assert_not_called()
+
+    def test_source_archive_refuses_resealed_mismatches_before_installation(self):
+        wheel, source, members, reader = self.source_fixture()
+
+        def reject(contents):
+            raw = _wheel(contents)
+            wheel.write_bytes(raw)
+            with self.assertRaises(verify.PackageVerificationError):
+                verify.verify_package_install(wheel, wheel_sha256=sha256(raw).hexdigest(), source_archive=source)
+
+        reject(members | {"chameleon/__main__.py": b"# source\r\n"})
+        reject(members | {f"{_DIST}/licenses/LICENSE": _LICENSE})
+        reject({name: data for name, data in members.items() if name != f"{_DIST}/entry_points.txt"})
+        del reader.return_value[1]["chameleon/__main__.py"]
+        reject({name: data for name, data in members.items() if name != "chameleon/__main__.py"})
+        reader.side_effect = verify.ReleaseVerificationError("Invalid source pin")
+        reject(members)
+
     def test_archive_only_reports_verified_bytes_without_installing(self):
         wheel, assets = self.archive_fixture()
         for workspace in (False, True):
