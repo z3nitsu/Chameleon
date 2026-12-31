@@ -521,6 +521,27 @@ With `sysmon-v2` or `sysmon-v3`, selection reproduces the earlier rendering thro
 
 Compare `selection.collector_window.prelaunch` with your independent receipt. The sealed process projection omits these source fields. Recheck the original archives during review. A log rollover or rendering change can prevent reproduction. Preserve both sources if that happens. A matching prefix cannot establish the time of capture, an independent restore or complete delivery.
 
+#### Compare the guest channel with the prelaunch export
+
+Use `windows compare-guest-prelaunch` only inside an independently isolated, authorized Windows guest. It reads the local Sysmon operational channel. Keep using `evidence check-windows-prelaunch` for offline review. Neither command starts an application or changes the collector.
+
+Use the version 4 plan, the original control and changed launch records and the reviewed files from the [prepared trial](INSTALL.md#inspect-a-prepared-trial-while-paused). Obtain `copy_sha256` and `trial_sha256` from the independently retained host preparation. Supply a staged copy of the collector executable. Give the computer name exactly as recorded in the pinned EVTX. Run the following in PowerShell with the same registry selection used for post-trial review.
+
+```powershell
+$check = chameleon windows compare-guest-prelaunch --operator-authorized `
+  --study-plan .\study.json $PlanDigest --experiment-id $TrialId `
+  --copy-sha256 $CopyDigest --trial-sha256 $TrialDigest `
+  --trial-files $Application .\control.json .\changed.json `
+  --collector $CollectorCopy --collector-config .\sysmon.xml `
+  --prelaunch-archive .\before.evtx $BeforeDigest --computer $GuestComputer
+if ($LASTEXITCODE -ne 0) { throw "Guest prelaunch comparison failed" }
+$check | ConvertFrom-Json | Select-Object channel_matches_archive, prelaunch, collector_errors
+```
+
+The comparison reconstructs the preparation digest from the staged files and supplied copy digest. It checks the [local DNS computer name](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getcomputernameexw) and saved query before reading the channel. It requires byte-identical rendered records, including collector events. Add `--include-registry-values` to include event 13 in both queries. The [channel reader](../chameleon/windows_event_reader.py) accepts no remote session, alternate channel or custom query. It returns no event bodies through the command.
+
+Allow at most 4,096 records, 32 KiB per rendered event and 4 MiB per rendering. The prelaunch boundary must leave room for another record. The comparison checks a 90-second deadline between operations and each query has its own 30-second budget. Use an independent external deadline for blocked native calls. Stop on a mismatch and preserve the original export. Review earlier collector errors even if the comparison succeeds. A match describes one sample and grants no permission to launch.
+
 #### Check an initial Sysmon installation
 
 Sysmon can log the configuration before its first service start. To accept that ordering, add `--accept-initial-collector-pair` alongside `--require-collector-profile` when creating the study plan. Keep the resulting plan and its new lab binding. The plan uses version 3, or version 4 with `--require-prelaunch`. Use `"collector_window": "sysmon-v3"` and the same independent `collector_config_sha256` in every original archive context. Earlier plans cannot opt in during import or review.

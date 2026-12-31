@@ -195,6 +195,25 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action == "compare-guest-prelaunch":
+                from .evidence_manifest import EvidenceError
+                from .windows_guest_prelaunch import compare_guest_prelaunch
+                from .windows_study_trial import StudyTrialPin
+
+                application, control, changed = args.trial_files
+                try:
+                    output = compare_guest_prelaunch(
+                        trial=StudyTrialPin(
+                            study_plan=_pinned_input(args.study_plan), experiment_id=args.experiment_id,
+                            trial_sha256=args.trial_sha256, application=application, control=control, changed=changed,
+                            collector=args.collector, collector_config=args.collector_config,
+                        ),
+                        copy_sha256=args.copy_sha256, archive=_pinned_input(args.prelaunch_archive),
+                        computer=args.computer, operator_authorized=args.operator_authorized is True,
+                        include_registry_values=args.include_registry_values is True,
+                    )
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action in ("prepare-study-trial", "verify-study-trial"):
                 from .evidence_manifest import EvidenceError
                 from .windows_study_trial import study_trial
@@ -1296,6 +1315,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(failure), file=sys.stderr)
         return 1
     if args.command in ("compare", "summarize-report") or (
+        args.command == "windows" and args.action == "compare-guest-prelaunch"
+    ) or (
         args.command == "evidence" and args.action in (
             "review-windows-observation", "review-windows-study", "check-windows-prelaunch",
         )

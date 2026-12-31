@@ -21,7 +21,7 @@ _PRIVATE_IDENTITIES = {
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--probe-guard",
     "--management-namespace",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
-    "--trial-files", "--trial-sha256", "--experiment-id", "--inspection-policy-sha256",
+    "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
@@ -158,7 +158,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     install.add_argument("--wheel-sha256", action=_Once, required=True, help="Expected digest of the installed local wheel")
     _campaign_options(commands.add_parser("campaign", help="Compare standalone worlds or shared service groups", allow_abbrev=False))
 
-    windows = commands.add_parser("windows", help="Verify Windows inputs and manage powered-off state", allow_abbrev=False)
+    windows = commands.add_parser("windows", help="Check Windows evidence, inputs and powered-off state", allow_abbrev=False)
     operations = windows.add_subparsers(dest="action", required=True)
     scope = operations.add_parser(
         "check-inspection-scope", help="Check the current Linux controller scope without accessing a guest",
@@ -220,15 +220,24 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     for action, description in (
         ("prepare-study-trial", "Restore one Windows study trial without launching a guest"),
         ("verify-study-trial", "Recheck an unclaimed Windows trial against its preparation digest"),
+        ("compare-guest-prelaunch", "Compare a prepared trial's saved EVTX with the local guest Sysmon channel"),
     ):
         trial = operations.add_parser(action, help=description, allow_abbrev=False)
         if action == "prepare-study-trial":
             trial.add_argument("cold", help="Private read-only Windows snapshot directory")
         else:
             trial.add_argument("--trial-sha256", action=_Once, required=True, help="Independent preparation digest")
-        trial.add_argument("trials", help="Existing private parent of the trial directories")
+        if action == "compare-guest-prelaunch":
+            trial.add_argument("--operator-authorized", action=_Once, nargs=0, required=True,
+                               help="Confirm permission to read this guest's local Sysmon channel")
+            trial.add_argument("--prelaunch-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
+            trial.add_argument("--copy-sha256", action=_Once, required=True, help="Digest from the host trial preparation")
+            trial.add_argument("--computer", action=_Once, required=True, help="Exact computer name in the export")
+            trial.add_argument("--include-registry-values", action=_Once, nargs=0, help="Include Sysmon event 13")
+        else:
+            trial.add_argument("trials", help="Existing private parent of the trial directories")
+            trial.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private deployment receipt")
         trial.add_argument("--study-plan", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"))
-        trial.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private deployment receipt")
         trial.add_argument("--experiment-id", action=_Once, required=True, help="Planned control or changed ID")
         trial.add_argument("--trial-files", type=Path, action=_Once, nargs=3, required=True,
                            metavar=("APPLICATION", "CONTROL_INVOCATION", "CHANGED_INVOCATION"))

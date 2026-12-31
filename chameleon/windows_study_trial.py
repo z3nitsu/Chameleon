@@ -67,7 +67,7 @@ class TrialClaim:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class StudyTrialPin:
-    """Independent trial pins and staged inputs for a supervised paused inspection."""
+    """Independent trial pins and staged inputs for inspection or guest-side comparison."""
 
     study_plan: tuple[Path, str]
     experiment_id: str
@@ -77,6 +77,18 @@ class StudyTrialPin:
     changed: Path
     collector: Path
     collector_config: Path
+
+    def verify_inputs_for_copy(self, copy_sha256: str) -> tuple[dict, dict]:
+        """Reconstruct a host preparation digest without claiming the guest can verify its own restore."""
+        if any(type(value) is not str or not _SHA256.fullmatch(value) for value in (copy_sha256, self.trial_sha256)):
+            raise EvidenceError("Invalid Windows copy or trial digest")
+        plan, assignment = _assignment(
+            self.study_plan, self.experiment_id, self.application, self.control, self.changed,
+            self.collector, self.collector_config,
+        )
+        if _trial_digest(assignment, copy_sha256) != self.trial_sha256:
+            raise EvidenceError("Windows study inputs differ from the prepared trial")
+        return plan, assignment
 
     def prepare_claim(
         self, state: str, deployment_sha256: str, snapshot_sha256: str, provider_sha256: str, run_id: str,

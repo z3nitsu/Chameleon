@@ -130,6 +130,8 @@ class WindowsStudyTrialTests(unittest.TestCase):
                 self.assertNotIn(pin, pins)
                 pins.add(pin)
                 before = self.study.snapshot()
+                _, assignment = self.inspection_pin(run, pin).verify_inputs_for_copy(prepared["copy_sha256"])
+                self.assertEqual(assignment, {key: prepared[key] for key in assignment})
                 verified = self.verify(run, pin)
                 for result, action in ((prepared, "prepare-study-trial"), (verified, "verify-study-trial")):
                     self.assertEqual(result["action"], action)

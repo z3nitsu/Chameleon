@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Render selected events from a caller-pinned, write- and delete-locked EVTX archive."""
+"""Render bounded Sysmon XML from a pinned EVTX archive or the authorized local guest channel."""
 
 from pathlib import Path, PureWindowsPath
 import re
@@ -12,6 +12,8 @@ from .windows_sysmon import COLLECTOR_EVENT_IDS
 
 
 _PROCESS_IDS = (1, 3, 5, 11, 12, 23, 26)
+_SYSMON_CHANNEL = "Microsoft-Windows-Sysmon/Operational"
+_QUERY_CHANNEL_FORWARD = 0x001 | 0x100  # EvtQueryChannelPath | EvtQueryForwardDirection
 _QUERY_FILE_FORWARD = 0x002 | 0x100  # EvtQueryFilePath | EvtQueryForwardDirection
 _RENDER_EVENT_XML = 1
 _NO_MORE_ITEMS = 259
@@ -40,14 +42,14 @@ def _last_error() -> int:
     return ctypes.get_last_error()
 
 
-def _remaining_ms(deadline: float) -> int:
+def _remaining_ms(deadline: float, source: str) -> int:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise EvidenceError("Windows archive read timed out")
+        raise EvidenceError(f"{source} read timed out")
     return min(1000, max(1, int(remaining * 1000)))
 
 
-def _render(api, event: int) -> bytes:
+def _render(api, event: int, source: str) -> bytes:
     import ctypes
     from ctypes import wintypes as win
 
@@ -58,16 +60,16 @@ def _render(api, event: int) -> bytes:
     if not api.EvtRender(
         None, event, _RENDER_EVENT_XML, capacity, buffer, ctypes.byref(used), ctypes.byref(properties),
     ):
-        raise EvidenceError("Cannot render a Windows archive record within the size limit")
+        raise EvidenceError(f"Cannot render a {source} record within the size limit")
     if not 2 < used.value <= capacity or used.value % 2:
-        raise EvidenceError("Invalid Windows archive record size")
+        raise EvidenceError(f"Invalid {source} record size")
     text = buffer[:used.value].decode("utf-16-le")
     if not text.endswith("\0") or "\0" in text[:-1]:
-        raise EvidenceError("Invalid Windows archive record terminator")
+        raise EvidenceError(f"Invalid {source} record terminator")
     raw = text[:-1].encode("utf-8")
     # Check one element per native handle without reserializing its XML or normalizing newlines.
     if len(raw) > MAX_EVENT_BYTES or not re.match(rb"<Event(?=[\t\r\n />])", raw) or b"<!" in raw or b"<?" in raw:
-        raise EvidenceError("Invalid Windows archive event framing")
+        raise EvidenceError(f"Invalid {source} event framing")
     expat.ParserCreate(encoding="UTF-8").Parse(raw, True)
     return raw
 
@@ -82,45 +84,62 @@ def _query(include_registry_values: bool, include_collector_events: bool) -> str
     return f"*[System[Provider[@Name='Microsoft-Windows-Sysmon'] and ({events})]]"
 
 
-def _read(api, path: str, deadline: float, query_text: str) -> bytes:
+def _events(api, query, deadline: float, source: str) -> bytes:
     import ctypes
     from ctypes import wintypes as win
 
-    _remaining_ms(deadline)
-    query = api.EvtQuery(None, path, query_text, _QUERY_FILE_FORWARD)
     if not query:
-        raise EvidenceError("Cannot query the Windows archive")
+        raise EvidenceError(f"Cannot query the {source}")
     try:
         result = bytearray(b"<Events>")
         count = 0
         while True:
             handles, returned = (win.HANDLE * 1)(), win.DWORD()
             try:
-                if not api.EvtNext(query, 1, handles, _remaining_ms(deadline), 0, ctypes.byref(returned)):
+                if not api.EvtNext(query, 1, handles, _remaining_ms(deadline, source), 0, ctypes.byref(returned)):
                     if _last_error() == _NO_MORE_ITEMS and not handles[0] and not returned.value:
                         break
-                    raise EvidenceError("Cannot enumerate the Windows archive")
-                _remaining_ms(deadline)
+                    raise EvidenceError(f"Cannot enumerate the {source}")
+                _remaining_ms(deadline, source)
                 if returned.value != 1 or not handles[0]:
-                    raise EvidenceError("Invalid Windows archive result")
+                    raise EvidenceError(f"Invalid {source} result")
                 if count >= MAX_WINDOWS_TRACE_EVENTS:
-                    raise EvidenceError("Windows archive selection exceeds the event limit")
-                raw = _render(api, handles[0])
+                    raise EvidenceError(f"{source} selection exceeds the event limit")
+                raw = _render(api, handles[0], source)
                 if len(result) + len(raw) + len(b"</Events>") > MAX_WINDOWS_TRACE_BYTES:
-                    raise EvidenceError("Windows archive selection exceeds the byte limit")
+                    raise EvidenceError(f"{source} selection exceeds the byte limit")
                 result.extend(raw)
                 count += 1
             finally:
                 if handles[0] and not api.EvtClose(handles[0]):
-                    raise EvidenceError("Cannot close a Windows archive event")
+                    raise EvidenceError(f"Cannot close a {source} event")
     finally:
         if not api.EvtClose(query):
-            raise EvidenceError("Cannot close the Windows archive query")
-    _remaining_ms(deadline)
+            raise EvidenceError(f"Cannot close the {source} query")
+    _remaining_ms(deadline, source)
     if not count:
-        raise EvidenceError("No matching Windows archive events")
+        raise EvidenceError(f"No matching {source} events")
     result.extend(b"</Events>")
     return bytes(result)
+
+
+def _read(query_text: str, *, archive: PureWindowsPath | None) -> bytes:
+    import ctypes
+
+    source = "Windows archive" if archive is not None else "Windows Sysmon channel"
+    deadline = time.monotonic() + _TIMEOUT_SECONDS
+    try:
+        api = _wevtapi()
+        _remaining_ms(deadline, source)
+        if archive is None:
+            query = api.EvtQuery(None, _SYSMON_CHANNEL, query_text, _QUERY_CHANNEL_FORWARD)
+        else:
+            query = api.EvtQuery(None, str(archive), query_text, _QUERY_FILE_FORWARD)
+        return _events(api, query, deadline, source)
+    except EvidenceError:
+        raise
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, ctypes.ArgumentError, expat.ExpatError):
+        raise EvidenceError(f"Cannot read {source} records") from None
 
 
 def read_sysmon_xml(
@@ -136,12 +155,15 @@ def read_sysmon_xml(
         or any(":" in part or "\0" in part or part.rstrip(" .") != part for part in path.parts[1:])
     ):
         raise EvidenceError("Choose an absolute local Windows archive file")
-    import ctypes
+    return _read(_query(include_registry_values, include_collector_events), archive=path)
 
-    deadline = time.monotonic() + _TIMEOUT_SECONDS
-    try:
-        return _read(_wevtapi(), str(path), deadline, _query(include_registry_values, include_collector_events))
-    except EvidenceError:
-        raise
-    except (OSError, ValueError, TypeError, AttributeError, OverflowError, ctypes.ArgumentError, expat.ExpatError):
-        raise EvidenceError("Cannot read Windows archive records") from None
+
+def read_guest_sysmon_xml(*, operator_authorized: bool, include_registry_values: bool = False) -> bytes:
+    """Read the local guest's fixed channel, including collector health events, without changing it."""
+    if sys.platform != "win32":
+        raise EvidenceError("Reading the local Sysmon channel requires Windows")
+    if operator_authorized is not True:
+        raise EvidenceError("Reading the local Sysmon channel requires explicit operator authorization")
+    if type(include_registry_values) is not bool:
+        raise EvidenceError("Invalid Sysmon channel registry value option")
+    return _read(_query(include_registry_values, True), archive=None)

@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Synthetic Win32 Event Log results only. No source file or native DLL is opened."""
 
+from contextlib import contextmanager
 import ctypes
 from pathlib import PureWindowsPath
 import unittest
 from unittest.mock import patch
 
 from chameleon import windows_event_reader as reader
-from chameleon.evidence_manifest import MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS, EvidenceError
+from chameleon.evidence_manifest import (
+    MAX_EVENT_BYTES, MAX_WINDOWS_TRACE_BYTES, MAX_WINDOWS_TRACE_EVENTS, EvidenceError,
+)
 from test_windows_sysmon import sysmon_event
 
 
@@ -17,6 +20,12 @@ _QUERY = (
     "EventID=11 or EventID=12 or EventID=23 or EventID=26)]]"
 )
 _QUERY_HANDLE = 10000
+
+
+def collector_query(values):
+    return _QUERY.replace("EventID=5", "EventID=4 or EventID=5").replace(
+        "EventID=23", ("EventID=13 or " if values else "") + "EventID=16 or EventID=23",
+    ).replace("EventID=26", "EventID=26 or EventID=255")
 
 
 def rendered(xml):
@@ -76,7 +85,8 @@ class SyntheticEvents:
 
 
 class WindowsEventReaderTests(unittest.TestCase):
-    def read(self, api, path=_PATH, *, platform="win32", include_registry_values=False, include_collector_events=False):
+    @contextmanager
+    def synthetic_api(self, api, platform="win32"):
         with (
             patch.object(reader.sys, "platform", platform),
             patch.object(reader, "_wevtapi", return_value=api),
@@ -84,11 +94,75 @@ class WindowsEventReaderTests(unittest.TestCase):
             patch.object(reader.time, "monotonic", new=lambda: api.now),
         ):
             try:
-                return reader.read_sysmon_xml(path, include_registry_values=include_registry_values,
-                                              include_collector_events=include_collector_events)
+                yield
             finally:
                 query = [_QUERY_HANDLE] if api.queries and api.fault != "query" else []
                 self.assertEqual(api.closed, api.issued + query)
+
+    def read(self, api, path=_PATH, *, platform="win32", include_registry_values=False, include_collector_events=False):
+        with self.synthetic_api(api, platform):
+            return reader.read_sysmon_xml(path, include_registry_values=include_registry_values,
+                                          include_collector_events=include_collector_events)
+
+    def guest(self, api, **options):
+        with self.synthetic_api(api):
+            return reader.read_guest_sysmon_xml(operator_authorized=True, **options)
+
+    def test_guest_requires_explicit_permission_and_has_no_source_override(self):
+        with patch.object(reader, "_wevtapi") as load, patch.object(reader.sys, "platform", "win32"):
+            for value in (False, None, 1, "true"):
+                with self.subTest(authorization=value), self.assertRaises(EvidenceError):
+                    reader.read_guest_sysmon_xml(operator_authorized=value)
+            for value in (0, 1, None, "false"):
+                with self.subTest(registry=value), self.assertRaises(EvidenceError):
+                    reader.read_guest_sysmon_xml(operator_authorized=True, include_registry_values=value)
+            overrides = ({"path": _PATH}, {"session": 123}, {"channel": "System"}, {"include_collector_events": False})
+            for option in overrides:
+                with self.subTest(option=option), self.assertRaises(TypeError):
+                    reader.read_guest_sysmon_xml(operator_authorized=True, **option)
+            with self.assertRaises(TypeError):
+                reader.read_guest_sysmon_xml()
+            with self.assertRaises(EvidenceError):
+                reader.read_sysmon_xml(None)
+            with patch.object(reader.sys, "platform", "linux"), self.assertRaises(EvidenceError):
+                reader.read_guest_sysmon_xml(operator_authorized=True)
+            load.assert_not_called()
+
+    def test_guest_selects_the_local_forward_channel_with_collector_events(self):
+        for values in (False, True):
+            records = [sysmon_event(4, 1), sysmon_event(1, 2, Image="Démo.exe") + b"\r\n"]
+            api = SyntheticEvents([rendered(row) for row in records])
+            options = {"include_registry_values": True} if values else {}
+            self.assertEqual(self.guest(api, **options), b"<Events>" + b"".join(records) + b"</Events>")
+            expected = (None, "Microsoft-Windows-Sysmon/Operational", collector_query(values), 0x101)
+            self.assertEqual(api.queries, [expected])
+            self.assertEqual(api.rendered, [1, 2])
+
+    def test_guest_fails_closed_and_releases_all_handles_without_falling_back_to_files(self):
+        for fault in ("query", "next", "timeout", "deadline", "render", "close-event", "close-query",
+                      "count", "failed-with-handle"):
+            api = SyntheticEvents([rendered(sysmon_event(1, 1))], fault=fault)
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(EvidenceError, "Sysmon channel"):
+                    self.guest(api)
+                self.assertEqual([query[-1] for query in api.queries], [0x101])
+        with (
+            patch.object(reader.sys, "platform", "win32"),
+            patch.object(reader, "_wevtapi", side_effect=OSError("private source")),
+            self.assertRaisesRegex(EvidenceError, "^Cannot read Windows Sysmon channel records$"),
+        ):
+            reader.read_guest_sysmon_xml(operator_authorized=True)
+
+    def test_guest_selection_has_the_same_record_count_and_byte_limits(self):
+        full = b"<Event>" + b"x" * (MAX_EVENT_BYTES - len(b"<Event></Event>")) + b"</Event>"
+        for rows, reason in (
+            ([], "No matching"), ([rendered(b"<Event>")], "Cannot read"),
+            ([rendered(full + b" ")], "size limit"),
+            ([rendered(full)] * (MAX_WINDOWS_TRACE_BYTES // MAX_EVENT_BYTES), "byte limit"),
+            ([rendered(b"<Event/>")] * (MAX_WINDOWS_TRACE_EVENTS + 1), "event limit"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(EvidenceError, reason):
+                self.guest(SyntheticEvents(rows))
 
     def test_file_query_preserves_rendered_utf8_and_record_order(self):
         path = PureWindowsPath(r"D:\approved files\試験.EVTX")
@@ -113,10 +187,7 @@ class WindowsEventReaderTests(unittest.TestCase):
         for values in (False, True):
             api = SyntheticEvents([rendered(sysmon_event(1, 1))])
             self.read(api, include_registry_values=values, include_collector_events=True)
-            expected = _QUERY.replace("EventID=5", "EventID=4 or EventID=5").replace(
-                "EventID=23", ("EventID=13 or " if values else "") + "EventID=16 or EventID=23",
-            ).replace("EventID=26", "EventID=26 or EventID=255")
-            self.assertEqual(api.queries, [(None, str(_PATH), expected, 0x102)])
+            self.assertEqual(api.queries, [(None, str(_PATH), collector_query(values), 0x102)])
         api = SyntheticEvents([])
         with self.assertRaises(EvidenceError):
             self.read(api, include_collector_events=1)
