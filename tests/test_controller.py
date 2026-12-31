@@ -30,7 +30,8 @@ from chameleon.controller import (
 
 LAB_ID = "dedicated-lab"
 LAB_BINDING_SHA256 = "e" * 64
-SPEC = RunSpec("basic-fixture", "a" * 64, "b" * 64, timeout_seconds=1)
+# Ordinary lifecycle tests include real journal writes in the execution budget.
+SPEC = RunSpec("basic-fixture", "a" * 64, "b" * 64)
 
 
 class RecordingBackend:
@@ -563,6 +564,7 @@ class PublicationTests(unittest.TestCase):
     def test_cleanup_failure_defers_publication_and_preserves_unsuccessful_outcome(self) -> None:
         self.backend.hooks["stop"] = _fail
         blocked = self.controller.run(SPEC)
+        self.assertEqual(blocked.exit_code, self.backend.exit_code)
         self.assertEqual(blocked.outcome, Outcome.FAILED)
         self.assertEqual(blocked.cleanup, CleanupStatus.FAILED)
         self.assertTrue(blocked.publication_pending)
@@ -575,6 +577,31 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(finished.cleanup, CleanupStatus.VERIFIED)
         self.assertEqual(self.publisher.records, [replace(finished, publication_pending=True, pending=True)])
         self.assertEqual(self.backend.calls, ["stop", "finalize_interrupted", "reset", "verify_idle"])
+
+    def test_execution_deadline_during_journaling_survives_cleanup_failure_and_publication(self) -> None:
+        spec = replace(SPEC, timeout_seconds=1)
+        record = self.controller._record_event
+        self.backend.hooks["stop"] = _fail
+        with patch("chameleon.controller.monotonic", return_value=100.0) as clock:
+            def record_with_delay(run_id, phase, error=None):
+                record(run_id, phase, error)
+                if phase is Phase.EXECUTE and error is None:
+                    clock.return_value += spec.timeout_seconds
+
+            with patch.object(self.controller, "_record_event", side_effect=record_with_delay):
+                blocked = self.controller.run(spec)
+        self.assertEqual(blocked.outcome, Outcome.TIMED_OUT)
+        self.assertIsNone(blocked.exit_code)
+        self.assertNotIn("observe", self.backend.calls)
+        self.assertEqual(blocked.cleanup, CleanupStatus.FAILED)
+        self.assertTrue(blocked.publication_pending)
+        self.assertEqual(self.publisher.records, [])
+        self.backend.hooks.clear()
+        finished = self.controller.recover(expected_spec=spec, expected_run_id=blocked.run_id)
+        self.assertEqual(finished.outcome, Outcome.TIMED_OUT)
+        self.assertEqual(finished.cleanup, CleanupStatus.VERIFIED)
+        self.assertFalse(finished.pending)
+        self.assertEqual(self.publisher.records, [replace(finished, publication_pending=True, pending=True)])
 
     def test_cancelled_collection_attempt_with_no_data_can_be_published(self) -> None:
         cancelled = Event()
