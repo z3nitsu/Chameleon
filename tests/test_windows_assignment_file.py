@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from chameleon import windows_assignment_file as assignment
 from chameleon.controller import ContainmentRejected
+from chameleon.qemu_console_attachment import _FDINFO
 
 
 _PREFIX = b"Chameleon-v1:"
@@ -18,6 +19,15 @@ _LINUX = sys.platform == "linux" and os.geteuid() != 0
 
 
 class AssignmentInputTests(unittest.TestCase):
+    def test_mount_zero_is_specific_to_the_unconsumed_assignment(self):
+        raw = b"pos:\t0\nflags:\t02100000\nmnt_id:\t0\nino:\t123\n"
+        self.assertIsNone(_FDINFO.match(raw))
+        self.assertIsNotNone(assignment.ASSIGNMENT_FDINFO.match(raw))
+        self.assertIsNotNone(assignment.ASSIGNMENT_FDINFO.match(raw.replace(b"id:\t0", b"id:\t52")))
+        for bad in (raw.replace(b"pos:\t0", b"pos:\t1"), raw.replace(b"id:\t0", b"id:\t00"),
+                    raw.replace(b"123", b"0"), raw[:-1], raw + b"extra"):
+            self.assertIsNone(assignment.ASSIGNMENT_FDINFO.match(bad))
+
     def test_invalid_input_never_allocates_a_file(self):
         with patch.object(assignment.os, "memfd_create", create=True) as create:
             for data in (None, _DATA.decode(), bytearray(_DATA), b"", _PREFIX, _PREFIX + b"A" * 8193,

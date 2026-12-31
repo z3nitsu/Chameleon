@@ -14,6 +14,7 @@ from uuid import UUID
 
 from chameleon import windows_boot_assignment as boot
 from chameleon import windows_guest_export as export
+from chameleon.controller import ContainmentRejected
 from chameleon.evidence_manifest import EvidenceError
 from chameleon.windows_observation_plan import guest_binding_sha256
 from chameleon.windows_sysmon import INITIAL_PAIR_POLICY
@@ -162,6 +163,14 @@ class BootAssignmentTests(unittest.TestCase):
             option, value = source.qemu_arguments()
             self.assertEqual((option, value), ("-smbios", f"type=11,path=/proc/self/fd/{source.fd}"))
             self.assertEqual(source.sha256, sha256(self.wire).hexdigest())
+            source.recheck(self.binding)
+            self.assertTrue(source.matches(os.fstat(source.fd)))
+            with self.assertRaises(ContainmentRejected):
+                source.recheck(replace(self.binding, include_registry_values=True))
+            with self.assertRaises(ContainmentRejected):
+                replace(source, sha256="0" * 64).recheck()
+            with self.assertRaises(ContainmentRejected):
+                replace(source, identity=(*source.identity[:-1], source.identity[-1] + 1)).recheck()
             # Verify the actual inheritance and reopen path with a separate
             # interpreter. The test provider never starts a VM.
             program = (

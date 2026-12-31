@@ -130,6 +130,8 @@ def held_channels(test, fault="", before_handoff=None, *, storage=None):
             if storage is not None:
                 if role == "qemu":
                     others = (*others, storage.code_fd, storage.vars_fd, storage.disk_fd)
+                    if getattr(storage, "assignment", None) is not None:
+                        others = (*others, storage.assignment.fd)
                 else:
                     others = (*others, storage.state_fd)
             if fault == "unrelated":

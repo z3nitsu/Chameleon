@@ -8,6 +8,7 @@ import socket
 
 from .controller import Budget, ContainmentRejected
 from .evidence_manifest import canonical_json
+from .windows_boot_assignment import AssignmentSource
 from .windows_inspection_channels import InspectionChannels, OriginalChannels
 from .windows_supervision import _Process
 from .windows_supervisor_arguments import ProviderLayout, TrialProviderLayout
@@ -29,8 +30,10 @@ class TrialResources:
     reservation: TrialReservation
     initial: SocketTable
     expected_inodes: tuple[int, int, int, int]
+    assignment: AssignmentSource | None = None
 
     def __post_init__(self) -> None:
+        _require(self.assignment is None or type(self.assignment) is AssignmentSource)
         expected = self.expected_inodes
         _require(type(expected) is tuple and len(expected) == 4
                  and all(type(inode) is int and 0 < inode < 2**32 for inode in expected))
@@ -57,6 +60,9 @@ class TrialResources:
             *(duplicate for _, duplicate in lease.leases),
         )
         _require(len(launches) == len(set(launches)) == 12)
+        _require(layout.profile.assignment == self.assignment)
+        if self.assignment is not None:
+            _require(self.assignment.fd not in launches)
         # QEMU owns both of these endpoints. Membership alone cannot identify
         # which one the controller originally paired with the monitor.
         by_inode = {identity[1]: slot for slot, identity in self.initial}
@@ -69,6 +75,7 @@ class TrialResources:
             process.check(lease.proc, parent=controller.pid)
         storage = observe_inherited_storage(
             controller, qemu, swtpm, inherited, state=lease.state, state_identity=lease.state_identity, budget=budget,
+            assignment=self.assignment,
         )
         sockets = live_sockets(
             controller.directory, qemu.directory, swtpm.directory, inherited, self.initial, budget,
@@ -76,7 +83,7 @@ class TrialResources:
         for process in (qemu, swtpm):
             process.check(lease.proc, parent=controller.pid)
         lease.check(budget)
-        digest = sha256(canonical_json({
+        record = {
             "kind": "windows-trial-resources", "schema_version": 1,
             "claim_record_sha256": lease.enrollment.claim_record_sha256,
             "boot_id": lease.enrollment.boot_id, "run_id": budget.run_id,
@@ -85,8 +92,10 @@ class TrialResources:
             "state_fd": lease.state_fd, "reservation_fd": lease.reservation_fd,
             "writer_fd": layout.profile.writer_fd, "storage": [asdict(item) for item in storage],
             "expected_inodes": self.expected_inodes, "initial_sockets": self.initial, "live_sockets": sockets,
-        })).hexdigest()
-        return digest, storage, sockets
+        }
+        if self.assignment is not None:
+            record.update(schema_version=2, assignment=self.assignment.as_record())
+        return sha256(canonical_json(record)).hexdigest(), storage, sockets
 
     def confirm_channels(
         self, qemu: _Process, swtpm: _Process, layout: TrialProviderLayout, budget: Budget, *,

@@ -2,6 +2,7 @@
 """Live storage observations of bounded, test-owned Linux children."""
 
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 import os
 from pathlib import Path
 import signal
@@ -13,7 +14,9 @@ import unittest
 
 from chameleon.controller import Budget, ContainmentRejected
 from chameleon.host_link_identity import _open_directory
+from chameleon.windows_boot_assignment import hold_boot_assignment
 from chameleon.windows_inspection_storage import InspectionStorage
+from test_windows_export_frame import transfer
 
 
 _CHILD = r"""
@@ -79,6 +82,23 @@ class WindowsInspectionStorageTests(unittest.TestCase):
                 wait(ready / "changed")
 
             yield observe, duplicate
+
+    @unittest.skipUnless(sys.platform == "linux" and tuple(map(int, os.uname().release.split(".")[:2])) >= (6, 10),
+                         "Requires sealed assignment support")
+    def test_assignment_is_required_once_in_the_expected_slot_only(self):
+        with transfer() as (binding, *_), hold_boot_assignment(binding) as source:
+            self.storage = replace(self.storage, assignment=source)
+            with self.child("qemu", (source.fd, *self.qemu)) as (observe, duplicate):
+                first = observe()
+                self.assertEqual(sum(row[0] == source.fd for row in first), 1)
+                self.assertEqual(first, observe())
+                duplicate()
+                with self.assertRaises(ContainmentRejected):
+                    observe()
+            with self.child("qemu", self.qemu) as (observe, _), self.assertRaises(ContainmentRejected):
+                observe()
+            with self.child("swtpm", (self.state, source.fd)) as (observe, _), self.assertRaises(ContainmentRejected):
+                observe()
 
     def test_qemu_reopens_and_added_duplicate_change_the_inventory(self):
         extra = self.open("code", os.O_RDONLY), self.open("vars", os.O_RDWR), self.open("disk", os.O_RDWR)

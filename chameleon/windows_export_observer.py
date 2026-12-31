@@ -17,6 +17,7 @@ from .evidence_manifest import canonical_json
 from .host_link_identity import HostLinkIdentityError, _boot_id, _identity, _open_directory, _require_procfs
 from .qemu_stream_attachment import _read_generation_argv
 from .tap_descriptor import _KCMP_FILE, _native_abi
+from .windows_boot_assignment import AssignmentSource
 from .windows_deployment import require_operator
 from .windows_export_frame import ExportBinding
 from .windows_export_writer import ExportWriter, _same, _slots, _tables
@@ -100,23 +101,36 @@ def _sample_export_roles(
         raise ContainmentRejected(_ERROR) from exc
 
 
-def _claim(common: dict, plan: dict, claim_sha256: str, inspection_policy_sha256: str) -> bytes:
+def _claim(
+    common: dict, plan: dict, claim_sha256: str, inspection_policy_sha256: str,
+    assignment: AssignmentSource | None = None,
+) -> bytes:
     for pin in (claim_sha256, inspection_policy_sha256):
         _require(type(pin) is str and _SHA256.fullmatch(pin) is not None)
-    return canonical_json({
+    record = {
         "kind": "windows-trial-claim", "schema_version": 1, **common,
         "claim_sha256": claim_sha256, "inspection_policy_sha256": inspection_policy_sha256,
         "vm_uuid": plan["lab"]["vm_uuid"], "snapshot_sha256": plan["lab"]["baseline_sha256"],
         "deployment_sha256": plan["inputs"]["deployment_sha256"],
         "provider_sha256": plan["inputs"]["provider_sha256"],
-    })
+    }
+    if assignment is not None:
+        _require(type(assignment) is AssignmentSource)
+        record.update(schema_version=2, assignment=assignment.as_record())
+    return canonical_json(record)
 
 
-def trial_claim_record(binding: ExportBinding, *, claim_sha256: str, inspection_policy_sha256: str) -> bytes:
+def trial_claim_record(
+    binding: ExportBinding, *, claim_sha256: str, inspection_policy_sha256: str,
+    assignment: AssignmentSource | None = None,
+) -> bytes:
     """Build the independent trial enrollment before observing the provider processes."""
     _require(type(binding) is ExportBinding and binding.prelaunch is None)
     common, plan, _ = binding.expected()
-    return _claim(common, plan, claim_sha256, inspection_policy_sha256)
+    if assignment is not None:
+        _require(type(assignment) is AssignmentSource)
+        assignment.require_binding(binding)
+    return _claim(common, plan, claim_sha256, inspection_policy_sha256, assignment)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -135,6 +149,7 @@ class _TrialPreflight:
 def open_trial_resources(
     roles: SupervisorRoles, *, trials: Path, registry: Path, state_fd: int, reservation_fd: int,
     expected_inodes: tuple[int, int, int, int], binding: ExportBinding, budget: Budget, operator_authorized: bool,
+    assignment: AssignmentSource | None = None,
 ) -> Iterator[_TrialPreflight]:
     """Pin both leases and the four initial socket slots around controller-only preflight."""
     _require(type(roles) is SupervisorRoles and roles.trial_resources is None and operator_authorized is True)
@@ -145,7 +160,10 @@ def open_trial_resources(
         common, plan, _ = binding.expected()
         _require(common["experiment_id"] == enrollment.run_id == budget.run_id)
         _require(plan["inputs"]["provider_sha256"] == roles.scope.policy.provider_sha256)
-        claim = _claim(common, plan, enrollment.claim_sha256, enrollment.inspection_policy_sha256)
+        if assignment is not None:
+            _require(type(assignment) is AssignmentSource)
+            assignment.require_binding(binding)
+        claim = _claim(common, plan, enrollment.claim_sha256, enrollment.inspection_policy_sha256, assignment)
         _require(sha256(claim).hexdigest() == enrollment.claim_record_sha256)
         with ExitStack() as stack:
             controller = roles.controller.process
@@ -154,7 +172,7 @@ def open_trial_resources(
                 reservation_fd=reservation_fd, enrollment=enrollment, plan=plan, budget=budget,
             )
             initial = preflight_sockets(controller.directory, budget)
-            resources = TrialResources(lease, initial, expected_inodes)
+            resources = TrialResources(lease, initial, expected_inodes, assignment)
             record = roles.observe("preflight", None, None, budget)
             _require(preflight_sockets(controller.directory, budget) == initial)
             lease.check(budget)
@@ -184,7 +202,9 @@ class _TrialCommands:
     def arguments(self) -> dict[str, str]:
         return {"qemu": self.qemu, "swtpm": self.swtpm}
 
-    def check(self, roles: SupervisorRoles, plan: dict, budget: Budget) -> TrialProviderLayout:
+    def check(
+        self, roles: SupervisorRoles, plan: dict, budget: Budget, assignment: AssignmentSource | None,
+    ) -> TrialProviderLayout:
         """Compare both full process generations against the site deployment and retained guard intents."""
         budget.check()
         inputs = plan["inputs"]
@@ -196,7 +216,7 @@ class _TrialCommands:
             qemu, tpm = roles.live["qemu"].process, roles.live["swtpm"].process
             first = _read_generation_argv(qemu.directory, qemu.pid, qemu.ticks)
             second = _read_generation_argv(tpm.directory, tpm.pid, tpm.ticks)
-            layout = trial_provider_layout(machine, commands.pins, first, second)
+            layout = trial_provider_layout(machine, commands.pins, first, second, assignment=assignment)
             _require(intent_digests(first, second) == self.arguments)
         except TimeoutError:
             raise
@@ -256,8 +276,12 @@ def _observe(
     _require(budget.run_id == enrollment.run_id == common["experiment_id"])
     _require(plan["inputs"]["provider_sha256"] == roles.scope.policy.provider_sha256)
     identity: dict[str, object] = {"kind": "windows-supervised-export-handoff", "schema_version": 1}
+    assignment = resources.resources.assignment if resources is not None else None
+    if assignment is not None:
+        _require(commands is not None and assignment.fd != reader)
+        assignment.require_binding(binding)
     if commands is not None:
-        record = _claim(common, plan, enrollment.claim_sha256, enrollment.inspection_policy_sha256)
+        record = _claim(common, plan, enrollment.claim_sha256, enrollment.inspection_policy_sha256, assignment)
         _require(sha256(record).hexdigest() == enrollment.claim_record_sha256)
         identity = {
             "kind": "windows-supervised-trial-handoff", "schema_version": 1,
@@ -267,7 +291,7 @@ def _observe(
     before = roles.observe("before", qemu_pid, swtpm_pid, budget)
     # If the comparison fails, allow only retirement on this set of pins.
     roles.failed = True
-    layout = commands.check(roles, plan, budget) if commands is not None else None
+    layout = commands.check(roles, plan, budget, assignment) if commands is not None else None
     if layout is not None:
         base = layout.profile.restored
         _require(reader not in (layout.profile.writer_fd, base.code_fd, base.vars_fd, base.disk_fd,
@@ -276,10 +300,14 @@ def _observe(
     if resources is not None:
         digest = resources.sample(roles, layout, budget)
         identity.update(schema_version=2, preflight=decode_json_object(resources.record), resources_sha256=digest)
+    if assignment is not None:
+        identity.update(schema_version=3, assignment=assignment.as_record())
     sample = _sample_export_roles(
         roles.controller.process, roles.live["qemu"].process, roles.live["swtpm"].process,
         reader=reader, budget=budget,
     )
+    if assignment is not None:
+        _require(assignment.fd not in sample.writer_slots)
     _require(sample.boot_id == enrollment.boot_id and sample.controller_pid == enrollment.controller_pid
              and sample.controller_start_ticks == enrollment.controller_start_ticks)
     _require(sample.provider_pid == qemu_pid and sample.provider_start_ticks == roles.live["qemu"].process.ticks
@@ -287,7 +315,7 @@ def _observe(
              and sample.handoff_sha256 == handoff_sha256)
     _require(binding.expected() == expected)
     if commands is not None:
-        _require(commands.check(roles, plan, budget) == layout)
+        _require(commands.check(roles, plan, budget, assignment) == layout)
     if resources is not None:
         _require(resources.sample(roles, layout, budget) == digest)
     budget.check()

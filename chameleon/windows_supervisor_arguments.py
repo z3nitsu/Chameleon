@@ -9,6 +9,7 @@ import re
 from .controller import ContainmentRejected
 from .qemu_executable import PinnedQemuExecutable
 from .qemu_runtime import _MAX_ARGV
+from .windows_boot_assignment import AssignmentSource
 from .windows_deployment import read_deployment
 from .windows_installer import RestoredProfile
 from .windows_paused_inspection import _inspection_children, guard_arguments_sha256
@@ -80,34 +81,39 @@ class TrialProviderLayout:
     state_fd: int
     control_fd: int
 
-    def require_intents(self, qemu_sha256: str, swtpm_sha256: str) -> None:
-        """Bind the controller's own machine settings and launch slots to both guard records."""
+    def _check_slots(self) -> None:
         _require(type(self.profile) is TrialProfile)
-        base = self.profile.restored
-        slots = (base.monitor_fd, base.tpm_fd, base.code_fd, base.vars_fd, base.disk_fd,
-                 self.profile.writer_fd, self.state_fd, self.control_fd)
+        slots = (*self.profile.retained_slots(), self.profile.writer_fd, self.state_fd, self.control_fd)
         _require(all(type(number) is int and 3 <= number < 2**31 for number in slots))
         _require(len(set(slots)) == len(slots))
-        _, tpm = _inspection_children(base, self.state_fd, self.control_fd, None)
+
+    def require_intents(self, qemu_sha256: str, swtpm_sha256: str) -> None:
+        """Bind the controller's own machine settings and launch slots to both guard records."""
+        self._check_slots()
+        _, tpm = _inspection_children(self.profile.restored, self.state_fd, self.control_fd, None)
         _require(guard_arguments_sha256(self.profile.qemu_arguments()) == qemu_sha256)
         _require(guard_arguments_sha256(tpm.arguments) == swtpm_sha256)
 
 
-def trial_provider_layout(plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm: bytes) -> TrialProviderLayout:
+def trial_provider_layout(
+    plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm: bytes, *, assignment: AssignmentSource | None = None,
+) -> TrialProviderLayout:
     """Verify the entire trial command pair without admitting it to the disk-only guard."""
     _arguments(qemu)
     base, marker, suffix = qemu.partition(b"\0-add-fd\0")
     _require(bool(marker))
     layout = provider_layout(plan, pins, base + b"\0", swtpm)
     try:
-        writer, = map(int, _SLOT.findall(suffix))
-        _require(writer not in (layout.state_fd, layout.control_fd))
-        profile = TrialProfile(layout.profile, writer)
+        # Only the writer number is dynamic. Firmware arguments come entirely from enrollment.
+        writer, = map(int, _SLOT.findall(suffix.partition(b"\0")[0]))
+        profile = TrialProfile(layout.profile, writer, assignment)
         expected = b"".join(word.encode("ascii") + b"\0" for word in (pins.qemu[0], *profile.qemu_arguments()))
         _require(qemu == expected)
     except ValueError as exc:
         raise ContainmentRejected(_ERROR) from exc
-    return TrialProviderLayout(profile, layout.state_fd, layout.control_fd)
+    result = TrialProviderLayout(profile, layout.state_fd, layout.control_fd)
+    result._check_slots()
+    return result
 
 
 @dataclass(frozen=True, slots=True)

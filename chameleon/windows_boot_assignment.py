@@ -6,10 +6,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+import os
 from pathlib import Path
 import sys
 
 from .config import decode_json_object
+from .controller import ContainmentRejected
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
 from .windows_export_frame import ExportBinding
 from .windows_guest_export import _output_access, _private_directory
@@ -64,10 +66,41 @@ class AssignmentSource:
 
     fd: int
     sha256: str
+    identity: tuple[int, int, int, int, int]
+
+    def __post_init__(self) -> None:
+        _require(type(self.fd) is int and 3 <= self.fd < 2**31)
+        _require(type(self.sha256) is str and _SHA256.fullmatch(self.sha256) is not None)
+        _require(type(self.identity) is tuple and len(self.identity) == 5
+                 and all(type(number) is int and 0 < number < 2**64 for number in self.identity)
+                 and self.identity[2] <= len(_PREFIX) + 8192)
+
+    def matches(self, info: os.stat_result) -> bool:
+        return self.identity == _identity(info)
+
+    def as_record(self) -> dict:
+        return {"fd": self.fd, "sha256": self.sha256, "identity": [str(n) for n in self.identity]}
+
+    def require_binding(self, binding: ExportBinding) -> None:
+        """The outside observer checks the enrolled digest without opening any workload descriptor."""
+        expected = encode_assignment(binding)
+        if self.identity[2] != len(expected) or self.sha256 != sha256(expected).hexdigest():
+            raise ContainmentRejected(_ERROR)
+
+    def recheck(self, binding: ExportBinding | None = None) -> None:
+        """Controller only. Verify the actual sealed bytes and the original descriptor metadata."""
+        from .windows_assignment_file import verify_assignment
+
+        if binding is not None:
+            self.require_binding(binding)
+        verify_assignment(self.fd, self.identity, self.sha256)
 
     def qemu_arguments(self) -> tuple[str, str]:
-        _require(type(self.fd) is int and 3 <= self.fd < 2**31)
         return "-smbios", f"type=11,path=/proc/self/fd/{self.fd}"
+
+
+def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
 
 
 @contextmanager
@@ -77,7 +110,9 @@ def hold_boot_assignment(binding: ExportBinding) -> Iterator[AssignmentSource]:
 
     wire = encode_assignment(binding)
     with hold_assignment(wire) as fd:
-        yield AssignmentSource(fd, sha256(wire).hexdigest())
+        source = AssignmentSource(fd, sha256(wire).hexdigest(), _identity(os.fstat(fd)))
+        source.recheck()
+        yield source
         _require(encode_assignment(binding) == wire)
 
 

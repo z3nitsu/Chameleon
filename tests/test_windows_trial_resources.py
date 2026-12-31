@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from chameleon.controller import ContainmentRejected
 from chameleon.host_link_identity import _boot_id, _open_directory, pin_network_namespace
+from chameleon.windows_boot_assignment import hold_boot_assignment
 from chameleon.windows_inspection_channels import OriginalChannels, inspect_windows_channels
 from chameleon.windows_inspection_storage import InspectionStorage
 from chameleon.windows_supervision import SupervisorEnrollment, _Process
@@ -40,6 +41,7 @@ class _TrialFixture(unittest.TestCase):
     def prepare(self, local, monitor, link, control):
         with patch.object(files.WindowsRestoredFileTests, "channel", side_effect=[monitor.fileno(), link.fileno()]):
             suite, options = prepared(self)
+        self.binding = options["binding"]
         self.active = suite.fixture.registry / VM_UUID / "active.json"
         self.budget = budget = options["budget"]
         stack = self.enterContext(ExitStack())
@@ -138,6 +140,15 @@ class TrialResourceTests(_TrialFixture):
 class TrialPeerTests(_TrialFixture):
     @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_PEERS") == "1", "Requires private UNIX_DIAG opt-in")
     def test_reciprocal_pairs_match_the_independent_resource_sample(self):
+        self.verify_pairs(assigned=False)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.environ.get("CHAMELEON_TEST_WINDOWS_PEERS") == "1"
+                         and tuple(map(int, os.uname().release.split(".")[:2])) >= (6, 10),
+                         "Requires private UNIX_DIAG and sealed assignments")
+    def test_enrolled_assignment_survives_peer_and_outside_observations(self):
+        self.verify_pairs(assigned=True)
+
+    def verify_pairs(self, *, assigned):
         namespace = self.enterContext(pin_network_namespace())
         slots = SimpleNamespace()
 
@@ -146,6 +157,12 @@ class TrialPeerTests(_TrialFixture):
             base = self.layout.profile.restored
             slots.code_fd, slots.vars_fd, slots.disk_fd = base.code_fd, base.vars_fd, base.disk_fd
             slots.state_fd = self.layout.state_fd
+            if assigned:
+                source = self.enterContext(hold_boot_assignment(self.binding))
+                source.recheck(self.binding)
+                slots.assignment = source
+                self.layout = replace(self.layout, profile=replace(self.layout.profile, assignment=source))
+                self.resources = replace(self.resources, assignment=source)
             self.original = OriginalChannels.observe(
                 namespace, local, monitor, link, control, self.budget, operator_authorized=True,
             )
@@ -168,6 +185,15 @@ class TrialPeerTests(_TrialFixture):
                 )
 
             self.assertIsNone(confirm(proof))
+            if assigned:
+                rows = tuple(row for row in proof.storage[0] if row[0] != slots.assignment.fd)
+                self.assertEqual(len(rows), len(proof.storage[0]) - 1)
+                with self.assertRaises(ContainmentRejected):
+                    confirm(replace(proof, storage=(rows, proof.storage[1])))
+                with self.assertRaises(ContainmentRejected):
+                    replace(self.resources, assignment=None).observe(
+                        self.qemu, self.swtpm, self.layout, self.budget,
+                    )
             with self.assertRaises(ContainmentRejected):
                 confirm(proof, "0" * 64)
             for field, changed in (

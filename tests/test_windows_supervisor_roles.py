@@ -23,6 +23,7 @@ from chameleon.windows_inspection_policy import ControllerImage
 from chameleon.windows_inspection_threads import InspectionThreads, require_inspection_groups
 from chameleon.windows_installer import RestoredProfile
 from chameleon.windows_supervision import _Process
+from chameleon.windows_boot_assignment import AssignmentSource, encode_assignment
 from chameleon.windows_supervisor_arguments import TrialProviderLayout, intent_digests
 from chameleon.windows_trial_hardware import TrialProfile
 from test_windows_export_frame import transfer
@@ -85,7 +86,7 @@ class SupervisorRolesTests(unittest.TestCase):
         self.group.observe.return_value = self.base.sample(roster)
         return check.observe(stage, qemu, tpm, self.budget)
 
-    def export_case(self, *, trial=False, fault=None, preflight=True):
+    def export_case(self, *, trial=False, fault=None, preflight=True, assigned=False):
         if not hasattr(self, "binding"):
             self.binding, _, _, _ = self.enterContext(transfer())
             common, plan, _ = self.binding.expected()
@@ -96,10 +97,14 @@ class SupervisorRolesTests(unittest.TestCase):
                 self.base.enrollment, run_id=self.budget.run_id,
                 inspection_policy_sha256=self.policy.inspection_policy_sha256,
             )
+        self.assignment = None
+        if assigned:
+            wire = encode_assignment(self.binding)
+            self.assignment = AssignmentSource(59, sha256(wire).hexdigest(), (1, 254, len(wire), 311, 312))
         if trial:
             enrollment = self.base.enrollment
             claim = export.trial_claim_record(
-                self.binding, claim_sha256=enrollment.claim_sha256,
+                self.binding, claim_sha256=enrollment.claim_sha256, assignment=self.assignment,
                 inspection_policy_sha256=enrollment.inspection_policy_sha256,
             )
             self.base.enrollment = replace(enrollment, claim_record_sha256=sha256(claim).hexdigest())
@@ -115,8 +120,8 @@ class SupervisorRolesTests(unittest.TestCase):
         return check, sample, options
 
     @contextmanager
-    def trial_case(self, fault=None, *, preflight=True):
-        check, sample, options = self.export_case(trial=True, fault=fault, preflight=preflight)
+    def trial_case(self, fault=None, *, preflight=True, assigned=False):
+        check, sample, options = self.export_case(trial=True, fault=fault, preflight=preflight, assigned=assigned)
         if fault == "archive":
             options["binding"] = replace(self.binding, include_registry_values=True)
         plan = deployment() | {"vm_uuid": self.binding.expected()[1]["lab"]["vm_uuid"]}
@@ -124,7 +129,7 @@ class SupervisorRolesTests(unittest.TestCase):
             facts = getattr(self.provider, role).facts
             facts.path, facts.sha256 = pin
         base = RestoredProfile._from_plan(plan, monitor_fd=41, tpm_fd=42, code_fd=43, vars_fd=44, disk_fd=45)
-        machine = TrialProfile(base, 48)
+        machine = TrialProfile(base, 48, self.assignment)
         qemu = b"".join(arg.encode("ascii") + b"\0" for arg in (PINS.qemu[0], *machine.qemu_arguments()))
         tpm = commands(plan, range(41, 48))["swtpm"]
         if fault == "extra":
@@ -150,8 +155,8 @@ class SupervisorRolesTests(unittest.TestCase):
             yield check, options, observations
 
     @contextmanager
-    def resource_case(self, fault=None):
-        with self.trial_case(fault, preflight=False) as (check, options, observations):
+    def resource_case(self, fault=None, *, assigned=False):
+        with self.trial_case(fault, preflight=False, assigned=assigned) as (check, options, observations):
             reservation = Mock(controller=check.controller.process, enrollment=check.scope.enrollment)
             sockets = tuple((fd, (1, fd + 100)) for fd in (40, 41, 42, 46))
             initial = self.group.observe.call_count
@@ -176,10 +181,19 @@ class SupervisorRolesTests(unittest.TestCase):
             ):
                 context = export.open_trial_resources(
                     check, trials=Path("/trials"), registry=Path("/registry"), state_fd=47, reservation_fd=51,
-                    expected_inodes=(140, 141, 142, 146),
+                    expected_inodes=(140, 141, 142, 146), assignment=self.assignment,
                     binding=options["binding"], budget=self.budget, operator_authorized=True,
                 )
                 yield check, options, observations, context, stages
+
+    def test_firmware_cannot_share_a_renumbered_writer_slot(self):
+        with self.resource_case(assigned=True) as (check, options, seen, context, _), context as resources:
+            seen.pipe.return_value = replace(seen.pipe.return_value, writer_slots=(15, self.assignment.fd))
+            options["handoff_sha256"] = seen.pipe.return_value.handoff_sha256
+            with self.assertRaises(ContainmentRejected):
+                export.observe_trial_handoff(check, resources=resources, **options)
+            self.assertTrue(check.failed)
+            seen.pipe.assert_called_once()
 
     def test_trial_resources_bracket_preflight_and_pipe_and_follow_final_role_check(self):
         with self.resource_case() as (check, options, observations, context, stages), context as resources:

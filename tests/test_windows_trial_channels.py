@@ -14,6 +14,7 @@ from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.unix_stream_diag import UnixSocketIdentity
 from chameleon.unix_stream_peer import UnixStreamPair
+from chameleon.windows_boot_assignment import AssignmentSource
 from chameleon.windows_inspection_channels import InspectionChannels, OriginalChannels
 from chameleon.windows_inspection_storage import InspectionStorage
 from chameleon.windows_trial_resources import TrialResources
@@ -123,6 +124,25 @@ class TrialChannelTests(unittest.TestCase):
                              original=self.original, current=self.current, previous=previous, observed_sha256=self.pin),
                 writer,
             ])
+
+    def test_enrolled_firmware_is_checked_by_the_controller_around_peer_inspection(self):
+        pins, record, layout = trial_observation(self, assigned=True)
+        source = pins.pop("assignment")
+        lease = Mock(enrollment=pins.pop("enrollment"), state_fd=47, reservation_fd=49)
+        resources = replace(self.resources, assignment=source, reservation=lease)
+        raw = canonical_json(record)
+        arguments = dict(layout=layout, resources=resources, observation=raw, observed_sha256=sha256(raw).hexdigest())
+        proof = replace(self.current, threads=(((19, 310), (20, 315)), self.current.threads[1]))
+        self.io.inspect.return_value = proof
+        with patch.object(AssignmentSource, "recheck", autospec=True) as verify:
+            self.assertEqual(self.inspect(**arguments, **pins), proof)
+            self.assertEqual(verify.call_args_list, [call(source, pins["binding"])] * 2)
+            self.assertEqual(self.io.inspect.call_args.kwargs["storage"].assignment, source)
+            verify.side_effect = [None, ContainmentRejected("changed")]
+            with self.assertRaises(ContainmentRejected):
+                self.inspect(**arguments, **pins)
+        with self.assertRaises(ContainmentRejected):
+            self.inspect(**(arguments | {"resources": self.resources}), **pins)
 
     def test_bad_identity_or_authorization_blocks_channel_sampling(self):
         stale = replace(self.writer, controller_start_ticks=self.writer.controller_start_ticks - 1)

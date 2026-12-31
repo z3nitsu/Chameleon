@@ -8,6 +8,7 @@ from .boot_artifacts import _SHA256
 from .config import decode_json_object
 from .controller import ContainmentRejected
 from .evidence_manifest import canonical_json
+from .windows_boot_assignment import AssignmentSource
 from .windows_export_frame import ExportBinding
 from .windows_export_observer import _claim
 from .windows_export_writer import ExportWriter
@@ -40,6 +41,7 @@ def verify_trial_handoff(
     raw: bytes, *, observed_sha256: str, enrollment: SupervisorEnrollment, policy: LinuxInspectionPolicy,
     binding: ExportBinding, qemu: _Process, swtpm: _Process, handoff: ExportWriter,
     qemu_arguments_sha256: str, swtpm_arguments_sha256: str,
+    assignment: AssignmentSource | None = None,
 ) -> TrialReceipt:
     """Use the site's retained digest and guard intents, never pins read from the record."""
     _require(type(raw) is bytes and 0 < len(raw) <= _LIMIT)
@@ -65,17 +67,24 @@ def verify_trial_handoff(
         common, plan, _ = binding.expected()
         _require(enrollment.run_id == common["experiment_id"] == handoff.run_id)
         _require(policy.provider_sha256 == plan["inputs"]["provider_sha256"])
-        claim = _claim(common, plan, enrollment.claim_sha256, enrollment.inspection_policy_sha256)
+        if assignment is not None:
+            _require(type(assignment) is AssignmentSource and assignment.fd != handoff.reader
+                     and assignment.fd not in handoff.writer_slots)
+            assignment.require_binding(binding)
+        claim = _claim(common, plan, enrollment.claim_sha256, enrollment.inspection_policy_sha256, assignment)
         _require(sha256(claim).hexdigest() == enrollment.claim_record_sha256)
         samples = {stage: record[stage] for stage in ("preflight", "before", "after")}
-        _require(raw == canonical_json({
+        expected = {
             "kind": "windows-supervised-trial-handoff", "schema_version": 2, **common,
             "run_id": enrollment.run_id, "claim_sha256": enrollment.claim_sha256,
             "claim_record_sha256": enrollment.claim_record_sha256,
             "arguments_sha256": {"qemu": qemu_arguments_sha256, "swtpm": swtpm_arguments_sha256},
             "handoff_sha256": handoff.handoff_sha256, "resources_sha256": resources, **samples,
             "sender_verified": False, "execution_allowed": False, "live_verified": False,
-        }))
+        }
+        if assignment is not None:
+            expected.update(schema_version=3, assignment=assignment.as_record())
+        _require(raw == canonical_json(expected))
         threads = verify_process_samples(samples, enrollment, policy, qemu, swtpm, retired=False)
         return TrialReceipt(handoff.handoff_sha256, resources, threads)
     except (KeyError, TypeError, ValueError, RecursionError, OverflowError, OSError) as exc:

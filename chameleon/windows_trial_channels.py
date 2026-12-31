@@ -32,7 +32,7 @@ def inspect_trial_channels(
 ) -> InspectionChannels:
     """Measure all three reciprocal pairs while both direct children remain paused.
 
-    Supply the version 2 observation and independently retained site pins.
+    Supply the version 2 or assigned version 3 observation and independently retained site pins.
     Keep the controller's original descriptors and process pins through the
     final measurement. A successful check never authorizes execution.
     """
@@ -47,14 +47,18 @@ def inspect_trial_channels(
     enrollment = lease.enrollment
     _require(lease.state_fd == layout.state_fd and enrollment.run_id == budget.run_id)
     _require(enrollment.controller_pid == os.getpid())
+    assignment = layout.profile.assignment
+    _require(resources.assignment == assignment)
+    if assignment is not None:
+        assignment.recheck(binding)
     receipt = verify_trial_handoff(
-        observation, observed_sha256=observed_sha256, enrollment=enrollment, policy=policy,
+        observation, observed_sha256=observed_sha256, enrollment=enrollment, policy=policy, assignment=assignment,
         binding=binding, qemu=qemu, swtpm=swtpm, handoff=handoff,
         qemu_arguments_sha256=qemu_arguments_sha256, swtpm_arguments_sha256=swtpm_arguments_sha256,
     )
     budget.check()
     profile = layout.profile.restored
-    storage = InspectionStorage(profile.code_fd, profile.vars_fd, profile.disk_fd, layout.state_fd)
+    storage = InspectionStorage(profile.code_fd, profile.vars_fd, profile.disk_fd, layout.state_fd, assignment)
     recheck_export_writer(handoff, observed_sha256=receipt.handoff_sha256, budget=budget, operator_authorized=True)
     _require(resources.observe(qemu, swtpm, layout, budget) == receipt.resources_sha256)
     current = inspect_windows_channels(
@@ -71,6 +75,8 @@ def inspect_trial_channels(
         current=current, previous=previous, observed_sha256=receipt.resources_sha256,
     )
     recheck_export_writer(handoff, observed_sha256=receipt.handoff_sha256, budget=budget, operator_authorized=True)
+    if assignment is not None:
+        assignment.recheck(binding)
     budget.check()
     return current
 

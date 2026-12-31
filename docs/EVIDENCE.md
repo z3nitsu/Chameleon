@@ -359,7 +359,7 @@ Use SMBIOS 2.7 or later for the assignment. A trusted provisioning process must 
 
 SYSTEM or Administrators must own both objects. No other entries are accepted. Provision permissions before receiving the assignment. Chameleon checks them without changing them. The trial account has no write access to the plan and no access to the collector's archive directory.
 
-**Qualification pending.** These APIs do not start a provider. The current paused trial profile still rejects extra firmware arguments. A deployment needs independent checks of the inherited descriptor, exact provider arguments, firmware delivery and matching prelaunch evidence before guest dispatch. The output-only serial channel remains unchanged.
+**Qualification pending.** These APIs do not start a provider. The [assigned trial profile](#bind-a-trial-to-both-provider-commands) can check the sealed source and provider arguments during a paused inspection. A deployment must still verify delivery through the actual firmware and confirm the guest prelaunch evidence before dispatch. The output-only serial channel remains unchanged.
 
 #### Check the Windows trial account
 
@@ -927,15 +927,19 @@ with open_trial_resources(
     )
 ```
 
-Require a version 2 `windows-supervised-trial-handoff` record with the controller preflight, enrolled claim digest, both intent digests, matching handoff digest and `resources_sha256`. Version 1 covers the commands and pipe only. A failed authorized attempt leaves only retirement available. Always verify retirement separately.
+For a trial without a firmware assignment, require a version 2 `windows-supervised-trial-handoff` record with the controller preflight, enrolled claim digest, both intent digests, matching handoff digest and `resources_sha256`. Version 1 covers the commands and pipe only. A failed authorized attempt leaves only retirement available. Always verify retirement separately.
 
 The observer reconstructs the complete commands and checks both argument digests before and after the pipe scans. It [compares inherited resources](../chameleon/windows_trial_resources.py) on both sides of those scans and once more after the final live process check. All three observations must agree on the leases, firmware, variable store, disk, TPM state directory and socket slots. Verify the intent origin, actual reciprocal socket peers and [paused hardware](#inspect-the-paused-windows-trial-port) separately. This diagnostic cannot authorize execution.
+
+For a [boot assignment](#supply-a-windows-trial-assignment-after-restore), the controller must keep `hold_boot_assignment(binding)` open. Call `source.recheck(binding)` on the yielded source before handoff. Pass `assignment=source` to `TrialProfile` and the controller's `TrialResources`. Only the borrowed slot can go to QEMU. Keep its private duplicate in the controller. Send the enrolled descriptor number, SHA-256 and file identity to the outside observer through the private control channel. Never send the open file.
+
+The observer must independently reconstruct the matching `AssignmentSource` and supply it as `assignment` to both `trial_claim_record` and `open_trial_resources`. This produces a version 2 claim and requires a version 3 handoff. The observer matches the descriptor metadata and the shared open file description across processes. The controller rechecks the actual data, file seals and registry query choice around channel inspection. Reject a source with a different identity even if its bytes match. The unassigned profile continues to reject extra firmware arguments.
 
 #### Reconcile the controller's trial channels
 
 Use [inspect_trial_channels](../chameleon/windows_trial_channels.py) on the Linux thread that owns both direct children. Before handoff, keep a separate controller-side `TrialReservation` under the same enrollment and capture `TrialResources` with the four original sockets still open. Use `OriginalChannels.observe` to verify both initial pairs in the pinned namespace with the two enrolled provider profiles. Pass the original controller, monitor, link and TPM control inode numbers to both observers in that order.
 
-After negotiation, close temporary samples. Obtain the exact canonical bytes of the outside [version 2 observation](#bind-a-trial-to-both-provider-commands) and its SHA-256 from independent site custody. Pass the command digests from both launch guards and the controller's original trial binding. Keep the provider paused and the output pipe quiet. For a channel check alone, use the following inputs with `inspect_trial_channels(**checks)`. For a full paused inspection, pass them to the [combined check](#inspect-the-paused-windows-trial-port) below.
+After negotiation, close temporary samples. Obtain the exact canonical bytes of the outside [version 2 or 3 observation](#bind-a-trial-to-both-provider-commands) and its SHA-256 from independent site custody. Pass the command digests from both launch guards and the controller's original trial binding. Keep the provider paused and the output pipe quiet. For a channel check alone, use the following inputs with `inspect_trial_channels(**checks)`. For a full paused inspection, pass them to the [combined check](#inspect-the-paused-windows-trial-port) below.
 
 ```python
 from chameleon.windows_supervisor_arguments import trial_provider_layout

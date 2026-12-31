@@ -10,6 +10,8 @@ from typing import Literal
 from .controller import Budget, ContainmentRejected
 from .host_link_identity import HostLinkIdentityError, _identity, _open_directory, _read_entry
 from .qemu_console_attachment import _FDINFO, _MAX_FDINFO
+from .windows_assignment_file import ASSIGNMENT_FDINFO
+from .windows_boot_assignment import AssignmentSource
 from .windows_snapshot import _tpm_lock_info
 
 
@@ -29,9 +31,12 @@ class InspectionStorage:
     vars_fd: int
     disk_fd: int
     state_fd: int
+    assignment: AssignmentSource | None = None
 
     def __post_init__(self) -> None:
         numbers = (self.code_fd, self.vars_fd, self.disk_fd, self.state_fd)
+        if self.assignment is not None:
+            _require(type(self.assignment) is AssignmentSource and self.assignment.fd not in numbers)
         _require(all(type(fd) is int and fd >= 3 for fd in numbers) and len(set(numbers)) == 4)
 
     def observe(
@@ -50,6 +55,13 @@ class InspectionStorage:
                     _require(stat.S_ISREG(info.st_mode) and _identity(info) not in allowed)
                     required[fd] = info
                     allowed[_identity(info)] = access
+                if self.assignment is not None:
+                    source = self.assignment
+                    source.recheck()
+                    info = os.fstat(source.fd)
+                    _require(source.matches(info) and _identity(info) not in allowed)
+                    required[source.fd] = info
+                    allowed[_identity(info)] = os.O_RDONLY
             else:
                 _require(role == "swtpm")
                 required[self.state_fd] = os.fstat(self.state_fd)
@@ -77,15 +89,21 @@ class InspectionStorage:
                         else:
                             _require(_identity(info) in allowed)
                             access = allowed[_identity(info)]
+                            if self.assignment is not None and self.assignment.matches(info):
+                                _require(slot == self.assignment.fd)
                     else:
                         # The raw-file profile uses neither block devices nor
                         # handles to symlinks. Runtime devices need separate review.
                         _require(not (stat.S_ISBLK(info.st_mode) or stat.S_ISLNK(info.st_mode)))
                         continue
-                    head = _FDINFO.match(_read_entry(fdinfo, str(slot), _MAX_FDINFO))
+                    assigned = role == "qemu" and self.assignment is not None and slot == self.assignment.fd
+                    pattern = ASSIGNMENT_FDINFO if assigned else _FDINFO
+                    head = pattern.match(_read_entry(fdinfo, str(slot), _MAX_FDINFO))
                     _require(head is not None and int(head[4]) == info.st_ino)
                     flags = int(head[2], 8)
                     _require(flags & (os.O_PATH | os.O_ACCMODE | os.O_APPEND) == access)
+                    if assigned:
+                        _require(self.assignment.matches(info))
                     snapshot.append((slot, info.st_dev, info.st_ino, int(head[3]), flags))
             budget.check()
             return tuple(snapshot)
