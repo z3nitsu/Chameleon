@@ -13,12 +13,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+from chameleon import windows_export_observer as export
 from chameleon import windows_supervisor_roles as roles
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.windows_inspection_policy import ControllerImage
 from chameleon.windows_inspection_threads import InspectionThreads, require_inspection_groups
 from chameleon.windows_supervision import _Process
+from test_windows_export_frame import transfer
 import test_windows_supervisor_scope as scopes
 
 
@@ -76,6 +78,101 @@ class SupervisorRolesTests(unittest.TestCase):
         stage, qemu, tpm, roster = scopes._PHASES[index]
         self.group.observe.return_value = self.base.sample(roster)
         return check.observe(stage, qemu, tpm, self.budget)
+
+    def export_case(self):
+        if not hasattr(self, "binding"):
+            self.binding, _, _, _ = self.enterContext(transfer())
+            common, plan, _ = self.binding.expected()
+            self.budget = self.base.budget = replace(self.budget, run_id=common["experiment_id"])
+            self.provider.provider_sha256 = plan["inputs"]["provider_sha256"]
+            self.policy = self.base.policy = replace(self.policy, provider_sha256=self.provider.provider_sha256)
+            self.base.enrollment = replace(
+                self.base.enrollment, run_id=self.budget.run_id,
+                inspection_policy_sha256=self.policy.inspection_policy_sha256,
+            )
+        check = self.start(1)
+        self.group.observe.side_effect = lambda budget, *, expected_pids: self.base.sample(expected_pids)
+        sample = export.ExportWriter(
+            self.budget.run_id, 12, (15, 41), 19, 310, (8, 14), 17, self.base.enrollment.boot_id, 27, 300,
+        )
+        options = dict(reader=12, qemu_pid=19, swtpm_pid=2, handoff_sha256=sample.handoff_sha256, binding=self.binding,
+                       budget=self.budget, operator_authorized=True)
+        return check, sample, options
+
+    def test_export_observation_brackets_external_pipe_checks_with_the_enrolled_roster(self):
+        check, sample, options = self.export_case()
+        with patch.object(export, "_sample_export_roles", return_value=sample) as observe:
+            for invalid in ({"operator_authorized": 1}, {"handoff_sha256": "bad"}):
+                with self.assertRaises(ContainmentRejected):
+                    export.observe_export_handoff(check, **(options | invalid))
+            observe.assert_not_called()
+            result = export.observe_export_handoff(check, **options)
+        observe.assert_called_once_with(
+            self.processes[27], self.processes[19], self.processes[2], reader=12, budget=self.budget,
+        )
+        self.assertEqual(result["handoff_sha256"], sample.handoff_sha256)
+        self.assertEqual(result["claim_sha256"], self.base.enrollment.claim_sha256)
+        for key, value in self.binding.expected()[0].items():
+            self.assertEqual(result[key], value)
+        for phase in ("before", "after"):
+            self.assertEqual(result[phase]["stage"], phase)
+            self.assertEqual(result[phase]["workload"]["process_count"], 3)
+        for field in ("execution_allowed", "sender_verified", "live_verified"):
+            self.assertIs(result[field], False)
+        self.phase(check, 3)
+
+    def test_mismatched_experiment_or_provider_cannot_consume_the_live_checks(self):
+        check, sample, options = self.export_case()
+        with patch.object(export, "_sample_export_roles") as observe:
+            with self.assertRaises(ContainmentRejected):
+                export.observe_export_handoff(check, **(options | {"budget": replace(self.budget, run_id="other")}))
+            policy = replace(self.policy, provider_sha256="0" * 64)
+            with changed(check.scope, "policy", policy), self.assertRaises(ContainmentRejected):
+                export.observe_export_handoff(check, **options)
+            observe.assert_not_called()
+        self.phase(check, 3)
+
+    def test_export_digest_or_boot_disagreement_leaves_only_retirement_available(self):
+        for fault in ("claim", "boot", "controller", "provider", "generation", "reader", "run", "pipe"):
+            with self.subTest(fault=fault):
+                check, sample, options = self.export_case()
+                if fault == "claim":
+                    options["handoff_sha256"] = "0" * 64
+                elif fault != "pipe":
+                    sample = replace(sample, **{
+                        "boot": {"boot_id": "33333333-aaaa-4444-bbbb-333333333333"},
+                        "controller": {"controller_start_ticks": 299},
+                        "provider": {"provider_pid": 29}, "generation": {"provider_start_ticks": 312},
+                        "reader": {"reader": 17}, "run": {"run_id": "other"},
+                    }[fault])
+                    options["handoff_sha256"] = sample.handoff_sha256
+                failure = ContainmentRejected("unavailable") if fault == "pipe" else None
+                with patch.object(export, "_sample_export_roles", return_value=sample, side_effect=failure):
+                    with self.assertRaises(ContainmentRejected):
+                        export.observe_export_handoff(check, **options)
+                with self.assertRaises(ContainmentRejected):
+                    self.phase(check, 2)
+                self.phase(check, 3)
+
+    def test_changed_provider_thread_after_writer_check_refuses_export_observation(self):
+        check, sample, options = self.export_case()
+
+        def change(*args, **kwargs):
+            self.threads[19].observe_enrolled.return_value = ((19, 310),)
+            return sample
+
+        with patch.object(export, "_sample_export_roles", side_effect=change), self.assertRaises(ContainmentRejected):
+            export.observe_export_handoff(check, **options)
+        self.assertTrue(check.failed)
+        self.phase(check, 3)
+
+    def test_repeated_workload_sample_cannot_confirm_the_second_export_check(self):
+        check, sample, options = self.export_case()
+        self.group.observe.side_effect = None
+        self.group.observe.return_value = self.base.sample(scopes._LIVE)
+        with patch.object(export, "_sample_export_roles", return_value=sample), self.assertRaises(ContainmentRejected):
+            export.observe_export_handoff(check, **options)
+        self.phase(check, 3)
 
     def test_complete_sequence_pins_roles_across_both_live_checks(self):
         check = self.start()

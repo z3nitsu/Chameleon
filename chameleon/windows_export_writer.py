@@ -3,7 +3,8 @@
 
 from contextlib import ExitStack
 import ctypes
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from hashlib import sha256
 from io import FileIO
 import os
 import select
@@ -12,7 +13,8 @@ from threading import get_native_id
 
 from .connected_qemu_runtime import _require_caller_pid_namespace, _thread_ids
 from .controller import Budget, ContainmentRejected
-from .host_link_identity import HostLinkIdentityError, _identity, _open_directory, _read_entry, _require_procfs
+from .evidence_manifest import canonical_json
+from .host_link_identity import HostLinkIdentityError, _boot_id, _identity, _open_directory, _read_entry, _require_procfs
 from .qemu_console_attachment import _FDINFO
 from .qemu_runtime import _MAX_STAT, _start_ticks
 from .qemu_transport_preflight import _syscall
@@ -45,6 +47,28 @@ class ExportWriter:
     provider_start_ticks: int
     writer_slots: tuple[int, int]
     mount_id: int
+    boot_id: str
+    controller_pid: int
+    controller_start_ticks: int
+
+    @property
+    def handoff_sha256(self) -> str:
+        """Bind the local endpoint and both process generations to this experiment and boot."""
+        return sha256(canonical_json({
+            "kind": "windows-export-handoff", "schema_version": 1, **asdict(self),
+        })).hexdigest()
+
+    def check_controller(self) -> None:
+        """Reject a handoff carried to another process or a different Linux boot."""
+        _require(type(self.controller_pid) is int and self.controller_pid == os.getpid())
+        with ExitStack() as stack:
+            proc = _open_directory(stack, "/proc")
+            _require_procfs(proc)
+            _require_caller_pid_namespace(proc)
+            process = _open_directory(stack, str(self.controller_pid), parent=proc)
+            _require(_boot_id(proc) == self.boot_id)
+            _require(_start_ticks(_read_entry(process, "stat", _MAX_STAT), self.controller_pid)
+                     == self.controller_start_ticks)
 
 
 def _same(first: int, second: int, kind: int, left: int = 0, right: int = 0) -> None:
@@ -152,7 +176,10 @@ def handoff_export_writer(
                 child.check(proc, parent=os.getpid())
                 _require(_waitable(pidfd) and _pipe(reader, os.O_RDONLY) == identity and not poll.poll(0))
                 budget.check()
-                return ExportWriter(budget.run_id, reader, identity, child.pid, child.ticks, (left, right), local[reader])
+                return ExportWriter(
+                    budget.run_id, reader, identity, child.pid, child.ticks, (left, right), local[reader],
+                    _boot_id(proc), os.getpid(), dict(initial[0])[os.getpid()],
+                )
 
             observed = observe(shared=True)
             writer.close()

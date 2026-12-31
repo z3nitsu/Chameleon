@@ -17,6 +17,7 @@ from .evidence_manifest import EvidenceError
 from .windows_deployment import require_operator
 from .windows_export_channel import FrameBoundary, HEADER, MAX_FRAME_BYTES
 from .windows_export_frame import ExportBinding, inspect_frame
+from .windows_export_writer import ExportWriter
 from .windows_inspection_journal import InspectionJournal
 from .windows_installer_files import _check_budget
 from .windows_supervisor_pipe import _pipe
@@ -135,7 +136,7 @@ def _extract(
 
 
 def _receive(
-    *, reader: int, destination: Path, binding: ExportBinding, budget: Budget, operator_authorized: bool,
+    *, reader: int | ExportWriter, destination: Path, binding: ExportBinding, budget: Budget, operator_authorized: bool,
     pair: Callable[[int, InspectionJournal, ExportBinding, Budget, Callable[[], None]], None] | None,
 ) -> dict:
     """Share descriptor custody, admission and final publication across both receiver protocols."""
@@ -147,12 +148,19 @@ def _receive(
         expected = binding.expected()
         common, _, _ = expected
         _require(budget.run_id == common["experiment_id"])
+        handoff = reader if type(reader) is ExportWriter else None
+        if handoff is not None:
+            _require(pair is not None and handoff.run_id == budget.run_id)
+            handoff.check_controller()
+            reader = handoff.reader
         budget.check()
         with ExitStack() as stack:
             identity = _pipe(reader, os.O_RDONLY)
             held = os.dup(reader)
             stack.callback(os.close, held)
             _require(_pipe(held, os.O_RDONLY) == identity)
+            if handoff is not None:
+                _require(handoff.reader_identity == identity)
             journal = InspectionJournal.open_empty(stack, destination)
             free, inodes, unit = _available(journal.chain[-1].fd)
             frames = 1 if pair is None else 2
@@ -188,6 +196,8 @@ def _receive(
             else:
                 result.update(kind="windows-export-session", prelaunch_receipt_sha256=journal.digests["before.json"],
                               trial_receipt_sha256=journal.digests["trial.json"])
+                if handoff is not None:
+                    result.update(schema_version=2, handoff_sha256=handoff.handoff_sha256)
             check()
             publishing = True
             journal.publish("transfer.json" if pair is None else "session.json", result, budget)

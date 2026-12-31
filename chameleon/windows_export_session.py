@@ -13,7 +13,6 @@ from .windows_export_frame import ExportBinding
 from .windows_export_receiver import _capture, _extract, _receive, _require
 from .windows_export_writer import ExportWriter
 from .windows_inspection_journal import InspectionJournal
-from .windows_supervisor_pipe import _pipe
 
 
 def receive_guest_session(
@@ -29,16 +28,10 @@ def receive_guest_session(
     _require(type(binding) is ExportBinding and binding.prelaunch is None and callable(retain))
     _require(type(prelaunch_retained) is Event and not prelaunch_retained.is_set()
              and type(budget) is Budget and prelaunch_retained is not budget.cancellation)
-    handoff = reader if type(reader) is ExportWriter else None
-    if handoff is not None:
-        _require(handoff.run_id == budget.run_id)
 
     def pair(
         fd: int, journal: InspectionJournal, first: ExportBinding, scope: Budget, check: Callable[[], None],
     ) -> None:
-        # Check the receiver's held duplicate before reading even the first byte.
-        if handoff is not None:
-            _require(_pipe(fd, os.O_RDONLY) == handoff.reader_identity)
         poll = select.poll()
         poll.register(fd, select.POLLIN)
 
@@ -77,6 +70,5 @@ def receive_guest_session(
         _require(second.expected() == expected)
         check()
 
-    return _receive(reader=handoff.reader if handoff is not None else reader,
-                    destination=destination, binding=binding, budget=budget,
+    return _receive(reader=reader, destination=destination, binding=binding, budget=budget,
                     operator_authorized=operator_authorized, pair=pair)

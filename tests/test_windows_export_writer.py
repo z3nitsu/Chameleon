@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from chameleon import windows_export_writer as channel
 from chameleon.controller import Budget, ContainmentRejected, RunCancelled
-from chameleon.evidence_manifest import EvidenceError
+from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.qemu_runtime import _start_ticks
 from chameleon.windows_export_session import receive_guest_session
 from chameleon.windows_export_writer import handoff_export_writer
@@ -217,7 +217,11 @@ class WindowsExportWriterTests(unittest.TestCase):
                     retain=lambda *_: True,
                 )
 
-            for stale in (replace(sample, run_id="other"), replace(sample, reader_identity=(0, 0))):
+            for stale in (
+                replace(sample, run_id="other"), replace(sample, reader_identity=(0, 0)),
+                replace(sample, controller_pid=child.pid), replace(sample, boot_id="other"),
+                replace(sample, controller_start_ticks=sample.controller_start_ticks + 1),
+            ):
                 with self.assertRaises(EvidenceError):
                     receive(stale)
                 self.assertFalse(retained.is_set())
@@ -234,6 +238,10 @@ class WindowsExportWriterTests(unittest.TestCase):
                 sent.result(timeout=5)
             self.assertEqual((folder / "before.bin").read_bytes(), before)
             self.assertEqual((folder / "trial.bin").read_bytes(), trial)
+            self.assertEqual(result["schema_version"], 2)
+            self.assertEqual(result["handoff_sha256"], sample.handoff_sha256)
+            self.assertEqual((folder / "session.json").read_bytes(), canonical_json(result))
+            self.assertNotIn("provider_pid", result)
             self.assertIs(result["ok"], True)
             self.assertIs(result["sender_verified"], False)
             self.assertIs(result["execution_allowed"], False)

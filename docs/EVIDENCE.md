@@ -763,7 +763,25 @@ handoff = handoff_export_writer(
 
 The check compares the open file descriptions before closing the launcher's writer. It repeats the pipe, task and slot checks after closure. It never reads stream bytes, launches a process or signals the child. On any error stop the trial, close the launcher writer if still open and preserve the reader for bounded evidence recovery. The caller owns the reader throughout.
 
-Pass the returned object directly as `reader=handoff` to the [two-phase receiver](#retain-both-exports-on-one-open-pipe) to check the experiment ID and held pipe identity before the first read. A bare descriptor has no handoff binding. Keep the observation private. It cannot establish continuous custody, identify the guest application or authorize execution.
+Keep the returned object private. Retain `handoff.handoff_sha256` outside the controller. The digest covers the experiment, Linux boot, controller and provider process generations, pipe identity, mount and descriptor numbers. The observation cannot establish continuous custody, identify the guest application or authorize execution.
+
+#### Independently check the export pipe
+
+Use [observe_export_handoff](../chameleon/windows_export_observer.py) from a separate Linux observer in a dedicated trial deployment. Its [supervisor roles](../chameleon/windows_supervisor_roles.py) must already have completed controller-only preflight. Enroll the experiment ID as the run ID and use the trial's provider digest. Keep this enrollment separate from the paused inspection protocol, which requires a distinct run ID and admits no export device.
+
+```python
+from chameleon.windows_export_observer import observe_export_handoff
+
+record = observe_export_handoff(
+    roles, reader=controller_reader_slot, qemu_pid=qemu_pid, swtpm_pid=swtpm_pid,
+    handoff_sha256=trusted_launcher_digest, binding=observer_binding,
+    budget=trial_budget, operator_authorized=operator_authorized,
+)
+```
+
+Supply the controller's reader number as metadata. Never send the observer an open copy. Use independent copies of the prepared trial inputs, with `prelaunch=None`. The observer takes both live role and resource observations around two descriptor scans. It requires exactly one reader in the controller, the two provider writers and no endpoint in either the TPM process or the observer. It reconstructs the digest independently. A disagreement during the scans leaves only retirement available.
+
+Preserve the private record outside the controller. Independently verify provider arguments, hardware, isolation and quietness before any release. The site owns the final `retired` role check and cleanup even on error. The descriptor tests use inert Linux processes. Live Windows transport remains unqualified.
 
 #### Retain both exports on one open pipe
 
@@ -782,6 +800,8 @@ result = receive_guest_session(
 ```
 
 Supply a fresh event shared with the host observer. The budget's run ID must equal the planned experiment ID. Implement `retain_digest(phase, receipt_sha256, budget)` to store the digest outside the receiver directory and return exactly `True` on success. Keep this operation bounded and synchronous. Waiting for guest activity inside the callback can block the only reader. An external watchdog must enforce the hard deadline.
+
+For a checked handoff, replace `reader=read_fd` with `reader=handoff`. Start the receiver in the original controller process. It checks the boot, controller generation, experiment and held pipe before reading. Version 2 of `session.json` includes `handoff_sha256`. Match that digest and the experiment, plan, copy, trial, condition and archive policy to the [independent record](#independently-check-the-export-pipe). A bare descriptor produces a version 1 session without a handoff digest. Both versions leave sender verification open.
 
 1. Send the prelaunch frame. The receiver checks the first archive and receipt against the trial pins, syncs the extracted files and calls the observer with `prelaunch`. It requires a quiet, open writer before and after retention. A successful check sets the event. The event records only that checkpoint and stays set if a later step fails.
 2. The deployment must independently check preflight, isolation, sender identity and authorization before dispatch. No channel message or event can approve execution. Send the trial frame after observation. The receiver checks it against the retained first receipt and calls the observer with `trial`.

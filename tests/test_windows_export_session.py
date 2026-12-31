@@ -113,6 +113,8 @@ class WindowsExportSessionTests(unittest.TestCase):
             self.assertEqual(phases, ["prelaunch", "trial"])
             self.assertIs(result["ok"], True)
             self.assertEqual(result["kind"], "windows-export-session")
+            self.assertEqual(result["schema_version"], 1)
+            self.assertNotIn("handoff_sha256", result)
             self.assertEqual(result["coverage_status"], "partial")
             self.assertEqual(result["prelaunch_receipt_sha256"], digest(self.line))
             self.assertEqual(result["trial_receipt_sha256"], digest(line))
