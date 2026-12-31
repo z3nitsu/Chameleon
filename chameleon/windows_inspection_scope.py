@@ -11,6 +11,7 @@ from .cgroup_resources import observe_workload_cgroup, open_current_cgroup
 from .config import ConfigurationError
 from .controller import Budget, ContainmentRejected, RunCancelled
 from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
+from .link_topology import NetworkNamespaceIdentity
 from .qemu_descriptor_capacity import InsufficientDescriptorHeadroom
 from .qemu_native_launcher import _APPARMOR_NAME
 from .qemu_transport_preflight import (
@@ -52,6 +53,7 @@ def _probe(
 
 def _observe(
     checks: dict[str, str], budget: Budget, profile: str | None, details: dict[str, str],
+    management: NetworkNamespaceIdentity | None,
 ) -> dict[str, object] | None:
     checks["operator"] = "BLOCKED"
     require_operator()
@@ -61,8 +63,18 @@ def _observe(
         return None
     checks["operator"] = "PASS"
 
-    checks["loopback_only"] = "BLOCKED"
+    checks["separate_namespace" if management is not None else "loopback_only"] = "BLOCKED"
     with pin_network_namespace() as namespace:
+        if management is not None:
+            # Use the held nsfs identity throughout. A different boot or device is not proof of separation.
+            current = namespace.identity
+            if (current.boot_id, current.device) != (management.boot_id, management.device):
+                return None
+            if current.inode == management.inode:
+                checks["separate_namespace"] = "FAIL"
+                return None
+            checks["separate_namespace"] = "PASS"
+            checks["loopback_only"] = "BLOCKED"
         # Diagnose a shared leaf even when the link inventory fails policy.
         checks["loopback_only"] = _network_status(namespace, budget)
         checks["controller_only"] = "BLOCKED"
@@ -116,8 +128,12 @@ def _observe(
                 "namespace": {"boot_id": identity.boot_id, "device": identity.device, "inode": identity.inode},
             }
         checks["loopback_only"] = "BLOCKED"
+        if management is not None:
+            checks["separate_namespace"] = "BLOCKED"
     # Publish only after leaving both pinned contexts, including the final namespace check.
     final.check()
+    if management is not None:
+        checks["separate_namespace"] = "PASS"
     checks["loopback_only"] = "PASS"
     checks["stable_scope"] = "PASS"
     return enrollment
@@ -125,8 +141,11 @@ def _observe(
 
 def check_inspection_scope(
     *, include_enrollment: bool = False, probe_transport: str | None = None, operator_authorized: bool = False,
+    management_namespace: NetworkNamespaceIdentity | None = None,
 ) -> dict[str, object]:
     """Check the calling controller's scope. Never claim a restore or authorize execution."""
+    if management_namespace is not None and type(management_namespace) is not NetworkNamespaceIdentity:
+        raise ConfigurationError("Supply the management network namespace identity")
     requested = probe_transport is not None
     if operator_authorized is not requested:
         raise ConfigurationError("Supply --probe-transport and --operator-authorized together")
@@ -139,12 +158,14 @@ def check_inspection_scope(
         "NOT EXERCISED",
     )
     details: dict[str, str] = {}
+    if management_namespace is not None:
+        checks["separate_namespace"] = "NOT EXERCISED"
     if requested:
         checks["transport"] = "NOT EXERCISED"
     try:
         with cancellation_signals() if requested else nullcontext() as cancel:
             budget = Budget("inspection-scope", monotonic() + (60 if requested else 10), cancel)
-            enrollment = _observe(checks, budget, probe_transport, details)
+            enrollment = _observe(checks, budget, probe_transport, details, management_namespace)
         if cancel is not None and cancel.is_set():
             checks["transport"] = "BLOCKED"
     except (OSError, ValueError, ContainmentRejected, RunCancelled):

@@ -27,6 +27,7 @@ COMMAND = "check-inspection-scope"
 PRIVATE = "--include-enrollment"
 PROFILE = "chameleon-private-controller"
 PROBE = ("--probe-transport", PROFILE, "--operator-authorized")
+MANAGEMENT = "--management-namespace"
 
 
 class InspectionScopeTests(unittest.TestCase):
@@ -84,6 +85,61 @@ class InspectionScopeTests(unittest.TestCase):
         self.assertEqual(public, private)
         self.assertNotIn("enrollment", scope.check_inspection_scope(include_enrollment=1))
         self.assertNotIn("transport", public["checks"])
+        self.assertNotIn("separate_namespace", public["checks"])
+        self.transport.assert_not_called()
+
+    def test_management_namespace_is_compared_with_the_pinned_controller_identity(self):
+        management = NetworkNamespaceIdentity(boot_id=self.group.boot_id, device=4, inode=4026531993)
+        args = (MANAGEMENT, management.boot_id, str(management.device), str(management.inode))
+        public = invoke(COMMAND, *args)
+        self.assertEqual(public["checks"]["separate_namespace"], "PASS")
+        self.assertEqual(public, scope.check_inspection_scope(management_namespace=management))
+        self.assertNotIn("enrollment", public)
+        self.assertNotIn(management.boot_id, json.dumps(public))
+        self.assertNotIn(str(management.inode), json.dumps(public))
+        private = invoke(COMMAND, *args, *PROBE, PRIVATE)
+        self.assertEqual(private["checks"]["transport"], "PASS")
+        self.assertEqual(private["enrollment"]["namespace"], {
+            "boot_id": self.group.boot_id, "device": 4, "inode": 3,
+        })
+        self.transport.assert_called_once()
+
+    def test_shared_or_incomparable_namespaces_stop_before_workload_and_transport(self):
+        boot = self.group.boot_id
+        for expected, identity in (
+            ("FAIL", (boot, "4", "3")),
+            ("BLOCKED", ("aaaa1111-abcd-4321-9876-567890abcdef", "4", "9")),
+            ("BLOCKED", (boot, "5", "9")),
+        ):
+            with self.subTest(identity=identity):
+                checks = self.refusal(MANAGEMENT, *identity, *PROBE)
+                self.assertEqual(checks["separate_namespace"], expected)
+                self.assertEqual(checks["transport"], "NOT EXERCISED")
+                self.assertNotIn(identity[0], json.dumps(checks))
+        self.pin.side_effect = OSError("private-namespace")
+        checks = self.refusal(MANAGEMENT, boot, "4", "9", *PROBE)
+        self.assertEqual(checks["separate_namespace"], "BLOCKED")
+        self.assertEqual(checks["transport"], "NOT EXERCISED")
+        self.open.assert_not_called()
+        self.transport.assert_not_called()
+
+    def test_invalid_or_repeated_management_identity_never_inspects(self):
+        boot = self.group.boot_id
+        args = (MANAGEMENT, boot, "4", "9")
+        invoke(COMMAND, *args, *args, expected=2)
+        invoke(COMMAND, *args[:-1], expected=2)
+        for identity in (
+            ("private-boot", "4", "9"), (boot.upper(), "4", "9"), (boot, "private-device", "9"),
+            (boot, "4", "private-inode"), (boot, "0", "9"), (boot, "4", "0"), (boot, "4", str(2**64)),
+            (boot, "04", "9"), (boot, "4", "+9"), (boot, "4", "\u0669"), (boot, "4", "9" * 21),
+        ):
+            with self.subTest(identity=identity):
+                invoke(COMMAND, MANAGEMENT, *identity, expected=1)
+        with self.assertRaises(ConfigurationError):
+            scope.check_inspection_scope(management_namespace={"boot_id": boot, "device": 4, "inode": 9})
+        self.operator.assert_not_called()
+        self.pin.assert_not_called()
+        self.open.assert_not_called()
         self.transport.assert_not_called()
 
     def test_transport_requires_a_valid_profile_and_explicit_authorization_before_inspection(self):
@@ -251,6 +307,8 @@ class InspectionScopeTests(unittest.TestCase):
         self.pin.return_value.__exit__.side_effect = ValueError("private-stale")
         checks = self.refusal()
         self.assertEqual((checks["loopback_only"], checks["stable_scope"]), ("BLOCKED", "BLOCKED"))
+        checks = self.refusal(MANAGEMENT, self.group.boot_id, "4", "9", *PROBE)
+        self.assertEqual((checks["separate_namespace"], checks["stable_scope"]), ("BLOCKED", "BLOCKED"))
 
     def test_late_memory_limit_membership_or_pressure_change_never_passes(self):
         maximum = self.entries["memory.max"].read

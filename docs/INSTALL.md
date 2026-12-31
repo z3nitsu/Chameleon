@@ -399,6 +399,15 @@ chameleon windows check-inspection-scope
 
 The JSON report checks the operator, loopback-only link inventory, exclusive process membership with no subgroups, positive finite leaf memory limit, available descriptor slots and stability across samples. It uses a ten-second cooperative deadline. Exit 0 writes success to stdout. Exit 1 writes the checks to stderr. `FAIL` indicates an observed policy violation, `BLOCKED` means the prerequisite or a reliable observation was unavailable, and `NOT EXERCISED` means an earlier check prevented that observation.
 
+To check separation from the management network, record the boot ID and decimal namespace device and inode in a trusted management process **before** entering the controller scope. Keep that namespace alive throughout the check. On Linux the following commands print the three values in order.
+
+```sh
+cat /proc/sys/kernel/random/boot_id
+stat -Lc '%d %i' /proc/self/ns/net
+```
+
+Pass the values to the controller with `--management-namespace "$BOOT_ID" "$DEVICE" "$INODE"`. The controller uses its [pinned namespace descriptor](NATIVE_CONFINEMENT.md) for the comparison. An identical namespace fails. A different boot or device blocks verification. Either result prevents the transport probe. A passing `checks.separate_namespace` only distinguishes the supplied identity. Independently confirm the source of those values and verify the loopback inventory and containment controls.
+
 For private enrollment, add `--include-enrollment`. Only a successful check includes the UID, workload cgroup digest, memory limit in bytes and network namespace boot ID, device and inode. Keep these identifiers private and compare them with the independent deployment inventory. Preserve the provisioned leaf and namespaces between checks and inspection. Recreating a service with the same name can change their identities.
 
 The default check opens no guest files and starts no children. To check the controller's access to the kernel facilities needed for [private channels](#verify-the-private-monitor-and-tpm-channels), run the following in the same provisioned scope. Use the exact enforcing AppArmor profile from the deployment inventory. The command never applies a profile.

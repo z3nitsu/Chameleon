@@ -170,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = check_inspection_scope(
                     include_enrollment=args.include_enrollment is True, probe_transport=args.probe_transport,
                     operator_authorized=args.operator_authorized is True,
+                    management_namespace=_management_namespace(args.management_namespace),
                 )
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stdout if output["ok"] else sys.stderr)
                 return 0 if output["ok"] else 1
@@ -1503,6 +1504,20 @@ def _check_evidence(
         raise EvidenceError("Event was not found in the evidence bundle")
     except EvidenceError as exc:
         raise ConfigurationError(str(exc)) from exc
+
+
+def _management_namespace(values: list[str] | None) -> "NetworkNamespaceIdentity | None":
+    from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
+
+    if values is None:
+        return None
+    boot_id, device, inode = values
+    try:
+        if not all(s.isascii() and s.isdecimal() and len(s) <= 20 and not s.startswith("0") for s in (device, inode)):
+            raise ValueError
+        return NetworkNamespaceIdentity(boot_id=boot_id, device=int(device), inode=int(inode))
+    except (ValueError, LinkTopologyError):
+        raise ConfigurationError("Expected the management boot UUID and positive decimal device and inode") from None
 
 
 def _parse_dns_scope(dns_scope: list[str] | None) -> "tuple[NetworkNamespaceIdentity, int] | None":

@@ -18,7 +18,7 @@ _WINDOWS_INPUTS = {
 _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
-    "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport",
+    "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--management-namespace",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
     "--trial-files", "--trial-sha256", "--experiment-id",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
@@ -165,6 +165,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     )
     scope.add_argument("--include-enrollment", action=_Once, nargs=0,
                        help="Include private scope identifiers only after all scope checks pass")
+    scope.add_argument("--management-namespace", action=_Once, nargs=3, metavar=("BOOT_ID", "DEVICE", "INODE"),
+                       help="Require a different network namespace on the same Linux boot and nsfs device")
     scope.add_argument("--probe-transport", action=_Once, metavar="CONTROLLER_PROFILE",
                        help="Check private sockets and shared descriptor tables under the enrolled AppArmor profile")
     scope.add_argument("--operator-authorized", action=_Once, nargs=0,
