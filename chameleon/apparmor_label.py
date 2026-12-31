@@ -50,17 +50,22 @@ def _read(path: str) -> bytes | None:
         return None
 
 
+def observe_labels(profile: str) -> tuple[str, str, bool]:
+    """Return fixed categories and exact agreement, without exposing either kernel label."""
+    thread = _read("/proc/thread-self/attr/apparmor/current")
+    process = _read("/proc/self/attr/apparmor/current")
+    same = thread is not None and len(thread) <= _MAX_LABEL and thread == process
+    return _classify(thread, profile), _classify(process, profile), same
+
+
 def _main(args: list[str]) -> int:
     if len(args) != 1 or not _APPARMOR_NAME.fullmatch(args[0]):
         print("Supply one enrolled Chameleon AppArmor profile", file=sys.stderr)
         return 2
-    thread = _read("/proc/thread-self/attr/apparmor/current")
-    process = _read("/proc/self/attr/apparmor/current")
-    same = thread is not None and len(thread) <= _MAX_LABEL and thread == process
-    thread_state = _classify(thread, args[0])
-    ok = same and thread_state == "enforcing"
+    thread, process, same = observe_labels(args[0])
+    ok = same and thread == process == "enforcing"
     print(json.dumps({
-        "ok": ok, "thread": thread_state, "process": _classify(process, args[0]),
+        "ok": ok, "thread": thread, "process": process,
         "same_bytes": same, "execution_allowed": False, "live_containment_verified": False,
     }, sort_keys=True))
     return 0 if ok else 1

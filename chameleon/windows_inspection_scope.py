@@ -6,6 +6,7 @@ import os
 from threading import get_native_id
 from time import monotonic
 
+from .apparmor_label import _APPARMOR_NAME, observe_labels
 from .cgroup_counters import parse_memory_control
 from .cgroup_resources import observe_workload_cgroup, open_current_cgroup
 from .config import ConfigurationError
@@ -13,7 +14,6 @@ from .controller import Budget, ContainmentRejected, RunCancelled
 from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .link_topology import NetworkNamespaceIdentity
 from .qemu_descriptor_capacity import InsufficientDescriptorHeadroom
-from .qemu_native_launcher import _APPARMOR_NAME
 from .qemu_transport_preflight import (
     NativeTransportReadinessError, _MANAGED_DIAGNOSTICS, _require_platform, require_native_transport_access,
 )
@@ -62,6 +62,23 @@ def _observe(
     if get_native_id() != os.getpid():
         return None
     checks["operator"] = "PASS"
+
+    if profile is not None:
+        checks["controller_apparmor"] = "BLOCKED"
+        budget.check()
+        thread, process, same = observe_labels(profile)
+        budget.check()
+        if not same or thread != "enforcing" or process != "enforcing":
+            if "unreadable" in (thread, process):
+                details["controller_label"] = "unreadable"
+            elif "oversized" in (thread, process):
+                details["controller_label"] = "oversized"
+            else:
+                details["controller_label"] = thread if same else "inconsistent"
+                checks["controller_apparmor"] = "FAIL"
+            return None
+        # The native transport still rechecks the controller through pinned procfs.
+        checks["controller_apparmor"] = "PASS"
 
     checks["separate_namespace" if management is not None else "loopback_only"] = "BLOCKED"
     with pin_network_namespace() as namespace:
@@ -161,6 +178,7 @@ def check_inspection_scope(
     if management_namespace is not None:
         checks["separate_namespace"] = "NOT EXERCISED"
     if requested:
+        checks["controller_apparmor"] = "NOT EXERCISED"
         checks["transport"] = "NOT EXERCISED"
     try:
         with cancellation_signals() if requested else nullcontext() as cancel:

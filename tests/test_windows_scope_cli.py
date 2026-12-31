@@ -43,6 +43,7 @@ class InspectionScopeTests(unittest.TestCase):
         identity = NetworkNamespaceIdentity(boot_id=self.group.boot_id, device=4, inode=3)
         self.namespace = Mock(identity=identity)
         self.operator = self.enterContext(patch.object(scope, "require_operator"))
+        self.label = self.enterContext(patch("chameleon.apparmor_label._read", return_value=f"{PROFILE} (enforce)\n".encode()))
         self.enterContext(patch.object(scope, "_require_platform", return_value=(1001, 1002)))
         self.enterContext(patch.object(scope, "require_inspection_groups"))
         self.enterContext(patch.object(scope, "get_native_id", return_value=27))
@@ -53,7 +54,7 @@ class InspectionScopeTests(unittest.TestCase):
         self.descriptors = self.enterContext(patch("chameleon.windows_inspection_capacity.require_descriptor_headroom"))
         self.transport = self.enterContext(patch.object(scope, "require_native_transport_access", return_value=None))
 
-    def refusal(self, *args, stage=None):
+    def refusal(self, *args, stage=None, label=None):
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             self.assertEqual(main(["windows", COMMAND, PRIVATE, *args]), 1)
@@ -63,6 +64,8 @@ class InspectionScopeTests(unittest.TestCase):
         result = json.loads(err.getvalue())
         if stage is not None:
             self.assertEqual(result.pop("failed_transport_stage"), stage)
+        if label is not None:
+            self.assertEqual(result.pop("controller_label"), label)
         self.assertEqual(set(result), {"checks", "ok", "execution_allowed", "guest_started", "live_containment_verified"})
         for key in ("ok", "execution_allowed", "guest_started", "live_containment_verified"):
             self.assertIs(result[key], False)
@@ -86,6 +89,8 @@ class InspectionScopeTests(unittest.TestCase):
         self.assertNotIn("enrollment", scope.check_inspection_scope(include_enrollment=1))
         self.assertNotIn("transport", public["checks"])
         self.assertNotIn("separate_namespace", public["checks"])
+        self.assertNotIn("controller_apparmor", public["checks"])
+        self.label.assert_not_called()
         self.transport.assert_not_called()
 
     def test_management_namespace_is_compared_with_the_pinned_controller_identity(self):
@@ -156,9 +161,32 @@ class InspectionScopeTests(unittest.TestCase):
         self.pin.assert_not_called()
         self.transport.assert_not_called()
 
+    def test_controller_label_failure_precedes_scope_and_does_not_leak_profiles(self):
+        expected = f"{PROFILE} (enforce)\n".encode()
+        for raw, label, status in (
+            (None, "unreadable", "BLOCKED"), (b"x" * 257, "oversized", "BLOCKED"),
+            (b"unconfined\n", "unconfined", "FAIL"), (b"private-other (enforce)", "different_profile", "FAIL"),
+            (f"unconfined//&{PROFILE} (mixed)\n".encode(), "stacked", "FAIL"),
+            (f"{PROFILE} (complain)".encode(), "different_mode", "FAIL"),
+            (expected + b"\n", "malformed", "FAIL"),
+        ):
+            with self.subTest(label=label):
+                self.label.return_value = raw
+                checks = self.refusal(*PROBE, label=label)
+                self.assertEqual(checks["controller_apparmor"], status)
+                self.assertEqual(checks["transport"], "NOT EXERCISED")
+        for other in (b"private-other (enforce)", expected.rstrip()):
+            self.label.side_effect = [expected, other]
+            self.assertEqual(self.refusal(*PROBE, label="inconsistent")["controller_apparmor"], "FAIL")
+        self.pin.assert_not_called()
+        self.open.assert_not_called()
+        self.transport.assert_not_called()
+
     def test_authorized_probe_checks_shared_tables_without_authorizing_execution(self):
         public = invoke(COMMAND, *PROBE)
         self.assertEqual(public["checks"]["transport"], "PASS")
+        self.assertEqual(public["checks"]["controller_apparmor"], "PASS")
+        self.assertNotIn("controller_label", public)
         self.assertIs(public["live_containment_verified"], False)
         self.assertNotIn("enrollment", public)
         self.assertNotIn("failed_transport_stage", public)
