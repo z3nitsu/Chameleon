@@ -13,30 +13,37 @@ from .qemu_console_attachment import _FD_NAME, _FDINFO
 from .windows_supervisor_pipe import _Pipes, _require
 
 
+def _matches(directory: int, channel: _Pipes, budget: Budget) -> dict[tuple[int, int], int]:
+    """Inspect procfs links only. Any occurrence in a provider, including stdio, is forbidden."""
+    endpoints = {f"pipe:[{inode}]": (device, inode) for device, inode in channel.identities}
+    _require(len(endpoints) == 2)
+    matches = {}
+    seen = set()
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            budget.check()
+            _require(len(seen) < 512 and _FD_NAME.fullmatch(entry.name) is not None)
+            slot = int(entry.name)
+            _require(slot < 2**31 and slot not in seen)
+            seen.add(slot)
+            target = os.readlink(entry.name, dir_fd=directory)
+            identity = endpoints.get(target)
+            if identity is not None:
+                _require(slot >= 3 and identity not in matches)
+                matches[identity] = slot
+    _require(bool(seen))
+    return matches
+
+
 def _slots(
     process: int, channel: _Pipes, budget: Budget, *, controller: bool,
 ) -> tuple[int, int]:
     request, reply = channel.identities
     writer = request if controller else reply
-    endpoints = {f"pipe:[{inode}]": (device, inode) for device, inode in (request, reply)}
-    _require(len(endpoints) == 2)
-    matches = {}
-    seen = set()
     with ExitStack() as stack:
         directory = _open_directory(stack, "fd", parent=process)
         info = _open_directory(stack, "fdinfo", parent=process)
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                budget.check()
-                _require(len(seen) < 512 and _FD_NAME.fullmatch(entry.name) is not None)
-                slot = int(entry.name)
-                _require(slot < 2**31 and slot not in seen)
-                seen.add(slot)
-                target = os.readlink(entry.name, dir_fd=directory)
-                identity = endpoints.get(target)
-                if identity is not None:
-                    _require(slot >= 3 and identity not in matches)
-                    matches[identity] = slot
+        matches = _matches(directory, channel, budget)
         _require(len(matches) == 2)
         for identity, slot in matches.items():
             budget.check()
@@ -55,9 +62,12 @@ def _slots(
 
 def check_pipe_peers(
     channel: _Pipes, controller_directory: int, budget: Budget, *, expected: tuple[int, int] | None = None,
+    provider_directories: tuple[int, ...] = (),
 ) -> tuple[int, int]:
-    """Check both descriptor tables. The launcher must separately exclude holders outside this pair."""
+    """Match the controller and supervisor ends and exclude copies in both live providers."""
     budget.check()
+    _require(type(provider_directories) is tuple and len(provider_directories) in (0, 2))
+    _require(all(type(fd) is int and fd >= 0 for fd in provider_directories))
     try:
         with ExitStack() as stack:
             proc = _open_directory(stack, "/proc")
@@ -68,6 +78,11 @@ def check_pipe_peers(
             _require(local == (channel.reader, channel.writer))
             remote = _slots(controller_directory, channel, budget, controller=True)
             _require(expected is None or remote == expected)
+            if provider_directories:
+                _require(len({_identity(os.fstat(fd)) for fd in provider_directories}) == 2)
+                for process in provider_directories:
+                    directory = _open_directory(stack, "fd", parent=process)
+                    _require(not _matches(directory, channel, budget))
             _require(channel._inspect() == channel.identities)
             budget.check()
             return remote

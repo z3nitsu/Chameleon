@@ -203,7 +203,9 @@ def supervise_inspection(
                 _digest(digest)
                 controller.check(proc)
                 # Give the retirement observer a chance to check cleanup even if peer custody was lost.
-                check_pipe_peers(channel, controller.directory, budget, expected=peer_slots)
+                # The observer waits for negotiation before the live tables are stable enough to sample.
+                live = tuple(item.directory for item in providers) if not final else ()
+                check_pipe_peers(channel, controller.directory, budget, expected=peer_slots, provider_directories=live)
                 if final and expected == "before":
                     claim.pin_intents(None)
                 log.check()
@@ -236,7 +238,7 @@ def supervise_inspection(
                 if commands is not None:
                     commands.controller_image.recheck()
                     _recheck_qemu_executable(controller.directory, commands.controller_image.facts, budget)
-                check_pipe_peers(channel, controller.directory, budget, expected=peer_slots)
+                check_pipe_peers(channel, controller.directory, budget, expected=peer_slots, provider_directories=live)
                 controller.check(proc)
                 channel.send(reply, budget)
                 previous = decisions[stage] = sha256(reply).hexdigest()

@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -48,7 +49,7 @@ def _claims(root, run_id):
 
 
 def _child_arguments(role):
-    return ["-I", "-c", "import select; select.select([0], [], [], 15)", role]
+    return ["-I", "-S", "-c", "import os, select; os.write(1, b'R'); select.select([0], [], [], 15)", role]
 
 
 def _intent(root, plan, role, pid, *, mismatch=False, different_args=False):
@@ -85,12 +86,17 @@ def _controller():
             with ExitStack() as stack:
                 pids = {}
                 for role in ("swtpm", "qemu"):
+                    leaked = (requests if role == "qemu" else replies,) if mode == "leak-" + role else ()
                     child = subprocess.Popen(
                         [sys.executable, *_child_arguments(role)],
-                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=leaked,
                     )
                     stack.callback(child.wait, timeout=10)
                     stack.callback(child.stdin.close)
+                    # Do not sample the interpreter's transient import descriptors.
+                    with child.stdout:
+                        if not select.select([child.stdout], [], [], 4)[0] or child.stdout.read(1) != b"R":
+                            raise RuntimeError("Provider did not report readiness")
                     pids[role] = child.pid
                     _intent(root, plan, role, child.pid, mismatch=mode == "wrong" and role == "qemu",
                             different_args=mode == "argv-" + role)
@@ -170,7 +176,7 @@ class WindowsSupervisionTests(unittest.TestCase):
             observe=observe, budget=Budget(enrollment.run_id, monotonic() + 12),
         )
         interrupted = mode in ("after-sync", "journal-change", "alias")
-        if mode in ("early", "wrong", "argv-qemu", "argv-swtpm", "retirement-alias") or interrupted:
+        if mode in ("early", "wrong", "retirement-alias") or mode.startswith(("argv-", "leak-")) or interrupted:
             def read_arguments(*args):
                 raw = _read_generation_argv(*args)
                 decision = journal / "after.json"
@@ -195,7 +201,7 @@ class WindowsSupervisionTests(unittest.TestCase):
             retirement = mode in ("early", "retirement-alias")
             if retirement or interrupted:
                 expected.extend(["before", "after"])
-            extra = ["before"] if mode.startswith("argv-") else ["retired"] if retirement else []
+            extra = ["before"] if mode.startswith(("argv-", "leak-")) else ["retired"] if retirement else []
             self.assertEqual(list(observations), expected + extra)
             self.assertEqual({p.name for p in journal.iterdir()}, {f"{s}.json" for s in expected})
             # Close the response end so the controller unwinds both children.
@@ -257,6 +263,11 @@ class WindowsSupervisionTests(unittest.TestCase):
         for role in ("qemu", "swtpm"):
             with self.subTest(role=role):
                 self.exercise(True, mode="argv-" + role)
+
+    def test_either_provider_holding_a_control_pipe_blocks_the_first_live_approval(self):
+        for role in ("qemu", "swtpm"):
+            with self.subTest(role=role):
+                self.exercise(True, mode="leak-" + role)
 
     def test_changed_arguments_after_the_second_live_record_block_the_reply(self):
         self.exercise(True, mode="after-sync")
@@ -394,7 +405,6 @@ class SupervisorFailureTests(unittest.TestCase):
 
     def test_unrelated_live_pid_cannot_be_a_provider(self):
         from concurrent.futures import ThreadPoolExecutor
-        import select
 
         pids = {}
         for role in ("swtpm", "qemu"):
