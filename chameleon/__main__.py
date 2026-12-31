@@ -979,6 +979,18 @@ def main(argv: list[str] | None = None) -> int:
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action == "check-windows-prelaunch":
+                from .evidence_manifest import EvidenceError
+                from .windows_observation_plan import check_prelaunch_archive
+
+                try:
+                    output = check_prelaunch_archive(
+                        args.trace, args.trace_sha256, args.computer, study_plan=_pinned_input(args.study_plan),
+                        experiment_id=args.experiment_id, application=_pinned_input(args.windows_application),
+                        include_registry_values=args.include_registry_values is True,
+                    )
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "find-windows-processes":
                 from .evidence_manifest import EvidenceError
                 from .windows_trace import find_windows_processes
@@ -1273,7 +1285,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(failure), file=sys.stderr)
         return 1
     if args.command in ("compare", "summarize-report") or (
-        args.command == "evidence" and args.action in ("review-windows-observation", "review-windows-study")
+        args.command == "evidence" and args.action in (
+            "review-windows-observation", "review-windows-study", "check-windows-prelaunch",
+        )
     ):
         _write_canonical_json(output)
     elif args.command == "network" and args.action in ("demo-broker", "demo-broker-isolation", "demo-enterprise"):

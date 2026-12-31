@@ -143,7 +143,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         ("paired", "render-baseline"), ("paired", "prepare-baseline"),
         ("paired", "render-device-refusal"), ("paired", "check-device-refusal"),
         ("evidence", "find-windows-processes"), ("evidence", "review-windows-observation"),
-        ("evidence", "review-windows-study"),
+        ("evidence", "review-windows-study"), ("evidence", "check-windows-prelaunch"),
         ("evidence", "verify-device-refusals"), ("evidence", "preview-windows-import"),
         ("evidence", "import-windows-trace"), ("evidence", "inspect-windows-trace"), ("evidence", "verify"),
     }
@@ -890,12 +890,18 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     lookup = operations.add_parser(
         "find-windows-processes", allow_abbrev=False, help="Find Sysmon process starts for a pinned application",
     )
+    prelaunch = operations.add_parser(
+        "check-windows-prelaunch", allow_abbrev=False, help="Check a saved prelaunch Sysmon archive against a study plan",
+    )
+    prelaunch.add_argument("trace", type=Path, help="Local saved Sysmon EVTX archive on Windows")
+    prelaunch.add_argument("--experiment-id", action=_Once, required=True, help="Planned Windows trial ID")
     lookup.add_argument("trace", type=Path, help="Saved Sysmon XML or EVTX file")
-    lookup.add_argument("--trace-sha256", action=_Once, required=True, help="Whole-file digest of the saved source")
-    lookup.add_argument("--computer", action=_Once, required=True, help="Expected guest computer name in every record")
+    for operation in (lookup, prelaunch):
+        operation.add_argument("--trace-sha256", action=_Once, required=True, help="Whole-file digest of the saved source")
+        operation.add_argument("--computer", action=_Once, required=True, help="Expected guest computer name in every record")
+        operation.add_argument("--include-registry-values", action=_Once, nargs=0,
+                               help="Include Sysmon value writes (ID 13) when querying a saved EVTX archive")
     lookup.add_argument("--saved-evtx", action=_Once, nargs=0, help="On Windows, query a saved Sysmon archive")
-    lookup.add_argument("--include-registry-values", action=_Once, nargs=0,
-                        help="Include Sysmon value writes (ID 13) when querying a saved EVTX archive")
     lookup.add_argument("--check-collector-window", action=_Once, nargs=0,
                         help="Count Sysmon collector changes and errors during each candidate in a saved EVTX archive")
     lookup.add_argument("--collector-config-sha256", action=_Once,
@@ -949,8 +955,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         metavar=("ID", "CONTEXT", "CONTEXT_SHA256", "ARCHIVE", "RENDERED_SHA256"),
         help="Reproduce a saved Sysmon archive on Windows. Supply once per trial with --study-plan",
     )
-    for operation in (ingest, preview, study):
-        operation.add_argument("--study-plan", action=_Once, nargs=2, metavar=("PATH", "SHA256"),
+    for operation in (ingest, preview, study, prelaunch):
+        operation.add_argument("--study-plan", action=_Once, nargs=2, required=operation is prelaunch, metavar=("PATH", "SHA256"),
                                help="Require the recorded Windows study plan and its independently retained plan_sha256")
     _study_invocations(study)
     for operation in (review, study):
@@ -961,9 +967,9 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             "--windows-invocation", action=_Once, nargs=2, required=operation is review, metavar=("PATH", "SHA256"),
             help="Check the exact Sysmon start against a private launch record (requires --windows-application)",
         )
-    for operation in (preview, ingest, verify, lookup, review, study):
+    for operation in (preview, ingest, verify, lookup, review, study, prelaunch):
         operation.add_argument(
-            "--windows-application", action=_Once, nargs=2, required=operation in (lookup, review, study),
+            "--windows-application", action=_Once, nargs=2, required=operation in (lookup, review, study, prelaunch),
             metavar=("PATH", "SHA256"),
             help="Match Sysmon process creation to a pinned local x64 application (verify also needs --manifest-sha256)",
         )

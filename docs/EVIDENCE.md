@@ -493,9 +493,25 @@ The receipt adds `service_sequence`, `configuration_sequence` and `collector_con
 
 #### Bind a trial to a prelaunch archive
 
-Two exports of the same growing log can have different digests and include the same application starts. For a single-launch trial, save the Sysmon archive before launching the reviewed application. Run [process lookup](#find-process-starts-for-a-reviewed-application) on that archive with `--report-final-profile`, the planned configuration digest and the same collector and registry options you will use after the trial. Require `profile_at_end.status` to be `matching`, an empty `candidates` list and zero `starts_without_sha256`. Keep the archive, its digest and the lookup receipt independently of the guest.
+Two exports of the same growing log can have different digests and include the same application starts. For a single-launch trial, save the Sysmon archive before launching the reviewed application. Keep the archive, its digest and the check receipt independently of the guest.
 
-In the original post-trial EVTX context, add a `prelaunch` object containing exactly the earlier lookup's `source_records` and `rendered_xml_sha256`. Use the count of returned records, which can differ from the last channel record number. Use the digest of the rendered XML here. Keep the binary post-trial archive digest in `trace_sha256`. Pin the updated context.
+For a [version 4 study](#plan-a-windows-observation-study), check the saved file on Windows. The command reads the collector policy and configuration digest from the pinned plan. Give the exact computer name recorded in the archive and one of the planned trial IDs. Add `--include-registry-values` if the post-trial query will include registry value writes.
+
+```powershell
+$receipt = chameleon evidence check-windows-prelaunch .\before.evtx `
+  --trace-sha256 $BeforeDigest --computer $GuestComputer `
+  --study-plan .\study.json $PlanDigest --experiment-id $TrialId `
+  --windows-application $Application $ApplicationDigest
+if ($LASTEXITCODE -ne 0) { throw "Prelaunch archive check failed" }
+$check = $receipt | ConvertFrom-Json
+$check.prelaunch
+```
+
+The command requires a matching final profile, no earlier start with the application digest, a SHA-256 for every other recorded start and room for another record. Review `collector_errors` even on success. Earlier errors remain visible after a later service start and matching configuration. The command never starts a guest or permits execution.
+
+For an optional check under an earlier profile plan, use [process lookup](#find-process-starts-for-a-reviewed-application) with `--report-final-profile`, the planned configuration digest and the same collector and registry options you will use after the trial. Require `profile_at_end.status` to be `matching`, an empty `candidates` list and zero `starts_without_sha256`.
+
+In the original post-trial EVTX context, copy the `prelaunch` object from the receipt. For a manual lookup, construct this object from exactly its `source_records` and `rendered_xml_sha256`. Use the count of returned records, which can differ from the last channel record number. Use the digest of the rendered XML here. Keep the binary post-trial archive digest in `trace_sha256`. Pin the updated context.
 
 With `sysmon-v2` or `sysmon-v3`, selection reproduces the earlier rendering through that many complete records and checks the recorded profile at that boundary. The only start with the reviewed digest must follow it. A start without SHA-256 anywhere in the query or a collector change or error after the boundary fails the check, even after process exit. An unrelated start with a different digest is allowed. Use the same check for every archive in a study.
 

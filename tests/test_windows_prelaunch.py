@@ -1,15 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bind one synthetic saved archive to its independently rendered prelaunch prefix."""
 
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from chameleon.__main__ import main
 from chameleon.evidence import EvidenceError
+from chameleon.evidence_manifest import canonical_json
 from chameleon.windows_bundle import select_saved_archive, select_windows_process
+from test_windows_application import pe_image
 from test_windows_bundle import digest
 from test_windows_collector_profile import ARCHIVE, INITIAL, PROFILE, configuration
+from test_windows_observation_study import CHANGE, FIRST, study_receipt
 from test_windows_source_link import collector_event
 from test_windows_sysmon import GUID, sysmon_context, sysmon_event
 from test_windows_trace import line
@@ -26,6 +33,100 @@ def rendered(*rows):
 
 def boundary(*rows):
     return {"source_records": len(rows), "rendered_xml_sha256": digest(rendered(*rows))}
+
+
+class WindowsPrelaunchCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.exe, self.study = self.root / "private.exe", self.root / "private-plan.json"
+        self.exe.write_bytes(pe_image(3))
+        self.application = digest(self.exe.read_bytes())
+        self.source = self.root / "private.evtx"
+        self.source.write_bytes(ARCHIVE)
+        self.render = self.enterContext(patch("chameleon.windows_evtx.render_archive"))
+
+    def arguments(self, *, initial=False, require=True, run=FIRST):
+        study = study_receipt(require_collector_profile=True, require_prelaunch=require, accept_initial_pair=initial)
+        self.study.write_bytes(canonical_json(study))
+        self.pin = study["plan_sha256"]
+        self.config = configuration(1 if initial else 2, "SHA256=" + study["plan"]["inputs"]["collector_config_sha256"])
+        return [
+            "evidence", "check-windows-prelaunch", str(self.source), "--trace-sha256", digest(ARCHIVE),
+            "--computer", "LAB.example", "--windows-application", str(self.exe), self.application,
+            "--study-plan", str(self.study), self.pin, "--experiment-id", run,
+        ]
+
+    def invoke(self, args, expected=0):
+        before = {p: p.read_bytes() for p in self.root.iterdir()}
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            if expected == 2:
+                with self.assertRaises(SystemExit) as failure:
+                    main(args)
+                code = failure.exception.code
+            else:
+                code = main(args)
+        self.assertEqual(code, expected, err.getvalue())
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
+        self.assertEqual((out if code else err).getvalue(), "")
+        text = (err if code else out).getvalue()
+        for value in ("private", "lab.example", GUID, "fixture.exe"):
+            self.assertNotIn(value.lower(), text.lower())
+        if code != 2:
+            result = json.loads(text)
+            self.assertIs(result["ok"], not code)
+            if code:
+                self.assertNotIn("prelaunch", result)
+            else:
+                self.assertEqual(text.encode(), canonical_json(result) + b"\n")
+            return result
+
+    def test_command_derives_the_archive_policy_and_condition_from_the_plan(self):
+        for initial, run, condition in ((False, FIRST, "control"), (True, CHANGE, "changed")):
+            with self.subTest(initial=initial):
+                args = self.arguments(initial=initial, run=run)
+                rows = (self.config, collector_event(4, 2)) if initial else (READY[0], self.config)
+                if initial:
+                    args.append("--include-registry-values")
+                self.render.return_value = rendered(*rows)
+                result = self.invoke(args)
+                self.render.assert_called_with(self.source, sha256_pin=digest(ARCHIVE),
+                                               include_registry_values=initial, include_collector_events=True)
+                self.assertEqual(result["prelaunch"], boundary(*rows))
+                self.assertEqual(result["plan_sha256"], self.pin)
+                self.assertEqual((result["experiment_id"], result["condition"]), (run, condition))
+                self.assertEqual(result["profile_at_end"]["status"], "matching")
+                self.assertEqual(result["collector_window"], "sysmon-v3" if initial else "sysmon-v2")
+                self.assertEqual(result["source_trace_sha256"], digest(ARCHIVE))
+                self.assertEqual(result["archive_policy"], "sysmon-saved-evtx" + ("-values" if initial else ""))
+                for field in ("execution_allowed", "guest_started", "live_verified"):
+                    self.assertIs(result[field], False)
+
+    def test_invalid_plan_trial_or_command_never_opens_the_archive(self):
+        self.invoke(self.arguments(require=False), 1)
+        self.invoke(self.arguments(run="ef" * 16), 1)
+        args = self.arguments()
+        for original in (self.pin, self.application, "LAB.example"):
+            self.invoke(["ba" * 32 if value == original else value for value in args], 1)
+        self.invoke(args[:-2], 2)
+        self.invoke(args + ["--experiment-id", "private-value"], 2)
+        self.invoke(args + ["--accept-initial-collector-pair"], 2)
+        self.render.assert_not_called()
+
+    def test_unready_profile_earlier_start_or_missing_digest_produces_no_prefix(self):
+        args = self.arguments()
+        rows = (READY[0], self.config)
+        for source in (
+            READY, (READY[0],), (*rows, collector_event(255, 3)),
+            (*rows, sysmon_event(1, 7, Hashes="SHA256=" + self.application)),
+            (*rows, sysmon_event(1, 7, Hashes=None)),
+        ):
+            self.render.return_value = rendered(*source)
+            self.invoke(args, 1)
+        recovered = (*rows, collector_event(255, 3), collector_event(4, 4),
+                     self.config.replace(b"<EventRecordID>2<", b"<EventRecordID>5<"))
+        self.render.return_value = rendered(*recovered)
+        result = self.invoke(args)
+        self.assertEqual(result["collector_errors"], {"count": 1, "first_sequence": 3, "last_sequence": 3})
 
 
 class WindowsPrelaunchTests(unittest.TestCase):

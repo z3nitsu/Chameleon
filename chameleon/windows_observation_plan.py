@@ -10,7 +10,7 @@ from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, _SHA256, _SNAPSHOT, canonical_json, experiment_id
 from .local_input import read_local_input
 from .windows_observation import launch_setting, study_computer
-from .windows_sysmon import INITIAL_PAIR_POLICY, PROFILE_POLICY
+from .windows_sysmon import INITIAL_PAIR_POLICY, PROFILE_POLICY, Prelaunch, validate_computer
 from .worlds import validate_world
 
 
@@ -123,7 +123,6 @@ def plan_observation_study(
     from .windows_deployment import read_deployment
     from .windows_gpt import has_windows_partitions
     from .windows_snapshot import windows_snapshot
-    from .windows_sysmon import validate_computer
 
     machine = read_deployment(deployment, deployment_sha256)["deployment"]
     validate_computer(computer)
@@ -189,6 +188,50 @@ def trial_condition(plan: dict, trial_id: str) -> str:
     if trial_id in plan["changed_ids"]:
         return "changed"
     raise EvidenceError("Trial is outside the Windows study plan")
+
+
+def check_prelaunch_archive(
+    archive: Path, sha256_pin: str, computer: str, *, study_plan: tuple[Path, str], experiment_id: str,
+    application: tuple[Path, str], include_registry_values: bool = False,
+) -> dict:
+    """Reproduce the prelaunch context fields without opening a live log or allocating a run."""
+    from .windows_trace import find_windows_processes
+
+    plan = read_observation_plan(*study_plan)
+    condition = trial_condition(plan, experiment_id)
+    inputs = plan["inputs"]
+    validate_computer(computer)
+    if not plan.get("require_prelaunch"):
+        raise EvidenceError("Use a Windows study plan with the prelaunch requirement")
+    if (application[1] != inputs["application_sha256"]
+            or computer_digest(study_computer(computer)) != inputs["computer_sha256"]):
+        raise EvidenceError("Prelaunch computer or application differs from the Windows study plan")
+    lookup = find_windows_processes(
+        archive, sha256_pin, computer, *application, archive=True, include_registry_values=include_registry_values,
+        check_collector_window=True, collector_config_sha256=inputs["collector_config_sha256"],
+        accept_initial_pair=plan["collector_window"] == INITIAL_PAIR_POLICY,
+        report_final_profile=True, report_collector_errors=True,
+    )
+    if lookup["application_check"]["application"]["subsystem"] != "console":
+        raise EvidenceError("The Windows observation fixture requires a console application")
+    if lookup["profile_at_end"]["status"] != "matching":
+        raise EvidenceError("The saved prelaunch query does not end with a matching Sysmon profile")
+    if lookup["candidates"] or lookup["starts_without_sha256"]:
+        raise EvidenceError("The prelaunch query already contains a matching or unidentified process start")
+    prefix = {key: lookup[key] for key in ("source_records", "rendered_xml_sha256")}
+    Prelaunch.from_mapping(prefix)
+    return {
+        "ok": True, "schema_version": 1, "mode": "offline-windows-prelaunch",
+        "plan_sha256": study_plan[1], "experiment_id": experiment_id, "condition": condition,
+        "source_trace_sha256": sha256_pin, "archive_policy": lookup["archive_policy"],
+        "collector_window": plan["collector_window"], "profile_at_end": lookup["profile_at_end"],
+        "collector_errors": lookup["collector_errors"], "prelaunch": prefix,
+        "live_verified": False, "guest_started": False, "execution_allowed": False,
+        "limitations": [
+            "The saved query cannot establish when it was taken, active policy or uninterrupted delivery.",
+            "A missing start cannot establish that the application never ran.",
+        ],
+    }
 
 
 def check_collector_policy(

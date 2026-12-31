@@ -180,6 +180,63 @@ class WindowsArchiveTests(unittest.TestCase):
             with self.path.open("r+b"):
                 pass
 
+    def test_locked_prelaunch_archive_preserves_crlf_for_later_trial_selection(self):
+        from chameleon.windows_bundle import select_saved_archive
+        from chameleon.windows_observation_plan import check_prelaunch_archive
+        from test_windows_application import pe_image
+        from test_windows_collector_profile import configuration
+        from test_windows_event_reader import SyntheticEvents, rendered
+        from test_windows_observation_study import FIRST, study_receipt
+        from test_windows_source_link import collector_event
+        from test_windows_sysmon import sysmon_context, sysmon_event
+        from test_windows_trace import line
+
+        receipt = study_receipt(require_collector_profile=True, require_prelaunch=True)
+        plan = receipt["plan"]
+        study = self.root / "study.json"
+        study.write_bytes(line(receipt))
+        application = self.root / "fixture.exe"
+        application.write_bytes(pe_image(3))
+        app_pin = plan["inputs"]["application_sha256"]
+        config_pin = plan["inputs"]["collector_config_sha256"]
+        rows = [collector_event(4, 2) + b"\r\n", configuration(5, "SHA256=" + config_pin) + b"\r\n"]
+        before = SyntheticEvents([rendered(row) for row in rows])
+
+        def locked_api():
+            with self.assertRaises(PermissionError), self.path.open("r+b"):
+                self.fail("write access during prelaunch rendering")
+            return before
+
+        with (
+            patch("chameleon.windows_event_reader._wevtapi", side_effect=locked_api),
+            patch("chameleon.windows_event_reader._last_error", new=lambda: before.error),
+        ):
+            result = check_prelaunch_archive(
+                self.path, self.pin, "LAB.example", study_plan=(study, receipt["plan_sha256"]),
+                experiment_id=FIRST, application=(application, app_pin),
+            )
+        expected = b"<Events>" + b"".join(rows) + b"</Events>"
+        self.assertEqual(result["prelaunch"], {"source_records": 2, "rendered_xml_sha256": digest(expected)})
+        with self.path.open("r+b"):
+            pass
+
+        later = self.root / "trial.evtx"
+        later.write_bytes(b"synthetic trial archive")
+        context = line(sysmon_context(
+            later.read_bytes(), source_format="sysmon-evtx", application_sha256=app_pin, experiment_id=FIRST,
+            lab=plan["lab"], world=plan["world"], collector_window="sysmon-v2", collector_config_sha256=config_pin,
+            prelaunch=result["prelaunch"],
+        ))
+        rows.append(sysmon_event(1, 7, Hashes="SHA256=" + app_pin))
+        after = SyntheticEvents([rendered(row) for row in rows])
+        with (
+            patch("chameleon.windows_event_reader._wevtapi", return_value=after),
+            patch("chameleon.windows_event_reader._last_error", new=lambda: after.error),
+        ):
+            selection = select_saved_archive(context, later, context_sha256=digest(context), planned_trial=FIRST)
+        self.assertEqual(selection.collector_window["prelaunch"], result["prelaunch"])
+        self.assertEqual(before.queries[0][2], after.queries[0][2])
+
     def test_native_query_refuses_a_pinned_non_archive_without_disclosing_its_path(self):
         from chameleon.windows_event_reader import read_sysmon_xml
 
