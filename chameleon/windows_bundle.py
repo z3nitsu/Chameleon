@@ -181,9 +181,8 @@ def retained_invocation_inputs(
     if start.experiment_id != bundle.manifest.run.experiment_id or start.raw_ref.artifact_id != WINDOWS_TRACE:
         raise EvidenceError("Sysmon start does not belong to the selected experiment")
     required = _read_invocation(data, path, expected_sha256)
-    user = check_start_record(bundle.inspect(start.raw_ref), start, data, required)
-    # User is a guest observation, independent of the supplied invocation.
-    return start, data, required if user is None else required | {"User": user}
+    observed = check_start_record(bundle.inspect(start.raw_ref), start, data, required)
+    return start, data, required | observed
 
 
 @dataclass(frozen=True)

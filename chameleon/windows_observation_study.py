@@ -98,8 +98,8 @@ def review_study(
             if plan is not None and computer_digest(trial.setting[0]) != plan["inputs"]["computer_sha256"]:
                 raise EvidenceError("Recorded computer differs from the Windows study plan")
             if len(settings) != 1:
-                raise EvidenceError("Keep the same computer, image, directory, command quoting and recorded launch user "
-                                    "across the study")
+                raise EvidenceError("Keep the same computer, image, directory, command quoting, recorded launch user "
+                                    "and integrity level across the study")
             remaining -= len(canonical_json(trial.receipt))
             if trial.selection is not None:
                 if plan is None:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compare one sealed Sysmon timeline with the reviewed Windows observation fixture."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -37,8 +37,8 @@ class TrialArchive:
 class _Trial:
     receipt: dict[str, object]
     operations: frozenset[str]
-    # Keep the computer, invocation and recorded user out of the public receipt.
-    setting: tuple[str, str, str, str | None]
+    # Keep the launch environment out of receipts and diagnostic representations.
+    setting: tuple[str, str, str, str | None, str | None] = field(repr=False)
     selection: dict | None
 
 
@@ -57,6 +57,10 @@ def launch_setting(launch: dict[str, str], condition: str) -> tuple[str, str]:
 def study_computer(computer: str) -> str:
     # Unicode case folding can collapse distinct recorded machine names.
     return computer.lower() if computer.isascii() else computer
+
+
+def _launch_label(value: str | None) -> str | None:
+    return value.lower() if value is not None and value.isascii() else value
 
 
 def _registry_matches(payload: RegistryActivity, sid_pin: str) -> bool:
@@ -148,9 +152,8 @@ def _review_trial(
     events = read_verified_timeline(bundle).events
     _, context, launch = retained_invocation_inputs(bundle, invocation, invocation_sha256, verified_start=events[0])
     identity = validate_selection_context(context)
-    user = launch.get("User")
     setting = (study_computer(identity[0]), *launch_setting(launch, condition),
-               user.lower() if user is not None and user.isascii() else user)
+               _launch_label(launch.get("User")), _launch_label(launch.get("IntegrityLevel")))
     directory = setting[1]
     required = _BASE + (_CHANGE if condition == "changed" else ()) + ("process-exit",)
     allowed = {*required, "loopback-inbound", "unresolved-attempt"}

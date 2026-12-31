@@ -102,7 +102,7 @@ The [prelaunch archive check](EVIDENCE.md#bind-a-trial-to-a-prelaunch-archive) d
 
 When reproducing a Windows study from saved archives, the reviewer checks that every control and changed trial used the same event selection. Including registry value writes for only some trials can make a difference in observation scope look like a difference in behaviour. Uniform queries cannot prove equal collector coverage or delivery.
 
-The [Windows trial review](EVIDENCE.md#review-repeated-windows-observation-trials) compares recorded launch users privately across trials. The guest can misreport a name, and the registry path describes an object that another account could access. Independently establish the user SID and standard-account status. Keep the original records private even when the review output omits account names.
+The [Windows trial review](EVIDENCE.md#review-repeated-windows-observation-trials) compares recorded launch users and process integrity levels privately across trials. The guest can misreport either field, and the registry path describes an object that another account could access. Independently establish the user SID and standard-account status. Keep the original records private even when the review output omits account names.
 
 The [offline application store](APPLICATIONS.md) holds untrusted bytes separately from enrolled fixtures. A digest binds the bytes to an independently supplied identity. It confers no execution authority. Keep the store on exclusive local storage with a quota. A trusted operator controls mounts and directory contents. The non-executable framing and mode prevent accidental direct launch, while a user with read access can still recover the original program.
 
