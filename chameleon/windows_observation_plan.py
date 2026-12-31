@@ -39,6 +39,28 @@ def _cohort(ids: list[str], minimum: int) -> list[str]:
     return sorted(experiment_id(value) for value in ids)
 
 
+def _check_inputs(inputs: dict) -> None:
+    if (type(inputs) is not dict or inputs.keys() != _PINS
+            or any(type(pin) is not str or not _SHA256.fullmatch(pin) for pin in inputs.values())
+            or inputs["control_invocation_sha256"] == inputs["changed_invocation_sha256"]):
+        raise EvidenceError("Invalid Windows study inputs or repeated invocation pin")
+
+
+def _v4_settings(inputs: dict, initial: bool) -> dict:
+    return {
+        "schema_version": 4, "require_prelaunch": True, "inputs": inputs,
+        "collector_window": INITIAL_PAIR_POLICY if initial else PROFILE_POLICY,
+    }
+
+
+def guest_binding_sha256(inputs: dict, *, accept_initial_pair: bool) -> str:
+    """Compute the v4 settings pin before the guest's cold snapshot exists."""
+    _check_inputs(inputs)
+    if type(accept_initial_pair) is not bool:
+        raise EvidenceError("Invalid Windows guest settings")
+    return _digest({"kind": "windows-observation-binding", **_v4_settings(inputs, accept_initial_pair)})
+
+
 def _receipt(
     *, vm_uuid: str, snapshot_name: str, snapshot_sha256: str, world: dict, inputs: dict,
     control_ids: list[str], changed_ids: list[str], require_collector_profile: bool = False,
@@ -50,12 +72,9 @@ def _receipt(
         raise EvidenceError("An initial Sysmon pair requires a collector profile study")
     if type(require_prelaunch) is not bool or (require_prelaunch and not require_collector_profile):
         raise EvidenceError("A prelaunch archive check requires a collector profile study")
-    if (
-        type(inputs) is not dict or inputs.keys() != _PINS
-        or any(type(pin) is not str or not _SHA256.fullmatch(pin) for pin in (*inputs.values(), snapshot_sha256))
-        or inputs["control_invocation_sha256"] == inputs["changed_invocation_sha256"]
-    ):
-        raise EvidenceError("Invalid Windows study inputs or repeated invocation pin")
+    _check_inputs(inputs)
+    if type(snapshot_sha256) is not str or not _SHA256.fullmatch(snapshot_sha256):
+        raise EvidenceError("Invalid Windows study snapshot digest")
     if type(snapshot_name) is not str or not _SNAPSHOT.fullmatch(snapshot_name):
         raise EvidenceError("Invalid Windows study snapshot name")
     try:
@@ -79,12 +98,12 @@ def _receipt(
 
     # The binding describes the shared deployment. Trial assignments belong to the plan.
     shared = {"schema_version": 1, "inputs": inputs}
-    if accept_initial_pair:
+    if require_prelaunch:
+        shared = _v4_settings(inputs, accept_initial_pair)
+    elif accept_initial_pair:
         shared.update(schema_version=3, collector_window=INITIAL_PAIR_POLICY)
     elif require_collector_profile:
         shared.update(schema_version=2, collector_window=PROFILE_POLICY)
-    if require_prelaunch:
-        shared.update(schema_version=4, require_prelaunch=True)
     binding = {"kind": "windows-observation-binding", **shared}
     plan = {
         "kind": "windows-observation-study", **shared,
@@ -163,6 +182,14 @@ def read_observation_plan(path: Path, expected_sha256: str) -> dict:
     if type(expected_sha256) is not str or not _SHA256.fullmatch(expected_sha256):
         raise EvidenceError("Invalid Windows observation plan digest")
     raw = read_local_input(path, limit=MAX_CONFIG_BYTES, label="Windows observation plan")
+    return parse_observation_plan(raw, expected_sha256)
+
+
+def parse_observation_plan(raw: bytes, expected_sha256: str) -> dict:
+    """Apply the same strict study reconstruction to bounded files and firmware data."""
+    if (type(raw) is not bytes or not 0 < len(raw) <= MAX_CONFIG_BYTES
+            or type(expected_sha256) is not str or not _SHA256.fullmatch(expected_sha256)):
+        raise EvidenceError("Invalid Windows observation plan input")
     try:
         saved = decode_json_object(raw)
         plan = saved["plan"]

@@ -23,6 +23,15 @@ def _assignment(
     if type(experiment_id) is not str:
         raise EvidenceError("Invalid Windows trial ID")
     plan = read_observation_plan(*study_plan)
+    return plan, _assignment_inputs(plan, study_plan[1], experiment_id, application, control,
+                                    changed, collector, collector_config)
+
+
+def _assignment_inputs(
+    plan: dict, plan_sha256: str, experiment_id: str,
+    application: Path, control: Path, changed: Path, collector: Path, collector_config: Path,
+) -> dict:
+    """Match the local artifacts to a reconstructed study before publishing any guest files."""
     condition = trial_condition(plan, experiment_id)
     inputs, lab = plan["inputs"], plan["lab"]
     staged = check_collector_files(
@@ -32,8 +41,8 @@ def _assignment(
     inspected = inspect_application(application, sha256_pin=inputs["application_sha256"])
     if inspected["application"]["subsystem"] != "console":
         raise EvidenceError("The Windows observation fixture requires a console application")
-    return plan, {
-        "schema_version": 1, "kind": "windows-study-trial", "plan_sha256": study_plan[1],
+    return {
+        "schema_version": 1, "kind": "windows-study-trial", "plan_sha256": plan_sha256,
         "experiment_id": experiment_id, "condition": condition,
         "deployment_sha256": inputs["deployment_sha256"], "snapshot_sha256": lab["baseline_sha256"],
         "application_sha256": inputs["application_sha256"],

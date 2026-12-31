@@ -15,10 +15,15 @@ from chameleon.evidence_manifest import EvidenceError
 _ID = "00112233-4455-6677-8899-aabbccddeeff"
 _WIRE = bytes.fromhex("33 22 11 00 55 44 77 66 88 99 aa bb cc dd ee ff")
 _END = b"\x7f\x04\x00\x7f\0\0"
+_PREFIX = b"Chameleon-v1:"
 
 
 def system(value=_WIRE, handle=1):
     return pack("<BBH", 1, 27, handle) + b"\x01\x02\0\0" + value + b"\x06\0\0Vendor\0Model\0\0"
+
+
+def oem(value=_PREFIX + b"abc", *, count=1, handle=11):
+    return pack("<BBHB", 11, 5, handle, count) + value + b"\0\0"
 
 
 def table(records, version=(3, 2)):
@@ -119,12 +124,51 @@ class GuestMachineTests(unittest.TestCase):
         self.data = table(system() + extra + _END)
         self.reject()
 
+    def test_assignment_and_uuid_come_from_one_sample_in_either_record_order(self):
+        for body in (b"A", b"azAZ09_-", b"Z" * 8192):
+            value = _PREFIX + body
+            for records in (system() + oem(value), oem(value) + system()):
+                self.api.GetSystemFirmwareTable.reset_mock()
+                self.data = table(records + _END)
+                self.assertEqual(machine.read_guest_assignment(_ID), value)
+                self.assertEqual(self.api.GetSystemFirmwareTable.call_count, 2)
+
+    def test_no_missing_duplicate_or_unrelated_oem_strings_for_assignment(self):
+        other = oem(b"vendor", handle=12)
+        invalid = (
+            b"", other, oem() + oem(handle=12), other + oem(), oem() + other,
+            oem(count=0), oem(count=2), oem(_PREFIX + b"abc\0other"), oem(_PREFIX + b"abc\0other", count=2),
+            oem(b""), oem(_PREFIX), oem(_PREFIX + b"Z" * 8193), oem(b"chameleon-v1:abc"),
+            pack("<BBH", 11, 4, 11) + _PREFIX + b"a\0\0",
+            pack("<BBHBB", 11, 6, 11, 1, 1) + _PREFIX + b"a\0\0",
+            *(oem(_PREFIX + b"abc" + bytes([ch])) for ch in b"+/= \n\xff"),
+        )
+        for index, extra in enumerate(invalid):
+            with self.subTest(index=index):
+                self.data = table(system() + extra + _END)
+                with self.assertRaises(EvidenceError) as error:
+                    machine.read_guest_assignment(_ID)
+                self.assertEqual(str(error.exception), machine._ERROR)
+        self.data = table(system() + other + _END)
+        self.assertIsNone(machine.require_guest_machine(_ID))
+
+    def test_assignment_requires_complete_table_and_matching_identity(self):
+        for records in (
+            oem() + _END, system(UUID(_ID).bytes) + oem() + _END, system() + oem(),
+            system() + oem() + system(handle=2) + _END, system() + oem(handle=1) + _END,
+            system() + oem() + _END + b"extra",
+        ):
+            self.data = table(records)
+            with self.assertRaises(EvidenceError) as error:
+                machine.read_guest_assignment(_ID)
+            self.assertEqual(str(error.exception), machine._ERROR)
+
 
 @unittest.skipUnless(sys.platform == "win32" and c.sizeof(c.c_void_p) == 8, "Requires 64-bit Windows")
 class NativeGuestMachineTests(unittest.TestCase):
     def test_local_firmware_read_without_reporting_identifiers(self):
         try:
-            observed = machine._system_uuid(machine._firmware())
+            observed, _ = machine._parse_firmware(machine._firmware())
         except (EvidenceError, OSError, AttributeError):
             self.skipTest("No supported local SMBIOS system UUID")
         # This only tests stable native reads. The expected trial UUID must come from the deployment.

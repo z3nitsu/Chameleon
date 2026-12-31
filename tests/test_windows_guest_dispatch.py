@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon import windows_guest_dispatch as dispatch
+from chameleon.windows_boot_assignment import encode_assignment
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.windows_guest_account import account_receipt
 from chameleon.windows_guest_preflight import preflight_receipt
@@ -30,7 +31,8 @@ class GuestDispatchTests(unittest.TestCase):
         self.events = []
         self.enterContext(patch.object(dispatch, "sys")).platform = "win32"
         self.computer = self.enterContext(patch.object(dispatch, "_computer", return_value="lab.EXAMPLE"))
-        self.machine = self.enterContext(patch.object(dispatch, "require_guest_machine"))
+        self.machine = self.enterContext(patch("chameleon.windows_boot_assignment.read_guest_assignment"))
+        self.machine.return_value = encode_assignment(replace(self.binding, prelaunch=None))
         self.enterContext(patch.object(dispatch, "current_account", side_effect=self.account))
         self.access = self.enterContext(patch.object(dispatch, "fixture_access", side_effect=self.fixture))
         self.create = self.enterContext(patch.object(dispatch, "_suspended_fixture", side_effect=self.suspended))
@@ -73,6 +75,7 @@ class GuestDispatchTests(unittest.TestCase):
         source = trial.control if condition == "control" else trial.changed
         invocation = json.loads(source.read_bytes())
         pin = self.preflight(binding)
+        self.machine.return_value = encode_assignment(replace(binding, prelaunch=None))
         result = dispatch.dispatch_observation(**(self.options | dict(binding=binding, preflight_sha256=pin)))
         expected = dispatch.DispatchRequest(
             experiment_id=run, plan_sha256=trial.study_plan[1], trial_sha256=trial.trial_sha256,
@@ -158,6 +161,15 @@ class GuestDispatchTests(unittest.TestCase):
         self.machine.side_effect = None
         self.binding.prelaunch[0].write_bytes(b"changed")
         self.reject_before_claim()
+
+    def test_foreign_firmware_binding_and_drift_block_dispatch(self):
+        wire = self.machine.return_value
+        self.machine.return_value = encode_assignment(replace(self.binding, include_registry_values=False, prelaunch=None))
+        self.reject_before_claim()
+        self.machine.side_effect = [wire, wire, b"foreign"]
+        with self.assertRaises(EvidenceError):
+            dispatch.dispatch_observation(**self.options)
+        self.child.run.assert_not_called()
 
     def test_claim_requires_literal_approval_without_retries(self):
         self.claim.side_effect = None

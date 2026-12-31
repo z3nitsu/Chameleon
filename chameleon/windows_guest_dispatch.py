@@ -9,9 +9,9 @@ from time import monotonic
 
 from .evidence_manifest import EvidenceError, _SHA256
 from .windows_account_token import current_account
+from .windows_boot_assignment import require_trial_assignment
 from .windows_export_frame import ExportBinding
 from .windows_fixture_access import fixture_access
-from .windows_guest_machine import require_guest_machine
 from .windows_guest_preflight import reproduce_preflight
 from .windows_guest_prelaunch import _computer
 from .windows_guest_process import _suspended_fixture
@@ -78,7 +78,7 @@ def dispatch_observation(
     sid = inputs["user_sid_sha256"]
 
     def recheck() -> None:
-        require_guest_machine(plan["lab"]["vm_uuid"])
+        require_trial_assignment(common, plan, include_registry_values=binding.include_registry_values)
         _require(computer_digest(study_computer(_computer())) == inputs["computer_sha256"])
         _require(binding.expected() == (common, plan, before) and monotonic() < limit)
 

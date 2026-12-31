@@ -342,6 +342,16 @@ chameleon windows verify-study-trial "$TRIALS" "${inputs[@]}" --trial-sha256 "$T
 
 Recheck an unclaimed copy with the same arguments and the independently retained digest. The trial digest binds the plan, assignment and staged inputs to a local `copy_sha256` covering the parent identity, directory and file metadata. Replacing the copy with an identical restore invalidates that pin. Preserve unexpected changes for investigation. This check cannot prove prior usage or verify the live provider, guest or collector. Neither command starts a VM or authorizes execution.
 
+#### Supply a Windows trial assignment after restore
+
+The baseline cannot contain its own final digest or a future copy's identity. Before snapshotting, provision the UUID, registry query choice and local input paths independently. Use [guest_binding_sha256](../chameleon/windows_observation_plan.py) with the nine reviewed study input digests and the initial-pair policy. The resulting settings digest must match `plan.lab.binding_sha256` after planning. Keep the immutable enrollment separate from the writable trial directory.
+
+For a prepared version 4 trial, [hold_boot_assignment](../chameleon/windows_boot_assignment.py) takes the initial `ExportBinding` without a prelaunch receipt. On an unprivileged Linux controller with `F_DUPFD_QUERY` support, it yields a read-only descriptor for a sealed memory file and its SHA-256. Keep the descriptor table private and the context open through provider retirement. The proposed [QEMU OEM string](https://www.qemu.org/docs/master/system/invocation.html) option references only the descriptor. It carries the canonical study, trial and copy pins, experiment ID and registry query choice. The assignment excludes file paths, credentials, application bytes and launch authority. Treat it as private.
+
+Inside the guest, [receive_guest_assignment](../chameleon/windows_boot_assignment.py) requires the provisioned settings, five local inputs, an empty private destination and explicit operator authorization. It checks a single SMBIOS type 11 string with a `Chameleon-v1:` prefix, unpadded URL-safe base64 and a SHA-256 checksum over canonical JSON. It reproduces the plan and trial against the staged inputs before writing `study.json`, then reopens it and checks the firmware again. The returned binding can be used for prelaunch checks. Preserve unexpected partial files.
+
+**Qualification pending.** These APIs do not start a provider. The current paused trial profile still rejects extra firmware arguments. A deployment needs independent checks of the inherited descriptor, exact provider arguments, firmware delivery and matching prelaunch evidence before guest dispatch. The output-only serial channel remains unchanged.
+
 #### Check the Windows trial account
 
 Run this read-only check in the disconnected guest as the dedicated standard user intended for the [observation fixture](../fixtures/README.md#windows-observation-control). Use the version 4 plan and digests held by the operator. The user needs read access to the reviewed files. Keep privileged Sysmon access separate. Never give the trial user write access to the staged inputs.
@@ -706,7 +716,7 @@ Supply the version 4 `ExportBinding` with the original prelaunch receipt path an
 
 The site supplies a synchronous `claim(request)` callback. Compare the experiment ID, condition and digests of the plan, trial, copy, application, invocation, prelaunch receipt and preflight review against independently retained values. Atomically consume the matching single-use approval in durable site storage before returning exactly `True`. Never retry a consumed or uncertain claim, even if process creation fails. Keep the approval path separate from the output-only export channel.
 
-The dispatcher checks the computer name and SMBIOS UUID, rechecks the assignment around approval and creates the selected process suspended. It finishes the fixture and registry access checks before allowing the child to run. Setup has a cooperative 60-second limit and the process wait is five seconds. Enforce a hard deadline outside the guest covering setup, callback, execution and cleanup.
+The dispatcher checks the computer name, SMBIOS UUID and [boot assignment](#supply-a-windows-trial-assignment-after-restore), rechecks the assignment around approval and creates the selected process suspended. It finishes the fixture and registry access checks before allowing the child to run. Setup has a cooperative 60-second limit and the process wait is five seconds. Enforce a hard deadline outside the guest covering setup, callback, execution and cleanup.
 
 Keep the result and site decision private. Success reports the PID, creation time as decimal Windows FILETIME ticks, condition, assignment pins and zero exit code. Both `live_verified` and `execution_allowed` remain false. A process created suspended can generate a start event even when it never runs. Preserve partial evidence on any failure. Verify the process observation, archive and cleanup independently. See the [guest trust boundaries](THREAT_MODEL.md#assets-and-trust-boundaries).
 

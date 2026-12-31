@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Cross-check the guest's firmware UUID. A matching UUID cannot authorize a trial."""
+"""Cross-check the guest's firmware UUID and read an optional, untrusted assignment."""
 
 import ctypes as c
 from ctypes import wintypes as win
+import re
 import sys
 from uuid import UUID
 
@@ -14,6 +15,7 @@ _RSMB = int.from_bytes(b"RSMB", "big")
 _MAX_BYTES = 1024 * 1024
 _MAX_RECORDS = 4096
 _MAX_UUID = (1 << 128) - 1
+_ASSIGNMENT = re.compile(rb"Chameleon-v1:[A-Za-z0-9_-]{1,8192}")
 
 
 def _require(condition: bool) -> None:
@@ -46,7 +48,7 @@ def _firmware() -> bytes:
     return buffer.raw
 
 
-def _system_uuid(raw: bytes) -> UUID:
+def _parse_firmware(raw: bytes, *, read_assignment: bool = False) -> tuple[UUID, bytes | None]:
     # Windows RawSMBIOSData has four version/method bytes and a little-endian table length.
     _require(type(raw) is bytes and 8 < len(raw) <= _MAX_BYTES)
     major, minor = raw[1:3]
@@ -54,6 +56,7 @@ def _system_uuid(raw: bytes) -> UUID:
     _require(int.from_bytes(raw[4:8], "little") == len(raw) - 8)
     offset = 8
     found = None
+    assignment = None
     handles = set()
     for _ in range(_MAX_RECORDS):
         _require(offset + 4 <= len(raw))
@@ -71,19 +74,38 @@ def _system_uuid(raw: bytes) -> UUID:
             _require(all(raw[offset + i] <= count for i in (4, 5, 6, 7, 25, 26)))
             found = UUID(bytes_le=raw[offset + 8:offset + 24])
             _require(0 < found.int < _MAX_UUID)
-        if kind == 127:
+        elif kind == 11 and read_assignment:
+            # The assignment occupies the entire OEM string set, without other vendors or strings.
+            _require(assignment is None and length == 5 and raw[offset + 4] == 1)
+            _require(_ASSIGNMENT.fullmatch(raw, strings, end) is not None)
+            assignment = raw[strings:end]
+        elif kind == 127:
             _require(length == 4 and strings == end and end + 2 == len(raw) and found is not None)
-            return found
+            return found, assignment
         offset = end + 2
     raise EvidenceError(_ERROR)
 
 
-def require_guest_machine(vm_uuid: str) -> None:
-    """Require the canonical deployment UUID and exactly one matching system record."""
+def _checked_machine(vm_uuid: str, *, read_assignment: bool) -> bytes | None:
     try:
         _require(type(vm_uuid) is str and len(vm_uuid) == 36)
         expected = UUID(vm_uuid)
         _require(str(expected) == vm_uuid and 0 < expected.int < _MAX_UUID)
-        _require(_system_uuid(_firmware()) == expected)
+        observed, assignment = _parse_firmware(_firmware(), read_assignment=read_assignment)
+        _require(observed == expected)
+        return assignment
     except (AttributeError, OSError, ValueError, TypeError, OverflowError, c.ArgumentError):
         raise EvidenceError(_ERROR) from None
+
+
+def require_guest_machine(vm_uuid: str) -> None:
+    """Require the canonical deployment UUID and exactly one matching system record."""
+    _checked_machine(vm_uuid, read_assignment=False)
+
+
+def read_guest_assignment(vm_uuid: str) -> bytes:
+    """Read the sole assignment from the same firmware sample as the enrolled UUID."""
+    assignment = _checked_machine(vm_uuid, read_assignment=True)
+    if assignment is None:
+        raise EvidenceError(_ERROR)
+    return assignment
