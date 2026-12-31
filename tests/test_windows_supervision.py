@@ -162,19 +162,27 @@ class WindowsSupervisionTests(unittest.TestCase):
             state=str(root / "state"), registry=root / "registry", controller_journal=root / "controller",
             observe=observe, budget=Budget(enrollment.run_id, monotonic() + 12),
         )
-        if mode in ("early", "wrong", "argv-qemu", "argv-swtpm", "after-sync"):
+        interrupted = mode in ("after-sync", "journal-change")
+        if mode in ("early", "wrong", "argv-qemu", "argv-swtpm") or interrupted:
             def read_arguments(*args):
                 raw = _read_generation_argv(*args)
-                if mode == "after-sync" and (journal / "after.json").is_file():
-                    return raw + b"unexpected\0"
+                decision = journal / "after.json"
+                if interrupted and decision.is_file():
+                    if mode == "after-sync":
+                        return raw + b"unexpected\0"
+                    replacement = root / "replacement"
+                    replacement.write_bytes(decision.read_bytes())
+                    replacement.chmod(0o600)
+                    replacement.replace(decision)
                 return raw
 
             self.enterContext(patch("chameleon.windows_supervision._read_generation_argv", read_arguments))
             with self.assertRaises(RecoveryRequired) as caught:
                 supervise_inspection(**arguments)
             expected = ["preflight"]
-            self.assertIsInstance(caught.exception.__cause__, ContainmentRejected)
-            if mode in ("early", "after-sync"):
+            if mode != "journal-change":
+                self.assertIsInstance(caught.exception.__cause__, ContainmentRejected)
+            if mode == "early" or interrupted:
                 expected.extend(["before", "after"])
             extra = ["before"] if mode.startswith("argv-") else ["retired"] if mode == "early" else []
             self.assertEqual(list(observations), expected + extra)
@@ -183,7 +191,7 @@ class WindowsSupervisionTests(unittest.TestCase):
             response.close()
             output, _ = controller.communicate(timeout=6)
             self.assertEqual(controller.returncode, 23)
-            self.assertEqual(list(json.loads(output)), expected[:-1] if mode == "after-sync" else expected)
+            self.assertEqual(list(json.loads(output)), expected[:-1] if interrupted else expected)
             return
         decisions = supervise_inspection(**arguments)
         output, _ = controller.communicate(timeout=10)
@@ -241,6 +249,9 @@ class WindowsSupervisionTests(unittest.TestCase):
 
     def test_changed_arguments_after_the_second_live_record_block_the_reply(self):
         self.exercise(True, mode="after-sync")
+
+    def test_replaced_decision_during_final_argument_check_blocks_the_reply(self):
+        self.exercise(True, mode="journal-change")
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")

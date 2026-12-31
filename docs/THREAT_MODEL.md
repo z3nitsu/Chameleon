@@ -511,6 +511,8 @@ The [external role checks](../chameleon/windows_supervisor_roles.py) pin the tar
 
 The live [command check](../chameleon/windows_supervisor_arguments.py) compares generation-bound process arguments with both the original guard intents and the independently enrolled deployment. It treats descriptor numbers as untrusted input and never follows paths from a command line. Processes can rewrite their own command lines. These samples cannot establish launch history, current descriptor contents, loaded libraries or effective hardware. Keep the guarded launch, external descriptor checks and QMP hardware checks in place.
 
+The [Linux supervisor](../chameleon/windows_supervisor_evidence.py) synchronizes a private process observation before each decision and checks both directories again before replying. Keep independent custody of site records and the two roles' decision digests. Historical verification requires four complete observations and checks their recorded task generations and counters against the other journals. It cannot authenticate the origin of the site's evidence, prove an uninterrupted observation window or replace an independent check of cleanup.
+
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
 ### Controller measurements

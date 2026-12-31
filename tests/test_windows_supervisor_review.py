@@ -43,7 +43,8 @@ class SupervisorReviewTests(unittest.TestCase):
             "inspection_policy_sha256": "d" * 64,
         }
 
-    def inputs(self, *, trial=None, controller_ticks=100, guard_boot=BOOT, pinned_claim=None, qemu_pid=82103, change=None):
+    def inputs(self, *, trial=None, controller_ticks=100, guard_boot=BOOT, pinned_claim=None, qemu_pid=82103,
+               change=None, observed=None):
         binding = self.binding.copy()
         if trial is not None:
             binding["trial_sha256"] = trial
@@ -72,7 +73,7 @@ class SupervisorReviewTests(unittest.TestCase):
                 "nonce": f"{index + 1:032x}", "qemu_pid": qemu_pid if live else None,
                 "swtpm_pid": 82102 if live else None,
             }
-            observations[stage] = sha256(stage.encode()).hexdigest()
+            observations[stage] = sha256(stage.encode()).hexdigest() if observed is None else observed[stage]
             record = {
                 "schema_version": 1, "kind": "windows-supervisor-evidence", "request": request,
                 "controller_start_ticks": controller_ticks, "boot_id": BOOT, "approved": True,

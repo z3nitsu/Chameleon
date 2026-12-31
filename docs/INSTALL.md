@@ -511,41 +511,35 @@ An external supervisor can supply these checks through [`SupervisorChecks`](../c
 
 Each message is one canonical ASCII JSON object followed by LF, at most 2048 bytes including LF. The controller requests `preflight`, `before` and `after` in order, then `retired`. Retirement can follow any preflight attempt, including refusal or partial startup. Requests bind the run, both claim digests, inspection policy, controller PID, live provider PIDs and a fresh nonce. The supervisor must independently check each request and durably retain its evidence before sending the corresponding decision. Save the controller's `checks.decisions` separately. It maps each completed stage to the digest of the decision bytes without LF. A supervisor failure or missing retirement decision requires independent cleanup and reconciliation.
 
-Run [`supervise_inspection`](../chameleon/windows_supervision.py) in a separate unprivileged process outside the controller's cgroup. Give it the opposite pipe ends, an empty private `0700` journal outside the controller journal, registry and state, and its own deadline covering the entire exchange. Use a trusted launcher to supply `SupervisorEnrollment` with the expected run ID, both claim digests, policy digest, controller PID, start ticks and boot UUID independently of the pipe. The two processes must see the same PID namespace. Keep the controller generation pinned through startup.
+Run [`supervise_linux_inspection`](../chameleon/windows_supervisor_evidence.py) in a separate unprivileged process outside the controller's cgroup. Give it the opposite pipe ends, two empty private `0700` directories for decisions and observations, and its own deadline covering the entire exchange. Keep both directories separate from each other and from the controller journal, registry and state. Use a trusted launcher to supply `SupervisorEnrollment` with the expected run ID, both claim digests, policy digest, controller PID, start ticks and boot UUID independently of the pipe. The two processes must see the same PID namespace. Keep the controller generation pinned through startup.
 
 Give the supervisor read-only access to the controller journal and the matching machine registry slot under the same unprivileged owner. The [live claim reader](../chameleon/windows_supervisor_claim.py) checks the enrolled digest of `claim.json` before using its machine UUID. It requires the exact `active.json` reservation and rejects a retirement record for this run. The controller retains both exclusive directory locks. The reader holds its own file descriptors and rechecks identities and bytes around observations and after recording each decision. It never opens the guest state.
 
 At both live checks the published guard intents must match the observed QEMU and swtpm process generations. An approved preflight followed by interrupted startup can leave no intents, just swtpm or both. A refused preflight must leave only the claim. The retirement observer still checks cleanup if publication failed. Pending files, premature results or lost records prevent confirmation and require independent reconciliation.
 
-Supply a deployment-specific `observe(stage, qemu_pid, swtpm_pid, budget)` function. It must perform the independent checks above, preserve the original evidence outside both journals and return a Boolean and the SHA-256 of that evidence. Only the live stages supply provider PIDs. At retirement verify the whole scope even if no live request arrived. The supervisor also checks direct parentage, holds provider pidfds across both observations and requires those processes to have exited before acknowledging retirement. A positive retirement decision alone says nothing about the inspection outcome.
+Supply a deployment-specific `observe_site(stage, qemu_pid, swtpm_pid, budget)` function. It must perform the independent site checks above, preserve original site evidence outside all three journals and return a Boolean and the SHA-256 of that evidence. Only the live stages supply provider PIDs. Before returning approval for the first live stage, wait for channel negotiation and verify the descriptor inventories and reciprocal peers. At retirement verify the whole scope even if no live request arrived. The supervisor also checks direct parentage, holds provider pidfds across both observations and requires those processes to have exited before acknowledging retirement. A positive retirement decision alone says nothing about the inspection outcome.
 
-Use [`open_supervisor_scope`](../chameleon/windows_supervisor_scope.py) to independently sample the workload. Keep its context open across the entire call to `supervise_inspection`. The supervisor and controller need distinct cgroup v2 domains under the same unprivileged account. Both need a full hierarchy at `/sys/fs/cgroup` and the same PID, time and cgroup namespaces. Separate mount namespaces can expose that hierarchy under different mount IDs. The supervisor uses the controller's mount ID when checking the enrolled scope digest.
+The Linux supervisor uses [`open_supervisor_scope`](../chameleon/windows_supervisor_scope.py) to independently sample the workload. The supervisor and controller need distinct cgroup v2 domains under the same unprivileged account. Both need a full hierarchy at `/sys/fs/cgroup` and the same PID, time and cgroup namespaces. Separate mount namespaces can expose that hierarchy under different mount IDs. The supervisor uses the controller's mount ID when checking the enrolled scope digest.
 
 For process checks, [`open_supervisor_roles`](../chameleon/windows_supervisor_roles.py) includes that workload sample. Keep the supervisor outside the target network namespace. Run it with the same primary and supplementary groups as the controller. Supply the independently reviewed `WindowsProviderPins`. The supervisor needs read access to the selected process and task metadata under the deployed profiles, including permission to compare thread descriptor tables. Check access before consuming a restore. A denied read blocks approval.
 
 Use a single-threaded controller with no new privileges, no tracer, no effective, permitted, ambient or inheritable capabilities and the unfiltered recovery scope. The two providers require seccomp filtering and their own enforcing profiles. The observer keeps their original task directories open between live observations and checks both mapped executables against the pinned files. Confirm negotiation before sampling provider roles.
 
 ```python
-from chameleon.windows_supervisor_arguments import SupervisorCommands
-from chameleon.windows_supervisor_roles import open_supervisor_roles
+from chameleon.windows_supervisor_evidence import supervise_linux_inspection
 
-with open_supervisor_roles(enrollment, policy, provider_pins, budget) as roles:
-    commands = SupervisorCommands(deployment_path, deployment_sha256, roles.provider)
-
-    def observe(stage, qemu_pid, swtpm_pid, phase_budget):
-        if stage == "before":
-            require_negotiated_channels(qemu_pid, swtpm_pid, phase_budget)
-        sample = roles.observe(stage, qemu_pid, swtpm_pid, phase_budget)
-        return check_and_retain_site_evidence(stage, qemu_pid, swtpm_pid, sample, phase_budget)
-
-    sent = supervise_inspection(
-        enrollment=enrollment, observe=observe, commands=commands, budget=budget, **supervisor_inputs,
-    )
+supervisor_decisions, observation_digests = supervise_linux_inspection(
+    requests=request_reader, replies=decision_writer, enrollment=enrollment,
+    policy=policy, provider_pins=provider_pins, deployment=deployment_path,
+    deployment_sha256=deployment_sha256, state=str(state), registry=registry,
+    journal=supervisor_journal, controller_journal=controller_journal,
+    observation_journal=observation_journal, observe_site=observe_site, budget=budget,
+)
 ```
 
 Use the same independently pinned deployment receipt as the launcher. [`SupervisorCommands`](../chameleon/windows_supervisor_arguments.py) matches the deployment, machine UUID and provider inventory to the claim at preflight. For each approved live observation it reconstructs both argument vectors using only the seven variable descriptor numbers from the observed commands. It requires exact executable paths, the paused disk-only machine, disabled networking, locked TPM state and distinct slots. The supervisor checks the mapped images and command bytes before recording approval and again before replying. Verify the objects behind those slots separately. The low-level exchange without `commands` compares the argument digests to the two guard records only and cannot verify the deployment's command policy.
 
-The deployment supplies `require_negotiated_channels`, `check_and_retain_site_evidence` and the pipe, journal, registry and state arguments in `supervisor_inputs`. Keep samples private. They include thread IDs and start ticks for each role. The `workload` field carries both roster reads, memory limit reads, counters and observer namespace identities. The observer checks a controller-only leaf at preflight and retirement, and the controller plus the same two providers at both live checks. It rejects an unlimited leaf, extra processes, descendants, counter rollback and any new local memory event. A failed sample requires independent reconciliation. Keep emergency cleanup available even when sampling fails.
+Keep the two returned maps and the site's own digests separately. Each stage observation binds the site digest and verdict to the process sample before the decision is published. A refused live stage can lack a process sample. Samples are private and include thread IDs and start ticks for each role. The `workload` field carries both roster reads, memory limit reads, counters and observer namespace identities. The observer checks a controller-only leaf at preflight and retirement, and the controller plus the same two providers at both live checks. It rejects an unlimited leaf, extra processes, descendants, counter rollback and any new local memory event. A failed sample requires independent reconciliation. Keep emergency cleanup available even when sampling fails.
 
 Each decision links to a synchronized supervisor record named for its stage. That record includes the exact request, process generations, observation digest and previous decision digest. The supervisor can record a decision before a failed send, and a successful write can precede a controller failure. Confirm delivery by comparing the sent decision digests with those retained by the controller. On an interrupted exchange preserve both journals and reconcile the deployment independently. The protocol does not install containment policy, implement the site's evidence collector or perform emergency cleanup.
 
@@ -656,9 +650,10 @@ The reader requires exactly four private records. It rejects an active writer, i
 
 For a completed version 4 inspection with a [separate supervisor](#coordinate-a-paused-windows-inspection), keep the launcher's original enrollment, the controller's confirmed result and each role's decision map in independent custody. Use the same PID and time namespaces for both processes so their provider identities are comparable. Recompute each observation digest from the original evidence retained by the observer. All three maps must contain exactly `preflight`, `before`, `after` and `retired`.
 
-Run the [combined reader](../chameleon/windows_supervisor_review.py) as the unprivileged owner of both closed journals. The example uses the enrollment supplied at launch and the pins from the deployment, snapshot and provider checks.
+Run the [combined reader](../chameleon/windows_supervisor_review.py) as the unprivileged owner of the closed journals. Supply the original policy, enrollment and pins from the deployment, snapshot and provider checks. For Linux supervision, recompute `site_digests` from the four independently retained site records and supply the separate observation directory.
 
 ```python
+from chameleon.windows_supervisor_evidence import LinuxObservations
 from chameleon.windows_supervisor_review import verify_supervised_inspection
 
 receipt = verify_supervised_inspection(
@@ -667,8 +662,11 @@ receipt = verify_supervised_inspection(
     snapshot_sha256=snapshot_sha256, provider_sha256=provider_sha256,
     result_sha256=controller_result["result_sha256"], enrollment=enrollment,
     sent=supervisor_decisions, received=controller_decisions, observations=observation_digests,
+    linux=LinuxObservations(str(observation_journal), policy, site_digests),
 )
 ```
+
+Require `linux_observations_verified: true` for Linux samples. The reader checks each site digest, the exact controller and provider generations, stable thread rosters, counter chronology and the enrolled memory limit. It rejects new local memory events. Older low-level exchanges can omit `linux` for decision reconciliation only. A successful review cannot establish current isolation or authorize execution.
 
 Supply `trial_sha256` as well for a prepared trial. The reader checks the claim, boot and process generations, four distinct requests and the complete chain of approvals against both decision maps. A refusal followed by successful cleanup still fails this check. Retain `terminal_decision_sha256` alongside `result_sha256`. The two identify the reconciled records. Verify the substance of each observation and current shutdown separately before considering retirement.
 

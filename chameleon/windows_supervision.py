@@ -134,6 +134,7 @@ def _check_commands(
 def supervise_inspection(
     *, requests: int, replies: int, enrollment: SupervisorEnrollment, journal: Path, state: str, registry: Path,
     controller_journal: Path, observe: Observer, budget: Budget, commands: SupervisorCommands | None = None,
+    observation_journal: InspectionJournal | None = None,
 ) -> dict[str, str]:
     """Return digests of sent decisions, including refusals. Never start or signal a process.
 
@@ -142,6 +143,7 @@ def supervise_inspection(
     """
     _require(type(enrollment) is SupervisorEnrollment and callable(observe))
     _require(commands is None or type(commands) is SupervisorCommands)
+    _require(observation_journal is None or type(observation_journal) is InspectionJournal)
     _check_budget(budget)
     _require(budget.run_id == enrollment.run_id and os.getpid() != enrollment.controller_pid)
     location, controller_log = _path(str(journal)), _path(str(controller_journal))
@@ -184,8 +186,8 @@ def supervise_inspection(
                 if stage in ("before", "after"):
                     _require(tuple(item.pid for item in providers) == (qemu, tpm))
                 controller.check(proc)
-                log.check()
                 if not final:
+                    log.check()
                     claim.check()
                     for item in providers:
                         item.check(proc, parent=controller.pid)
@@ -200,6 +202,7 @@ def supervise_inspection(
                 # Always give the observer a chance to check cleanup, even after a failed publication.
                 if final and expected == "before":
                     claim.pin_intents(None)
+                log.check()
                 claim.check()
                 if approved:
                     if stage in ("before", "after"):
@@ -215,13 +218,18 @@ def supervise_inspection(
                     "approved": approved, "observation_sha256": digest, "previous_decision_sha256": previous,
                 }, budget)
                 reply = _decision(sha256(raw).hexdigest(), approved, log.digests[name])
-                claim.check()
-                controller.check(proc)
                 if approved and not final:
                     if stage in ("before", "after"):
                         _check_commands(providers, claim.arguments, commands, plan, budget)
                     for item in providers:
                         item.check(proc, parent=controller.pid)
+                claim.check()
+                controller.check(proc)
+                log.check()
+                if observation_journal is not None:
+                    observation_journal.check()
+                    _require(observation_journal.digests.keys() == log.digests.keys())
+                    _require(observation_journal.digests[name] == digest)
                 channel.send(reply, budget)
                 previous = decisions[stage] = sha256(reply).hexdigest()
                 if final:
