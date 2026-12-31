@@ -13,6 +13,7 @@ from .windows_deployment import read_deployment
 from .windows_installer import RestoredProfile
 from .windows_paused_inspection import _inspection_children
 from .windows_provider import PinnedWindowsProvider, WindowsProviderPins
+from .windows_trial_hardware import TrialProfile
 
 
 _SLOT = re.compile(rb"(?:,fd=|,clientfd=|=/proc/self/fd/)([1-9][0-9]{0,9})(?=[,\x00])")
@@ -69,6 +70,32 @@ def provider_arguments(plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm
     """Check the complete layout before returning the guard argument digests."""
     provider_layout(plan, pins, qemu, swtpm)
     return intent_digests(qemu, swtpm)
+
+
+@dataclass(frozen=True, slots=True)
+class TrialProviderLayout:
+    """Launch slots for one paused trial, before QEMU duplicates the writer."""
+
+    profile: TrialProfile
+    state_fd: int
+    control_fd: int
+
+
+def trial_provider_layout(plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm: bytes) -> TrialProviderLayout:
+    """Verify the entire trial command pair without admitting it to the disk-only guard."""
+    _arguments(qemu)
+    base, marker, suffix = qemu.partition(b"\0-add-fd\0")
+    _require(bool(marker))
+    layout = provider_layout(plan, pins, base + b"\0", swtpm)
+    try:
+        writer, = map(int, _SLOT.findall(suffix))
+        _require(writer not in (layout.state_fd, layout.control_fd))
+        profile = TrialProfile(layout.profile, writer)
+        expected = b"".join(word.encode("ascii") + b"\0" for word in (pins.qemu[0], *profile.qemu_arguments()))
+        _require(qemu == expected)
+    except ValueError as exc:
+        raise ContainmentRejected(_ERROR) from exc
+    return TrialProviderLayout(profile, layout.state_fd, layout.control_fd)
 
 
 @dataclass(frozen=True, slots=True)

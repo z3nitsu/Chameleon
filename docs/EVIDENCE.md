@@ -837,6 +837,29 @@ recheck_export_writer(
 
 Perform this check before starting the receiver thread. Supply only the digest from the verified observer record. An error blocks the trial. Preserve the reader and any early bytes. The function never releases the provider. Independently verify provider arguments, hardware and isolation before any release. The site owns the final `retired` role check and cleanup even on error. The descriptor tests use inert Linux processes. Live Windows transport remains unqualified.
 
+#### Inspect the paused Windows trial port
+
+The [trial profile](../chameleon/windows_trial_hardware.py) adds one output-only COM1 device to a disconnected restore. Setup and disk-only inspection continue to reject this device. Before inspection, independently verify the deployment, the controller's exclusive QMP peer, both provider identities and the [writer handoff](#independently-check-the-export-pipe). The provider that owns the two writers must also own the monitor peer.
+
+Use [trial_provider_layout](../chameleon/windows_supervisor_arguments.py) with both complete, NUL-terminated process command lines. It checks the executable paths and all arguments against the deployment and enrolled provider pins. The extra launch descriptor must be unique across both commands. The only allowed backend appends to a preopened descriptor with no input path.
+
+```python
+from chameleon.qemu_monitor import open_trial_monitor
+from chameleon.windows_supervisor_arguments import trial_provider_layout
+
+layout = trial_provider_layout(plan, pins, qemu_cmdline, swtpm_cmdline)
+with open_trial_monitor(
+    verified_channel, profile=layout.profile, handoff=handoff,
+    observed_sha256=confirmed_observer_digest, expected_version=enrolled_version,
+    budget=trial_budget, operator_authorized=operator_authorized,
+) as monitor:
+    monitor.request_quit(trial_budget)
+```
+
+The monitor checks the quiet pipe before and after the paused inventory. It verifies the COM1 port, interrupt, character backend and descriptor set. The reported source must match one of the two observed writer slots, which can differ from the launch number. Any mismatch blocks inspection. Preserve the reader and any bytes on failure.
+
+This diagnostic permits status and paused quit only. Verify provider exit, pipe EOF and retirement separately. Scripted QMP replies and an inert Linux writer exercise the contract. Live provider behavior and guest throughput remain unqualified.
+
 #### Retain both exports on one open pipe
 
 When one provider owns the writer for the lifetime of the guest, use [receive_guest_session](../chameleon/windows_export_session.py) on a dedicated receiver thread. Use the same Linux descriptor controls as for a [single export](#retain-a-guest-export-on-linux), a fresh directory with space for both recordings and extractions (about 258 MiB plus overhead), and an initial binding with `prelaunch=None`. Keep the writer open between the two exports. No other console traffic is allowed.

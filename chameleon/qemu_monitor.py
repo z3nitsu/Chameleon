@@ -17,7 +17,9 @@ from .config import ConfigurationError, decode_json_object
 from .controller import Budget, RunCancelled
 
 if TYPE_CHECKING:
+    from .windows_export_writer import ExportWriter
     from .windows_installer import InstallerProfile, RestoredProfile
+    from .windows_trial_hardware import TrialProfile
 
 
 _MAX_RECORD_BYTES = 16 * 1024
@@ -55,6 +57,8 @@ class _Command(StrEnum):
     QUERY_CPUS_FAST = "query-cpus-fast"
     QUERY_MEMORY = "query-memory-size-summary"
     QUERY_RX_FILTER = "query-rx-filter"
+    QUERY_FDSETS = "query-fdsets"
+    QOM_GET = "qom-get"
     CONTINUE = "cont"
     QUIT = "quit"
 
@@ -135,7 +139,7 @@ class _QmpMonitor:
         self._received = bytearray()
         self._request_id = 0
         self._guarded_start = False
-        self._windows: InstallerProfile | RestoredProfile | None = None
+        self._windows: InstallerProfile | RestoredProfile | TrialProfile | None = None
         self._event_seen = False
         self._start_invalidated = False
 
@@ -227,7 +231,7 @@ class _QmpMonitor:
             return
         raise QmpMonitorError("Pending QMP traffic or disconnect before first guest start")
 
-    def _request(self, command: _Command, budget: Budget) -> object:
+    def _request(self, command: _Command, budget: Budget, *, uart_property: str | None = None) -> object:
         if type(command) is not _Command or self._request_id == _MAX_INTEGER:
             raise QmpMonitorError("QMP command or request sequence is outside the reviewed profile")
         events = 0
@@ -243,7 +247,15 @@ class _QmpMonitor:
         elif command is _Command.QUIT and self._windows is not None and not self._start_invalidated:
             self._require_quiet_prelaunch()
         self._request_id += 1
-        request = {"execute": command.value, "id": self._request_id}
+        request: dict[str, object] = {"execute": command.value, "id": self._request_id}
+        if command is _Command.QOM_GET:
+            from .windows_trial_hardware import UART_PROPERTIES
+
+            if type(uart_property) is not str or uart_property not in UART_PROPERTIES:
+                raise QmpMonitorError("Unsupported Windows serial property")
+            request["arguments"] = {"path": "/machine/peripheral/serial0", "property": uart_property}
+        elif uart_property is not None:
+            raise QmpMonitorError("Unexpected QMP command arguments")
         self._write(json.dumps(request, separators=(",", ":")).encode("ascii") + b"\r\n", budget)
         while True:
             reply = self._read(budget)
@@ -370,10 +382,41 @@ class _QmpMonitor:
         """Bind this stream to one disconnected restore with no optical drives."""
         self._require_windows(profile, budget, restored=True)
 
+    def _inspect_trial(
+        self, profile: "TrialProfile", handoff: "ExportWriter", observed_sha256: str, budget: Budget,
+    ) -> None:
+        from .windows_export_writer import ExportWriter, recheck_export_writer
+        from .windows_installer import INSTALLER_QUERIES
+        from .windows_trial_hardware import TrialProfile, UART_PROPERTIES
+
+        with self._operation(budget):
+            if self._guarded_start or self._event_seen or self._start_invalidated:
+                raise QmpMonitorError("Expected a fresh Windows trial monitor")
+            if type(profile) is not TrialProfile or type(handoff) is not ExportWriter:
+                raise QmpMonitorError("Unexpected Windows trial profile or handoff")
+            self._windows = profile
+            recheck_export_writer(handoff, observed_sha256=observed_sha256, budget=budget, operator_authorized=True)
+            self._status(budget)
+            replies = {name: self._request(_Command(name), budget) for name in INSTALLER_QUERIES}
+            replies["query-fdsets"] = self._request(_Command.QUERY_FDSETS, budget)
+            replies["qom-get"] = {
+                name: self._request(_Command.QOM_GET, budget, uart_property=name) for name in UART_PROPERTIES
+            }
+            profile.check_inventory(replies, writer_slots=handoff.writer_slots)
+            self._status(budget)
+            recheck_export_writer(handoff, observed_sha256=observed_sha256, budget=budget, operator_authorized=True)
+            budget.check()
+            self._require_quiet_prelaunch()
+            self._guarded_start = True
+
     def resume_paused(self, budget: Budget, *, before_continue: Callable[[], bool | None] | None = None) -> None:
         """Recheck guarded guests immediately before the one permitted first start."""
         with self._operation(budget):
             if self._windows is not None:
+                from .windows_installer import InstallerProfile, RestoredProfile
+
+                if type(self._windows) not in (InstallerProfile, RestoredProfile):
+                    raise QmpMonitorError("Windows trial inspection cannot start a guest")
                 if not callable(before_continue):
                     raise QmpMonitorError("Windows first start requires a host preflight callback")
                 self._check_windows(self._windows, budget)
@@ -464,4 +507,21 @@ def open_restored_monitor(
         channel, expected_version=expected_version, budget=budget, operator_authorized=operator_authorized,
     ) as monitor:
         monitor.require_windows_restore(profile, budget)
+        yield monitor
+
+
+@contextmanager
+def open_trial_monitor(
+    channel: socket.socket, *, profile: "TrialProfile", handoff: "ExportWriter", observed_sha256: str,
+    expected_version: tuple[int, int, int], budget: Budget, operator_authorized: bool,
+) -> Iterator[_QmpMonitor]:
+    """Inspect an independently verified trial provider. Only status and paused quit are available.
+
+    The caller must match the QMP peer to the observed writer process, verify
+    both provider commands and supply the independent handoff digest.
+    """
+    with open_qmp_monitor(
+        channel, expected_version=expected_version, budget=budget, operator_authorized=operator_authorized,
+    ) as monitor:
+        monitor._inspect_trial(profile, handoff, observed_sha256, budget)
         yield monitor

@@ -74,6 +74,7 @@ jobs:
           test_windows_trace test_windows_trace_cli test_windows_bundle test_windows_comparison test_evidence
           test_windows_inputs test_windows_deployment test_windows_installer test_windows_installer_files test_windows_installer_monitor
           test_windows_restored_monitor test_windows_prepare test_windows_snapshot test_windows_sysmon
+          test_windows_trial_hardware test_windows_trial_monitor
           test_windows_event_reader test_windows_evtx test_windows_registry_values test_windows_application test_windows_application_cli
           test_windows_application_link test_windows_process_lookup test_windows_source_link test_windows_inbound test_windows_invocation
           test_windows_observation_review test_windows_observation_study test_windows_comparison_identity test_windows_guest_capture
@@ -118,6 +119,7 @@ jobs:
           test_windows_service_status test_windows_channel_status test_windows_collector_process test_windows_locked_input
           test_windows_observation_plan test_windows_study_trial
           test_windows_inspection_diagnosis test_windows_provider
+          test_windows_trial_hardware test_windows_trial_monitor
           test_windows_inbound test_windows_sysmon test_windows_comparison
           test_windows_registry_values test_windows_event_reader test_windows_evtx
       - name: Verify paused Windows restores and journals with scripted children
@@ -135,7 +137,7 @@ jobs:
             test_windows_controller_image test_windows_supervisor_peers test_windows_supervisor_sockets \
             test_windows_supervisor_arguments test_windows_supervisor_retention test_windows_supervised_evidence \
             test_windows_supervised_cli test_windows_export_receiver test_windows_export_session test_windows_export_writer \
-            test_windows_export_observer \
+            test_windows_export_observer test_windows_trial_monitor.TrialWriterMonitorTests \
             test_windows_channel_binding.WindowsChannelBindingTests.test_storage_recheck_without_peer_diagnostics \
             test_windows_provider.WindowsProviderTests.test_second_open_of_the_same_inode_is_not_the_inherited_description \
             test_windows_provider.WindowsProviderTests.test_supervised_children_reject_same_inode_reopens_after_release
