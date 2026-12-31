@@ -701,6 +701,28 @@ This creates `trial.evtx` with the same storage and time limits as the prelaunch
 
 Retain both archives and the original receipt lines privately. Check `source_trace_sha256` against the binary file and `rendered_xml_sha256` against the [saved selection](#reproduce-a-windows-selection). Use the latter digest for `--trial-evtx`. Review the process identity, registry views and any registry value names before constructing the archive context. The export leaves those choices to the operator and creates no experiment bundle.
 
+#### Transfer a Windows archive over an output-only channel
+
+For a guest collector integration, pass `export_sink=writer` to [compare_guest_prelaunch](../chameleon/windows_guest_prelaunch.py) when creating a new prelaunch or trial export. The callable accepts bytes and returns the number written. Provision one private binary stream per export. Use a supervisor deadline that also covers blocking I/O. The CLI keeps its usual single JSON line and never writes the archive to the terminal.
+
+Each [frame](../chameleon/windows_export_channel.py) starts with ASCII `CHMEVT1` followed by LF and a four-byte unsigned big-endian archive length. The original EVTX (up to 64 MiB) follows, then the canonical receipt with one final LF (up to 64 KiB). The last 32 bytes are the binary SHA-256 digest of everything before them. The sender withholds this trailer until its final file and service checks pass. Close the stream after one frame even on failure. Keep the original files and any partial output.
+
+On the controller, use independently prepared inputs. Set `prelaunch=None` for the first frame. For the trial, supply the retained prelaunch receipt path and its independently recorded SHA-256. Use the same registry query policy on both sides.
+
+```python
+from chameleon.windows_export_frame import ExportBinding, inspect_frame
+
+binding = ExportBinding(
+    trial=prepared_trial, copy_sha256=verified_copy_digest,
+    prelaunch=prelaunch, include_registry_values=False,
+)
+size, archive_digest, receipt_line = inspect_frame(
+    held_recording, binding=binding, check=budget.check,
+)
+```
+
+Use a stable, exclusively held binary recording at offset zero. The reader checks the transfer and its trial association without opening Event Log or taking filenames from the guest. Independently verify the sender result, file pins, event selection and containment. A guest can fabricate a consistent frame. A timeout during the last write can leave a complete frame with an unknown sender outcome. This interface alone neither attaches a guest device nor qualifies a live deployment.
+
 #### Compare a guest capture after a trial
 
 After a separately authorized trial, preserve the original binary EVTX and prepare its [archive context](#bind-a-trial-to-a-prelaunch-archive) with the original `prelaunch` object. Use the same trial, service, computer and registry choices. Supply the binary archive digest in `$AfterDigest`. The following command reads the local channel again and writes no evidence.

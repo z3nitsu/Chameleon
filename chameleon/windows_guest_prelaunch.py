@@ -12,6 +12,7 @@ from .evidence_manifest import EvidenceError
 from .windows_channel_status import require_sysmon_channel
 from .windows_collector_process import CollectorInstance, observe_collector
 from .windows_event_reader import read_guest_sysmon_xml
+from .windows_export_channel import ExportSink, send, send_body
 from .windows_guest_capture import GuestCapture, TrialExport, capture_receipt, require_prelaunch_receipt
 from .windows_guest_export import export_sample
 from .windows_observation import study_computer
@@ -91,7 +92,7 @@ def compare_guest_prelaunch(
     *, trial: StudyTrialPin, copy_sha256: str, archive: tuple[Path, str] | None, computer: str,
     operator_authorized: bool, include_registry_values: bool = False,
     running_collector: tuple[str, Path] | None = None, capture: GuestCapture | TrialExport | None = None,
-    export_directory: Path | None = None,
+    export_directory: Path | None = None, export_sink: ExportSink | None = None,
 ) -> dict:
     """Bracket archive checks and optional exports with the same trial and service observations."""
     if operator_authorized is not True or type(include_registry_values) is not bool:
@@ -102,6 +103,10 @@ def compare_guest_prelaunch(
         export_directory is not None and (running_collector is None or capture is not None)
     ):
         raise EvidenceError("Choose a pinned archive or a new Windows prelaunch export with a running collector")
+    if export_sink is not None and (
+        not callable(export_sink) or (export_directory is None and type(capture) is not TrialExport)
+    ):
+        raise EvidenceError("An output channel requires a new Windows guest export")
     if type(trial) is not StudyTrialPin:
         raise EvidenceError("A pinned Windows study trial is required")
     deadline = monotonic() + 90
@@ -182,5 +187,11 @@ def compare_guest_prelaunch(
         if instance is not None:
             _check_service_start(raw, computer, digest, saved["profile_at_end"]["service_sequence"], instance, observed_ns)
             require_sysmon_channel(operator_authorized=operator_authorized)
+        if export_sink is not None:
+            trailer = send_body(export_sink, exported[0], result, deadline)
+    # A failed final archive, directory or collector check leaves an incomplete frame.
     _check_deadline(deadline)
+    if export_sink is not None:
+        send(export_sink, trailer, deadline)
+        _check_deadline(deadline)
     return result
