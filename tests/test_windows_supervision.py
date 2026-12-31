@@ -19,56 +19,96 @@ from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import read_host_boot_id
 from chameleon.qemu_runtime import _start_ticks
 from chameleon.windows_supervision import SupervisorEnrollment, supervise_inspection
+from test_windows_deployment import VM_UUID
 
 
-_CONTROLLER = """
-from contextlib import ExitStack
-from dataclasses import replace
-import json, os, subprocess, sys
-from time import monotonic
-sys.path.insert(0, sys.argv[3])
-from test_windows_exec_guard import plan_for
-from chameleon.controller import Budget, ContainmentRejected
-from chameleon.windows_supervisor_pipe import SupervisorChecks
+def _write(path, record):
+    raw = canonical_json(record)
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    return sha256(raw).hexdigest()
 
-requests, replies = map(int, sys.argv[1:3])
-for fd in (requests, replies):
-    os.set_inheritable(fd, False)
-checks = SupervisorChecks(requests=requests, replies=replies)
-plan = replace(plan_for(range(30, 39)), inspection_policy_sha256="b" * 64)
-budget = Budget(plan.run_id, monotonic() + 10)
-if checks.preflight(plan, budget):
-    with ExitStack() as stack:
-        pids = []
-        for _ in range(2):
-            child = subprocess.Popen([sys.executable, "-I", "-c", "import select; select.select([0], [], [], 15)"],
-                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
-            stack.callback(child.wait, timeout=10)
-            stack.callback(child.stdin.close)
-            pids.append(child.pid)
-        for _ in range(2):
-            if not checks.verify_live(plan, *pids, budget):
-                raise RuntimeError("live observation refused")
-        if sys.argv[4] == "early":
-            # The peer must withhold retirement even if its observer approves.
-            try:
-                checks.verify_retired(plan, budget)
-            except ContainmentRejected:
-                sys.exit(23)
-            sys.exit(24)
-if not checks.verify_retired(plan, budget):
-    raise RuntimeError("retirement refused")
-print(json.dumps(checks.decisions))
-"""
+
+def _claims(root, run_id):
+    for path in ("state", "controller", "registry", f"registry/{VM_UUID}"):
+        (root / path).mkdir(mode=0o700)
+    state = (root / "state").stat()
+    pins = dict(run_id=run_id, vm_uuid=VM_UUID, deployment_sha256="d" * 64, snapshot_sha256="f" * 64)
+    claim = _write(root / "registry" / VM_UUID / "active.json", {
+        **pins, "kind": "windows-restore-claim", "schema_version": 1, "device": state.st_dev, "inode": state.st_ino,
+    })
+    record = _write(root / "controller" / "claim.json", {
+        **pins, "kind": "windows-paused-claim", "schema_version": 4, "claim_sha256": claim,
+        "provider_kind": "supervised", "qemu_version": [10, 2, 0], "provider_sha256": "c" * 64,
+        "inspection_policy_sha256": "b" * 64,
+    })
+    return claim, record
+
+
+def _intent(root, plan, role, pid, *, mismatch=False):
+    ticks = _start_ticks(Path(f"/proc/{pid}/stat").read_bytes(), pid)
+    _write(root / "controller" / f"{role}.json", {
+        "schema_version": 1, "kind": "windows-guard-intent", "role": role, "run_id": plan.run_id,
+        "claim_sha256": plan.claim_sha256, "boot_id": read_host_boot_id(), "pid": pid,
+        "start_ticks": ticks + int(mismatch), "arguments_sha256": sha256(role.encode()).hexdigest(),
+    })
+
+
+def _controller():
+    import fcntl
+    from chameleon.windows_supervisor_pipe import SupervisorChecks
+    from test_windows_exec_guard import plan_for
+
+    requests, replies = map(int, sys.argv[1:3])
+    for fd in (requests, replies):
+        os.set_inheritable(fd, False)
+    mode, root, claim, record = sys.argv[4], Path(sys.argv[5]), sys.argv[6], sys.argv[7]
+    checks = SupervisorChecks(requests=requests, replies=replies)
+    plan = replace(plan_for(range(30, 39)), inspection_policy_sha256="b" * 64,
+                   claim_sha256=claim, claim_record_sha256=record)
+    budget = Budget(plan.run_id, monotonic() + 10)
+    with ExitStack() as locks:
+        for path in (root / "controller", root / "registry" / VM_UUID):
+            fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+            locks.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if checks.preflight(plan, budget):
+            with ExitStack() as stack:
+                pids = {}
+                for role in ("swtpm", "qemu"):
+                    child = subprocess.Popen(
+                        [sys.executable, "-I", "-c", "import select; select.select([0], [], [], 15)"],
+                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    )
+                    stack.callback(child.wait, timeout=10)
+                    stack.callback(child.stdin.close)
+                    pids[role] = child.pid
+                    _intent(root, plan, role, child.pid, mismatch=mode == "wrong" and role == "qemu")
+                    if mode == "partial":
+                        break
+                try:
+                    if mode != "partial":
+                        for _ in range(2):
+                            if not checks.verify_live(plan, pids["qemu"], pids["swtpm"], budget):
+                                raise RuntimeError("live observation refused")
+                    if mode == "early":
+                        checks.verify_retired(plan, budget)
+                        sys.exit(24)
+                except ContainmentRejected:
+                    print(json.dumps(checks.decisions))
+                    sys.exit(23)
+        if not checks.verify_retired(plan, budget):
+            raise RuntimeError("retirement refused")
+        print(json.dumps(checks.decisions))
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
 class WindowsSupervisionTests(unittest.TestCase):
-    def exercise(self, admit, *, early=False):
+    def exercise(self, admit, *, mode="normal"):
         root = Path(self.enterContext(TemporaryDirectory(prefix="private-supervision-"))).resolve()
         journal = root / "supervisor"
-        for directory in (journal, root / "controller", root / "state", root / "registry"):
-            directory.mkdir(mode=0o700)
+        journal.mkdir(mode=0o700)
+        claim, record = _claims(root, "guard-test")
         with ExitStack() as inherited:
             requests, outgoing = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
             self.addCleanup(os.close, requests)
@@ -77,8 +117,9 @@ class WindowsSupervisionTests(unittest.TestCase):
             response = self.enterContext(os.fdopen(replies, "wb", buffering=0))
             inherited.callback(os.close, incoming)
             controller = subprocess.Popen(
-                [sys.executable, "-B", "-c", _CONTROLLER, str(outgoing), str(incoming),
-                 str(Path(__file__).resolve().parent), "early" if early else "normal"],
+                [sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv[3]); "
+                 "from test_windows_supervision import _controller; _controller()", str(outgoing), str(incoming),
+                 str(Path(__file__).resolve().parent), mode, str(root), claim, record],
                 pass_fds=(outgoing, incoming),
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             )
@@ -87,7 +128,7 @@ class WindowsSupervisionTests(unittest.TestCase):
         self.addCleanup(controller.kill)
         pid = controller.pid
         ticks = _start_ticks(Path(f"/proc/{pid}/stat").read_bytes(), pid)
-        enrollment = SupervisorEnrollment("guard-test", "e" * 64, "a" * 64, "b" * 64, pid, ticks, read_host_boot_id())
+        enrollment = SupervisorEnrollment("guard-test", claim, record, "b" * 64, pid, ticks, read_host_boot_id())
         observations = {}
 
         def observe(stage, qemu_pid, swtpm_pid, budget):
@@ -96,8 +137,8 @@ class WindowsSupervisionTests(unittest.TestCase):
             self.assertNotIn(stage, observations)
             children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
             if stage in ("before", "after"):
-                self.assertEqual(children, [str(qemu_pid), str(swtpm_pid)])
-            elif early and stage == "retired":
+                self.assertEqual(children, [str(swtpm_pid), str(qemu_pid)])
+            elif mode == "early" and stage == "retired":
                 self.assertEqual(len(children), 2)
             else:
                 self.assertEqual((qemu_pid, swtpm_pid, children), (None, None, []))
@@ -112,22 +153,29 @@ class WindowsSupervisionTests(unittest.TestCase):
             state=str(root / "state"), registry=root / "registry", controller_journal=root / "controller",
             observe=observe, budget=Budget(enrollment.run_id, monotonic() + 12),
         )
-        if early:
+        if mode in ("early", "wrong"):
             with self.assertRaises(RecoveryRequired) as caught:
                 supervise_inspection(**arguments)
-            self.assertIsInstance(caught.exception.__cause__, ContainmentRejected)
-            self.assertIn("retired", observations)
-            self.assertTrue((journal / "after.json").is_file())
-            self.assertFalse((journal / "retired.json").exists())
+            expected = ["preflight"]
+            if mode == "early":
+                self.assertIsInstance(caught.exception.__cause__, ContainmentRejected)
+                expected.extend(["before", "after"])
+            self.assertEqual(list(observations), expected + (["retired"] if mode == "early" else []))
+            self.assertEqual({p.name for p in journal.iterdir()}, {f"{s}.json" for s in expected})
             # Close the response end so the controller unwinds both children.
             response.close()
-            self.assertEqual(controller.wait(timeout=6), 23)
+            output, _ = controller.communicate(timeout=6)
+            self.assertEqual(controller.returncode, 23)
+            self.assertEqual(list(json.loads(output)), expected)
             return
         decisions = supervise_inspection(**arguments)
         output, _ = controller.communicate(timeout=10)
         self.assertEqual(controller.returncode, 0)
         self.assertEqual(json.loads(output), decisions)
-        stages = ["preflight", "before", "after", "retired"] if admit else ["preflight", "retired"]
+        live = ["before", "after"] if admit and mode != "partial" else []
+        stages = ["preflight", *live, "retired"]
+        if mode == "partial":
+            self.assertEqual({p.name for p in (root / "controller").iterdir()}, {"claim.json", "swtpm.json"})
         self.assertEqual(list(observations), stages)
         self.assertEqual(set(decisions), set(stages))
         self.assertEqual({p.name for p in journal.iterdir()}, {f"{s}.json" for s in stages})
@@ -161,7 +209,13 @@ class WindowsSupervisionTests(unittest.TestCase):
         self.exercise(False)
 
     def test_observer_cannot_confirm_retirement_with_live_providers(self):
-        self.exercise(True, early=True)
+        self.exercise(True, mode="early")
+
+    def test_partial_startup_retires_with_only_swtpm_intent(self):
+        self.exercise(True, mode="partial")
+
+    def test_wrong_guard_generation_blocks_the_first_live_observation(self):
+        self.exercise(True, mode="wrong")
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
@@ -180,7 +234,8 @@ class SupervisorFailureTests(unittest.TestCase):
         self.addCleanup(self.controller.stdin.close)
         pid = self.controller.pid
         ticks = _start_ticks(Path(f"/proc/{pid}/stat").read_bytes(), pid)
-        self.enrollment = SupervisorEnrollment("check", "a" * 64, "b" * 64, "c" * 64, pid, ticks, read_host_boot_id())
+        claim, record = _claims(self.root, "check")
+        self.enrollment = SupervisorEnrollment("check", claim, record, "b" * 64, pid, ticks, read_host_boot_id())
         self.observe = Mock(return_value=(True, "f" * 64))
         self.requests, self.send = self.pipe()
         self.read, self.replies = self.pipe()
@@ -204,7 +259,7 @@ class SupervisorFailureTests(unittest.TestCase):
     def serve(self):
         return supervise_inspection(
             requests=self.requests, replies=self.replies, enrollment=self.enrollment, journal=self.journal,
-            registry=self.root / "registry", state=str(self.root / "restore"), controller_journal=self.root / "controller",
+            registry=self.root / "registry", state=str(self.root / "state"), controller_journal=self.root / "controller",
             budget=Budget("check", monotonic() + 4), observe=self.observe,
         )
 
@@ -237,6 +292,25 @@ class SupervisorFailureTests(unittest.TestCase):
             os.read(self.read, 1)
         self.assertFalse((self.journal / "preflight.json").exists())
 
+    def test_byte_identical_claim_replacement_during_observation_blocks_reply(self):
+        original = self.root / "controller" / "claim.json"
+        copy = self.root / "replacement"
+        copy.write_bytes(original.read_bytes())
+        copy.chmod(0o600)
+
+        def replace_claim(*args):
+            copy.replace(original)
+            return True, "a" * 64
+
+        self.observe.side_effect = replace_claim
+        os.write(self.send, self.request() + b"\n")
+        with self.assertRaises(RecoveryRequired):
+            self.serve()
+        self.observe.assert_called_once()
+        with self.assertRaises(BlockingIOError):
+            os.read(self.read, 1)
+        self.assertEqual(list(self.journal.iterdir()), [])
+
     def test_controller_exit_during_observation_blocks_acknowledgment(self):
         def lose_controller(*args):
             self.controller.stdin.close()
@@ -252,13 +326,27 @@ class SupervisorFailureTests(unittest.TestCase):
             os.read(self.read, 1)
 
     def test_unrelated_live_pid_cannot_be_a_provider(self):
-        sibling = subprocess.Popen(self.controller.args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
-        self.addCleanup(sibling.wait, timeout=4)
-        self.addCleanup(sibling.stdin.close)
+        from concurrent.futures import ThreadPoolExecutor
+        import select
+
+        pids = {}
+        for role in ("swtpm", "qemu"):
+            sibling = subprocess.Popen(self.controller.args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+            self.addCleanup(sibling.wait, timeout=4)
+            self.addCleanup(sibling.stdin.close)
+            pids[role] = sibling.pid
         os.write(self.send, self.request() + b"\n")
-        os.write(self.send, self.request("before", nonce="b" * 32, qemu_pid=sibling.pid, swtpm_pid=os.getpid()) + b"\n")
-        with self.assertRaises(RecoveryRequired):
-            self.serve()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            serving = pool.submit(self.serve)
+            self.assertTrue(select.select([self.read], [], [], 3)[0])
+            self.assertIs(json.loads(os.read(self.read, 2048))["approved"], True)
+            for role, pid in pids.items():
+                _intent(self.root, self.enrollment, role, pid)
+            live = self.request("before", nonce="b" * 32, qemu_pid=pids["qemu"], swtpm_pid=pids["swtpm"])
+            os.write(self.send, live + b"\n")
+            with self.assertRaises(RecoveryRequired) as caught:
+                serving.result(timeout=5)
+            self.assertIsInstance(caught.exception.__cause__, ContainmentRejected)
         self.observe.assert_called_once()
         self.assertEqual([f.name for f in self.journal.iterdir()], ["preflight.json"])
 

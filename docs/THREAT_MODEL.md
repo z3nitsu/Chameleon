@@ -503,6 +503,8 @@ The [Windows scope diagnostic](INSTALL.md#check-the-windows-inspection-scope) st
 
 [Inspection journal reconciliation](INSTALL.md#reconcile-both-inspection-journals) trusts the launcher to pin the controller generation, protect the two pipe ends for each role and preserve independently sourced decision digests. A file can outlive a failed send. A completed send can outlive a failed receiver. The journals alone cannot prove delivery or the origin of an observation. Review the original evidence separately. Historical agreement grants no permission to start a guest, release a reservation or reuse a restore.
 
+The live supervisor checks the controller's published claim, reservation and guard intents without taking the controller's locks. These reads establish agreement at the sample points. They cannot independently prove an earlier sync completed, continuous lock ownership, or the absence of other processes. Enforce role-specific file access outside the processes, keep the deployment lease through cleanup and verify the entire workload scope separately.
+
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
 ### Controller measurements

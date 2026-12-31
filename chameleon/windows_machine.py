@@ -32,6 +32,10 @@ def _present(directory: int, name: str) -> bool:
     return True
 
 
+def _retired_name(run_id: str) -> str:
+    return "retired-" + sha256(run_id.encode("ascii")).hexdigest() + ".json"
+
+
 @dataclass(frozen=True, slots=True)
 class MachineSlot:
     """One pre-provisioned directory per UUID. Its inode is never replaced."""
@@ -58,7 +62,7 @@ class MachineSlot:
         for entry in chain[-2:]:
             _require(entry.initial.st_uid == os.geteuid() and stat.S_IMODE(entry.initial.st_mode) == 0o700)
         _require(chain[-1].initial.st_dev == chain[-2].initial.st_dev)
-        slot = cls(chain, flags, "retired-" + sha256(run_id.encode("ascii")).hexdigest() + ".json")
+        slot = cls(chain, flags, _retired_name(run_id))
         # Hold an independent duplicate so replacing the descriptor with a
         # fresh open of the same inode cannot silently acquire a new lease.
         stack.callback(os.close, os.dup(slot.fd))

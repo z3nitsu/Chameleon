@@ -22,6 +22,7 @@ from .windows_inspection_journal import InspectionJournal
 from .windows_installer_files import _check_budget
 from .windows_restored_files import _validate_claim
 from .windows_snapshot import _path
+from .windows_supervisor_claim import ControllerClaim
 from .windows_supervisor_pipe import _Pipes, _decision, _digest, _require
 
 
@@ -121,7 +122,10 @@ def supervise_inspection(
     _check_budget(budget)
     _require(budget.run_id == enrollment.run_id and os.getpid() != enrollment.controller_pid)
     location, controller_log = _path(str(journal)), _path(str(controller_journal))
-    _require(not location.is_relative_to(controller_log) and not controller_log.is_relative_to(location))
+    slots, restore = _path(str(registry)), _path(state)
+    _require(not slots.is_relative_to(restore) and not restore.is_relative_to(slots))
+    for path in (location, slots, restore):
+        _require(not path.is_relative_to(controller_log) and not controller_log.is_relative_to(path))
     try:
         with ExitStack() as stack:
             proc = _open_directory(stack, "/proc")
@@ -137,6 +141,7 @@ def supervise_inspection(
             seen: set[str] = set()
             decisions: dict[str, str] = {}
             providers: tuple[_Process, ...] = ()
+            claim = None
             previous = None
             while True:
                 raw = channel.receive(budget)
@@ -144,13 +149,18 @@ def supervise_inspection(
                 stage = request["stage"]
                 final = stage == "retired"
                 qemu, tpm = request["qemu_pid"], request["swtpm_pid"]
+                if stage == "preflight":
+                    claim = ControllerClaim(stack, controller_log, slots, enrollment)
+                _require(claim is not None)
                 if stage == "before":
                     providers = tuple(_Process.hold(stack, proc, pid) for pid in (qemu, tpm))
+                    claim.pin_intents(tuple((item.pid, item.ticks) for item in providers))
                 if stage in ("before", "after"):
                     _require(tuple(item.pid for item in providers) == (qemu, tpm))
                 controller.check(proc)
                 log.check()
                 if not final:
+                    claim.check()
                     for item in providers:
                         item.check(proc, parent=controller.pid)
                 budget.check()
@@ -161,6 +171,10 @@ def supervise_inspection(
                 _require(type(approved) is bool)
                 _digest(digest)
                 controller.check(proc)
+                # Always give the observer a chance to check cleanup, even after a failed publication.
+                if final and expected == "before":
+                    claim.pin_intents(None)
+                claim.check()
                 if approved:
                     for item in providers:
                         item.check(proc, parent=controller.pid, exited=final)
@@ -173,6 +187,7 @@ def supervise_inspection(
                     "approved": approved, "observation_sha256": digest, "previous_decision_sha256": previous,
                 }, budget)
                 reply = _decision(sha256(raw).hexdigest(), approved, log.digests[name])
+                claim.check()
                 controller.check(proc)
                 if approved and not final:
                     for item in providers:
