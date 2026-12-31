@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Observe only the private sockets of this test's two owned children."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -150,8 +150,7 @@ class WindowsChannelBindingTests(unittest.TestCase):
             with self.assertRaises(ContainmentRejected):
                 inspect_windows_channels(**held)
 
-    @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
-    def test_storage_is_checked_on_both_sides_of_socket_sampling(self):
+    def storage(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         state = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, state)
@@ -159,7 +158,44 @@ class WindowsChannelBindingTests(unittest.TestCase):
         code = self.enterContext((root / "code").open("rb"))
         variables = self.enterContext((root / "vars").open("xb+"))
         disk = self.enterContext((root / "disk").open("xb+"))
-        storage = InspectionStorage(code.fileno(), variables.fileno(), disk.fileno(), state)
+        return InspectionStorage(code.fileno(), variables.fileno(), disk.fileno(), state)
+
+    def trigger_worker(self, held):
+        controller = held["controller"]
+        controller.sendall(b"S")
+        self.assertTrue(select.select([controller], [], [], 3)[0])
+        self.assertEqual(controller.recv(1), b"S")
+
+    @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private child observation opt-in")
+    def test_storage_recheck_without_peer_diagnostics(self):
+        # Exercise real descriptor tables even on kernels without UNIX_DIAG.
+        storage = self.storage()
+        with self.hold("late-storage", storage=storage) as held:
+            ns, budget = held["namespace"], held["budget"]
+            _, monitor, link, control = held["expected_inodes"]
+            before = set(os.listdir("/proc/self/fd"))
+            with ExitStack() as stack:
+                qemu = _Child.hold(
+                    stack, held["qemu_pid"], {held["monitor_fd"]: monitor, held["link_fd"]: link}, ns, budget,
+                    verify_threads=True, profile=None, role="qemu", storage=storage,
+                )
+                tpm = _Child.hold(
+                    stack, held["tpm_pid"], {held["control_fd"]: control}, ns, budget,
+                    verify_threads=True, profile=None, role="swtpm", storage=storage,
+                )
+                self.assertEqual((len(qemu.files), len(tpm.files)), (6, 4))
+                q, t = qemu.sample(stack, budget), tpm.sample(stack, budget)
+                qemu.recheck(q, ns, budget)
+                tpm.recheck(t, ns, budget)
+                self.trigger_worker(held)
+                with self.assertRaisesRegex(ContainmentRejected, "provider storage"):
+                    qemu.recheck(q, ns, budget)
+                tpm.recheck(t, ns, budget)
+            self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
+    def test_storage_is_checked_on_both_sides_of_socket_sampling(self):
+        storage = self.storage()
         with self.hold("late-storage", enroll=True, storage=storage) as held:
             held.update(verify_threads=True, storage=storage)
             proof = inspect_windows_channels(**held)
@@ -172,10 +208,7 @@ class WindowsChannelBindingTests(unittest.TestCase):
 
             def open_directory(child, *args):
                 self.assertEqual(child.pid, held["qemu_pid"])
-                controller = held["controller"]
-                controller.sendall(b"S")
-                self.assertTrue(select.select([controller], [], [], 3)[0])
-                self.assertEqual(controller.recv(1), b"S")
+                self.trigger_worker(held)
                 original(child, *args)
 
             with patch.object(_Child, "recheck", open_directory), self.assertRaisesRegex(
@@ -193,15 +226,13 @@ class WindowsChannelBindingTests(unittest.TestCase):
 
             def split(child, *args):
                 self.assertEqual(child.pid, held["qemu_pid"])
-                controller = held["controller"]
-                controller.sendall(b"S")
-                self.assertTrue(select.select([controller], [], [], 3)[0])
-                ack.append(controller.recv(1))
+                self.trigger_worker(held)
+                ack.append(child.pid)
                 original(child, *args)
 
             with patch.object(_Child, "recheck", split), self.assertRaises(ContainmentRejected):
                 inspect_windows_channels(**held)
-            self.assertEqual(ack, [b"S"])
+            self.assertEqual(ack, [held["qemu_pid"]])
             self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
     @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
