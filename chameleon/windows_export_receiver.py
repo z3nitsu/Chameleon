@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Retain a single Windows guest export from an operator-owned, output-only Linux pipe."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from hashlib import sha256
 import os
@@ -14,7 +15,7 @@ from .application_storage import _available
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .evidence_manifest import EvidenceError
 from .windows_deployment import require_operator
-from .windows_export_channel import HEADER, MAX_FRAME_BYTES
+from .windows_export_channel import FrameBoundary, HEADER, MAX_FRAME_BYTES
 from .windows_export_frame import ExportBinding, inspect_frame
 from .windows_inspection_journal import InspectionJournal
 from .windows_installer_files import _check_budget
@@ -31,7 +32,11 @@ def _require(ok: bool) -> None:
         raise EvidenceError(_ERROR)
 
 
-def _capture(reader: int, journal: InspectionJournal, budget: Budget) -> cold._File:
+def _capture(
+    reader: int, journal: InspectionJournal, budget: Budget, *, framed: bool = False, name: str = _RAW,
+) -> cold._File:
+    _require((framed and name in ("before.bin", "trial.bin")) or (not framed and name == _RAW))
+    boundary = FrameBoundary() if framed else None
     identity = _pipe(reader, os.O_RDONLY)
     poll = select.poll()
     poll.register(reader, select.POLLIN)
@@ -39,7 +44,7 @@ def _capture(reader: int, journal: InspectionJournal, budget: Budget) -> cold._F
     _, flags = boot._linux_flags()
     flags = (flags & ~os.O_ACCMODE) | os.O_RDWR | os.O_CREAT | os.O_EXCL
     journal.check()
-    fd = cold._open(journal.stack, root.fd, _RAW, flags)
+    fd = cold._open(journal.stack, root.fd, name, flags)
     original = os.fstat(fd)
     _require(stat.S_ISREG(original.st_mode) and stat.S_IMODE(original.st_mode) == 0o600
              and original.st_uid == os.geteuid() and original.st_dev == root.initial.st_dev
@@ -52,7 +57,7 @@ def _capture(reader: int, journal: InspectionJournal, budget: Budget) -> cold._F
         journal._check_pins()
         current = os.fstat(fd)
         _require(boot._identity(current) == boot._identity(original) and current.st_nlink == 1
-                 and current.st_size == count and os.path.samestat(current, boot._entry_stat(_RAW, root.fd)))
+                 and current.st_size == count and os.path.samestat(current, boot._entry_stat(name, root.fd)))
 
     try:
         while True:
@@ -69,7 +74,7 @@ def _capture(reader: int, journal: InspectionJournal, budget: Budget) -> cold._F
             # At the limit, consume only an EOF probe. Never store an oversized frame.
             chunk = os.read(reader, min(_CHUNK, MAX_FRAME_BYTES - count) or 1)
             if not chunk:
-                _require(ready[0][1] & select.POLLHUP and count > 0)
+                _require(boundary is None and ready[0][1] & select.POLLHUP and count > 0)
                 break
             _require(count + len(chunk) <= MAX_FRAME_BYTES)
             # Finish the bounded chunk already consumed before honouring cancellation.
@@ -81,14 +86,16 @@ def _capture(reader: int, journal: InspectionJournal, budget: Budget) -> cold._F
                 count += written
                 pending = pending[written:]
             digest.update(chunk)
+            if boundary is not None and boundary.feed(chunk):
+                break
     finally:
         # A timeout or cancellation can still leave useful evidence.
         os.fsync(fd)
     item = cold._File(fd, os.fstat(fd))
     _require(boot._identity(original) == boot._identity(item.info) and item.info.st_nlink == 1
              and item.info.st_size == count and item.digest(budget) == digest.hexdigest())
-    journal.records[_RAW] = item
-    journal.digests[_RAW] = digest.hexdigest()
+    journal.records[name] = item
+    journal.digests[name] = digest.hexdigest()
     journal.check()
     return item
 
@@ -127,10 +134,11 @@ def _extract(
     journal.check()
 
 
-def receive_guest_export(
+def _receive(
     *, reader: int, destination: Path, binding: ExportBinding, budget: Budget, operator_authorized: bool,
+    pair: Callable[[int, InspectionJournal, ExportBinding, Budget, Callable[[], None]], None] | None,
 ) -> dict:
-    """Borrow one pipe through EOF. Only publish a transport receipt after readback and trial rechecks."""
+    """Share descriptor custody, admission and final publication across both receiver protocols."""
     publishing = False
     try:
         require_operator()
@@ -147,15 +155,24 @@ def receive_guest_export(
             _require(_pipe(held, os.O_RDONLY) == identity)
             journal = InspectionJournal.open_empty(stack, destination)
             free, inodes, unit = _available(journal.chain[-1].fd)
-            _require(free >= 2 * MAX_FRAME_BYTES + 8 * unit + _CHUNK and inodes >= 5)
-            raw = _capture(held, journal, budget)
-            _require(_pipe(reader, os.O_RDONLY) == identity)
-            _extract(raw, journal, binding, budget)
+            frames = 1 if pair is None else 2
+            _require(free >= frames * (2 * MAX_FRAME_BYTES + 8 * unit + _CHUNK) and inodes >= 3 * frames + 2)
+
+            def check() -> None:
+                budget.check()
+                _require(_pipe(reader, os.O_RDONLY) == identity and _pipe(held, os.O_RDONLY) == identity)
+                journal.check()
+
+            if pair is None:
+                raw = _capture(held, journal, budget)
+                check()
+                _extract(raw, journal, binding, budget)
+            else:
+                pair(held, journal, binding, budget, check)
+            check()
             _require(binding.expected() == expected)
             result = {
-                "ok": True, "kind": "windows-export-transfer", "schema_version": 1, **common,
-                "phase": "prelaunch" if binding.prelaunch is None else "trial",
-                "prelaunch_receipt_sha256": None if binding.prelaunch is None else binding.prelaunch[1],
+                "ok": True, "schema_version": 1, **common,
                 "artifacts": {
                     name: {"bytes": item.info.st_size, "sha256": journal.digests[name]}
                     for name, item in journal.records.items()
@@ -163,10 +180,18 @@ def receive_guest_export(
                 "live_verified": False, "guest_started": False, "execution_allowed": False,
                 "sender_verified": False, "archive_rendered": False, "coverage_status": "partial",
             }
-            budget.check()
+            if pair is None:
+                result.update(
+                    kind="windows-export-transfer", phase="prelaunch" if binding.prelaunch is None else "trial",
+                    prelaunch_receipt_sha256=None if binding.prelaunch is None else binding.prelaunch[1],
+                )
+            else:
+                result.update(kind="windows-export-session", prelaunch_receipt_sha256=journal.digests["before.json"],
+                              trial_receipt_sha256=journal.digests["trial.json"])
+            check()
             publishing = True
-            journal.publish("transfer.json", result, budget)
-            budget.check()
+            journal.publish("transfer.json" if pair is None else "session.json", result, budget)
+            check()
         return result
     except Exception as exc:
         if publishing:
@@ -178,3 +203,11 @@ def receive_guest_export(
         if isinstance(exc, (OSError, ValueError, OverflowError, boot.BootArtifactError, ContainmentRejected)):
             raise EvidenceError(_ERROR) from None
         raise
+
+
+def receive_guest_export(
+    *, reader: int, destination: Path, binding: ExportBinding, budget: Budget, operator_authorized: bool,
+) -> dict:
+    """Borrow one pipe through EOF. Only publish a transport receipt after readback and trial rechecks."""
+    return _receive(reader=reader, destination=destination, binding=binding, budget=budget,
+                    operator_authorized=operator_authorized, pair=None)

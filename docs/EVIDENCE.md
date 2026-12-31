@@ -703,9 +703,9 @@ Retain both archives and the original receipt lines privately. Check `source_tra
 
 #### Transfer a Windows archive over an output-only channel
 
-For a guest collector integration, pass `export_sink=writer` to [compare_guest_prelaunch](../chameleon/windows_guest_prelaunch.py) when creating a new prelaunch or trial export. The callable accepts bytes and returns the number written. Provision one private binary stream per export. Use a supervisor deadline that also covers blocking I/O. The CLI keeps its usual single JSON line and never writes the archive to the terminal.
+For a guest collector integration, pass `export_sink=writer` to [compare_guest_prelaunch](../chameleon/windows_guest_prelaunch.py) when creating a new prelaunch or trial export. The callable accepts bytes and returns the number written. Provision one private binary stream per export or use the [two-phase session](#retain-both-exports-on-one-open-pipe). Use a supervisor deadline that also covers blocking I/O. The CLI keeps its usual single JSON line and never writes the archive to the terminal.
 
-Each [frame](../chameleon/windows_export_channel.py) starts with ASCII `CHMEVT1` followed by LF and a four-byte unsigned big-endian archive length. The original EVTX (up to 64 MiB) follows, then the canonical receipt with one final LF (up to 64 KiB). The last 32 bytes are the binary SHA-256 digest of everything before them. The sender withholds this trailer until its final file and service checks pass. Close the stream after one frame even on failure. Keep the original files and any partial output.
+Each [frame](../chameleon/windows_export_channel.py) starts with ASCII `CHMEVT1` followed by LF and a four-byte unsigned big-endian archive length. The original EVTX (up to 64 MiB) follows, then the canonical receipt with one final LF (up to 64 KiB). The last 32 bytes are the binary SHA-256 digest of everything before them. The sender withholds this trailer until its final file and service checks pass. Close a single-export stream after one frame. On failure stop sending, close the writer and keep the original files and any partial output.
 
 On the controller, use independently prepared inputs. Set `prelaunch=None` for the first frame. For the trial, supply the retained prelaunch receipt path and its independently recorded SHA-256. Use the same registry query policy on both sides.
 
@@ -744,6 +744,30 @@ Use the [export binding](#transfer-a-windows-archive-over-an-output-only-channel
 The receiver writes `frame.bin` before decoding the receipt. After EOF it reads the recording back, checks the binding, and extracts `before.evtx` and `before.json` or `trial.evtx` and `trial.json` under fixed names. It synchronizes and rereads the files and publishes `transfer.json` last. Keep the returned artifact lengths and digests separately. For the trial, pin the previous `before.json` using its digest in the first result. The original guest receipt includes its final LF. Keep the raw recording private.
 
 Preserve the directory on every error. A failed or interrupted transfer can leave a bounded prefix and partially extracted files. If the final publication is uncertain, the receiver raises `RecoveryRequired`. Quarantine the directory and reconcile the retained bytes with the independently recorded sender and controller outcomes. File presence alone cannot confirm publication. Never reuse a nonempty destination.
+
+#### Retain both exports on one open pipe
+
+When one provider owns the writer for the lifetime of the guest, use [receive_guest_session](../chameleon/windows_export_session.py) on a dedicated receiver thread. Use the same Linux descriptor controls as for a [single export](#retain-a-guest-export-on-linux), a fresh directory with space for both recordings and extractions (about 258 MiB plus overhead), and an initial binding with `prelaunch=None`. Keep the writer open between the two exports. No other console traffic is allowed.
+
+```python
+from threading import Event
+from chameleon.windows_export_session import receive_guest_session
+
+prelaunch_retained = Event()
+result = receive_guest_session(
+    reader=read_fd, destination=empty_private_directory, binding=binding,
+    budget=trial_budget, operator_authorized=operator_authorized,
+    retain=retain_digest, prelaunch_retained=prelaunch_retained,
+)
+```
+
+Supply a fresh event shared with the host observer. The budget's run ID must equal the planned experiment ID. Implement `retain_digest(phase, receipt_sha256, budget)` to store the digest outside the receiver directory and return exactly `True` on success. Keep this operation bounded and synchronous. Waiting for guest activity inside the callback can block the only reader. An external watchdog must enforce the hard deadline.
+
+1. Send the prelaunch frame. The receiver checks the first archive and receipt against the trial pins, syncs the extracted files and calls the observer with `prelaunch`. It requires a quiet, open writer before and after retention. A successful check sets the event. The event records only that checkpoint and stays set if a later step fails.
+2. The deployment must independently check preflight, isolation, sender identity and authorization before dispatch. No channel message or event can approve execution. Send the trial frame after observation. The receiver checks it against the retained first receipt and calls the observer with `trial`.
+3. Close all writer copies at retirement. Only after EOF and another readback can the receiver publish `session.json`. The six artifact entries cover both `before` and `trial` with suffixes `.bin` (original frame), `.evtx` and `.json` (guest line). Preserve them even on failure.
+
+The session rejects missing, out-of-order and trailing bytes. A successful transfer cannot establish sender provenance, event authenticity, application exit or VM cleanup. Measure throughput and enforce limits on the actual device. The byte limit alone does not establish that a device can finish within the guest export deadline.
 
 #### Compare a guest capture after a trial
 

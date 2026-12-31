@@ -22,6 +22,48 @@ MAX_FRAME_BYTES = HEADER.size + MAX_ARCHIVE_BYTES + MAX_CONFIG_BYTES + DIGEST_BY
 _ERROR = "Cannot complete the Windows export channel. Preserve the original archive and any partial transfer"
 
 
+class FrameBoundary:
+    """Locate a trailer on an open stream. The retained bytes still require full verification."""
+
+    def __init__(self) -> None:
+        self._header = bytearray()
+        self._archive = 0
+        self._line = 0
+        self._trailer: int | None = None
+
+    def feed(self, part: bytes) -> bool:
+        """Consume the entire chunk, refusing any bytes past this frame."""
+        if self._trailer == 0 or not part:
+            raise EvidenceError(_ERROR)
+        offset = 0
+        if len(self._header) < HEADER.size:
+            offset = min(HEADER.size - len(self._header), len(part))
+            self._header.extend(part[:offset])
+            if len(self._header) < HEADER.size:
+                return False
+            magic, self._archive = HEADER.unpack(self._header)
+            if magic != MAGIC or not 0 < self._archive <= MAX_ARCHIVE_BYTES:
+                raise EvidenceError(_ERROR)
+        skip = min(self._archive, len(part) - offset)
+        self._archive -= skip
+        offset += skip
+        if self._trailer is None:
+            # Only the canonical JSON line is LF-delimited. The EVTX and digest are arbitrary bytes.
+            newline = part.find(b"\n", offset)
+            end = len(part) if newline == -1 else newline + 1
+            self._line += end - offset
+            if self._line > MAX_CONFIG_BYTES:
+                raise EvidenceError(_ERROR)
+            if newline == -1:
+                return False
+            self._trailer = DIGEST_BYTES
+            offset = end
+        self._trailer -= len(part) - offset
+        if self._trailer < 0:
+            raise EvidenceError(_ERROR)
+        return self._trailer == 0
+
+
 def send(sink: ExportSink, data: bytes, deadline: float) -> None:
     """The launcher must also bound each blocking device write independently."""
     offset = 0

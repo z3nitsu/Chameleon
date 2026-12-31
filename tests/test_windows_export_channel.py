@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from chameleon import windows_guest_prelaunch as guest
 from chameleon.evidence_manifest import EvidenceError, canonical_json
+from chameleon.windows_export_channel import FrameBoundary, MAX_ARCHIVE_BYTES, MAX_CONFIG_BYTES
 import test_windows_guest_capture as capture
 import test_windows_guest_export as prelaunch
 import test_windows_trial_export as trial
@@ -33,6 +34,36 @@ def deliver(case, args, sink, expected=0):
     compare = partial(guest.compare_guest_prelaunch, export_sink=sink)
     with patch.object(guest, "compare_guest_prelaunch", compare):
         return case.invoke(args, expected)
+
+
+class FrameBoundaryTests(unittest.TestCase):
+    def test_every_cut_in_header_binary_archive_receipt_and_binary_trailer(self):
+        raw = pack(">8sI", b"CHMEVT1\n", 256) + bytes(range(256)) + b'{"note":"\\n"}\n' + bytes(range(32))
+        for index in range(1, len(raw)):
+            with self.subTest(index=index):
+                boundary = FrameBoundary()
+                self.assertFalse(boundary.feed(raw[:index]))
+                self.assertTrue(boundary.feed(raw[index:]))
+                with self.assertRaises(EvidenceError):
+                    boundary.feed(b"x")
+        boundary = FrameBoundary()
+        for byte in raw[:-1]:
+            self.assertFalse(boundary.feed(bytes([byte])))
+        self.assertTrue(boundary.feed(raw[-1:]))
+
+    def test_lengths_include_the_lf_and_reject_any_overrun(self):
+        header = pack(">8sI", b"CHMEVT1\n", 1)
+        limit = header + b"\n" + b"0" * (MAX_CONFIG_BYTES - 1)
+        boundary = FrameBoundary()
+        self.assertFalse(boundary.feed(limit))
+        self.assertTrue(boundary.feed(b"\n" * 33))
+        for raw in (
+            b"", b"X" + header[1:], header + b"0{}\n" + bytes(33),
+            pack(">8sI", b"CHMEVT1\n", 0), pack(">8sI", b"CHMEVT1\n", MAX_ARCHIVE_BYTES + 1),
+            limit + b"0\n", limit + b"00",
+        ):
+            with self.assertRaises(EvidenceError):
+                FrameBoundary().feed(raw)
 
 
 class WindowsExportChannelTests(unittest.TestCase):
