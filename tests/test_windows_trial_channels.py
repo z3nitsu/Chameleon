@@ -17,15 +17,20 @@ from chameleon.unix_stream_peer import UnixStreamPair
 from chameleon.windows_inspection_channels import InspectionChannels, OriginalChannels
 from chameleon.windows_inspection_storage import InspectionStorage
 from chameleon.windows_trial_resources import TrialResources
+import test_qemu_monitor as qmp
+import test_windows_installer as installer
+import test_windows_trial_monitor as monitor
 from test_windows_trial_receipt import trial_observation
 
 
 class TrialChannelTests(unittest.TestCase):
+    script = qmp.QmpMonitorTests.script
+
     def setUp(self):
         local, peer = socket.socketpair()
         self.controller = self.enterContext(local)
         self.enterContext(peer)
-        self.pins, record, self.layout = trial_observation(self)
+        self.pins, record, self.layout = trial_observation(self, extra_threads=((21, 316),))
         enrollment = self.pins.pop("enrollment")
         self.raw = canonical_json(record)
         self.budget = Budget(enrollment.run_id, monotonic() + 10)
@@ -45,7 +50,7 @@ class TrialChannelTests(unittest.TestCase):
                                          (self.policy.qemu_profile, self.policy.swtpm_profile))
         gen = ((self.qemu.pid, self.qemu.ticks), (self.swtpm.pid, self.swtpm.ticks))
         self.current = InspectionChannels(self.original.monitor, self.original.control, pair(105, 106), (23, 24),
-                                          gen, ((gen[0], (20, 315)), (gen[1],)), ((), ()))
+                                          gen, ((gen[0], (20, 315), (21, 316)), (gen[1],)), ((), ()))
         self.pin = "a" * 64
         self.io = Mock()
         self.io.observe.return_value = self.pin
@@ -55,13 +60,51 @@ class TrialChannelTests(unittest.TestCase):
         self.enterContext(patch.object(TrialResources, "observe", self.io.observe))
         self.enterContext(patch.object(TrialResources, "confirm_channels", self.io.confirm))
 
-    def inspect(self, **changes):
-        args = dict(
+    def inputs(self):
+        return dict(
             controller=self.controller, resources=self.resources, layout=self.layout, original=self.original,
             observation=self.raw, observed_sha256=sha256(self.raw).hexdigest(),
             budget=self.budget, operator_authorized=True, **self.pins,
         )
-        return channels.inspect_trial_channels(**(args | changes))
+
+    def inspect(self, **changes):
+        return channels.inspect_trial_channels(**(self.inputs() | changes))
+
+    def test_quit_requires_matching_host_samples_around_the_scripted_inventory(self):
+        # The launch fixture uses a different descriptor range than the installation fixture.
+        blocks = tuple((*row[:3], slot, row[4])
+                       for row, slot in zip(installer.BLOCKS, (43, 44, 45, 50), strict=True))
+        self.enterContext(patch.object(installer, "BLOCKS", blocks))
+        self.enterContext(patch("chameleon.windows_export_writer.recheck_export_writer", self.io.writer))
+
+        for fault in ("none", "resource", "threads", "vcpu", "running"):
+            def scenario(peer):
+                mismatch = fault == "vcpu"
+                monitor.inspect(peer, fault="vcpu" if mismatch else None, slot=14,
+                                vcpu_tids=(20, 22 if mismatch else 21))
+                if fault == "none":
+                    peer.status("prelaunch")
+                    peer.reply(peer.command("quit"))
+                elif fault == "running":
+                    peer.status("running", True)
+                peer.expect_closed()
+
+            self.io.reset_mock()
+            changed = replace(self.current, threads=(self.current.threads[0][:-1], self.current.threads[1]))
+            self.io.inspect.side_effect = [self.current, changed if fault == "threads" else self.current]
+            self.io.observe.side_effect = [self.pin, "1" * 64 if fault == "resource" else self.pin]
+            with self.subTest(fault=fault), self.script(scenario) as stream:
+                args = self.inputs() | {"controller": stream, "expected_version": qmp.VERSION}
+                if fault == "none":
+                    self.assertIsNone(channels.inspect_and_quit_trial(**args))
+                    self.assertEqual(self.io.confirm.call_count, 2)
+                    self.assertIs(self.io.confirm.call_args.kwargs["previous"], self.current)
+                    self.assertEqual(self.io.writer.call_count, 6)
+                else:
+                    error = monitor.QmpMonitorError if fault in ("vcpu", "running") else ContainmentRejected
+                    with self.assertRaises(error):
+                        channels.inspect_and_quit_trial(**args)
+                self.assertEqual(stream.fileno(), -1)
 
     def test_both_writer_checks_enclose_the_pinned_resource_and_channel_samples(self):
         writer = call.writer(self.writer, observed_sha256=self.writer.handoff_sha256,

@@ -16,10 +16,11 @@ from chameleon.windows_trial_receipt import _LIMIT, verify_trial_handoff
 import test_windows_supervisor_roles as roles
 
 
-def trial_observation(test):
+def trial_observation(test, *, extra_threads=()):
     fixture = roles.SupervisorRolesTests()
     test.addCleanup(fixture.doCleanups)
     fixture.setUp()
+    fixture.threads[19].observe_enrolled.return_value += extra_threads
     with fixture.resource_case() as (check, options, seen, context, _), context as resources:
         # These synthetic generations and guard pins come from the launch fixture, before the receipt exists.
         pins = dict(

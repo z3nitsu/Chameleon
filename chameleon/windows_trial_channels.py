@@ -5,6 +5,7 @@ import os
 import socket
 
 from .controller import Budget, ContainmentRejected
+from .qemu_monitor import open_trial_monitor
 from .windows_export_frame import ExportBinding
 from .windows_export_writer import ExportWriter, recheck_export_writer
 from .windows_inspection_channels import InspectionChannels, OriginalChannels, inspect_windows_channels
@@ -72,3 +73,36 @@ def inspect_trial_channels(
     recheck_export_writer(handoff, observed_sha256=receipt.handoff_sha256, budget=budget, operator_authorized=True)
     budget.check()
     return current
+
+
+def inspect_and_quit_trial(
+    *, controller: socket.socket, resources: TrialResources, layout: TrialProviderLayout,
+    qemu: _Process, swtpm: _Process, original: OriginalChannels, policy: LinuxInspectionPolicy,
+    handoff: ExportWriter, observation: bytes, observed_sha256: str, binding: ExportBinding,
+    qemu_arguments_sha256: str, swtpm_arguments_sha256: str, expected_version: tuple[int, int, int],
+    budget: Budget, operator_authorized: bool,
+) -> None:
+    """Inspect an already paused trial and request quit only after the second host check.
+
+    The caller owns emergency shutdown and must independently verify retirement.
+    No resume command or monitor handle is exposed.
+    """
+    def measure(previous: InspectionChannels | None) -> InspectionChannels:
+        return inspect_trial_channels(
+            controller=controller, resources=resources, layout=layout, qemu=qemu, swtpm=swtpm,
+            original=original, policy=policy, handoff=handoff, binding=binding,
+            observation=observation, observed_sha256=observed_sha256,
+            qemu_arguments_sha256=qemu_arguments_sha256, swtpm_arguments_sha256=swtpm_arguments_sha256,
+            budget=budget, operator_authorized=operator_authorized, previous=previous,
+        )
+
+    before = measure(None)
+    workers = frozenset(tid for tid, _ in before.threads[0] if tid != qemu.pid)
+    # The first sample matched this exact writer digest to the independently pinned receipt.
+    with open_trial_monitor(
+        controller, profile=layout.profile, handoff=handoff, observed_sha256=handoff.handoff_sha256,
+        qemu_task_ids=workers, expected_version=expected_version, budget=budget, operator_authorized=operator_authorized,
+    ) as monitor:
+        measure(before)
+        _require(monitor.query_status(budget).status == "prelaunch")
+        monitor.request_quit(budget)

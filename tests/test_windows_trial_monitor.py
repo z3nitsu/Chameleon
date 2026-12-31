@@ -19,10 +19,12 @@ from test_windows_installer import inventory
 from test_windows_restored_monitor import restored
 
 
-def inspect(peer, fault=None, *, slot=21, during_query=None):
+def inspect(peer, fault=None, *, slot=21, during_query=None, vcpu_tids=(100, 101)):
     peer.negotiate()
     peer.status("prelaunch")
     replies = inventory()
+    for cpu, tid in zip(replies["query-cpus-fast"], vcpu_tids, strict=True):
+        cpu["thread-id"] = tid
     replies["query-block"].pop()
     del replies["query-named-block-nodes"][-2:]
     replies["query-chardev"].append({
@@ -72,7 +74,7 @@ class TrialMonitorTests(unittest.TestCase):
     def open(self, channel):
         return open_trial_monitor(
             channel, profile=self.profile, handoff=self.writer, observed_sha256=self.writer.handoff_sha256,
-            **self.options,
+            qemu_task_ids=frozenset((100, 101)), **self.options,
         )
 
     def test_inspection_brackets_uart_queries_with_writer_checks_and_permits_paused_quit(self):
@@ -114,6 +116,15 @@ class TrialMonitorTests(unittest.TestCase):
             with self.subTest(fault=fault), self.script(scenario) as channel, self.assertRaises(QmpMonitorError):
                 with self.open(channel):
                     self.fail("invalid paused trial admitted")
+
+    def test_unenrolled_vcpu_thread_blocks_admission_before_final_status_or_quit(self):
+        def scenario(peer):
+            inspect(peer, fault="vcpu", vcpu_tids=(100, 102))
+            peer.expect_closed()
+
+        with self.script(scenario) as channel, self.assertRaises(QmpMonitorError):
+            with self.open(channel):
+                self.fail("unenrolled vCPU thread admitted")
 
     def test_final_writer_mismatch_rejects_an_otherwise_valid_inventory(self):
         def scenario(peer):
@@ -159,11 +170,12 @@ class TrialWriterMonitorTests(unittest.TestCase):
                 handoff = handoff_export_writer(**options)
                 self.assertEqual(handoff.writer_slots, slots)
                 alias = next(slot for slot in slots if slot != original)
+                vcpu_tids = child.pid + 1, child.pid + 2
 
                 def scenario(peer):
                     # The child acknowledges its write before QMP receives the fdset reply.
                     inject = (lambda: self.send(child, b"X")) if early else None
-                    inspect(peer, slot=alias, during_query=inject)
+                    inspect(peer, slot=alias, during_query=inject, vcpu_tids=vcpu_tids)
                     if not early:
                         peer.reply(peer.command("quit"))
                     peer.expect_closed()
@@ -171,6 +183,7 @@ class TrialWriterMonitorTests(unittest.TestCase):
                 with self.script(scenario) as channel:
                     monitor = open_trial_monitor(
                         channel, profile=profile, handoff=handoff, observed_sha256=handoff.handoff_sha256,
+                        qemu_task_ids=frozenset(vcpu_tids),
                         expected_version=qmp.VERSION, budget=options["budget"], operator_authorized=True,
                     )
                     if early:

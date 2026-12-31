@@ -904,24 +904,26 @@ The observer reconstructs the complete commands and checks both argument digests
 
 Use [inspect_trial_channels](../chameleon/windows_trial_channels.py) on the Linux thread that owns both direct children. Before handoff, keep a separate controller-side `TrialReservation` under the same enrollment and capture `TrialResources` with the four original sockets still open. Use `OriginalChannels.observe` to verify both initial pairs in the pinned namespace with the two enrolled provider profiles. Pass the original controller, monitor, link and TPM control inode numbers to both observers in that order.
 
-After negotiation, close temporary samples. Obtain the exact canonical bytes of the outside [version 2 observation](#bind-a-trial-to-both-provider-commands) and its SHA-256 from independent site custody. Pass the command digests from both launch guards and the controller's original trial binding. Keep the provider paused and the output pipe quiet.
+After negotiation, close temporary samples. Obtain the exact canonical bytes of the outside [version 2 observation](#bind-a-trial-to-both-provider-commands) and its SHA-256 from independent site custody. Pass the command digests from both launch guards and the controller's original trial binding. Keep the provider paused and the output pipe quiet. For a channel check alone, use the following inputs with `inspect_trial_channels(**checks)`. For a full paused inspection, pass them to the [combined check](#inspect-the-paused-windows-trial-port) below.
 
 ```python
-from chameleon.windows_trial_channels import inspect_trial_channels
+from chameleon.windows_supervisor_arguments import trial_provider_layout
+from chameleon.windows_trial_channels import inspect_and_quit_trial, inspect_trial_channels
 
-channels = inspect_trial_channels(
+layout = trial_provider_layout(plan, pins, qemu_cmdline, swtpm_cmdline)
+checks = dict(
     controller=verified_channel, resources=controller_resources, layout=layout,
     qemu=qemu_process, swtpm=tpm_process, original=original_channels, policy=policy,
     handoff=handoff, observation=observer_bytes, observed_sha256=site_digest,
     binding=controller_binding, qemu_arguments_sha256=qemu_intent,
     swtpm_arguments_sha256=swtpm_intent, budget=trial_budget,
-    operator_authorized=operator_authorized, previous=None,
+    operator_authorized=operator_authorized,
 )
 ```
 
 The controller reconstructs the arguments from its local machine settings and launch slots and compares them with the two distinct guard digests. The [receipt verifier](../chameleon/windows_trial_receipt.py) checks the complete record before sampling the channels. It matches the enrollment, trial, launch intents, controller and provider generations. It verifies the preflight and both paused process samples, including workload membership, memory limits and counter continuity. The controller requires the same provider thread rosters in its own measurement.
 
-Repeat the call with `previous=channels` after the paused inventory and before requesting quit. The controller rechecks the quiet writer, original monitor and TPM control pairs, negotiated data pair and inherited storage. It requires enforcing provider profiles. If a check fails, stop the trial, preserve evidence and use the site's retirement procedure. These checks neither start a guest nor prove retirement.
+The controller rechecks the quiet writer, original monitor and TPM control pairs, negotiated data pair and inherited storage. It requires enforcing provider profiles. If a check fails, stop the trial, preserve evidence and use the site's retirement procedure. These checks neither start a guest nor prove retirement.
 
 On a compatible unprivileged x86-64 Linux test account, run the following diagnostic from the checkout with `UNIX_DIAG` already available. It uses temporary files and idle children. It exercises reciprocal sockets and storage with synthetic state. It omits provider profile enforcement and guest execution.
 
@@ -936,22 +938,15 @@ The [trial profile](../chameleon/windows_trial_hardware.py) adds one output-only
 
 Use [trial_provider_layout](../chameleon/windows_supervisor_arguments.py) with both complete, NUL-terminated process command lines. It checks the executable paths and all arguments against the deployment and enrolled provider pins. The extra launch descriptor must be unique across both commands. The only allowed backend appends to a preopened descriptor with no input path.
 
-```python
-from chameleon.qemu_monitor import open_trial_monitor
-from chameleon.windows_supervisor_arguments import trial_provider_layout
+Use the [controller inputs](#reconcile-the-controllers-trial-channels) and the enrolled QMP version on an already paused provider. The combined operation takes ownership of the monitor stream when negotiation begins.
 
-layout = trial_provider_layout(plan, pins, qemu_cmdline, swtpm_cmdline)
-with open_trial_monitor(
-    verified_channel, profile=layout.profile, handoff=handoff,
-    observed_sha256=confirmed_observer_digest, expected_version=enrolled_version,
-    budget=trial_budget, operator_authorized=operator_authorized,
-) as monitor:
-    monitor.request_quit(trial_budget)
+```python
+inspect_and_quit_trial(**checks, expected_version=enrolled_version)
 ```
 
-The monitor checks the quiet pipe before and after the paused inventory. It verifies the COM1 port, interrupt, character backend and descriptor set. The reported source must match one of the two observed writer slots, which can differ from the launch number. Any mismatch blocks inspection. Preserve the reader and any bytes on failure.
+The operation checks channels before and after the hardware inventory. Every vCPU thread ID reported by QMP must belong to the observed QEMU workers. The monitor checks the quiet pipe, COM1 port, interrupt, character backend and descriptor set. The reported source must match one of the two observed writer slots, which can differ from the launch number. Only a matching second host sample and a final `prelaunch` response permit the quit request. Preserve the reader and any bytes on failure.
 
-This diagnostic permits status and paused quit only. Verify provider exit, pipe EOF and retirement separately. Scripted QMP replies and an inert Linux writer exercise the contract. Live provider behavior and guest throughput remain unqualified.
+Success means the paused provider acknowledged quit. Verify provider exit, pipe EOF and retirement separately. Scripted QMP replies and an inert Linux writer exercise the contract. Live provider behavior and guest throughput remain unqualified.
 
 #### Retain both exports on one open pipe
 

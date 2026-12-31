@@ -383,8 +383,10 @@ class _QmpMonitor:
         self._require_windows(profile, budget, restored=True)
 
     def _inspect_trial(
-        self, profile: "TrialProfile", handoff: "ExportWriter", observed_sha256: str, budget: Budget,
+        self, profile: "TrialProfile", handoff: "ExportWriter", observed_sha256: str,
+        qemu_task_ids: frozenset[int], budget: Budget,
     ) -> None:
+        from .connected_qemu_runtime import _MAX_THREADS
         from .windows_export_writer import ExportWriter, recheck_export_writer
         from .windows_installer import INSTALLER_QUERIES
         from .windows_trial_hardware import TrialProfile, UART_PROPERTIES
@@ -394,6 +396,12 @@ class _QmpMonitor:
                 raise QmpMonitorError("Expected a fresh Windows trial monitor")
             if type(profile) is not TrialProfile or type(handoff) is not ExportWriter:
                 raise QmpMonitorError("Unexpected Windows trial profile or handoff")
+            if (
+                type(qemu_task_ids) is not frozenset or not profile.restored.vcpus <= len(qemu_task_ids) < _MAX_THREADS
+                or any(type(tid) is not int or not 1 < tid < 2**31 for tid in qemu_task_ids)
+                or handoff.provider_pid in qemu_task_ids
+            ):
+                raise QmpMonitorError("Expected enrolled QEMU worker threads for the Windows trial")
             self._windows = profile
             recheck_export_writer(handoff, observed_sha256=observed_sha256, budget=budget, operator_authorized=True)
             self._status(budget)
@@ -403,6 +411,8 @@ class _QmpMonitor:
                 name: self._request(_Command.QOM_GET, budget, uart_property=name) for name in UART_PROPERTIES
             }
             profile.check_inventory(replies, writer_slots=handoff.writer_slots)
+            if any(cpu["thread-id"] not in qemu_task_ids for cpu in replies["query-cpus-fast"]):
+                raise QmpMonitorError("Windows trial vCPU is outside the observed QEMU thread group")
             self._status(budget)
             recheck_export_writer(handoff, observed_sha256=observed_sha256, budget=budget, operator_authorized=True)
             budget.check()
@@ -513,15 +523,16 @@ def open_restored_monitor(
 @contextmanager
 def open_trial_monitor(
     channel: socket.socket, *, profile: "TrialProfile", handoff: "ExportWriter", observed_sha256: str,
-    expected_version: tuple[int, int, int], budget: Budget, operator_authorized: bool,
+    qemu_task_ids: frozenset[int], expected_version: tuple[int, int, int], budget: Budget, operator_authorized: bool,
 ) -> Iterator[_QmpMonitor]:
     """Inspect an independently verified trial provider. Only status and paused quit are available.
 
     The caller must match the QMP peer to the observed writer process, verify
-    both provider commands and supply the independent handoff digest.
+    both provider commands and supply the independent handoff digest and
+    the QEMU task IDs observed outside the guest, excluding its leader.
     """
     with open_qmp_monitor(
         channel, expected_version=expected_version, budget=budget, operator_authorized=operator_authorized,
     ) as monitor:
-        monitor._inspect_trial(profile, handoff, observed_sha256, budget)
+        monitor._inspect_trial(profile, handoff, observed_sha256, qemu_task_ids, budget)
         yield monitor
