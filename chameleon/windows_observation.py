@@ -39,6 +39,8 @@ class _Trial:
     operations: frozenset[str]
     # Keep the launch environment out of receipts and diagnostic representations.
     setting: tuple[str, str, str, str | None, str | None] = field(repr=False)
+    # Sysmon requires exact spelling when reading the original archive.
+    computer: str = field(repr=False)
     selection: dict | None
 
 
@@ -204,4 +206,4 @@ def _review_trial(
             rendered_xml_sha256=archive.rendered_xml_sha256, sequence=None, planned_archive=True,
         )
         selection = cast(dict, checked["selection"])
-    return _Trial(receipt, frozenset(seen), setting, selection)
+    return _Trial(receipt, frozenset(seen), setting, identity[0], selection)

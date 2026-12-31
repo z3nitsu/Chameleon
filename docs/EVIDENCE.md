@@ -425,6 +425,21 @@ Review renders one archive at a time, checks the full query digest and reproduce
 
 The version 3 receipt adds `archive_selections` keyed by trial ID. Each entry gives the source digests, selection counts and `collector_window`. A missing exit leaves the interval open through the last queried record and the exit operation missing. Distinct digests cannot prove independent restores or collection without gaps. Check `profile_status` separately.
 
+#### Reproduce the guest observations
+
+For a version 4 plan, you can also compare the [guest capture](#compare-a-guest-capture-after-a-trial) with the original evidence during `evidence review-windows-study`. Keep all the `--trial-evtx` arguments above. Add one row like this for **each** control and changed trial, with that trial's own files and independently retained digests.
+
+```sh
+--trial-capture "$CONTROL_1" c1-before.evtx "$C1_BEFORE_SHA256" "$C1_RECEIPT_SHA256" \
+  c1-capture.json "$C1_CAPTURE_SHA256" "$C1_TRIAL_SHA256" "$C1_COPY_SHA256"
+```
+
+Use the binary digest of the original prelaunch EVTX, the digest of the version 2 prelaunch receipt retained before launch, the post-trial receipt and its digest, then the prepared trial and restore copy digests. Obtain the last two from the independent preparation record. Each trial needs its own local restore identity even when the baseline content is identical. Never take these pins from the capture being checked.
+
+Review renders the prelaunch export with the same query as the trial archive. It checks the exact prefix and reconstructs both receipts using the planned invocation, the reproduced selection and the guest's reported collector instance. A missing trial, changed receipt or inconsistent boundary fails the whole review. No live channel or service is queried.
+
+The version 4 result adds `guest_captures` keyed by trial ID, with the five digest inputs, `exit_recorded` and partial coverage. Keep this result private. The checks establish consistency with the retained evidence. Verify the service, prepared files, restore, isolation, outcome and cleanup independently.
+
 ### Select one process from a mixed Sysmon export
 
 Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 13, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file and `root_process_guid` set to the reviewed process. Supply registry views and value names only for the selected process. Keep the pinned context and the mixed source private.
@@ -579,7 +594,7 @@ $capture | ConvertFrom-Json | Select-Object condition, selection, exit_recorded,
 
 The comparison requires the same service instance, the original prefix and a unique application start matching the assigned invocation. The full rendered query must match the post-trial export. A missing exit leaves `exit_recorded` false. Coverage stays partial even with a recorded exit. Preserve both samples and the raw exports on failure. A new event after export can cause a mismatch.
 
-During independent study review compare `selection` with `archive_selections` for this experiment. Supply `selection.rendered_xml_sha256` as the final digest for `--trial-evtx`. Verify the operator, restore, isolation, outcome and cleanup separately.
+Save the original single line in `$capture` using the same UTF-8 and final line feed convention as the prelaunch receipt, with a separate new file and digest. Retain the digests outside the guest. During [independent review](#reproduce-the-guest-observations) supply the independently recorded rendered XML digest for `--trial-evtx` and check it against `selection.rendered_xml_sha256`.
 
 #### Check an initial Sysmon installation
 

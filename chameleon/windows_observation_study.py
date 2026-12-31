@@ -9,6 +9,7 @@ from .comparison_verification import ReportVerificationError, _parse_saved_repor
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .windows_observation import TrialArchive, _BASE, _CHANGE, _review_trial
 from .windows_observation_plan import check_collector_policy, computer_digest, read_observation_plan
+from .windows_study_capture import TrialCapture, index_captures
 
 
 _OPERATIONS = _BASE + _CHANGE + ("process-exit", "loopback-inbound", "unresolved-attempt")
@@ -39,6 +40,7 @@ def review_study(
     control: tuple[Path, str], changed: tuple[Path, str], user_sid_sha256: str,
     study_plan: tuple[Path, str] | None = None,
     archives: Sequence[TrialArchive] | None = None,
+    captures: Sequence[TrialCapture] | None = None,
 ) -> dict[str, object]:
     """Count trials with a recorded operation. Missing observations cannot establish absence."""
     if any(not isinstance(pin, str) or not _SHA256.fullmatch(pin)
@@ -46,6 +48,7 @@ def review_study(
         raise EvidenceError("Invalid Windows study digest")
     plan = None if study_plan is None else read_observation_plan(*study_plan)
     sources = {} if archives is None else _by_trial(plan, archives)
+    observations = {} if captures is None else index_captures(plan, set(sources), captures)
     if plan is not None:
         if "collector_window" in plan and archives is None:
             raise EvidenceError("Supply every planned Windows archive to verify the recorded Sysmon profile")
@@ -80,6 +83,7 @@ def review_study(
     statuses = set()
     cohorts = {}
     selections = {}
+    guest_captures = {}
     archive_digests = set()
     collector_policies = set()
     archive_queries = set()
@@ -119,6 +123,13 @@ def review_study(
                 archive_digests.add(digest)
                 selections[run.experiment_id] = trial.selection
                 remaining -= len(canonical_json(trial.selection))
+                if observations and study_plan is not None:
+                    capture = observations[run.experiment_id].reproduce(
+                        study_plan=study_plan, application=application, computer=trial.computer,
+                        inputs=plan["inputs"], selection=trial.selection,
+                    )
+                    guest_captures[run.experiment_id] = capture
+                    remaining -= len(canonical_json(capture))
             if remaining < 0:
                 raise EvidenceError(_LIMIT)
             trials.append(trial.receipt)
@@ -150,6 +161,13 @@ def review_study(
         if selections.keys() != sources.keys():
             raise EvidenceError("Incomplete Windows study archive verification")
         result.update(schema_version=3, archive_selections=selections)
+    if captures is not None:
+        if guest_captures.keys() != sources.keys():
+            raise EvidenceError("Incomplete Windows study guest capture verification")
+        result.update(schema_version=4, guest_captures=guest_captures)
+        result["limitations"].append(
+            "Guest observations cannot authenticate the service instance, preparation, restore or capture time."
+        )
     if len(canonical_json({"ok": True, **result})) + 1 > MAX_REPORT_BYTES:
         raise EvidenceError(_LIMIT)
     return result

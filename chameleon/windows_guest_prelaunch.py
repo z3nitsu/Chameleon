@@ -12,7 +12,7 @@ from .evidence_manifest import EvidenceError
 from .windows_channel_status import require_sysmon_channel
 from .windows_collector_process import CollectorInstance, observe_collector
 from .windows_event_reader import read_guest_sysmon_xml
-from .windows_guest_capture import GuestCapture
+from .windows_guest_capture import GuestCapture, capture_receipt
 from .windows_observation import study_computer
 from .windows_observation_plan import check_prelaunch_archive
 from .windows_study_trial import StudyTrialPin
@@ -68,7 +68,8 @@ def _check_service_start(
         raise EvidenceError("The Sysmon start record is outside the observed service process lifetime")
 
 
-def _prelaunch_receipt(saved: dict, copy_sha256: str, trial_sha256: str, instance: CollectorInstance | None) -> dict:
+def prelaunch_receipt(saved: dict, copy_sha256: str, trial_sha256: str, collector: dict | None) -> dict:
+    """Build the same private receipt for guest sampling and offline reproduction."""
     result = {
         **saved, "mode": "windows-guest-prelaunch", "action": "compare-guest-prelaunch",
         "copy_sha256": copy_sha256, "trial_sha256": trial_sha256, "channel_matches_archive": True,
@@ -77,8 +78,8 @@ def _prelaunch_receipt(saved: dict, copy_sha256: str, trial_sha256: str, instanc
             "The guest cannot attest its own restore or isolation. A matching query cannot establish service health.",
         ],
     }
-    if instance is not None:
-        result.update(schema_version=2, running_collector=instance.summary(), channel_enabled_at_both_checks=True)
+    if collector is not None:
+        result.update(schema_version=2, running_collector=collector, channel_enabled_at_both_checks=True)
         result["limitations"].append(
             "Service and file samples cannot prove loaded code, driver health or continuous event delivery."
         )
@@ -122,7 +123,7 @@ def compare_guest_prelaunch(
             ))
             require_sysmon_channel(operator_authorized=operator_authorized)
             _check_deadline(deadline)
-        before = _prelaunch_receipt(saved, copy_sha256, trial.trial_sha256, instance)
+        before = prelaunch_receipt(saved, copy_sha256, trial.trial_sha256, instance.summary() if instance else None)
         digest = saved["prelaunch"]["rendered_xml_sha256"]
         if capture is not None:
             selection = capture.select(trial, assignment, before, include_registry_values=include_registry_values)
@@ -141,4 +142,4 @@ def compare_guest_prelaunch(
             _check_service_start(raw, computer, digest, saved["profile_at_end"]["service_sequence"], instance, observed_ns)
             require_sysmon_channel(operator_authorized=operator_authorized)
     _check_deadline(deadline)
-    return before if capture is None else capture._receipt(before, assignment, selection)
+    return before if capture is None else capture_receipt(before, assignment, selection, capture.prelaunch_receipt_sha256)

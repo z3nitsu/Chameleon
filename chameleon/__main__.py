@@ -987,6 +987,7 @@ def main(argv: list[str] | None = None) -> int:
                 from .evidence_manifest import EvidenceError
                 from .windows_observation import TrialArchive
                 from .windows_observation_study import review_study
+                from .windows_study_capture import TrialCapture
 
                 try:
                     output = {"ok": True, **review_study(
@@ -998,6 +999,10 @@ def main(argv: list[str] | None = None) -> int:
                         archives=None if args.trial_evtx is None else [
                             TrialArchive(run, Path(context), pin, Path(archive), rendered)
                             for run, context, pin, archive, rendered in args.trial_evtx
+                        ],
+                        captures=None if args.trial_capture is None else [
+                            TrialCapture(run, Path(before), pin, receipt, Path(capture), digest, trial, copy)
+                            for run, before, pin, receipt, capture, digest, trial, copy in args.trial_capture
                         ],
                     )}
                 except EvidenceError as exc:

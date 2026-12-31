@@ -20,7 +20,7 @@ _PRIVATE_IDENTITIES = {
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--probe-guard",
     "--management-namespace", "--running-collector", "--trial-archive", "--trial-context", "--prelaunch-receipt-sha256",
-    "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
+    "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx", "--trial-capture",
     "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
@@ -992,6 +992,12 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         "--trial-evtx", action="append", nargs=5,
         metavar=("ID", "CONTEXT", "CONTEXT_SHA256", "ARCHIVE", "RENDERED_SHA256"),
         help="Reproduce a saved Sysmon archive on Windows. Supply once per trial with --study-plan",
+    )
+    study.add_argument(
+        "--trial-capture", action="append", nargs=8,
+        metavar=("ID", "BEFORE_EVTX", "BEFORE_SHA256", "PRELAUNCH_RECEIPT_SHA256",
+                 "CAPTURE_JSON", "CAPTURE_SHA256", "TRIAL_SHA256", "COPY_SHA256"),
+        help="Reproduce both guest receipts from saved evidence. Supply once per trial with --trial-evtx",
     )
     for operation in (ingest, preview, study, prelaunch):
         operation.add_argument("--study-plan", action=_Once, nargs=2, required=operation is prelaunch, metavar=("PATH", "SHA256"),

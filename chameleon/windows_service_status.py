@@ -10,6 +10,7 @@ import sys
 from .evidence_manifest import EvidenceError
 
 
+SYSMON_SERVICES = ("Sysmon", "Sysmon64")
 _SC_MANAGER_CONNECT = 0x0001
 _SERVICE_QUERY_STATUS = 0x0004
 _SC_STATUS_PROCESS_INFO = 0
@@ -51,9 +52,8 @@ def _checked(call, *args):
 @contextmanager
 def open_sysmon_service(name: str, *, operator_authorized: bool) -> Iterator[Callable[[], int]]:
     """Yield a fresh local status query. A reported PID alone cannot identify the executable or detect PID reuse."""
-    if sys.platform != "win32" or operator_authorized is not True or type(name) is not str or name not in (
-        "Sysmon", "Sysmon64",
-    ):
+    if (sys.platform != "win32" or operator_authorized is not True
+            or type(name) is not str or name not in SYSMON_SERVICES):
         raise EvidenceError(_ERROR)
     api = _checked(_advapi32)
     with ExitStack() as handles:

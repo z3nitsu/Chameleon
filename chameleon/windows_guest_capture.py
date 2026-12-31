@@ -52,21 +52,23 @@ class GuestCapture:
         )
         return selection
 
-    def _receipt(self, before: dict, assignment: dict, selection: dict) -> dict:
-        return {
-            "ok": True, "schema_version": 1, "mode": "windows-guest-capture", "action": "compare-guest-capture",
-            "plan_sha256": before["plan_sha256"], "experiment_id": before["experiment_id"],
-            "condition": assignment["condition"], "invocation_sha256": assignment["invocation_sha256"],
-            "trial_sha256": before["trial_sha256"], "copy_sha256": before["copy_sha256"],
-            "prelaunch_receipt_sha256": self.prelaunch_receipt_sha256,
-            "prelaunch_collector_errors": before["collector_errors"], "selection": selection,
-            "exit_recorded": selection["collector_window"]["exit_sequence"] is not None,
-            "coverage_status": "partial", "running_collector": before["running_collector"],
-            "channel_enabled_at_both_checks": True, "channel_matches_archive": True,
-            "live_verified": False, "guest_started": False, "execution_allowed": False,
-            "limitations": [
-                *before["limitations"],
-                "The prelaunch digest must be retained independently before launch. It cannot prove capture time.",
-                "Check the launch account and registry views separately. Process outcome and continuity remain unknown.",
-            ],
-        }
+
+def capture_receipt(before: dict, assignment: dict, selection: dict, prelaunch_receipt_sha256: str) -> dict:
+    """Bind a service-boundary receipt to one planned archive selection."""
+    return {
+        "ok": True, "schema_version": 1, "mode": "windows-guest-capture", "action": "compare-guest-capture",
+        "plan_sha256": before["plan_sha256"], "experiment_id": before["experiment_id"],
+        "condition": assignment["condition"], "invocation_sha256": assignment["invocation_sha256"],
+        "trial_sha256": before["trial_sha256"], "copy_sha256": before["copy_sha256"],
+        "prelaunch_receipt_sha256": prelaunch_receipt_sha256,
+        "prelaunch_collector_errors": before["collector_errors"], "selection": selection,
+        "exit_recorded": selection["collector_window"]["exit_sequence"] is not None,
+        "coverage_status": "partial", "running_collector": before["running_collector"],
+        "channel_enabled_at_both_checks": True, "channel_matches_archive": True,
+        "live_verified": False, "guest_started": False, "execution_allowed": False,
+        "limitations": [
+            *before["limitations"],
+            "The prelaunch digest must be retained independently before launch. It cannot prove capture time.",
+            "Check the launch account and registry views separately. Process outcome and continuity remain unknown.",
+        ],
+    }

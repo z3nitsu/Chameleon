@@ -79,7 +79,7 @@ jobs:
           test_windows_observation_review test_windows_observation_study test_windows_comparison_identity test_windows_guest_capture
           test_windows_study_collector test_windows_collector_profile test_windows_prelaunch test_windows_guest_prelaunch
           test_windows_service_status test_windows_channel_status test_windows_collector_process test_windows_locked_input
-          test_windows_study_import test_windows_study_archives
+          test_windows_study_import test_windows_study_archives test_windows_study_captures
           test_normalization test_comparison test_research_api
 
   observation-compatibility:
@@ -105,7 +105,8 @@ jobs:
           python -B -m unittest
           test_windows_observation_review test_windows_observation_study test_windows_comparison_identity
           test_windows_invocation test_windows_source_link test_windows_process_lookup test_windows_study_collector test_windows_study_import
-          test_windows_study_archives test_windows_collector_profile test_windows_prelaunch test_windows_guest_prelaunch test_windows_guest_capture
+          test_windows_study_archives test_windows_study_captures test_windows_collector_profile test_windows_prelaunch
+          test_windows_guest_prelaunch test_windows_guest_capture
           test_windows_service_status test_windows_channel_status test_windows_collector_process test_windows_locked_input
           test_windows_observation_plan test_windows_study_trial
           test_windows_inspection_diagnosis test_windows_provider
