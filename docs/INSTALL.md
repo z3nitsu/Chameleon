@@ -243,6 +243,28 @@ Require exit code 0, `ok: true`, scope `installed-runtime`, and the expected ver
 
 This check runs already installed code. Use it only on a trusted installation. It detects a wrong environment or inconsistent installation record and cannot detect arbitrary modifications to a running package. For fresh verification use the matching reviewed sources and a new destination. An editable install or a package installed from an index falls outside this check.
 
+### Measure offline report verification
+
+Use the Python interpreter in a trusted, [verified installation](#check-the-running-installation) and the measurement script from the matching checkout. Choose a p95 wall-time budget in milliseconds before starting. Set `CHECKOUT` to the absolute checkout path. For example, to try a five-second budget on Linux, run
+
+```sh
+"$venv/bin/python" -I -B "$CHECKOUT/tools/measure_report_verification.py" \
+  --wheel-sha256 "$EXPECTED_WHEEL_SHA256" --repetitions 20 --p95-ms 5000
+```
+
+In PowerShell, use the same budget and sample count with
+
+```powershell
+& "$venv\Scripts\python.exe" -I -B "$Checkout\tools\measure_report_verification.py" `
+  --wheel-sha256 $ExpectedWheelSha256 --repetitions 20 --p95-ms 5000
+```
+
+The script checks the installation before and after the run. It creates the [synthetic comparison](../README.md#start-without-a-vm) in temporary storage, checks its fixed report digest, then verifies it once to warm the file cache. Each timed sample starts a fresh Python process and verifies all five bundles against the same report. The script checks every receipt. Measurements include interpreter startup and process exit. They exclude corpus creation, the warm-up and the parent process's receipt checks.
+
+Choose 20 to 200 repetitions and a budget of 1 to 60,000 ms. The receipt preserves sample order in `samples_ns`. The p95 is the nearest rank, the 19th fastest of 20 or the 95th fastest of 100. Exit 0 means `PASS` at or below budget. Exit 1 means `FAIL` with a complete result above budget. A failed command, 90-second command timeout or inconsistent receipt blocks measurement and exits 2 without publishing a percentile.
+
+Keep the receipt with the hardware, storage type, power settings and concurrent workload. Compare the same workload digest, sample count and budget. The five-second example is a local target. This check measures one offline CLI workflow and provides no evidence of guest throughput or containment.
+
 ### Upgrade and roll back side by side
 
 Keep the working environment at its original path. Stop the workspace and wait for active runs and cleanup to finish before switching installations. Preserve independent copies of the evidence, report digests and controller state. Avoid opening a pending recovery journal with another version.
