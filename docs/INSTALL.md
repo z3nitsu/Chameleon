@@ -506,6 +506,13 @@ Before acknowledging readiness, a supervised guard must set close-on-exec on the
 
 Keep the inherited firmware code, variable store and disk descriptors in their original QEMU slots and the state directory in its original swtpm slot. The controller repeats the open file description checks for swtpm before QEMU handoff and for both providers around each live channel check. A separate open of the same file cannot replace an inherited slot. The controller closes its copies of the child socket endpoints at handoff and [checks their peers separately](#verify-the-private-monitor-and-tpm-channels).
 
+The supervised disk-only profile checks the following storage rules on both sides of socket sampling and across the paused hardware query.
+
+- Keep all three standard streams on the read-write null device.
+- QEMU may reopen the same three regular files in other slots. Firmware code must be read-only. The variable store and raw disk must be read-write. Directory descriptors are forbidden.
+- The TPM may retain only its inherited state directory and one optional read-write descriptor for the private, empty `.lock` file there.
+- Block devices, path-only handles and append mode are outside this storage profile. Keep the observed slots, file identities, mount IDs and flags stable. The independent supervisor must still validate every descriptor, including runtime devices and anonymous kernel objects.
+
 The [Linux Windows inspection guard](../chameleon/windows_exec_guard.py) requires x86-64 CPython with descriptor-based exec, libseccomp.so.2 and the controller's main thread. It accepts only the two compiled disk-only roles. Use independent supervisor controls to enforce capacity, the approved file set and whole-scope cleanup. The guard's per-file limit is the larger of the disk and firmware variable lengths for QEMU, and 16 MiB for swtpm. Its process limits cap CPU time at 30 seconds, open descriptors at 512 and core dumps at zero.
 
 Before a supervised Linux inspection consumes a restore, the controller runs the transport and guard probes sequentially within a shared 60-second budget. Authorize both provider-free child processes as part of the inspection. The controller rechecks that it is alone in the same resource scope after each child, including failures.

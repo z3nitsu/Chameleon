@@ -36,7 +36,7 @@ else:
 if fault == "unrelated":
     data.close()
     data = socket.socket(fileno=int(alternate))
-if fault in ("threads", "split-qemu", "split-swtpm", "late-split"):
+if fault in ("threads", "split-qemu", "split-swtpm", "late-split", "late-storage"):
     import ctypes, errno, select, threading
     libc = ctypes.CDLL(None)
     if libc.prctl(38, 1, 0, 0, 0):  # PR_SET_NO_NEW_PRIVS
@@ -52,14 +52,29 @@ if fault in ("threads", "split-qemu", "split-swtpm", "late-split"):
     if not ctx or nr < 0 or lib.seccomp_rule_add(ctx, 0x00050000 | errno.EPERM, nr, 0) or lib.seccomp_load(ctx):
         sys.exit(15)
     lib.seccomp_release(ctx)
+    if fault == "late-storage":
+        # Model the guard's handoff. ctypes can retain a close-on-exec
+        # library file in this single interpreter, which never calls exec.
+        import stat
+        for number in map(int, os.listdir("/proc/self/fd")):
+            try:
+                mode = os.fstat(number).st_mode
+            except OSError as exc:
+                if exc.errno == errno.EBADF:
+                    continue
+                raise
+            if number >= 3 and stat.S_ISREG(mode) and not os.get_inheritable(number):
+                os.close(number)
     started, finish = threading.Event(), threading.Event()
-    late = fault == "late-split" and role == "qemu"
+    late = fault in ("late-split", "late-storage") and role == "qemu"
     def worker():
         if late:
             started.set()
             if not select.select([int(alternate)], [], [], 2)[0] or os.read(int(alternate), 1) != b"S":
                 os._exit(17)
-        if late or fault == "split-" + role:
+        if late and fault == "late-storage":
+            os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+        elif late or fault == "split-" + role:
             # Mark only the worker's release pipe close-on-exec in a new
             # descriptor table, leaving all sockets in the same slots.
             if libc.close_range(int(release), int(release), 2 | 4):  # UNSHARE | CLOEXEC
@@ -92,9 +107,10 @@ def _stop(child, release):
 
 
 @contextmanager
-def held_channels(test, fault="", before_handoff=None):
+def held_channels(test, fault="", before_handoff=None, *, storage=None):
     """Keep both false peers connected for the unrelated-data negative control."""
-    test.assertIn(fault, ("", "duplicate", "extra", "unrelated", "threads", "split-qemu", "split-swtpm", "late-split"))
+    test.assertIn(fault, ("", "duplicate", "extra", "unrelated", "threads", "split-qemu", "split-swtpm",
+                          "late-split", "late-storage"))
     with ExitStack() as stack:
         controller, monitor = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         stack.enter_context(controller)
@@ -109,8 +125,13 @@ def held_channels(test, fault="", before_handoff=None):
 
         def spawn(role, fd, *others):
             alternate = -1
-            if fault == "late-split" and role == "qemu":
+            if fault in ("late-split", "late-storage") and role == "qemu":
                 alternate = monitor_fd
+            if storage is not None:
+                if role == "qemu":
+                    others = (*others, storage.code_fd, storage.vars_fd, storage.disk_fd)
+                else:
+                    others = (*others, storage.state_fd)
             if fault == "unrelated":
                 endpoint, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
                 stack.enter_context(endpoint)

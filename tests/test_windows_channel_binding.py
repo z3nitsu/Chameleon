@@ -4,8 +4,10 @@
 from contextlib import contextmanager
 from dataclasses import replace
 import os
+from pathlib import Path
 import select
 import sys
+from tempfile import TemporaryDirectory
 from time import monotonic
 import unittest
 from unittest.mock import patch
@@ -13,6 +15,7 @@ from unittest.mock import patch
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.windows_inspection_channels import OriginalChannels, _Child, inspect_windows_channels
+from chameleon.windows_inspection_storage import InspectionStorage
 from test_windows_inspection_channels import held_channels, _sockets
 import test_windows_paused_inspection as paused
 
@@ -20,13 +23,13 @@ import test_windows_paused_inspection as paused
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
 class WindowsChannelBindingTests(unittest.TestCase):
     @contextmanager
-    def hold(self, fault="", *, enroll=False):
+    def hold(self, fault="", *, enroll=False, storage=None):
         budget = Budget("private-windows-pairs", monotonic() + 12)
         with pin_network_namespace() as ns:
             def observe(*sockets):
                 self.original = OriginalChannels.observe(ns, *sockets, budget, operator_authorized=True)
 
-            with held_channels(self, fault, before_handoff=observe if enroll else None) as held:
+            with held_channels(self, fault, before_handoff=observe if enroll else None, storage=storage) as held:
                 yield dict(held, namespace=ns, budget=budget, operator_authorized=True, verify_threads=False)
 
     def test_extra_sockets_and_aliases_rejected_before_sampling(self):
@@ -146,6 +149,40 @@ class WindowsChannelBindingTests(unittest.TestCase):
             held.update(verify_threads=False)
             with self.assertRaises(ContainmentRejected):
                 inspect_windows_channels(**held)
+
+    @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
+    def test_storage_is_checked_on_both_sides_of_socket_sampling(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        state = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, state)
+        (root / "code").touch()
+        code = self.enterContext((root / "code").open("rb"))
+        variables = self.enterContext((root / "vars").open("xb+"))
+        disk = self.enterContext((root / "disk").open("xb+"))
+        storage = InspectionStorage(code.fileno(), variables.fileno(), disk.fileno(), state)
+        with self.hold("late-storage", enroll=True, storage=storage) as held:
+            held.update(verify_threads=True, storage=storage)
+            proof = inspect_windows_channels(**held)
+            self.assertEqual(tuple(map(len, proof.storage)), (6, 4))
+            self.original.check(inspect_windows_channels(**held), proof)
+            with self.assertRaises(ContainmentRejected):
+                self.original.check(replace(proof, storage=proof.storage[::-1]), proof)
+            before = set(os.listdir("/proc/self/fd"))
+            original = _Child.recheck
+
+            def open_directory(child, *args):
+                self.assertEqual(child.pid, held["qemu_pid"])
+                controller = held["controller"]
+                controller.sendall(b"S")
+                self.assertTrue(select.select([controller], [], [], 3)[0])
+                self.assertEqual(controller.recv(1), b"S")
+                original(child, *args)
+
+            with patch.object(_Child, "recheck", open_directory), self.assertRaisesRegex(
+                ContainmentRejected, "provider storage",
+            ):
+                inspect_windows_channels(**held)
+            self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
     @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private socket diagnostics opt-in")
     def test_worker_splitting_after_peer_sampling_blocks_success_and_releases_descriptors(self):

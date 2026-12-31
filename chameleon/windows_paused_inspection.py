@@ -35,6 +35,7 @@ from .windows_inspection_capacity import InspectionResources
 from .windows_inspection_channels import InspectionChannels, OriginalChannels, inspect_windows_channels
 from .windows_inspection_journal import InspectionJournal
 from .windows_inspection_policy import LinuxInspectionPolicy
+from .windows_inspection_storage import InspectionStorage
 from .windows_inspection_threads import require_inspection_groups
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget
@@ -413,8 +414,11 @@ def _inspect(
     controller_id = _channel(controller.fileno())
     _require(controller_id[1] == plan.channel_inodes[0])
     namespace = None if original is None else original.namespace
+    storage = None
     if plan.qemu.executable is not None:
         _require(namespace is not None)
+        p = plan.profile
+        storage = InspectionStorage(p.code_fd, p.vars_fd, p.disk_fd, claim.state_fd)
 
     def check_control() -> None:
         _require(_identity(os.fstat(controller.fileno())) == controller_id)
@@ -461,7 +465,7 @@ def _inspect(
                     monitor_fd=plan.profile.monitor_fd, link_fd=plan.profile.tpm_fd, control_fd=plan.tpm.pass_fds[0],
                     expected_inodes=plan.channel_inodes, namespace=original.namespace, budget=budget, operator_authorized=True,
                     verify_threads=plan.qemu.executable is not None,
-                    profiles=original.profiles,
+                    profiles=original.profiles, storage=storage,
                 )
                 original.check(current, previous)
                 previous = current

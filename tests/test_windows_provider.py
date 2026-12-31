@@ -25,6 +25,7 @@ from chameleon.qemu_runtime import _MAX_STAT, _start_ticks
 from chameleon.route_netlink import RouteNetlinkError
 from chameleon.windows_inspection_capacity import InspectionCapacity, InspectionResources
 from chameleon.windows_inspection_host import LinuxInspectionPolicy
+from chameleon.windows_inspection_storage import InspectionStorage
 from chameleon.windows_paused_inspection import InspectionChild, _OwnedChild
 from chameleon.windows_provider import WindowsProviderPins
 from test_windows_deployment import invoke
@@ -385,6 +386,9 @@ class WindowsProviderTests(unittest.TestCase):
                     case.inspect(provider_pins=WindowsProviderPins(QEMU, TPM), expected_namespace=ns)
                 self.assertEqual(live.call_count, 2)
                 self.assertTrue(all(c.kwargs["verify_threads"] is True for c in live.call_args_list))
+                p = case.host.plan.profile
+                expected = InspectionStorage(p.code_fd, p.vars_fd, p.disk_fd, case.host.plan.tpm.pass_fds[1])
+                self.assertEqual([c.kwargs["storage"] for c in live.call_args_list], [expected, expected])
                 self.assertEqual(case.host.checks, ["preflight", "before", "after", "retired"])
                 self.assertEqual("quit" in case.host.commands(), stage == "retired")
                 if stage == "retired":
