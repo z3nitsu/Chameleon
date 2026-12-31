@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compare synthetic channel records with the same trial's independent export."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
 from io import StringIO
 import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from chameleon import windows_guest_prelaunch as guest
 from chameleon.__main__ import main
@@ -136,6 +137,98 @@ class GuestPrelaunchTests(unittest.TestCase):
         result = self.invoke(args)
         self.assertEqual(result["collector_errors"], {"count": 1, "first_sequence": 1, "last_sequence": 1})
         self.assertIs(result["execution_allowed"], False)
+
+    def test_service_observation_brackets_the_same_pinned_channel_without_disclosing_process_identity(self):
+        path = self.root / "private-running.exe"
+        options = ["--running-collector", "Sysmon", path]
+        args = self.arguments() + options
+        pin = digest(COLLECTOR)
+        launch = guest.CollectorInstance("Sysmon", 8173, 133000000000000000, pin)
+        order = []
+
+        @contextmanager
+        def observe(*args, **kwargs):
+            order.append("held")
+            yield launch
+            order.append("closed")
+
+        def channel(**kwargs):
+            order.append("read")
+            return self.saved.return_value
+
+        self.live.side_effect = channel
+        with (
+            patch.object(guest, "observe_collector", side_effect=observe) as hold,
+            patch.object(guest, "require_sysmon_channel", side_effect=lambda **kw: order.append("enabled")) as enabled,
+            patch.object(guest, "time_ns", return_value=1_900_000_000_000_000_000),
+        ):
+            result = self.invoke(args)
+            self.invoke(args + options, 2)
+        self.assertEqual(order, ["held", "enabled", "read", "enabled", "closed"])
+        hold.assert_called_once_with("Sysmon", path, pin, operator_authorized=True)
+        self.assertEqual(enabled.call_args_list, [call(operator_authorized=True)] * 2)
+        self.assertEqual(result["schema_version"], 2)
+        self.assertEqual(result["running_collector"], launch.summary())
+        self.assertIs(result["channel_enabled_at_both_checks"], True)
+        self.assertIs(result["execution_allowed"], False)
+        self.assertIs(result["live_verified"], False)
+
+    def test_running_check_withholds_the_receipt_on_disabled_channel_or_lost_process(self):
+        args = self.arguments() + ["--running-collector", "Sysmon64", self.exe]
+        instance = guest.CollectorInstance("Sysmon64", 8173, 133000000000000000, digest(COLLECTOR))
+
+        @contextmanager
+        def lost():
+            yield instance
+            raise EvidenceError("Collector exited")
+
+        with (
+            patch.object(guest, "observe_collector", return_value=nullcontext(instance)) as hold,
+            patch.object(guest, "require_sysmon_channel") as enabled,
+            patch.object(guest, "time_ns", return_value=1_900_000_000_000_000_000),
+        ):
+            enabled.side_effect = EvidenceError("Disabled")
+            self.invoke(args, 1)
+            self.live.assert_not_called()
+            enabled.side_effect = [None, EvidenceError("Disabled")]
+            self.invoke(args, 1)
+            self.live.assert_called_once()
+            enabled.side_effect = None
+            hold.return_value = lost()
+            self.invoke(args, 1)
+            self.assertEqual(self.live.call_count, 2)
+
+    def test_recorded_start_must_be_inside_the_current_service_lifetime_at_millisecond_precision(self):
+        args = self.arguments() + ["--running-collector", "Sysmon", self.exe]
+        recorded = datetime(2026, 12, 8, 15, 0, 0, 125000)
+        utc = (recorded - datetime(1970, 1, 1)) // timedelta(milliseconds=1)
+        filetime = (recorded - datetime(1601, 1, 1)) // timedelta(milliseconds=1) * 10000
+        for delta, elapsed, status in ((9999, 0, 0), (10000, 1, 1), (-10000, -1, 1)):
+            instance = guest.CollectorInstance("Sysmon", 8173, filetime + delta, digest(COLLECTOR))
+            with (
+                self.subTest(delta=delta, elapsed=elapsed),
+                patch.object(guest, "observe_collector", return_value=nullcontext(instance)),
+                patch.object(guest, "require_sysmon_channel"),
+                patch.object(guest, "time_ns", return_value=(utc + elapsed) * 1000000),
+            ):
+                self.invoke(args, status)
+
+    def test_time_spent_rechecking_inputs_cannot_legitimize_a_future_service_start(self):
+        args = self.arguments() + ["--running-collector", "Sysmon", self.exe]
+        instance = guest.CollectorInstance("Sysmon", 8173, 133000000000000000, digest(COLLECTOR))
+        with (
+            patch.object(guest, "observe_collector", return_value=nullcontext(instance)),
+            patch.object(guest, "require_sysmon_channel"),
+            patch.object(guest, "time_ns", return_value=1_700_000_000_000_000_000) as clock,
+        ):
+            def machine():
+                if self.live.called:
+                    clock.return_value = 1_900_000_000_000_000_000
+                return "LAB.example"
+
+            self.machine.side_effect = machine
+            self.invoke(args, 1)
+            self.assertTrue(self.live.called)
 
     def test_drift_during_query_or_exhausted_budget_prevents_publication(self):
         args = self.arguments()

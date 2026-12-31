@@ -542,6 +542,12 @@ The comparison reconstructs the preparation digest from the staged files and sup
 
 Allow at most 4,096 records, 32 KiB per rendered event and 4 MiB per rendering. The prelaunch boundary must leave room for another record. The comparison checks a 90-second deadline between operations and each query has its own 30-second budget. Use an independent external deadline for blocked native calls. Stop on a mismatch and preserve the original export. Review earlier collector errors even if the comparison succeeds. A match describes one sample and grants no permission to launch.
 
+For a running collector observation, add `--running-collector Sysmon $InstalledImage` to the same command. Use `Sysmon64` instead for a service with that exact name. Set `$InstalledImage` to the independently reviewed absolute local executable path with the exact spelling reported by Windows. Keep the single-link staged review copy in `--collector`. This additional check needs local service status, limited process query and synchronization rights, channel configuration access and read access to the installed file. It never starts a service or enables a channel.
+
+Require a version 2 result with `channel_enabled_at_both_checks` true and a `running_collector` observation. The reader checks the [service status](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-queryservicestatusex), holds the process and installed file across the query and verifies the file against the plan's collector digest. It compares the recorded service start with the running process lifetime using guest UTC at millisecond precision. The private instance digest binds the service name, image digest, process ID and creation time. A version 1 result covers the channel comparison alone.
+
+Preserve both the archive and the result if any check fails. Verify driver operation and actual delivery independently. Repeat the observation after any restart, clock discontinuity, profile change or gap. An earlier success cannot authorize another trial.
+
 #### Check an initial Sysmon installation
 
 Sysmon can log the configuration before its first service start. To accept that ordering, add `--accept-initial-collector-pair` alongside `--require-collector-profile` when creating the study plan. Keep the resulting plan and its new lab binding. The plan uses version 3, or version 4 with `--require-prelaunch`. Use `"collector_window": "sysmon-v3"` and the same independent `collector_config_sha256` in every original archive context. Earlier plans cannot opt in during import or review.

@@ -211,6 +211,9 @@ def main(argv: list[str] | None = None) -> int:
                         copy_sha256=args.copy_sha256, archive=_pinned_input(args.prelaunch_archive),
                         computer=args.computer, operator_authorized=args.operator_authorized is True,
                         include_registry_values=args.include_registry_values is True,
+                        running_collector=None if args.running_collector is None else (
+                            args.running_collector[0], Path(args.running_collector[1]),
+                        ),
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc

@@ -19,7 +19,7 @@ _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--probe-guard",
-    "--management-namespace",
+    "--management-namespace", "--running-collector",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
     "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
@@ -234,6 +234,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             trial.add_argument("--copy-sha256", action=_Once, required=True, help="Digest from the host trial preparation")
             trial.add_argument("--computer", action=_Once, required=True, help="Exact computer name in the export")
             trial.add_argument("--include-registry-values", action=_Once, nargs=0, help="Include Sysmon event 13")
+            trial.add_argument("--running-collector", action=_Once, nargs=2, metavar=("SERVICE", "IMAGE"),
+                               help="Also check Sysmon or Sysmon64 and its absolute installed executable path")
         else:
             trial.add_argument("trials", help="Existing private parent of the trial directories")
             trial.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private deployment receipt")
