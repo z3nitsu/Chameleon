@@ -2,7 +2,7 @@
 """Bind the controller's paused channel sample to independent trial observations."""
 
 from dataclasses import replace
-import os
+from hashlib import sha256
 import socket
 from time import monotonic
 import unittest
@@ -10,20 +10,14 @@ from unittest.mock import Mock, call, patch
 
 from chameleon import windows_trial_channels as channels
 from chameleon.controller import Budget, ContainmentRejected
+from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import PinnedNetworkNamespace
-from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.unix_stream_diag import UnixSocketIdentity
 from chameleon.unix_stream_peer import UnixStreamPair
-from chameleon.windows_export_writer import ExportWriter
-from chameleon.windows_inspection_capacity import InspectionCapacity
 from chameleon.windows_inspection_channels import InspectionChannels, OriginalChannels
-from chameleon.windows_inspection_policy import ControllerImage, LinuxInspectionPolicy
 from chameleon.windows_inspection_storage import InspectionStorage
-from chameleon.windows_supervision import SupervisorEnrollment, _Process
-from chameleon.windows_supervisor_arguments import TrialProviderLayout
-from chameleon.windows_trial_hardware import TrialProfile
 from chameleon.windows_trial_resources import TrialResources
-from test_windows_restored_monitor import restored
+from test_windows_trial_receipt import trial_observation
 
 
 class TrialChannelTests(unittest.TestCase):
@@ -31,28 +25,17 @@ class TrialChannelTests(unittest.TestCase):
         local, peer = socket.socketpair()
         self.controller = self.enterContext(local)
         self.enterContext(peer)
-        self.budget = Budget("trial-channels", monotonic() + 10)
-        namespace = NetworkNamespaceIdentity(boot_id="12345678-1234-4234-8234-123456789abc", device=4, inode=9)
-        self.policy = LinuxInspectionPolicy(
-            InspectionCapacity(1001, 2**33, 4096, "1" * 64), namespace, "2" * 64,
-            "chameleon-guard", "chameleon-emulator", "chameleon-tpm",
-            ControllerImage("/usr/local/libexec/inspection/python3", "3" * 64),
-        )
-        self.layout = TrialProviderLayout(TrialProfile(restored(), 15), state_fd=14, control_fd=13)
-        owner = _Process(os.getpid(), 40, 41, 300)
-        self.qemu = _Process(owner.pid + 1, 42, 43, 310)
-        self.swtpm = _Process(owner.pid + 2, 44, 45, 305)
-        enrollment = SupervisorEnrollment(
-            self.budget.run_id, "4" * 64, "5" * 64, self.policy.inspection_policy_sha256,
-            owner.pid, owner.ticks, namespace.boot_id,
-        )
-        lease = Mock(controller=owner, enrollment=enrollment, state_fd=14, reservation_fd=16)
-        initial = ((20, (1, 101)), (4, (1, 102)), (6, (1, 103)), (13, (1, 104)))
+        self.pins, record, self.layout = trial_observation(self)
+        enrollment = self.pins.pop("enrollment")
+        self.raw = canonical_json(record)
+        self.budget = Budget(enrollment.run_id, monotonic() + 10)
+        self.policy, self.writer = self.pins["policy"], self.pins["handoff"]
+        self.qemu, self.swtpm = self.pins["qemu"], self.pins["swtpm"]
+        namespace = self.policy.namespace
+        self.enterContext(patch.object(channels, "os", Mock(getpid=lambda: enrollment.controller_pid)))
+        lease = Mock(enrollment=enrollment, state_fd=47, reservation_fd=49)
+        initial = ((40, (1, 101)), (41, (1, 102)), (42, (1, 103)), (46, (1, 104)))
         self.resources = TrialResources(lease, initial, (101, 102, 103, 104))
-        self.writer = ExportWriter(
-            self.budget.run_id, 12, (15, 41), self.qemu.pid, self.qemu.ticks, (21, 22), 17,
-            namespace.boot_id, owner.pid, owner.ticks,
-        )
 
         def pair(first, second):
             return UnixStreamPair(namespace, 78, UnixSocketIdentity(first, first + 1),
@@ -62,8 +45,8 @@ class TrialChannelTests(unittest.TestCase):
                                          (self.policy.qemu_profile, self.policy.swtpm_profile))
         gen = ((self.qemu.pid, self.qemu.ticks), (self.swtpm.pid, self.swtpm.ticks))
         self.current = InspectionChannels(self.original.monitor, self.original.control, pair(105, 106), (23, 24),
-                                          gen, ((gen[0],), (gen[1],)), ((), ()))
-        self.pin = "6" * 64
+                                          gen, ((gen[0], (20, 315)), (gen[1],)), ((), ()))
+        self.pin = "a" * 64
         self.io = Mock()
         self.io.observe.return_value = self.pin
         self.io.inspect.return_value = self.current
@@ -74,10 +57,9 @@ class TrialChannelTests(unittest.TestCase):
 
     def inspect(self, **changes):
         args = dict(
-            controller=self.controller, resources=self.resources, layout=self.layout, qemu=self.qemu,
-            swtpm=self.swtpm, original=self.original, policy=self.policy, handoff=self.writer,
-            handoff_sha256=self.writer.handoff_sha256, resources_sha256=self.pin,
-            budget=self.budget, operator_authorized=True,
+            controller=self.controller, resources=self.resources, layout=self.layout, original=self.original,
+            observation=self.raw, observed_sha256=sha256(self.raw).hexdigest(),
+            budget=self.budget, operator_authorized=True, **self.pins,
         )
         return channels.inspect_trial_channels(**(args | changes))
 
@@ -90,10 +72,10 @@ class TrialChannelTests(unittest.TestCase):
             self.assertEqual(self.io.mock_calls, [
                 writer, call.observe(self.qemu, self.swtpm, self.layout, self.budget),
                 call.inspect(controller=self.controller, qemu_pid=self.qemu.pid, tpm_pid=self.swtpm.pid,
-                             monitor_fd=4, link_fd=6, control_fd=13, expected_inodes=self.resources.expected_inodes,
+                             monitor_fd=41, link_fd=42, control_fd=46, expected_inodes=self.resources.expected_inodes,
                              namespace=self.original.namespace, budget=self.budget, operator_authorized=True,
                              verify_threads=True, profiles=self.original.profiles,
-                             storage=InspectionStorage(7, 8, 9, 14)),
+                             storage=InspectionStorage(43, 44, 45, 47)),
                 call.confirm(self.qemu, self.swtpm, self.layout, self.budget, controller=self.controller,
                              original=self.original, current=self.current, previous=previous, observed_sha256=self.pin),
                 writer,
@@ -103,8 +85,8 @@ class TrialChannelTests(unittest.TestCase):
         stale = replace(self.writer, controller_start_ticks=self.writer.controller_start_ticks - 1)
         for bad in (
             {"operator_authorized": 1}, {"operator_authorized": False},
-            {"handoff_sha256": "0" * 64},
-            {"handoff": stale, "handoff_sha256": stale.handoff_sha256},
+            {"observed_sha256": "0" * 64}, {"observation": b"{}"},
+            {"handoff": stale}, {"qemu_arguments_sha256": "3" * 64},
             {"qemu": replace(self.qemu, ticks=self.qemu.ticks + 1)},
             {"swtpm": replace(self.swtpm, pid=self.qemu.pid)},
             {"policy": replace(self.policy, controller_profile="chameleon-other")},
@@ -130,6 +112,13 @@ class TrialChannelTests(unittest.TestCase):
             self.inspect()
         self.io.observe.assert_called_once()
         self.io.inspect.assert_not_called()
+
+    def test_threads_must_still_match_the_outside_observer(self):
+        changed = ((self.current.generations[0],), self.current.threads[1])
+        self.io.inspect.return_value = replace(self.current, threads=changed)
+        with self.assertRaises(ContainmentRejected):
+            self.inspect()
+        self.io.confirm.assert_not_called()
 
     def test_lost_writer_after_confirmation_prevents_returning_a_sample(self):
         self.io.writer.side_effect = [None, ContainmentRejected("changed writer")]

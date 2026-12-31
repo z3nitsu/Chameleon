@@ -904,7 +904,7 @@ The observer reconstructs the complete commands and checks both argument digests
 
 Use [inspect_trial_channels](../chameleon/windows_trial_channels.py) on the Linux thread that owns both direct children. Before handoff, keep a separate controller-side `TrialReservation` under the same enrollment and capture `TrialResources` with the four original sockets still open. Use `OriginalChannels.observe` to verify both initial pairs in the pinned namespace with the two enrolled provider profiles. Pass the original controller, monitor, link and TPM control inode numbers to both observers in that order.
 
-After negotiation, close temporary samples and verify the outside [version 2 observation](#bind-a-trial-to-both-provider-commands) using its independently retained digest. Require the same enrollment, launch intents, process generations and trial binding. Keep the provider paused and the output pipe quiet.
+After negotiation, close temporary samples. Obtain the exact canonical bytes of the outside [version 2 observation](#bind-a-trial-to-both-provider-commands) and its SHA-256 from independent site custody. Pass the command digests from both launch guards and the controller's original trial binding. Keep the provider paused and the output pipe quiet.
 
 ```python
 from chameleon.windows_trial_channels import inspect_trial_channels
@@ -912,13 +912,16 @@ from chameleon.windows_trial_channels import inspect_trial_channels
 channels = inspect_trial_channels(
     controller=verified_channel, resources=controller_resources, layout=layout,
     qemu=qemu_process, swtpm=tpm_process, original=original_channels, policy=policy,
-    handoff=handoff, handoff_sha256=record["handoff_sha256"],
-    resources_sha256=record["resources_sha256"], budget=trial_budget,
+    handoff=handoff, observation=observer_bytes, observed_sha256=site_digest,
+    binding=controller_binding, qemu_arguments_sha256=qemu_intent,
+    swtpm_arguments_sha256=swtpm_intent, budget=trial_budget,
     operator_authorized=operator_authorized, previous=None,
 )
 ```
 
-Repeat the call with `previous=channels` after the paused inventory and before requesting quit. The controller rechecks the quiet writer, original monitor and TPM control pairs, negotiated data pair, provider generations and inherited storage against the independent observation. It requires enforcing provider profiles and thread checks. If a check fails, stop the trial, preserve evidence and use the site's retirement procedure. The checks do not start a guest.
+The [receipt verifier](../chameleon/windows_trial_receipt.py) checks the complete record before sampling the channels. It matches the enrollment, trial, launch intents, controller and provider generations. It verifies the preflight and both paused process samples, including workload membership, memory limits and counter continuity. The controller requires the same provider thread rosters in its own measurement.
+
+Repeat the call with `previous=channels` after the paused inventory and before requesting quit. The controller rechecks the quiet writer, original monitor and TPM control pairs, negotiated data pair and inherited storage. It requires enforcing provider profiles. If a check fails, stop the trial, preserve evidence and use the site's retirement procedure. These checks neither start a guest nor prove retirement.
 
 On a compatible unprivileged x86-64 Linux test account, run the following diagnostic from the checkout with `UNIX_DIAG` already available. It uses temporary files and idle children. It exercises reciprocal sockets and storage with synthetic state. It omits provider profile enforcement and guest execution.
 

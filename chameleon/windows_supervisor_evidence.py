@@ -14,9 +14,10 @@ from .evidence_manifest import canonical_json
 from .windows_inspection_journal import InspectionJournal
 from .windows_inspection_policy import LinuxInspectionPolicy
 from .windows_inspection_review import _Guard, _digest, _locked_records, _require
+from .windows_inspection_threads import ThreadGenerations
 from .windows_provider import WindowsProviderPins
 from .windows_snapshot import _path
-from .windows_supervision import Observer, SupervisorEnrollment, supervise_inspection
+from .windows_supervision import Observer, SupervisorEnrollment, _Process, supervise_inspection
 from .windows_supervisor_arguments import SupervisorCommands
 from .windows_supervisor_roles import open_supervisor_roles
 
@@ -92,6 +93,46 @@ def _tasks(rows: list, pid: int, ticks: int, seen: set[int]) -> None:
     _require([pid, ticks] in rows)
 
 
+def verify_process_samples(
+    samples: dict[str, dict], enrollment: SupervisorEnrollment, policy: LinuxInspectionPolicy,
+    qemu: _Guard | _Process, tpm: _Guard | _Process, *, retired: bool,
+) -> tuple[ThreadGenerations, ThreadGenerations]:
+    """Reconcile a paused observation or a complete journal, including its retirement sample."""
+    stages = _STAGES if retired else _STAGES[:-1]
+    _require(samples.keys() == set(stages))
+    previous = initial_events = live_threads = None
+    for stage in stages:
+        sample = samples[stage]
+        _require(type(sample) is dict)
+        threads, workload = sample["threads"], sample["workload"]
+        _require(type(threads) is dict and type(workload) is dict)
+        raw = canonical_json(sample)
+        _require(len(raw) <= _LIMIT and raw == canonical_json({
+            "kind": "windows-supervised-processes", "schema_version": 1, "stage": stage,
+            "run_id": enrollment.run_id, "inspection_policy_sha256": enrollment.inspection_policy_sha256,
+            "threads": threads, "workload": workload,
+        }))
+        live = stage in ("before", "after")
+        _require(set(threads) == ({"controller", "qemu", "swtpm"} if live else {"controller"}))
+        seen: set[int] = set()
+        pid = enrollment.controller_pid
+        _tasks(threads["controller"], pid, enrollment.controller_start_ticks, seen)
+        _require(len(seen) == 1)
+        if live:
+            _tasks(threads["qemu"], qemu.pid, qemu.ticks, seen)
+            _tasks(threads["swtpm"], tpm.pid, tpm.ticks, seen)
+            _require(live_threads is None or live_threads == threads)
+            live_threads = threads
+        roster = frozenset({pid, qemu.pid, tpm.pid} if live else {pid})
+        control = verify_supervised_sample(workload, roster, previous=previous)
+        _require(workload["scope_sha256"] == policy.capacity.cgroup_sha256)
+        _require(control.limit_bytes == policy.capacity.memory_limit_bytes)
+        _require(initial_events is None or control.events == initial_events)
+        previous, initial_events = workload, control.events
+    _require(live_threads is not None)
+    return tuple(map(tuple, live_threads["qemu"])), tuple(map(tuple, live_threads["swtpm"]))
+
+
 @dataclass(frozen=True, slots=True)
 class LinuxObservations:
     """Read-only verification inputs. The four site digests must come from independent custody."""
@@ -113,34 +154,12 @@ class LinuxObservations:
         for digest in site.values():
             _digest(digest)
         names = tuple(stage + ".json" for stage in _STAGES)
-        previous = initial_events = live_threads = None
+        samples = {}
         with _locked_records(self.journal, names, limit=_LIMIT) as records:
             for stage in _STAGES:
                 raw = records[stage + ".json"]
                 _require(sha256(raw).hexdigest() == digests[stage])
                 sample = decode_json_object(raw)["sample"]
-                _require(type(sample) is dict)
-                threads, workload = sample["threads"], sample["workload"]
-                _require(type(threads) is dict)
-                _require(raw == canonical_json(_record(site[stage], True, {
-                    "kind": "windows-supervised-processes", "schema_version": 1, "stage": stage,
-                    "run_id": enrollment.run_id, "inspection_policy_sha256": enrollment.inspection_policy_sha256,
-                    "threads": threads, "workload": workload,
-                })))
-                live = stage in ("before", "after")
-                _require(set(threads) == ({"controller", "qemu", "swtpm"} if live else {"controller"}))
-                seen: set[int] = set()
-                pid = enrollment.controller_pid
-                _tasks(threads["controller"], pid, enrollment.controller_start_ticks, seen)
-                _require(len(seen) == 1)
-                if live:
-                    _tasks(threads["qemu"], qemu.pid, qemu.ticks, seen)
-                    _tasks(threads["swtpm"], tpm.pid, tpm.ticks, seen)
-                    _require(live_threads is None or live_threads == threads)
-                    live_threads = threads
-                roster = frozenset({pid, qemu.pid, tpm.pid} if live else {pid})
-                control = verify_supervised_sample(workload, roster, previous=previous)
-                _require(workload["scope_sha256"] == self.policy.capacity.cgroup_sha256)
-                _require(control.limit_bytes == self.policy.capacity.memory_limit_bytes)
-                _require(initial_events is None or control.events == initial_events)
-                previous, initial_events = workload, control.events
+                _require(raw == canonical_json(_record(site[stage], True, sample)))
+                samples[stage] = sample
+            verify_process_samples(samples, enrollment, self.policy, qemu, tpm, retired=True)
