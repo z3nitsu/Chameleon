@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Private, append-only records for one paused Windows inspection."""
+"""Private, append-only records for a Windows inspection or evidence transfer."""
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -31,12 +31,19 @@ class InspectionJournal:
 
     @classmethod
     def open(cls, stack: ExitStack, path: Path, state: str, registry: Path | str) -> "InspectionJournal":
-        import fcntl
-
         _require(isinstance(path, Path))
         directory = cold._path(str(path))
         for source in (cold._path(state), cold._path(str(registry))):
             _require(not directory.is_relative_to(source) and not source.is_relative_to(directory))
+        return cls.open_empty(stack, path)
+
+    @classmethod
+    def open_empty(cls, stack: ExitStack, path: Path) -> "InspectionJournal":
+        """Lease a new private journal. Inspection callers must also check the state and registry paths."""
+        import fcntl
+
+        _require(isinstance(path, Path))
+        directory = cold._path(str(path))
         dirs, _ = boot._linux_flags()
         chain = boot._directory_chain(str(directory), os.geteuid(), dirs, stack)
         root = chain[-1]

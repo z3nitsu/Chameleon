@@ -723,6 +723,28 @@ size, archive_digest, receipt_line = inspect_frame(
 
 Use a stable, exclusively held binary recording at offset zero. The reader checks the transfer and its trial association without opening Event Log or taking filenames from the guest. Independently verify the sender result, file pins, event selection and containment. A guest can fabricate a consistent frame. A timeout during the last write can leave a complete frame with an unknown sender outcome. This interface alone neither attaches a guest device nor qualifies a live deployment.
 
+#### Retain a guest export on Linux
+
+An authorized Linux launcher can use [receive_guest_export](../chameleon/windows_export_receiver.py) for one stream from an isolated collector. The launcher supplies the exclusive read end of a nonblocking anonymous pipe with close-on-exec set, above standard descriptors. The receiver borrows it. The launcher owns closure, must exclude other readers and writers and must independently confirm the sender identity. Never allow a return path. The paused inspection profile has no guest export device.
+
+```python
+from time import monotonic
+from chameleon.controller import Budget
+from chameleon.windows_export_receiver import receive_guest_export
+
+received = receive_guest_export(
+    reader=read_fd, destination=empty_private_directory, binding=binding,
+    budget=Budget(prepared_trial.experiment_id, monotonic() + 120),
+    operator_authorized=operator_authorized,
+)
+```
+
+Use the [export binding](#transfer-a-windows-archive-over-an-output-only-channel) for the expected phase. Allocate a separate empty, operator-owned mode-0700 directory for each phase, outside the restore, registry and inspection journals. Reserve space for the recording and extracted copies (about 129 MiB plus filesystem overhead) and enforce an independent storage deadline. The receiver polls for cancellation and EOF. A sender that keeps the pipe open cannot complete a transfer.
+
+The receiver writes `frame.bin` before decoding the receipt. After EOF it reads the recording back, checks the binding, and extracts `before.evtx` and `before.json` or `trial.evtx` and `trial.json` under fixed names. It synchronizes and rereads the files and publishes `transfer.json` last. Keep the returned artifact lengths and digests separately. For the trial, pin the previous `before.json` using its digest in the first result. The original guest receipt includes its final LF. Keep the raw recording private.
+
+Preserve the directory on every error. A failed or interrupted transfer can leave a bounded prefix and partially extracted files. If the final publication is uncertain, the receiver raises `RecoveryRequired`. Quarantine the directory and reconcile the retained bytes with the independently recorded sender and controller outcomes. File presence alone cannot confirm publication. Never reuse a nonempty destination.
+
 #### Compare a guest capture after a trial
 
 After a separately authorized trial, preserve the original binary EVTX and prepare its [archive context](#bind-a-trial-to-a-prelaunch-archive) with the original `prelaunch` object. Use the same trial, service, computer and registry choices. Supply the binary archive digest in `$AfterDigest`. The following command reads the local channel again and writes no evidence.
