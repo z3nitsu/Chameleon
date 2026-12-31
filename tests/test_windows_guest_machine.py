@@ -152,6 +152,14 @@ class GuestMachineTests(unittest.TestCase):
         self.data = table(system() + other + _END)
         self.assertIsNone(machine.require_guest_machine(_ID))
 
+    def test_older_tables_can_verify_the_machine_but_not_carry_an_assignment(self):
+        self.data = table(system() + oem() + _END, version=(2, 6))
+        machine.require_guest_machine(_ID)
+        with self.assertRaises(EvidenceError):
+            machine.read_guest_assignment(_ID)
+        self.data = table(system() + oem() + _END, version=(2, 7))
+        self.assertEqual(machine.read_guest_assignment(_ID), _PREFIX + b"abc")
+
     def test_assignment_requires_complete_table_and_matching_identity(self):
         for records in (
             oem() + _END, system(UUID(_ID).bytes) + oem() + _END, system() + oem(),

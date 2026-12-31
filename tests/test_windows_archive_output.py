@@ -93,6 +93,29 @@ class NativeExportDirectoryTests(unittest.TestCase):
         self.target = self.parent / "archive"
         self.target.mkdir(parents=True)
 
+    def test_assignment_locks_hold_but_archive_grants_remain_separate(self):
+        sid_pin = "0" * 64
+        with self.assertRaises(EvidenceError), export.export_directory(self.target, "study.json"):
+            self.fail("Archive access admitted an assignment")
+        with self.assertRaises(EvidenceError), export._private_directory(
+            self.target, "trial.evtx", assignment_sid=sid_pin,
+        ):
+            self.fail("Assignment access admitted an archive")
+        with (
+            patch.object(export, "check_assignment_acl") as acl,
+            export._private_directory(self.target, "study.json", assignment_sid=sid_pin) as path,
+        ):
+            with self.assertRaises(PermissionError):
+                self.parent.rename(self.root / "moved")
+            path.write_bytes(b"test study")
+            with export._output_access(path, assignment_sid=sid_pin):
+                with self.assertRaises(PermissionError), path.open("r+b"):
+                    self.fail("Unexpected writer")
+                with self.assertRaises(PermissionError):
+                    path.rename(path.with_name("moved.json"))
+        self.assertEqual([(item.args[1], item.kwargs["directory"]) for item in acl.call_args_list],
+                         [(sid_pin, True), (sid_pin, False), (sid_pin, False), (sid_pin, True)])
+
     def test_parent_and_output_locks_during_simulated_export(self):
         # Observe native handles and sharing semantics. The temporary directory has a test user's ACL.
         with (

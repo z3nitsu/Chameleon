@@ -350,6 +350,15 @@ For a prepared version 4 trial, [hold_boot_assignment](../chameleon/windows_boot
 
 Inside the guest, [receive_guest_assignment](../chameleon/windows_boot_assignment.py) requires the provisioned settings, five local inputs, an empty private destination and explicit operator authorization. It checks a single SMBIOS type 11 string with a `Chameleon-v1:` prefix, unpadded URL-safe base64 and a SHA-256 checksum over canonical JSON. It reproduces the plan and trial against the staged inputs before writing `study.json`, then reopens it and checks the firmware again. The returned binding can be used for prelaunch checks. Preserve unexpected partial files.
 
+Use SMBIOS 2.7 or later for the assignment. A trusted provisioning process must publish the study before handing the plan to the standard account. Choose a fixed local drive and a dedicated directory with a protected access list. Keep the study, application and collector exports in separate directories.
+
+| Principal | Study directory grant | Study file grant |
+| --- | --- | --- |
+| SYSTEM and Administrators | Full control for each, inherited by files and subdirectories | Full control for each |
+| Enrolled standard user | Read and traverse (`0x1200a9`), plus an inherit-only file grant (`0x120089`, flags `9`) | Read only (`0x120089`) |
+
+SYSTEM or Administrators must own both objects. No other entries are accepted. Provision permissions before receiving the assignment. Chameleon checks them without changing them. The trial account has no write access to the plan and no access to the collector's archive directory.
+
 **Qualification pending.** These APIs do not start a provider. The current paused trial profile still rejects extra firmware arguments. A deployment needs independent checks of the inherited descriptor, exact provider arguments, firmware delivery and matching prelaunch evidence before guest dispatch. The output-only serial channel remains unchanged.
 
 #### Check the Windows trial account

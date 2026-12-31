@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Create one local, non-overwriting Sysmon archive for a prepared Windows trial."""
+"""Protect local Windows trial outputs and export a non-overwriting Sysmon archive."""
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -20,7 +20,7 @@ from .local_input import _unlinked_path
 from .windows_event_reader import _query, _SYSMON_CHANNEL, _wevtapi
 from .windows_evtx import MAX_ARCHIVE_BYTES
 from .windows_fixture_access import _api, _descriptor, _file_id, _hold
-from .windows_fixture_acl import check_export_acl
+from .windows_fixture_acl import check_assignment_acl, check_export_acl
 from .windows_sysmon import _walk
 
 
@@ -43,8 +43,23 @@ def _inventory(parent: Path, name: str | None) -> None:
 @contextmanager
 def export_directory(directory: Path, name: str) -> Iterator[Path]:
     """Deny directory renames during the path-based Event Log API call."""
+    _require(name in ("before.evtx", "trial.evtx"))
+    with _private_directory(directory, name, assignment_sid=None) as path:
+        yield path
+
+
+def _permissions(descriptor: bytes, assignment_sid: str | None, *, directory: bool) -> None:
+    if assignment_sid is None:
+        check_export_acl(descriptor, directory=directory)
+    else:
+        check_assignment_acl(descriptor, assignment_sid, directory=directory)
+
+
+@contextmanager
+def _private_directory(directory: Path, name: str, *, assignment_sid: str | None) -> Iterator[Path]:
     _require(sys.platform == "win32" and isinstance(directory, Path) and directory.is_absolute())
-    _require(name in ("before.evtx", "trial.evtx") and 1 < len(directory.parts) <= 16 and ".." not in directory.parts)
+    _require(1 < len(directory.parts) <= 16 and ".." not in directory.parts)
+    _require(name in ("before.evtx", "trial.evtx") if assignment_sid is None else name == "study.json")
     try:
         root, info = _unlinked_path(directory, "Windows archive directory")
         kernel, security = _api()
@@ -62,7 +77,7 @@ def export_directory(directory: Path, name: str) -> Iterator[Path]:
                 _require(os.path.samestat(info, current) and kernel.GetDriveTypeW(root.anchor) == 3)
                 _require(_file_id(kernel, held) == (info.st_dev, info.st_ino))
                 descriptor = _descriptor(kernel, security, held, root)
-                check_export_acl(descriptor, directory=True)
+                _permissions(descriptor, assignment_sid, directory=True)
                 return descriptor
 
             initial = sample()
@@ -78,8 +93,9 @@ def export_directory(directory: Path, name: str) -> Iterator[Path]:
 
 
 @contextmanager
-def _output_access(path: Path) -> Iterator[None]:
+def _output_access(path: Path, *, assignment_sid: str | None = None) -> Iterator[None]:
     """Keep a deny-write and deny-delete handle from the first digest through the last one."""
+    _require(assignment_sid is None or path.name == "study.json")
     kernel, security = _api()
     with _hold(kernel, path, directory=False, read_only=True) as handle:
         def sample() -> bytes:
@@ -87,7 +103,7 @@ def _output_access(path: Path) -> Iterator[None]:
             _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
             _require(_file_id(kernel, handle) == (info.st_dev, info.st_ino))
             descriptor = _descriptor(kernel, security, handle, path)
-            check_export_acl(descriptor, directory=False)
+            _permissions(descriptor, assignment_sid, directory=False)
             return descriptor
 
         original = sample()

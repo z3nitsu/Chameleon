@@ -7,7 +7,7 @@ from struct import pack
 import unittest
 
 from chameleon.evidence_manifest import EvidenceError
-from chameleon.windows_fixture_acl import check_fixture_acl
+from chameleon.windows_fixture_acl import check_assignment_acl, check_fixture_acl
 from test_windows_account_token import sid
 
 
@@ -27,6 +27,8 @@ def ace(principal, mask, flags=0, kind=0):
 TRUSTED = (ace(SYSTEM, FULL), ace(ADMINS, FULL))
 FILE = (*TRUSTED, ace(USER, 0x1200A9))
 FOLDER = (*TRUSTED, ace(USER, 0x1200AB), ace(USER, 0x13019F, 9))
+PLAN_FILE = (*TRUSTED, ace(USER, 0x120089))
+PLAN_FOLDER = (ace(SYSTEM, FULL, 3), ace(ADMINS, FULL, 3), ace(USER, 0x1200A9), ace(USER, 0x120089, 9))
 
 
 def descriptor(entries, *, owner=ADMINS, control=PROTECTED):
@@ -38,6 +40,47 @@ def descriptor(entries, *, owner=ADMINS, control=PROTECTED):
 
 def changed(raw, offset, patch):
     return raw[:offset] + patch + raw[offset + len(patch):]
+
+
+class WindowsAssignmentACLTests(unittest.TestCase):
+    def reject(self, raw, *, directory=False, pin=USER_PIN):
+        with self.assertRaises(EvidenceError):
+            check_assignment_acl(raw, pin, directory=directory)
+
+    def test_protected_directory_and_explicit_or_inherited_file_grants(self):
+        for owner in (SYSTEM, ADMINS):
+            for entries in permutations(PLAN_FOLDER):
+                check_assignment_acl(descriptor(entries, owner=owner), USER_PIN, directory=True)
+            for system, admins, user in product((0, 16), repeat=3):
+                entries = (ace(USER, 0x120089, user), ace(ADMINS, FULL, admins), ace(SYSTEM, FULL, system))
+                for control in (PROTECTED, PROTECTED ^ 0x1000):
+                    check_assignment_acl(descriptor(entries, owner=owner, control=control), USER_PIN, directory=False)
+
+    def test_malformed_or_untrusted_permissions(self):
+        for directory, entries in ((True, PLAN_FOLDER), (False, PLAN_FILE)):
+            raw = descriptor(entries)
+            self.reject(raw[:-1], directory=directory)
+            self.reject(changed(raw, 16, bytes(4)), directory=directory)
+            self.reject(descriptor(entries, owner=USER), directory=directory)
+            self.reject(descriptor((*entries, ace("S-1-1-0", 1))), directory=directory)
+            self.reject(descriptor((entries[0], entries[0], *entries[2:])), directory=directory)
+            self.reject(raw, directory=directory, pin="0" * 64)
+        self.reject(descriptor(PLAN_FOLDER, control=PROTECTED ^ 0x1000), directory=True)
+        self.reject(descriptor(PLAN_FILE), directory=0)
+
+    def test_no_writes_execution_or_changed_inheritance(self):
+        for mask in (0x12008B, 0x1200A9, FULL):
+            self.reject(descriptor((*TRUSTED, ace(USER, mask))))
+            self.reject(descriptor((*PLAN_FOLDER[:3], ace(USER, mask, 9))), directory=True)
+        for flags in (1, 3, 9, 17):
+            self.reject(descriptor((*TRUSTED, ace(USER, 0x120089, flags))))
+            self.reject(descriptor((ace(SYSTEM, FULL, flags), *PLAN_FILE[1:])))
+        for flags in (0, 1, 3, 8, 11, 25):
+            self.reject(descriptor((*PLAN_FOLDER[:3], ace(USER, 0x120089, flags))), directory=True)
+        for flags in (0, 1, 2, 19):
+            self.reject(descriptor((ace(SYSTEM, FULL, flags), *PLAN_FOLDER[1:])), directory=True)
+        self.reject(descriptor((*PLAN_FOLDER[:2], FOLDER[2], PLAN_FOLDER[-1])), directory=True)
+        self.reject(descriptor((*PLAN_FOLDER[:2], PLAN_FOLDER[-1], PLAN_FOLDER[-1])), directory=True)
 
 
 class WindowsFixtureACLTests(unittest.TestCase):

@@ -11,8 +11,8 @@ import sys
 
 from .config import decode_json_object
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
-from .local_input import local_evidence_root
 from .windows_export_frame import ExportBinding
+from .windows_guest_export import _output_access, _private_directory
 from .windows_guest_machine import _ASSIGNMENT, read_guest_assignment
 from .windows_observation_plan import parse_observation_plan
 from .windows_study_collector import _publish_input
@@ -129,11 +129,10 @@ def receive_guest_assignment(
             plan, doc["plan_sha256"], doc["experiment_id"], application, control, changed, collector, collector_config,
         )
         _require(_trial_digest(assignment, doc["copy_sha256"]) == doc["trial_sha256"])
-        with local_evidence_root(destination) as folder:
-            path = folder / "study.json"
-            parent = folder.lstat()
-            _require(not any(folder.iterdir()) and read_guest_assignment(vm_uuid) == wire)
-            _publish_input(path, receipt, parent)
+        sid = plan["inputs"]["user_sid_sha256"]
+        with _private_directory(destination, "study.json", assignment_sid=sid) as path:
+            _require(read_guest_assignment(vm_uuid) == wire)
+            _publish_input(path, receipt, path.parent.lstat())
             trial = StudyTrialPin(
                 study_plan=(path, doc["plan_sha256"]), trial_sha256=doc["trial_sha256"],
                 experiment_id=doc["experiment_id"], application=application, control=control, changed=changed,
@@ -141,8 +140,9 @@ def receive_guest_assignment(
             )
             result = ExportBinding(trial=trial, copy_sha256=doc["copy_sha256"],
                                    include_registry_values=include_registry_values)
-            _require(encode_assignment(result) == wire and list(folder.iterdir()) == [path])
-            _require(read_guest_assignment(vm_uuid) == wire)
+            with _output_access(path, assignment_sid=sid):
+                _require(encode_assignment(result) == wire)
+                _require(read_guest_assignment(vm_uuid) == wire)
         return result
     except (ValueError, OSError, KeyError, TypeError, RecursionError, OverflowError):
         raise EvidenceError(_ERROR) from None

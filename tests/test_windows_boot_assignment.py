@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Round-trip the controller assignment through a synthetic Windows firmware table."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -8,14 +9,17 @@ import os
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 from chameleon import windows_boot_assignment as boot
+from chameleon import windows_guest_export as export
 from chameleon.evidence_manifest import EvidenceError
 from chameleon.windows_observation_plan import guest_binding_sha256
 from chameleon.windows_sysmon import INITIAL_PAIR_POLICY
 from test_windows_export_frame import transfer
+from test_windows_fixture_acl import ADMINS, FULL, SYSTEM, ace, descriptor
+from test_windows_observation import SID
 from test_windows_guest_machine import _END, oem, system, table
 
 
@@ -36,6 +40,20 @@ class BootAssignmentTests(unittest.TestCase):
         self.enterContext(patch.object(boot, "sys", platform="win32"))
         self.firmware = self.enterContext(patch("chameleon.windows_guest_machine._firmware"))
         self.firmware.return_value = self.table(self.wire)
+        self.enterContext(patch.object(export, "sys", platform="win32"))
+        api = Mock()
+        api.GetDriveTypeW.return_value = 3
+        self.enterContext(patch.object(export, "_api", return_value=(api, Mock())))
+        self.enterContext(patch.object(export, "_hold", side_effect=lambda api, path, **kw: nullcontext(path)))
+        self.enterContext(patch.object(export, "_file_id", side_effect=lambda api, path: (
+            path.lstat().st_dev, path.lstat().st_ino,
+        )))
+        self.folder_acl = descriptor((ace(ADMINS, FULL, 3), ace(SYSTEM, FULL, 3),
+                                      ace(SID, 0x1200A9), ace(SID, 0x120089, 9)))
+        self.file_acl = descriptor((ace(ADMINS, FULL, 16), ace(SYSTEM, FULL, 16), ace(SID, 0x120089, 16)))
+        self.acl = self.enterContext(patch.object(export, "_descriptor", side_effect=lambda *args: (
+            self.folder_acl if args[-1].is_dir() else self.file_acl
+        )))
 
     def table(self, wire):
         return table(system(UUID(self.params["vm_uuid"]).bytes_le) + oem(wire) + _END)
@@ -96,6 +114,20 @@ class BootAssignmentTests(unittest.TestCase):
         self.reject(collector_config=self.binding.trial.application)
         with self.assertRaises(EvidenceError):
             boot.encode_assignment(replace(self.binding, prelaunch=(self.params["application"], "0" * 64)))
+
+    def test_untrusted_folder_blocks_publication_and_acl_drift_withholds_result(self):
+        self.acl.side_effect = [self.file_acl]
+        self.reject()
+        self.acl.side_effect = [self.folder_acl, self.file_acl, self.file_acl, self.file_acl]
+        with self.assertRaises(EvidenceError):
+            self.receive()
+        self.assertEqual((self.directory / "study.json").read_bytes(), boot._decode(self.wire)[1])
+
+    def test_unexpected_file_grant_preserves_bytes_without_acceptance(self):
+        self.file_acl = descriptor((ace(ADMINS, FULL), ace(SYSTEM, FULL), ace(SID, FULL)))
+        with self.assertRaises(EvidenceError):
+            self.receive()
+        self.assertEqual((self.directory / "study.json").read_bytes(), boot._decode(self.wire)[1])
 
     def test_rechecks_assignment_before_and_after_publication(self):
         wire = self.table(self.wire)

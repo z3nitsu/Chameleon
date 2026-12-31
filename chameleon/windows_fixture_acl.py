@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Validate the owner and explicit access lists of Windows trial resources."""
+"""Validate the owner and access lists of Windows trial resources."""
 
 from hashlib import sha256
 from struct import Struct
@@ -16,6 +16,7 @@ _FULL_CONTROL = 0x1F01FF
 IMAGE_ACCESS = 0x1200A9  # Read and execute
 DIRECTORY_ACCESS = 0x1200AB  # Also add files
 _TEMPORARY_FILE_ACCESS = 0x13019F  # Read, write and delete, without execute
+_ASSIGNMENT_READ = 0x120089  # Read only, without execute
 
 
 def _require(value: bool) -> None:
@@ -60,18 +61,38 @@ def check_export_acl(raw: bytes, *, directory: bool) -> None:
         _require(mask == _FULL_CONTROL and (flags == 3 if directory else flags in (0, 16)))
 
 
-def check_fixture_acl(raw: bytes, user_sid_sha256: str, *, directory: bool) -> None:
-    """Accept only explicit grants to SYSTEM, Administrators and the planned user."""
+def _check_user_grants(
+    raw: bytes, user_sid_sha256: str, *, trusted_flags: tuple[int, ...],
+    grants: set[tuple[int, int]], inherited_file: bool = False,
+) -> None:
     _require(type(user_sid_sha256) is str and _SHA256.fullmatch(user_sid_sha256) is not None)
-    _require(type(directory) is bool)
     trusted = _TRUSTED.copy()
-    grants = {(0, DIRECTORY_ACCESS), (9, _TEMPORARY_FILE_ACCESS)} if directory else {(0, IMAGE_ACCESS)}
-    for sid, flags, mask in _grants(raw, count=4 if directory else 3):
+    for sid, flags, mask in _grants(raw, count=len(trusted) + len(grants), protected=not inherited_file):
+        if inherited_file and flags == 16:  # INHERITED_ACE
+            flags = 0
         if sid in _TRUSTED:
-            _require(sid in trusted and mask == _FULL_CONTROL and (flags == 0 or directory and flags == 3))
+            _require(sid in trusted and mask == _FULL_CONTROL and flags in trusted_flags)
             trusted.remove(sid)
         else:
             _require(account_sid(sid))
             _require(sha256(sid.encode("ascii")).hexdigest() == user_sid_sha256 and (flags, mask) in grants)
             grants.remove((flags, mask))
     _require(not trusted and not grants)
+
+
+def check_fixture_acl(raw: bytes, user_sid_sha256: str, *, directory: bool) -> None:
+    """Accept only explicit grants to SYSTEM, Administrators and the planned user."""
+    _require(type(directory) is bool)
+    _check_user_grants(
+        raw, user_sid_sha256, trusted_flags=(0, 3) if directory else (0,),
+        grants={(0, DIRECTORY_ACCESS), (9, _TEMPORARY_FILE_ACCESS)} if directory else {(0, IMAGE_ACCESS)},
+    )
+
+
+def check_assignment_acl(raw: bytes, user_sid_sha256: str, *, directory: bool) -> None:
+    """Allow the planned user to traverse the assignment directory and read the plan."""
+    _require(type(directory) is bool)
+    _check_user_grants(
+        raw, user_sid_sha256, trusted_flags=(3,) if directory else (0,), inherited_file=not directory,
+        grants={(0, IMAGE_ACCESS), (9, _ASSIGNMENT_READ)} if directory else {(0, _ASSIGNMENT_READ)},
+    )

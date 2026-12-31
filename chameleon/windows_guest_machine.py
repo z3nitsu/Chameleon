@@ -76,7 +76,7 @@ def _parse_firmware(raw: bytes, *, read_assignment: bool = False) -> tuple[UUID,
             _require(0 < found.int < _MAX_UUID)
         elif kind == 11 and read_assignment:
             # The assignment occupies the entire OEM string set, without other vendors or strings.
-            _require(assignment is None and length == 5 and raw[offset + 4] == 1)
+            _require((major, minor) >= (2, 7) and assignment is None and length == 5 and raw[offset + 4] == 1)
             _require(_ASSIGNMENT.fullmatch(raw, strings, end) is not None)
             assignment = raw[strings:end]
         elif kind == 127:
