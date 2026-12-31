@@ -25,6 +25,7 @@ from .windows_restored_files import _validate_claim
 from .windows_snapshot import _path
 from .windows_supervisor_arguments import SupervisorCommands, intent_digests, provider_arguments
 from .windows_supervisor_claim import ControllerClaim
+from .windows_supervisor_peers import check_pipe_peers
 from .windows_supervisor_pipe import _Pipes, _decision, _digest, _require
 
 
@@ -161,6 +162,7 @@ def supervise_inspection(
             _require(controller.ticks == enrollment.controller_start_ticks)
             controller.check(proc)
             channel = _Pipes(requests, replies, controller_pidfd=controller.pidfd)
+            peer_slots = None
             log = InspectionJournal.open(stack, journal, state, registry)
             expected = "preflight"
             seen: set[str] = set()
@@ -187,6 +189,7 @@ def supervise_inspection(
                     _require(tuple(item.pid for item in providers) == (qemu, tpm))
                 controller.check(proc)
                 if not final:
+                    peer_slots = check_pipe_peers(channel, controller.directory, budget, expected=peer_slots)
                     log.check()
                     claim.check()
                     for item in providers:
@@ -199,7 +202,8 @@ def supervise_inspection(
                 _require(type(approved) is bool)
                 _digest(digest)
                 controller.check(proc)
-                # Always give the observer a chance to check cleanup, even after a failed publication.
+                # Give the retirement observer a chance to check cleanup even if peer custody was lost.
+                check_pipe_peers(channel, controller.directory, budget, expected=peer_slots)
                 if final and expected == "before":
                     claim.pin_intents(None)
                 log.check()
@@ -232,6 +236,7 @@ def supervise_inspection(
                 if commands is not None:
                     commands.controller_image.recheck()
                     _recheck_qemu_executable(controller.directory, commands.controller_image.facts, budget)
+                check_pipe_peers(channel, controller.directory, budget, expected=peer_slots)
                 controller.check(proc)
                 channel.send(reply, budget)
                 previous = decisions[stage] = sha256(reply).hexdigest()

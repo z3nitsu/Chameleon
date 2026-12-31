@@ -20,6 +20,7 @@ from chameleon.host_link_identity import read_host_boot_id
 from chameleon.qemu_runtime import _start_ticks
 from chameleon.qemu_stream_attachment import _read_generation_argv
 from chameleon.windows_supervision import SupervisorEnrollment, supervise_inspection
+from chameleon.windows_supervisor_peers import check_pipe_peers
 from test_windows_deployment import VM_UUID
 
 
@@ -106,8 +107,14 @@ def _controller():
                 except ContainmentRejected:
                     print(json.dumps(checks.decisions))
                     sys.exit(23)
-        if not checks.verify_retired(plan, budget):
-            raise RuntimeError("retirement refused")
+        if mode == "retirement-alias":
+            os.dup(requests)
+        try:
+            if not checks.verify_retired(plan, budget):
+                raise RuntimeError("retirement refused")
+        except ContainmentRejected:
+            print(json.dumps(checks.decisions))
+            sys.exit(23)
         print(json.dumps(checks.decisions))
 
 
@@ -162,14 +169,17 @@ class WindowsSupervisionTests(unittest.TestCase):
             state=str(root / "state"), registry=root / "registry", controller_journal=root / "controller",
             observe=observe, budget=Budget(enrollment.run_id, monotonic() + 12),
         )
-        interrupted = mode in ("after-sync", "journal-change")
-        if mode in ("early", "wrong", "argv-qemu", "argv-swtpm") or interrupted:
+        interrupted = mode in ("after-sync", "journal-change", "alias")
+        if mode in ("early", "wrong", "argv-qemu", "argv-swtpm", "retirement-alias") or interrupted:
             def read_arguments(*args):
                 raw = _read_generation_argv(*args)
                 decision = journal / "after.json"
                 if interrupted and decision.is_file():
                     if mode == "after-sync":
                         return raw + b"unexpected\0"
+                    if mode == "alias":
+                        self.addCleanup(os.close, os.dup(requests))
+                        return raw
                     replacement = root / "replacement"
                     replacement.write_bytes(decision.read_bytes())
                     replacement.chmod(0o600)
@@ -182,9 +192,10 @@ class WindowsSupervisionTests(unittest.TestCase):
             expected = ["preflight"]
             if mode != "journal-change":
                 self.assertIsInstance(caught.exception.__cause__, ContainmentRejected)
-            if mode == "early" or interrupted:
+            retirement = mode in ("early", "retirement-alias")
+            if retirement or interrupted:
                 expected.extend(["before", "after"])
-            extra = ["before"] if mode.startswith("argv-") else ["retired"] if mode == "early" else []
+            extra = ["before"] if mode.startswith("argv-") else ["retired"] if retirement else []
             self.assertEqual(list(observations), expected + extra)
             self.assertEqual({p.name for p in journal.iterdir()}, {f"{s}.json" for s in expected})
             # Close the response end so the controller unwinds both children.
@@ -253,6 +264,12 @@ class WindowsSupervisionTests(unittest.TestCase):
     def test_replaced_decision_during_final_argument_check_blocks_the_reply(self):
         self.exercise(True, mode="journal-change")
 
+    def test_reply_withheld_if_supervisor_acquires_a_pipe_alias_after_sync(self):
+        self.exercise(True, mode="alias")
+
+    def test_controller_pipe_alias_allows_cleanup_but_blocks_retirement_publication(self):
+        self.exercise(True, mode="retirement-alias")
+
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
 class SupervisorFailureTests(unittest.TestCase):
@@ -275,6 +292,9 @@ class SupervisorFailureTests(unittest.TestCase):
         self.observe = Mock(return_value=(True, "f" * 64))
         self.requests, self.send = self.pipe()
         self.read, self.replies = self.pipe()
+        # These fault injections supply both ends in the test process, outside the inert PID.
+        self.peer_check = self.enterContext(patch("chameleon.windows_supervision.check_pipe_peers",
+                                                  return_value=(self.send, self.read)))
 
     def pipe(self):
         ends = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
@@ -318,6 +338,17 @@ class SupervisorFailureTests(unittest.TestCase):
             self.serve()
         self.observe.assert_not_called()
         self.assertEqual(list(self.journal.iterdir()), [])
+
+    def test_supervisor_holding_both_ends_cannot_authorize_the_controller(self):
+        self.peer_check.side_effect = check_pipe_peers
+        os.write(self.send, self.request() + b"\n")
+        with self.assertRaises(RecoveryRequired) as caught:
+            self.serve()
+        self.assertIsInstance(caught.exception.__cause__, ContainmentRejected)
+        self.observe.assert_not_called()
+        self.assertEqual(list(self.journal.iterdir()), [])
+        with self.assertRaises(BlockingIOError):
+            os.read(self.read, 1)
 
     def test_failed_sync_never_acknowledges_an_observation(self):
         os.write(self.send, self.request() + b"\n")
