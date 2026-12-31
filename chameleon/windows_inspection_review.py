@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Diagnose private paused-inspection records or verify a confirmed result."""
 
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -31,15 +32,15 @@ def _digest(value: object) -> None:
     _require(isinstance(value, str) and boot._SHA256.fullmatch(value) is not None)
 
 
-def _inventory(directory: int) -> tuple[str, ...]:
-    remaining = set(_NAMES)
+def _inventory(directory: int, expected: tuple[str, ...]) -> tuple[str, ...]:
+    remaining = set(expected)
     with os.scandir(directory) as entries:
         for entry in entries:
             _require(entry.name in remaining)
             remaining.remove(entry.name)
     # Only a nonempty prefix of the publication order can describe a stopped writer.
-    names = tuple(name for name in _NAMES if name not in remaining)
-    _require(bool(names) and names == _NAMES[:len(names)])
+    names = tuple(name for name in expected if name not in remaining)
+    _require(bool(names) and names == expected[:len(names)])
     return names
 
 
@@ -55,6 +56,29 @@ def _read(
     raw = os.pread(item.fd, info.st_size + 1, 0)
     _require(len(raw) == info.st_size)
     return item, raw
+
+
+@contextmanager
+def _locked_records(
+    journal: str, expected: tuple[str, ...], *, allow_prefix: bool = False,
+) -> Iterator[dict[str, bytes]]:
+    """Hold the journal lease and all file identities across the caller's checks."""
+    dirs, flags = boot._linux_flags()
+    import fcntl
+
+    with ExitStack() as stack:
+        chain = boot._directory_chain(str(cold._path(journal)), os.geteuid(), dirs, stack)
+        root = chain[-1]
+        _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
+        fcntl.flock(root.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        names = _inventory(root.fd, expected)
+        _require(allow_prefix or names == expected)
+        opened = {name: _read(stack, root, name, flags) for name in names}
+        yield {name: raw for name, (_, raw) in opened.items()}
+        for name, (item, _) in opened.items():
+            item.check(root.fd, name)
+        _require(_inventory(root.fd, expected) == names)
+        boot._check_chain(chain)
 
 
 class _Guard(NamedTuple):
@@ -107,26 +131,15 @@ def _review(
     journal: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
     claim_sha256: str, provider_sha256: str | None, result_sha256: str | None, trial_sha256: str | None,
     inspection_policy_sha256: str | None,
-) -> tuple[dict, tuple[str, ...]]:
+) -> tuple[dict, dict[str, bytes]]:
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     _validate_claim(run_id, snapshot_sha256)
     _digest(claim_sha256)
-    import fcntl
-
     try:
-        dirs, flags = boot._linux_flags()
-        with ExitStack() as stack:
-            chain = boot._directory_chain(str(cold._path(journal)), os.geteuid(), dirs, stack)
-            root = chain[-1]
-            _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
-            fcntl.flock(root.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            names = _inventory(root.fd)
+        with _locked_records(journal, _NAMES, allow_prefix=result_sha256 is None) as records:
             if result_sha256 is not None:
-                _require(names == _NAMES)
-            opened = {name: _read(stack, root, name, flags) for name in names}
-            if result_sha256 is not None:
-                _require(sha256(opened["result.json"][1]).hexdigest() == result_sha256)
-            claim = decode_json_object(opened["claim.json"][1])
+                _require(sha256(records["result.json"]).hexdigest() == result_sha256)
+            claim = decode_json_object(records["claim.json"])
             version, provider = claim["qemu_version"], claim["provider_kind"]
             _require(type(version) is list and len(version) == 3
                      and all(type(n) is int and 0 <= n < 2**63 for n in version))
@@ -148,14 +161,10 @@ def _review(
                 _digest(inspection_policy_sha256)
                 _require(provider_sha256 is not None)
                 binding.update(schema_version=4, inspection_policy_sha256=inspection_policy_sha256)
-            _check_records({name: raw for name, (_, raw) in opened.items()}, binding)
-            for name, (item, _) in opened.items():
-                item.check(root.fd, name)
-            _require(_inventory(root.fd) == names)
-            boot._check_chain(chain)
+            _check_records(records, binding)
     except (boot.BootArtifactError, OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
         raise ConfigurationError(_ERROR) from None
-    return binding, names
+    return binding, records
 
 
 def diagnose_paused_inspection(
@@ -164,14 +173,14 @@ def diagnose_paused_inspection(
     inspection_policy_sha256: str | None = None,
 ) -> dict[str, object]:
     """Report the visible prefix only. A published result can predate a failed final check."""
-    binding, names = _review(
+    binding, records = _review(
         journal, deployment, deployment_sha256, snapshot_sha256, run_id,
         claim_sha256=claim_sha256, provider_sha256=provider_sha256, result_sha256=None, trial_sha256=trial_sha256,
         inspection_policy_sha256=inspection_policy_sha256,
     )
     return {
         "schema_version": 1, "action": "diagnose-paused-inspection", "ok": True,
-        "observed_records": list(names), "provider_kind": binding["provider_kind"],
+        "observed_records": list(records), "provider_kind": binding["provider_kind"],
         "outcome": "unconfirmed", "requires_investigation": True, "records_verified": False,
         "retirement_verified": False, "containment_verified": False,
         "reusable": False, "execution_allowed": False, "guest_started": False,

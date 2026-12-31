@@ -123,7 +123,8 @@ jobs:
             test_windows_provider.WindowsProviderTests.test_supervised_children_reject_same_inode_reopens_after_release
           python -B -m unittest \
             test_windows_machine_reservation test_windows_restored_files \
-            test_windows_paused_inspection test_windows_paused_crash test_windows_inspection_review
+            test_windows_paused_inspection test_windows_paused_crash test_windows_inspection_review \
+            test_windows_supervisor_review
       - name: Verify detached release signatures with disposable keys
         env:
           PYTHONPATH: tests

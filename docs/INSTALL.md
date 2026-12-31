@@ -607,6 +607,26 @@ Use the independently retained digests for the inspection you scheduled. The exa
 
 The reader requires exactly four private records. It rejects an active writer, incomplete or altered records, inconsistent process identities and any result that describes a resumed guest. `records_verified: true` confirms consistency with the supplied pins. Check `provider_kind` to distinguish scripted runs. The command reads no guest disks or process tables and leaves reservations unchanged. It cannot establish containment, current shutdown or custody of the expected digests. If the controller never returned a confirmed receipt, keep the copy and reservation out of service pending an independent investigation.
 
+#### Reconcile both inspection journals
+
+For a completed version 4 inspection with a [separate supervisor](#coordinate-a-paused-windows-inspection), keep the launcher's original enrollment, the controller's confirmed result and each role's decision map in independent custody. Use the same PID and time namespaces for both processes so their provider identities are comparable. Recompute each observation digest from the original evidence retained by the observer. All three maps must contain exactly `preflight`, `before`, `after` and `retired`.
+
+Run the [combined reader](../chameleon/windows_supervisor_review.py) as the unprivileged owner of both closed journals. The example uses the enrollment supplied at launch and the pins from the deployment, snapshot and provider checks.
+
+```python
+from chameleon.windows_supervisor_review import verify_supervised_inspection
+
+receipt = verify_supervised_inspection(
+    journal=str(controller_journal), supervisor_journal=str(supervisor_journal),
+    deployment=deployment_path, deployment_sha256=deployment_sha256,
+    snapshot_sha256=snapshot_sha256, provider_sha256=provider_sha256,
+    result_sha256=controller_result["result_sha256"], enrollment=enrollment,
+    sent=supervisor_decisions, received=controller_decisions, observations=observation_digests,
+)
+```
+
+Supply `trial_sha256` as well for a prepared trial. The reader checks the claim, boot and process generations, four distinct requests and the complete chain of approvals against both decision maps. A refusal followed by successful cleanup still fails this check. Retain `terminal_decision_sha256` alongside `result_sha256`. The two identify the reconciled records. Verify the substance of each observation and current shutdown separately before considering retirement.
+
 ### Diagnose an interrupted Windows inspection
 
 If the controller stopped without a confirmed return, keep the machine reserved and preserve the entire private journal. After independently confirming that the writer has stopped, supply the original claim digest retained at preflight and the same deployment, snapshot and provider pins used for verification.

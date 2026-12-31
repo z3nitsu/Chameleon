@@ -501,6 +501,8 @@ The [paused Windows inspection](INSTALL.md#verify-the-private-monitor-and-tpm-ch
 
 The [Windows scope diagnostic](INSTALL.md#check-the-windows-inspection-scope) starts the same probe only with an explicit controller profile and operator authorization. Its optional enrollment output contains private scope identifiers. A successful result cannot replace the checks in a later inspection, prove guest isolation or authorize a restore.
 
+[Inspection journal reconciliation](INSTALL.md#reconcile-both-inspection-journals) trusts the launcher to pin the controller generation, protect the two pipe ends for each role and preserve independently sourced decision digests. A file can outlive a failed send. A completed send can outlive a failed receiver. The journals alone cannot prove delivery or the origin of an observation. Review the original evidence separately. Historical agreement grants no permission to start a guest, release a reservation or reuse a restore.
+
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
 ### Controller measurements
