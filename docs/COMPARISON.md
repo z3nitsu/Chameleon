@@ -515,6 +515,8 @@ Exit zero and `ok: true` mean the comparison verified. Check `baseline.recorded_
 
 ## Verifying a saved report
 
+The standalone verifier and the research workspace use the same [evidence directory and manifest checks](../chameleon/research_evidence.py). The standalone command opens the runs selected by the report directly, without loading the workspace inventory or its network study handlers. To measure fresh-process verification time with a fixed synthetic report, use the [installed performance check](INSTALL.md#measure-offline-report-verification).
+
 Verify a workspace export or a successful CLI comparison with per-run manifest digests. Supply the original baseline evidence directory and the candidate evidence directory if they differ.
 
 ```sh

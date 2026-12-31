@@ -4,7 +4,7 @@
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import Literal, cast
 
 from .comparison import (
     MAX_REPORT_BYTES, MAX_RUNS_PER_COHORT, ComparisonError, ComparisonLimitError,
@@ -17,9 +17,8 @@ from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experimen
 from .fixture_profile_report import report_fixture_profiles
 from .normalization import BLACKOUT_NORMALIZATION_VERSION, NORMALIZATION_VERSION, NormalizationError
 from .platform_observations import _reproduce_platform_observations
+from .research_evidence import PinnedEvidenceRoot, ResearchAPIError, ResearchProblem
 from .saved_report import SavedReportTooLarge, read_saved_report
-if TYPE_CHECKING:
-    from .research_api import _EvidenceRoot
 
 MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + len(b',"ok":true\r\n')
 ReportKind = Literal["strict", "fixture-profiles", "platform-observations"]
@@ -145,9 +144,7 @@ def _cohort(report: dict[str, object], label: Literal["baseline", "candidate"]) 
     return tuple(pins)
 
 
-def _open_pinned(root: "_EvidenceRoot", runs: tuple[ReportRunPin, ...]) -> tuple[EvidenceBundle, ...]:
-    from .research_api import ResearchAPIError, ResearchProblem
-
+def _open_pinned(root: PinnedEvidenceRoot, runs: tuple[ReportRunPin, ...]) -> tuple[EvidenceBundle, ...]:
     bundles = []
     for pin in runs:
         try:
@@ -177,10 +174,8 @@ class _Reproduction:
 
 
 def _recompute_saved_report(
-    saved: _SavedComparison, primary: "_EvidenceRoot", secondary: "_EvidenceRoot", *, include_sequences: bool = False,
+    saved: _SavedComparison, primary: PinnedEvidenceRoot, secondary: PinnedEvidenceRoot, *, include_sequences: bool = False,
 ) -> _Reproduction:
-    from .research_api import ResearchAPIError
-
     selection = saved.verification
     try:
         before = _open_pinned(primary, selection.baseline)
@@ -221,11 +216,9 @@ def _recompute_saved_report(
 
 def _reproduce(saved: _SavedComparison, root: Path, candidate_root: Path | None, *,
                include_sequences: bool = False) -> _Reproduction:
-    from .research_api import ResearchAPIError, _EvidenceRoot
-
     try:
-        primary = _EvidenceRoot(root)
-        secondary = primary if candidate_root is None else _EvidenceRoot(candidate_root)
+        primary = PinnedEvidenceRoot(root)
+        secondary = primary if candidate_root is None else PinnedEvidenceRoot(candidate_root)
     except ResearchAPIError as exc:
         raise ReportVerificationError(str(exc), reason="evidence") from None
     return _recompute_saved_report(saved, primary, secondary, include_sequences=include_sequences)

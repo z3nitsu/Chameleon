@@ -7,10 +7,13 @@ from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import chameleon
 from chameleon.__main__ import main
 from chameleon.comparison_demo import create_comparison_demo
 from chameleon.config import ConfigurationError
@@ -60,6 +63,28 @@ class ComparisonDemoTests(unittest.TestCase):
         for role, name in (("baseline", "ghost-internet"), ("candidate", "broken-internet")):
             world = load_world(Path(__file__).resolve().parents[1] / "examples" / f"{name}.v1.json")
             self.assertEqual(compared[role]["world_sha256"], world.sha256)
+
+    def test_verify_report_does_not_import_research_api_or_network_studies(self):
+        receipt = create_comparison_demo(self.destination)
+        script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from chameleon.__main__ import main
+status = main(["verify-report", *sys.argv[2:]])
+unexpected = {"chameleon.research_api", "chameleon.dns_frontend_study_packet"}.intersection(sys.modules)
+if unexpected:
+    raise SystemExit(f"Unexpected imports: {sorted(unexpected)}")
+raise SystemExit(status)
+"""
+        package_root = Path(chameleon.__file__).resolve().parents[1]
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", script, package_root, self.report, self.root],
+            cwd=self.parent, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verified = json.loads(result.stdout)
+        self.assertIs(verified["ok"], True)
+        self.assertEqual(verified["report_sha256"], receipt["report_sha256"])
 
     def test_variation_and_incomplete_deletion_coverage_are_visible(self):
         create_comparison_demo(self.destination)

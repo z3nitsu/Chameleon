@@ -47,6 +47,7 @@ from .paired_packet_inspection import PacketRecordNotFound, inspect_paired_packe
 from .process_tree import MAX_PROCESS_PAGE, file_activity_page, process_tree_page
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
 from .replay_verification import replay_source_pin, verify_replay_bundles
+from .research_evidence import PinnedEvidenceRoot, ResearchAPIError, ResearchProblem, _plain_directory
 from .udp_peer_probe_batch_packet import (
     BATCH_UDP_PROBE_SCOPE, _MAX_BATCH_MARKER_BYTES, _VerifiedUdpProbeBatchPacket, _read_verified_udp_probe_batch_packet,
 )
@@ -61,22 +62,6 @@ MAX_INVENTORY_ENTRIES = 512
 MAX_RUN_PAGE = 20
 MAX_EVENT_PAGE = 64
 _UDP_OUTCOMES = frozenset({"probe-forwarded", "reply-denied", "control-forwarded"})
-
-
-class ResearchProblem(StrEnum):
-    INVALID_REQUEST = "invalid_request"
-    NOT_FOUND = "not_found"
-    UNAVAILABLE = "unavailable"
-    LIMIT_EXCEEDED = "limit_exceeded"
-    INCOMPATIBLE = "incompatible"
-
-
-class ResearchAPIError(ValueError):
-    """A safe client-facing diagnostic without local paths or evidence contents."""
-
-    def __init__(self, problem: ResearchProblem, message: str) -> None:
-        super().__init__(message)
-        self.problem = problem
 
 
 class RunAvailability(StrEnum):
@@ -243,11 +228,6 @@ class RawInspection:
         }
 
 
-def _plain_directory(info: os.stat_result) -> bool:
-    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    return stat.S_ISDIR(info.st_mode) and not reparse
-
-
 def _bounded_integer(value: int, minimum: int, maximum: int, label: str) -> None:
     if type(value) is not int or not minimum <= value <= maximum:
         raise ResearchAPIError(
@@ -291,53 +271,7 @@ def _verified_timeline(bundle: EvidenceBundle) -> VerifiedTimeline:
         raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence failed verification.") from None
 
 
-class _EvidenceRoot:
-    def __init__(self, root: Path) -> None:
-        try:
-            supplied = Path(root)
-            declared = supplied.lstat()
-        except (OSError, ValueError):
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.") from None
-        if not _plain_directory(declared):
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.")
-        try:
-            self.path = supplied.resolve(strict=True)
-            resolved = self.path.lstat()
-        except (OSError, RuntimeError):
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.") from None
-        self._identity = (declared.st_dev, declared.st_ino)
-        if not _plain_directory(resolved) or (resolved.st_dev, resolved.st_ino) != self._identity:
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.")
-
-    def check(self) -> None:
-        try:
-            info = self.path.lstat()
-            if (
-                _plain_directory(info)
-                and (info.st_dev, info.st_ino) == self._identity
-                and self.path.resolve(strict=True) == self.path
-            ):
-                return
-        except (OSError, RuntimeError):
-            pass
-        raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.")
-
-    def require_run(self, run_id: str) -> None:
-        self.check()
-        path = self.path / run_id
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "Experiment was not found.") from None
-        except OSError:
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence is unavailable.") from None
-        try:
-            if _plain_directory(info) and path.resolve(strict=True).name == run_id:
-                return
-        except (OSError, RuntimeError):
-            pass
-        raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence is unavailable.")
-
+class _EvidenceRoot(PinnedEvidenceRoot):
     def scan_run_ids(self, cursor: str, *, completion_marker: str | None = None) -> list[str]:
         """List bounded direct run identities with an optional ordinary marker."""
         self.check()
@@ -370,22 +304,6 @@ class _EvidenceRoot:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence inventory is unavailable.") from None
         self.check()
         return sorted(run_ids)
-
-    def open(self, run_id: str, *, manifest_sha256: str | None = None) -> EvidenceBundle:
-        if manifest_sha256 is not None and (
-            type(manifest_sha256) is not str or len(manifest_sha256) != 64
-            or any(ch not in "0123456789abcdef" for ch in manifest_sha256)
-        ):
-            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid experiment manifest digest.")
-        self.require_run(run_id)
-        try:
-            bundle = EvidenceBundle.open(self.path, run_id)
-        except EvidenceError:
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Sealed experiment evidence is unavailable.") from None
-        if manifest_sha256 is not None and bundle.manifest.sha256 != manifest_sha256:
-            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiment manifest no longer matches the requested digest.")
-        return bundle
-
 
 def _packet_page(root: _EvidenceRoot | None, *, after_run_id: str | None, limit: int) -> dict[str, object]:
     _bounded_integer(limit, 1, MAX_RUN_PAGE, "Packet page limit")
