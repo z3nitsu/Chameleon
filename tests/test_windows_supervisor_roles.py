@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""External process and task observations for a supervised Windows inspection."""
+
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+from time import monotonic
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+from chameleon import windows_supervisor_roles as roles
+from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
+from chameleon.host_link_identity import pin_network_namespace
+from chameleon.windows_inspection_threads import InspectionThreads, require_inspection_groups
+from chameleon.windows_supervision import _Process
+import test_windows_supervisor_scope as scopes
+
+
+@contextmanager
+def changed(obj, field, value):
+    original = getattr(obj, field)
+    try:
+        setattr(obj, field, value)
+        yield
+    finally:
+        setattr(obj, field, original)
+
+
+class SupervisorRolesTests(unittest.TestCase):
+    def setUp(self):
+        self.base = base = scopes.WindowsSupervisorScopeTests()
+        self.addCleanup(base.doCleanups)
+        base.setUp()
+        self.budget, self.policy = base.budget, base.policy
+        self.stack = self.enterContext(ExitStack())
+        self.processes = {pid: Mock(pid=pid, ticks=ticks, directory=pid + 30)
+                          for pid, ticks in ((27, 300), (19, 310), (2, 305))}
+        self.threads = {pid: Mock() for pid in self.processes}
+        for pid, task in self.threads.items():
+            task.observe_enrolled.return_value = ((pid, self.processes[pid].ticks),)
+        self.threads[19].observe_enrolled.return_value += ((20, 315),)
+        self.group = base.group
+        self.group.controller = self.processes[27]
+        self.group.caller = SimpleNamespace(proc=201, fdinfo=202, descriptors=203)
+        self.group._recheck = Mock()
+        self.provider = Mock(provider_sha256=self.policy.provider_sha256)
+        self.observer = Mock(identity=replace(self.policy.namespace, inode=9))
+        self.enterContext(patch.object(roles, "os")).geteuid.return_value = 1001
+        self.enterContext(patch.object(roles, "pin_network_namespace", return_value=nullcontext(self.observer)))
+        self.account = self.enterContext(patch.object(roles, "require_inspection_groups", return_value=(1002, (5,))))
+        self.net = self.enterContext(patch.object(roles, "_open_proc_namespace", return_value=(12, (4, 3))))
+        self.identity = self.enterContext(patch.object(roles, "_namespace_fd_identity_at", return_value=(4, 3)))
+        self.image = self.enterContext(patch.object(roles, "_recheck_qemu_executable"))
+        self.hold = self.enterContext(patch.object(_Process, "hold", side_effect=lambda s, p, pid: self.processes[pid]))
+        self.enterContext(patch.object(InspectionThreads, "hold", side_effect=lambda s, d, pid, b: self.threads[pid]))
+
+    def start(self, count=0):
+        check = roles.SupervisorRoles(self.stack, self.base.start(), self.provider, self.budget)
+        for index in range(count):
+            self.phase(check, index)
+        return check
+
+    def phase(self, check, index):
+        stage, qemu, tpm, roster = scopes._PHASES[index]
+        self.group.observe.return_value = self.base.sample(roster)
+        return check.observe(stage, qemu, tpm, self.budget)
+
+    def test_complete_sequence_pins_roles_across_both_live_checks(self):
+        check = self.start()
+        for index in range(4):
+            result = self.phase(check, index)
+            stage, qemu, _, roster = scopes._PHASES[index]
+            self.assertEqual(result["stage"], stage)
+            self.assertEqual(result["inspection_policy_sha256"], self.policy.inspection_policy_sha256)
+            self.assertEqual(result["workload"]["process_count"], len(roster))
+            self.assertEqual(result["threads"]["controller"], [[27, 300]])
+            if qemu:
+                self.assertEqual(result["threads"]["qemu"], [[19, 310], [20, 315]])
+                self.assertEqual(result["threads"]["swtpm"], [[2, 305]])
+                result["threads"]["qemu"].clear()
+            else:
+                self.assertEqual(set(result["threads"]), {"controller"})
+        self.assertEqual(self.hold.call_count, 2)
+        for pid, profile in ((27, "chameleon-guard"), (19, "chameleon-emulator"), (2, "chameleon-tpm")):
+            expected = call(201, self.policy.namespace, self.budget, uid=1001, gid=1002, groups=(5,),
+                            apparmor_profile=profile, controller=pid == 27)
+            self.assertEqual(self.threads[pid].observe_enrolled.call_args_list, [expected] * (8 if pid == 27 else 2))
+            if pid != 27:
+                self.processes[pid].check.assert_any_call(201, parent=27)
+                self.processes[pid].check.assert_called_with(201, exited=True)
+        for pid, image in ((19, self.provider.qemu), (2, self.provider.swtpm)):
+            self.image.assert_any_call(pid + 30, image.facts, self.budget)
+
+    def test_wrong_target_namespace_shared_observer_or_wrong_images_prevent_start(self):
+        for obj, name, value in (
+            (self.observer, "identity", self.policy.namespace),
+            (self.observer, "identity", replace(self.observer.identity, boot_id="22222222-aaaa-4444-bbbb-333333333333")),
+            (self.net, "return_value", (12, (9, 3))),
+            (self.provider, "provider_sha256", "f" * 64),
+        ):
+            with self.subTest(field=name), changed(obj, name, value), self.assertRaises(ContainmentRejected):
+                self.start()
+        self.hold.assert_not_called()
+
+    def test_role_rejection_blocks_live_retry_but_preserves_retirement(self):
+        for obj, field, value in (
+            (self.account, "return_value", (1002, (5, 6))),
+            (self.identity, "return_value", (4, 4)),
+            (self.threads[19].observe_enrolled, "return_value", ((19, 311),)),
+            (self.threads[2].observe_enrolled, "side_effect", PermissionError()),
+            (self.image, "side_effect", ContainmentRejected()),
+        ):
+            with self.subTest(field=field, value=value):
+                check = self.start(1)
+                with changed(obj, field, value), self.assertRaises((PermissionError, ContainmentRejected)):
+                    self.phase(check, 1)
+                with self.assertRaises(ContainmentRejected):
+                    self.phase(check, 2)
+                self.phase(check, 3)
+
+    def test_changed_worker_generation_or_incomplete_exit_is_rejected(self):
+        check = self.start(2)
+        self.threads[19].observe_enrolled.return_value = ((19, 310), (20, 316))
+        with self.assertRaises(ContainmentRejected):
+            self.phase(check, 2)
+        self.processes[2].check.side_effect = ContainmentRejected()
+        with self.assertRaises(ContainmentRejected):
+            self.phase(check, 3)
+
+    def test_early_retirement_checks_controller_and_opens_no_providers(self):
+        check = self.start(1)
+        self.phase(check, 3)
+        self.hold.assert_not_called()
+        self.threads[27].observe_enrolled.assert_called()
+
+    def test_site_failure_reaches_the_provider_context_on_exit(self):
+        @contextmanager
+        def provider(pins, budget):
+            yield self.provider
+            raise TimeoutError("Only a clean exit can recheck the budget")
+
+        with (
+            patch.object(roles, "open_supervisor_scope", return_value=nullcontext(self.base.start())),
+            patch.object(roles, "open_windows_provider", provider),
+            self.assertRaises(RecoveryRequired),
+            roles.open_supervisor_roles(self.base.enrollment, self.policy, Mock(), self.budget),
+        ):
+            raise RecoveryRequired()
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0
+                     and os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private child observation opt-in")
+class NativeSupervisorRoleTests(unittest.TestCase):
+    def test_inert_child_has_no_enrolled_label_and_cannot_stand_in_for_a_controller(self):
+        if not Path("/proc/self/attr/apparmor/current").is_file():
+            self.skipTest("AppArmor process attributes unavailable")
+        if b"Seccomp:\t0\n" not in Path("/proc/self/status").read_bytes():
+            self.skipTest("Requires an unfiltered observer")
+        code = (
+            "import ctypes,os,select;"
+            "assert ctypes.CDLL(None).prctl(38,1,0,0,0)==0;"
+            "os.write(1,b'R');select.select([0],[],[],12)"
+        )
+        budget = Budget("controller-role", monotonic() + 10)
+        with ExitStack() as stack:
+            namespace = stack.enter_context(pin_network_namespace())
+            child = stack.enter_context(subprocess.Popen(
+                [sys.executable, "-I", "-S", "-B", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ))
+            self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+            self.assertEqual(child.stdout.read(1), b"R")
+            process = _Process.hold(stack, namespace._proc_fd, child.pid)
+            tasks = InspectionThreads.hold(stack, process.directory, child.pid, budget)
+            process.check(namespace._proc_fd, parent=os.getpid())
+            gid, groups = require_inspection_groups()
+            def observe(network):
+                return tasks.observe_enrolled(
+                    namespace._proc_fd, network, budget, uid=os.geteuid(), gid=gid, groups=groups,
+                    apparmor_profile="chameleon-missing-control", controller=True,
+                )
+
+            with self.assertRaisesRegex(ContainmentRejected, "thread group"):
+                observe(replace(namespace.identity, inode=namespace.identity.inode + 1))
+            with self.assertRaisesRegex(ContainmentRejected, "enforcing AppArmor profile"):
+                observe(namespace.identity)
+            child.stdin.close()
+            self.assertEqual(child.wait(timeout=3), 0)
+            process.check(namespace._proc_fd, exited=True)

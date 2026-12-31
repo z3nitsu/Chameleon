@@ -521,12 +521,18 @@ Supply a deployment-specific `observe(stage, qemu_pid, swtpm_pid, budget)` funct
 
 Use [`open_supervisor_scope`](../chameleon/windows_supervisor_scope.py) to independently sample the workload. Keep its context open across the entire call to `supervise_inspection`. The supervisor and controller need distinct cgroup v2 domains under the same unprivileged account. Both need a full hierarchy at `/sys/fs/cgroup` and the same PID, time and cgroup namespaces. Separate mount namespaces can expose that hierarchy under different mount IDs. The supervisor uses the controller's mount ID when checking the enrolled scope digest.
 
-```python
-from chameleon.windows_supervisor_scope import open_supervisor_scope
+For process checks, [`open_supervisor_roles`](../chameleon/windows_supervisor_roles.py) includes that workload sample. Keep the supervisor outside the target network namespace. Run it with the same primary and supplementary groups as the controller. Supply the independently reviewed `WindowsProviderPins`. The supervisor needs read access to the selected process and task metadata under the deployed profiles, including permission to compare thread descriptor tables. Check access before consuming a restore. A denied read blocks approval.
 
-with open_supervisor_scope(enrollment, policy, budget) as scope:
+Use a single-threaded controller with no new privileges, no tracer, no effective, permitted, ambient or inheritable capabilities and the unfiltered recovery scope. The two providers require seccomp filtering and their own enforcing profiles. The observer keeps their original task directories open between live observations and checks both mapped executables against the pinned files. Confirm negotiation before sampling provider roles.
+
+```python
+from chameleon.windows_supervisor_roles import open_supervisor_roles
+
+with open_supervisor_roles(enrollment, policy, provider_pins, budget) as roles:
     def observe(stage, qemu_pid, swtpm_pid, phase_budget):
-        sample = scope.observe(stage, qemu_pid, swtpm_pid, phase_budget)
+        if stage == "before":
+            require_negotiated_channels(qemu_pid, swtpm_pid, phase_budget)
+        sample = roles.observe(stage, qemu_pid, swtpm_pid, phase_budget)
         return check_and_retain_site_evidence(stage, qemu_pid, swtpm_pid, sample, phase_budget)
 
     sent = supervise_inspection(
@@ -534,7 +540,7 @@ with open_supervisor_scope(enrollment, policy, budget) as scope:
     )
 ```
 
-The deployment supplies `check_and_retain_site_evidence` and the pipe, journal, registry and state arguments in `supervisor_inputs`. Keep samples private. Each carries both roster reads, memory limit reads, counters and observer namespace identities. The observer checks a controller-only leaf at preflight and retirement, and the controller plus the same two providers at both live checks. It rejects an unlimited leaf, extra processes, descendants, counter rollback and any new local memory event. A failed sample requires independent reconciliation. Keep emergency cleanup available even when sampling fails.
+The deployment supplies `require_negotiated_channels`, `check_and_retain_site_evidence` and the pipe, journal, registry and state arguments in `supervisor_inputs`. Keep samples private. They include thread IDs and start ticks for each role. The `workload` field carries both roster reads, memory limit reads, counters and observer namespace identities. The observer checks a controller-only leaf at preflight and retirement, and the controller plus the same two providers at both live checks. It rejects an unlimited leaf, extra processes, descendants, counter rollback and any new local memory event. A failed sample requires independent reconciliation. Keep emergency cleanup available even when sampling fails.
 
 Each decision links to a synchronized supervisor record named for its stage. That record includes the exact request, process generations, observation digest and previous decision digest. The supervisor can record a decision before a failed send, and a successful write can precede a controller failure. Confirm delivery by comparing the sent decision digests with those retained by the controller. On an interrupted exchange preserve both journals and reconcile the deployment independently. The protocol does not install containment policy, implement the site's evidence collector or perform emergency cleanup.
 
