@@ -68,7 +68,7 @@ class WindowsArchiveTests(unittest.TestCase):
             return b"<Events/>"
 
         with (
-            patch("chameleon.windows_evtx.os.fstat", side_effect=handle_info),
+            patch("chameleon.windows_locked_input.os.fstat", side_effect=handle_info),
             patch("chameleon.windows_event_reader.read_sysmon_xml", return_value=b"<Events/>") as reader,
         ):
             self.assertEqual(render_archive(self.path, sha256_pin=self.pin), b"<Events/>")
@@ -115,7 +115,7 @@ class WindowsArchiveTests(unittest.TestCase):
             return sha256() if len(calls) == 1 else sha256(b"different")
 
         with (
-            patch("chameleon.windows_evtx.sha256", side_effect=checksum),
+            patch("chameleon.windows_locked_input.sha256", side_effect=checksum),
             patch("chameleon.windows_event_reader.read_sysmon_xml", return_value=b"<Events/>") as renderer,
             self.assertRaises(EvidenceError),
         ):
