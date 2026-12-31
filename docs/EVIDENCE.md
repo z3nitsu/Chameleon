@@ -900,6 +900,33 @@ Require a version 2 `windows-supervised-trial-handoff` record with the controlle
 
 The observer reconstructs the complete commands and checks both argument digests before and after the pipe scans. It [compares inherited resources](../chameleon/windows_trial_resources.py) on both sides of those scans and once more after the final live process check. All three observations must agree on the leases, firmware, variable store, disk, TPM state directory and socket slots. Verify the intent origin, actual reciprocal socket peers and [paused hardware](#inspect-the-paused-windows-trial-port) separately. This diagnostic cannot authorize execution.
 
+#### Reconcile the controller's trial channels
+
+Use [inspect_trial_channels](../chameleon/windows_trial_channels.py) on the Linux thread that owns both direct children. Before handoff, keep a separate controller-side `TrialReservation` under the same enrollment and capture `TrialResources` with the four original sockets still open. Use `OriginalChannels.observe` to verify both initial pairs in the pinned namespace with the two enrolled provider profiles. Pass the original controller, monitor, link and TPM control inode numbers to both observers in that order.
+
+After negotiation, close temporary samples and verify the outside [version 2 observation](#bind-a-trial-to-both-provider-commands) using its independently retained digest. Require the same enrollment, launch intents, process generations and trial binding. Keep the provider paused and the output pipe quiet.
+
+```python
+from chameleon.windows_trial_channels import inspect_trial_channels
+
+channels = inspect_trial_channels(
+    controller=verified_channel, resources=controller_resources, layout=layout,
+    qemu=qemu_process, swtpm=tpm_process, original=original_channels, policy=policy,
+    handoff=handoff, handoff_sha256=record["handoff_sha256"],
+    resources_sha256=record["resources_sha256"], budget=trial_budget,
+    operator_authorized=operator_authorized, previous=None,
+)
+```
+
+Repeat the call with `previous=channels` after the paused inventory and before requesting quit. The controller rechecks the quiet writer, original monitor and TPM control pairs, negotiated data pair, provider generations and inherited storage against the independent observation. It requires enforcing provider profiles and thread checks. If a check fails, stop the trial, preserve evidence and use the site's retirement procedure. The checks do not start a guest.
+
+On a compatible unprivileged x86-64 Linux test account, run the following diagnostic from the checkout with `UNIX_DIAG` already available. It uses temporary files and idle children. It exercises reciprocal sockets and storage with synthetic state. It omits provider profile enforcement and guest execution.
+
+```sh
+CHAMELEON_TEST_WINDOWS_CHANNELS=1 CHAMELEON_TEST_WINDOWS_PEERS=1 PYTHONPATH=tests \
+  python -B -m unittest -v test_windows_trial_resources.TrialPeerTests
+```
+
 #### Inspect the paused Windows trial port
 
 The [trial profile](../chameleon/windows_trial_hardware.py) adds one output-only COM1 device to a disconnected restore. Setup and disk-only inspection continue to reject this device. Before inspection, independently verify the deployment, the controller's exclusive QMP peer, both provider identities and the [writer handoff](#independently-check-the-export-pipe). The provider that owns the two writers must also own the monitor peer.

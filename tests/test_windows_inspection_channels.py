@@ -36,7 +36,7 @@ else:
 if fault == "unrelated":
     data.close()
     data = socket.socket(fileno=int(alternate))
-if fault in ("threads", "split-qemu", "split-swtpm", "late-split", "late-storage"):
+if fault in ("threads", "split-qemu", "split-swtpm", "late-split", "storage", "late-storage"):
     import ctypes, errno, select, threading
     libc = ctypes.CDLL(None)
     if libc.prctl(38, 1, 0, 0, 0):  # PR_SET_NO_NEW_PRIVS
@@ -52,7 +52,7 @@ if fault in ("threads", "split-qemu", "split-swtpm", "late-split", "late-storage
     if not ctx or nr < 0 or lib.seccomp_rule_add(ctx, 0x00050000 | errno.EPERM, nr, 0) or lib.seccomp_load(ctx):
         sys.exit(15)
     lib.seccomp_release(ctx)
-    if fault == "late-storage":
+    if fault in ("storage", "late-storage"):
         # Model the guard's handoff. ctypes can retain a close-on-exec
         # library file in this single interpreter, which never calls exec.
         import stat
@@ -110,7 +110,7 @@ def _stop(child, release):
 def held_channels(test, fault="", before_handoff=None, *, storage=None):
     """Keep both false peers connected for the unrelated-data negative control."""
     test.assertIn(fault, ("", "duplicate", "extra", "unrelated", "threads", "split-qemu", "split-swtpm",
-                          "late-split", "late-storage"))
+                          "late-split", "storage", "late-storage"))
     with ExitStack() as stack:
         controller, monitor = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         stack.enter_context(controller)

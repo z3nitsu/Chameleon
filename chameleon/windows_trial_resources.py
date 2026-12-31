@@ -3,13 +3,16 @@
 
 from dataclasses import asdict, dataclass
 from hashlib import sha256
+import os
+import socket
 
 from .controller import Budget, ContainmentRejected
 from .evidence_manifest import canonical_json
+from .windows_inspection_channels import InspectionChannels, OriginalChannels
 from .windows_supervision import _Process
 from .windows_supervisor_arguments import ProviderLayout, TrialProviderLayout
-from .windows_supervisor_files import observe_inherited_storage
-from .windows_supervisor_sockets import SocketTable, live_sockets
+from .windows_supervisor_files import StorageSample, observe_inherited_storage
+from .windows_supervisor_sockets import LiveSockets, SocketTable, live_sockets
 from .windows_trial_hardware import TrialProfile
 from .windows_trial_leases import TrialReservation
 
@@ -36,6 +39,11 @@ class TrialResources:
 
     def observe(self, qemu: _Process, swtpm: _Process, layout: TrialProviderLayout, budget: Budget) -> str:
         """Return a private comparison digest, without claiming that socket peers were verified."""
+        return self._sample(qemu, swtpm, layout, budget)[0]
+
+    def _sample(
+        self, qemu: _Process, swtpm: _Process, layout: TrialProviderLayout, budget: Budget,
+    ) -> tuple[str, StorageSample, LiveSockets]:
         lease = self.reservation
         _require(type(layout) is TrialProviderLayout and type(layout.profile) is TrialProfile)
         _require(type(lease) is TrialReservation and layout.state_fd == lease.state_fd)
@@ -68,7 +76,7 @@ class TrialResources:
         for process in (qemu, swtpm):
             process.check(lease.proc, parent=controller.pid)
         lease.check(budget)
-        return sha256(canonical_json({
+        digest = sha256(canonical_json({
             "kind": "windows-trial-resources", "schema_version": 1,
             "claim_record_sha256": lease.enrollment.claim_record_sha256,
             "boot_id": lease.enrollment.boot_id, "run_id": budget.run_id,
@@ -78,3 +86,41 @@ class TrialResources:
             "writer_fd": layout.profile.writer_fd, "storage": [asdict(item) for item in storage],
             "expected_inodes": self.expected_inodes, "initial_sockets": self.initial, "live_sockets": sockets,
         })).hexdigest()
+        return digest, storage, sockets
+
+    def confirm_channels(
+        self, qemu: _Process, swtpm: _Process, layout: TrialProviderLayout, budget: Budget, *,
+        controller: socket.socket, original: OriginalChannels, current: InspectionChannels,
+        previous: InspectionChannels | None, observed_sha256: str,
+    ) -> None:
+        """Match a fresh controller peer measurement to the independent resource sample."""
+        _require(type(original) is OriginalChannels and type(current) is InspectionChannels)
+        _require(previous is None or type(previous) is InspectionChannels)
+        _require(isinstance(controller, socket.socket) and self.reservation.controller.pid == os.getpid())
+        original.check(current, previous)
+        digest, storage, sockets = self._sample(qemu, swtpm, layout, budget)
+        _require(type(observed_sha256) is str and observed_sha256 == digest)
+        _require(current.generations == ((qemu.pid, qemu.ticks), (swtpm.pid, swtpm.ticks)))
+        _require(len(current.threads) == len(current.storage) == len(current.data_slots) == 2)
+        _require(all(role in roster for role, roster in zip(current.generations, current.threads, strict=True)))
+        pairs = current.monitor, current.control, current.data
+        _require(all(pair.namespace == original.namespace.identity
+                     and pair.namespace_cookie == current.monitor.namespace_cookie for pair in pairs))
+        _require(self.expected_inodes == (
+            current.monitor.broker.inode, current.monitor.peer.inode,
+            current.control.broker.inode, current.control.peer.inode,
+        ))
+        local, emulator, tpm = sockets
+        _require(controller.fileno() == local[0][0] and local[0][1][1] == current.monitor.broker.inode)
+        # Both negotiated data slots are dynamic. Their socket identities must
+        # be the two additional endpoints that the outside observer measured.
+        qdata, tdata = current.data_slots
+        _require(dict(emulator).get(qdata, (None, None))[1] == current.data.broker.inode)
+        _require(dict(tpm).get(tdata, (None, None))[1] == current.data.peer.inode)
+        _require(len({end.inode for pair in pairs for end in (pair.broker, pair.peer)}) == 6)
+        _require(len({end.cookie for pair in pairs for end in (pair.broker, pair.peer)}) == 6)
+        for item in storage:
+            rows = current.storage[1 if item.number == layout.state_fd else 0]
+            expected = (item.number, *item.metadata[:2], item.mount, item.flags)
+            _require(tuple(row for row in rows if row[0] == item.number) == (expected,))
+        budget.check()

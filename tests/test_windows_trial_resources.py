@@ -9,11 +9,14 @@ import select
 import socket
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from chameleon.controller import ContainmentRejected
-from chameleon.host_link_identity import _boot_id, _open_directory
+from chameleon.host_link_identity import _boot_id, _open_directory, pin_network_namespace
+from chameleon.windows_inspection_channels import OriginalChannels, inspect_windows_channels
+from chameleon.windows_inspection_storage import InspectionStorage
 from chameleon.windows_supervision import SupervisorEnrollment, _Process
 from chameleon.windows_supervisor_arguments import TrialProviderLayout
 from chameleon.windows_supervisor_sockets import preflight_sockets
@@ -22,37 +25,20 @@ from chameleon.windows_trial_leases import TrialReservation
 from chameleon.windows_trial_reservation import claim_trial_files
 from chameleon.windows_trial_resources import TrialResources
 from test_windows_deployment import VM_UUID
+from test_windows_inspection_channels import held_channels
 import test_windows_restored_files as files
 from test_windows_trial_reservation import prepared
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0 and os.uname().machine == "x86_64"
                      and os.environ.get("CHAMELEON_TEST_WINDOWS_CHANNELS") == "1", "Private trial resources opt-in")
-class TrialResourceTests(unittest.TestCase):
-    def child(self, stack, proc, *slots):
-        script = "import os, signal; signal.alarm(12); os.write(1, b'R'); signal.pause()"
-        child = subprocess.Popen(
-            [sys.executable, "-I", "-S", "-B", "-c", script], pass_fds=slots,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        )
-        stack.callback(child.stdout.close)
-        stack.callback(child.wait, timeout=3)
-        stack.callback(child.kill)
-        self.assertTrue(select.select([child.stdout], [], [], 4)[0])
-        self.assertEqual(child.stdout.read(1), b"R")
-        return _Process.hold(stack, proc, child.pid)
-
+class _TrialFixture(unittest.TestCase):
     def setUp(self):
         if any(entry.is_socket() for entry in Path("/proc/self/fd").iterdir()):
             self.skipTest("Controller test requires an otherwise socket-free process")
-        pairs = {}
 
-        def channel(fixture):
-            endpoint, peer = socket.socketpair(socket.AF_UNIX)
-            pairs[endpoint.fileno()] = fixture.enterContext(endpoint), fixture.enterContext(peer)
-            return endpoint.fileno()
-
-        with patch.object(files.WindowsRestoredFileTests, "channel", channel):
+    def prepare(self, local, monitor, link, control):
+        with patch.object(files.WindowsRestoredFileTests, "channel", side_effect=[monitor.fileno(), link.fileno()]):
             suite, options = prepared(self)
         self.active = suite.fixture.registry / VM_UUID / "active.json"
         self.budget = budget = options["budget"]
@@ -71,23 +57,44 @@ class TrialResourceTests(unittest.TestCase):
             plan=options["binding"].expected()[1], budget=budget,
         )
         profile = restored.profile
-        monitor, local = pairs[profile.monitor_fd]
-        link, control = pairs[profile.tpm_fd]
         expected = tuple(os.fstat(s.fileno()).st_ino for s in (local, monitor, link, control))
         self.resources = TrialResources(reservation, preflight_sockets(controller.directory, budget), expected)
-        # Reserve a distinct synthetic launch number only. No export writer or peer proof is exercised.
+        # Reserve a distinct synthetic launch number only. No export writer is exercised.
         writer = stack.enter_context(open(os.devnull, "wb")).fileno()
         self.layout = TrialProviderLayout(TrialProfile(profile, writer), restored.state_fd, control.fileno())
+        return stack, proc
+
+    def observe(self):
+        return self.resources.observe(self.qemu, self.swtpm, self.layout, self.budget)
+
+
+class TrialResourceTests(_TrialFixture):
+    def child(self, stack, proc, *slots):
+        script = "import os, signal; signal.alarm(12); os.write(1, b'R'); signal.pause()"
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", "-c", script], pass_fds=slots,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        stack.callback(child.stdout.close)
+        stack.callback(child.wait, timeout=3)
+        stack.callback(child.kill)
+        self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+        self.assertEqual(child.stdout.read(1), b"R")
+        return _Process.hold(stack, proc, child.pid)
+
+    def setUp(self):
+        super().setUp()
+        local, monitor = (self.enterContext(s) for s in socket.socketpair(socket.AF_UNIX))
+        link, control = (self.enterContext(s) for s in socket.socketpair(socket.AF_UNIX))
+        stack, proc = self.prepare(local, monitor, link, control)
+        profile = self.layout.profile.restored
         with ExitStack() as handoff:
             data, remote = (handoff.enter_context(s) for s in socket.socketpair(socket.AF_UNIX))
-            self.swtpm = self.child(stack, proc, control.fileno(), remote.fileno(), restored.state_fd)
+            self.swtpm = self.child(stack, proc, control.fileno(), remote.fileno(), self.layout.state_fd)
             self.qemu = self.child(stack, proc, monitor.fileno(), link.fileno(), data.fileno(),
                                     profile.code_fd, profile.vars_fd, profile.disk_fd)
         for endpoint in (monitor, link, control):
             endpoint.close()
-
-    def observe(self):
-        return self.resources.observe(self.qemu, self.swtpm, self.layout, self.budget)
 
     def test_stable_sample_and_replaced_active_marker(self):
         digest = self.observe()
@@ -126,3 +133,51 @@ class TrialResourceTests(unittest.TestCase):
                 self.layout = replace(self.layout, profile=replace(self.layout.profile, writer_fd=duplicate))
                 with self.assertRaises(ContainmentRejected):
                     self.observe()
+
+
+class TrialPeerTests(_TrialFixture):
+    @unittest.skipUnless(os.environ.get("CHAMELEON_TEST_WINDOWS_PEERS") == "1", "Requires private UNIX_DIAG opt-in")
+    def test_reciprocal_pairs_match_the_independent_resource_sample(self):
+        namespace = self.enterContext(pin_network_namespace())
+        slots = SimpleNamespace()
+
+        def enroll(local, monitor, link, control):
+            self.prepare(local, monitor, link, control)
+            base = self.layout.profile.restored
+            slots.code_fd, slots.vars_fd, slots.disk_fd = base.code_fd, base.vars_fd, base.disk_fd
+            slots.state_fd = self.layout.state_fd
+            self.original = OriginalChannels.observe(
+                namespace, local, monitor, link, control, self.budget, operator_authorized=True,
+            )
+
+        with held_channels(self, "storage", before_handoff=enroll, storage=slots) as held, ExitStack() as stack:
+            proc = _open_directory(stack, "/proc")
+            self.qemu = _Process.hold(stack, proc, held["qemu_pid"])
+            self.swtpm = _Process.hold(stack, proc, held["tpm_pid"])
+            digest = self.observe()
+            proof = inspect_windows_channels(
+                **held, namespace=namespace, budget=self.budget, operator_authorized=True, verify_threads=True,
+                profiles=None, storage=InspectionStorage(**vars(slots)),
+            )
+            local = held["controller"]
+
+            def confirm(current, pin=digest):
+                return self.resources.confirm_channels(
+                    self.qemu, self.swtpm, self.layout, self.budget, controller=local, original=self.original,
+                    current=current, previous=None, observed_sha256=pin,
+                )
+
+            self.assertIsNone(confirm(proof))
+            with self.assertRaises(ContainmentRejected):
+                confirm(proof, "0" * 64)
+            for field, changed in (
+                ("generations", proof.generations[::-1]), ("storage", proof.storage[::-1]),
+                ("threads", proof.threads[:1]), ("threads", proof.threads[::-1]),
+                ("storage", proof.storage[:1]), ("data_slots", proof.data_slots[:1]),
+                ("data_slots", (held["monitor_fd"], proof.data_slots[1])),
+                ("data", replace(proof.data, namespace_cookie=proof.data.namespace_cookie + 1)),
+                ("data", replace(proof.data, peer=replace(proof.data.peer, cookie=proof.monitor.peer.cookie))),
+            ):
+                with self.subTest(field=field), self.assertRaises(ContainmentRejected):
+                    confirm(replace(proof, **{field: changed}))
+            self.assertEqual(self.observe(), digest)
