@@ -820,6 +820,28 @@ For a checked handoff, replace `reader=read_fd` with `reader=handoff`. Start the
 
 The session rejects missing, out-of-order and trailing bytes. A successful transfer cannot establish sender provenance, event authenticity, application exit or VM cleanup. Measure throughput and enforce limits on the actual device. The byte limit alone does not establish that a device can finish within the guest export deadline.
 
+#### Recheck both retained exports on Linux
+
+After the receiver returns, retain the SHA-256 of its canonical result outside the transfer directory. Preserve the two phase digests supplied to `retain_digest` separately. For a version 2 session, take the handoff digest from the [independent observation](#independently-check-the-export-pipe). Supply `None` only for a version 1 session. Never derive these expected values from the directory under review.
+
+```python
+from hashlib import sha256
+from chameleon.evidence_manifest import canonical_json
+from chameleon.windows_export_session import verify_guest_session
+
+# At successful receipt, save this value in independent storage.
+session_pin = sha256(canonical_json(result)).hexdigest()
+
+# Later, use the retained pins and the original binding without a prelaunch path.
+verified = verify_guest_session(
+    destination=private_directory, binding=binding, budget=review_budget,
+    session_sha256=session_pin, prelaunch_receipt_sha256=before_pin,
+    trial_receipt_sha256=trial_pin, handoff_sha256=observed_handoff,
+)
+```
+
+Use a fresh review budget for the same experiment. The verifier takes a nonblocking shared lock on the private directory, checks all seven files and reconstructs the receipt from the original frames. It compares the extracted archives and guest lines without rendering events. A match preserves the original partial coverage and unverified sender status. If a transfer stopped early or any check fails, keep the directory intact for investigation. A partial transfer cannot produce a verified session.
+
 #### Compare a guest capture after a trial
 
 After a separately authorized trial, preserve the original binary EVTX and prepare its [archive context](#bind-a-trial-to-a-prelaunch-archive) with the original `prelaunch` object. Use the same trial, service, computer and registry choices. Supply the binary archive digest in `$AfterDigest`. The following command reads the local channel again and writes no evidence.

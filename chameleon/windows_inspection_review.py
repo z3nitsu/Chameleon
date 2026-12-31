@@ -44,24 +44,35 @@ def _inventory(directory: int, expected: tuple[str, ...]) -> tuple[str, ...]:
     return names
 
 
-def _read(
+def _open_record(
     stack: ExitStack, root: boot._Directory, name: str, flags: int, *, limit: int = _LIMIT,
-) -> tuple[cold._File, bytes]:
+) -> cold._File:
     info = boot._entry_stat(name, root.fd)
     _require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
              and info.st_uid == os.geteuid() and info.st_dev == root.initial.st_dev
              and info.st_nlink == 1 and 0 < info.st_size <= limit)
     item = cold._File(cold._open(stack, root.fd, name, flags), info)
     item.check(root.fd, name)
-    raw = os.pread(item.fd, info.st_size + 1, 0)
-    _require(len(raw) == info.st_size)
-    return item, raw
+    return item
+
+
+def _read_bytes(item: cold._File) -> bytes:
+    raw = os.pread(item.fd, item.info.st_size + 1, 0)
+    _require(len(raw) == item.info.st_size)
+    return raw
+
+
+def _read(
+    stack: ExitStack, root: boot._Directory, name: str, flags: int, *, limit: int = _LIMIT,
+) -> tuple[cold._File, bytes]:
+    item = _open_record(stack, root, name, flags, limit=limit)
+    return item, _read_bytes(item)
 
 
 @contextmanager
-def _locked_records(
-    journal: str, expected: tuple[str, ...], *, allow_prefix: bool = False, limit: int = _LIMIT,
-) -> Iterator[dict[str, bytes]]:
+def _locked_files(
+    journal: str, limits: dict[str, int], *, allow_prefix: bool = False,
+) -> Iterator[dict[str, cold._File]]:
     """Hold the journal lease and all file identities across the caller's checks."""
     dirs, flags = boot._linux_flags()
     import fcntl
@@ -71,14 +82,23 @@ def _locked_records(
         root = chain[-1]
         _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
         fcntl.flock(root.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        expected = tuple(limits)
         names = _inventory(root.fd, expected)
         _require(allow_prefix or names == expected)
-        opened = {name: _read(stack, root, name, flags, limit=limit) for name in names}
-        yield {name: raw for name, (_, raw) in opened.items()}
-        for name, (item, _) in opened.items():
+        opened = {name: _open_record(stack, root, name, flags, limit=limits[name]) for name in names}
+        yield opened
+        for name, item in opened.items():
             item.check(root.fd, name)
         _require(_inventory(root.fd, expected) == names)
         boot._check_chain(chain)
+
+
+@contextmanager
+def _locked_records(
+    journal: str, expected: tuple[str, ...], *, allow_prefix: bool = False, limit: int = _LIMIT,
+) -> Iterator[dict[str, bytes]]:
+    with _locked_files(journal, dict.fromkeys(expected, limit), allow_prefix=allow_prefix) as opened:
+        yield {name: _read_bytes(item) for name, item in opened.items()}
 
 
 class _Guard(NamedTuple):

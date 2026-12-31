@@ -135,6 +135,23 @@ def _extract(
     journal.check()
 
 
+def _receipt(common: dict, artifacts: dict) -> dict:
+    return {
+        "ok": True, "schema_version": 1, **common, "artifacts": artifacts,
+        "live_verified": False, "guest_started": False, "execution_allowed": False,
+        "sender_verified": False, "archive_rendered": False, "coverage_status": "partial",
+    }
+
+
+def _session_receipt(common: dict, artifacts: dict, handoff_sha256: str | None) -> dict:
+    result = _receipt(common, artifacts)
+    result.update(kind="windows-export-session", prelaunch_receipt_sha256=artifacts["before.json"]["sha256"],
+                  trial_receipt_sha256=artifacts["trial.json"]["sha256"])
+    if handoff_sha256 is not None:
+        result.update(schema_version=2, handoff_sha256=handoff_sha256)
+    return result
+
+
 def _receive(
     *, reader: int | ExportWriter, destination: Path, binding: ExportBinding, budget: Budget, operator_authorized: bool,
     pair: Callable[[int, InspectionJournal, ExportBinding, Budget, Callable[[], None]], None] | None,
@@ -179,25 +196,18 @@ def _receive(
                 pair(held, journal, binding, budget, check)
             check()
             _require(binding.expected() == expected)
-            result = {
-                "ok": True, "schema_version": 1, **common,
-                "artifacts": {
-                    name: {"bytes": item.info.st_size, "sha256": journal.digests[name]}
-                    for name, item in journal.records.items()
-                },
-                "live_verified": False, "guest_started": False, "execution_allowed": False,
-                "sender_verified": False, "archive_rendered": False, "coverage_status": "partial",
+            artifacts = {
+                name: {"bytes": item.info.st_size, "sha256": journal.digests[name]}
+                for name, item in journal.records.items()
             }
             if pair is None:
+                result = _receipt(common, artifacts)
                 result.update(
                     kind="windows-export-transfer", phase="prelaunch" if binding.prelaunch is None else "trial",
                     prelaunch_receipt_sha256=None if binding.prelaunch is None else binding.prelaunch[1],
                 )
             else:
-                result.update(kind="windows-export-session", prelaunch_receipt_sha256=journal.digests["before.json"],
-                              trial_receipt_sha256=journal.digests["trial.json"])
-                if handoff is not None:
-                    result.update(schema_version=2, handoff_sha256=handoff.handoff_sha256)
+                result = _session_receipt(common, artifacts, handoff.handoff_sha256 if handoff else None)
             check()
             publishing = True
             journal.publish("transfer.json" if pair is None else "session.json", result, budget)

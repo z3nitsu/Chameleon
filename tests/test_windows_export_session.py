@@ -2,7 +2,7 @@
 """Receive two synthetic Windows exports over a single private Linux pipe."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from itertools import cycle
 import os
@@ -16,8 +16,11 @@ from unittest.mock import Mock, patch
 
 from chameleon.controller import Budget
 from chameleon.evidence_manifest import EvidenceError, canonical_json
+from chameleon.host_link_identity import _identity, read_host_boot_id
+from chameleon.qemu_runtime import _start_ticks
 from chameleon.windows_export_channel import DIGEST_BYTES
-from chameleon.windows_export_session import receive_guest_session
+from chameleon.windows_export_session import receive_guest_session, verify_guest_session
+from chameleon.windows_export_writer import ExportWriter
 from test_windows_bundle import digest
 from test_windows_collector_profile import ARCHIVE
 from test_windows_export_frame import frame, transfer
@@ -60,6 +63,122 @@ class WindowsExportSessionTests(unittest.TestCase):
                 return receive_guest_session(**(options | changes))
             finally:
                 future.result(timeout=5)
+
+    @contextmanager
+    def recorded(self, *, version=1):
+        with self.channel() as sink:
+            reader = self.reader
+            pins = dict(destination=self.folder, binding=self.binding, budget=self.budget, handoff_sha256=None)
+            if version == 2:
+                # The reader and controller are real. Provider metadata is synthetic for offline review.
+                pid = os.getpid()
+                reader = ExportWriter(
+                    run_id=self.budget.run_id, reader=self.reader, reader_identity=_identity(os.fstat(self.reader)),
+                    provider_pid=pid + 1, provider_start_ticks=7, writer_slots=(4, 5), mount_id=11,
+                    boot_id=read_host_boot_id(), controller_pid=pid,
+                    controller_start_ticks=_start_ticks(Path("/proc/self/stat").read_bytes(), pid),
+                )
+                pins["handoff_sha256"] = reader.handoff_sha256
+
+            def retain(phase, receipt_sha256, budget):
+                pins[phase + "_receipt_sha256"] = receipt_sha256
+                if phase == "trial":
+                    sink.close()
+                return True
+
+            sink.write(self.before)
+            result = self.receive(retain, reader=reader, after_pin=lambda: sink.write(self.trial))
+            self.assertEqual(result["schema_version"], version)
+            pins["session_sha256"] = digest(canonical_json(result))
+            yield result, pins
+
+    def inventory(self):
+        return {p.name: (p.lstat().st_ino, p.lstat().st_ctime_ns, os.readlink(p) if p.is_symlink() else p.read_bytes())
+                for p in self.folder.iterdir()}
+
+    def test_review_reproduces_both_sessions_only_with_the_independent_pins(self):
+        for version in (1, 2):
+            with self.subTest(version=version), self.recorded(version=version) as (result, pins):
+                before = self.inventory()
+                self.assertEqual(verify_guest_session(**pins), result)
+                for name in ("session_sha256", "prelaunch_receipt_sha256", "trial_receipt_sha256", "handoff_sha256"):
+                    for wrong in ("0" * 64, None):
+                        if pins[name] == wrong:
+                            continue
+                        with self.subTest(pin=name, missing=wrong is None), self.assertRaises(EvidenceError):
+                            verify_guest_session(**(pins | {name: wrong}))
+                with self.assertRaises(EvidenceError):
+                    verify_guest_session(**(pins | {"binding": replace(self.binding, copy_sha256="0" * 64)}))
+                with self.assertRaises(TimeoutError):
+                    verify_guest_session(**(pins | {"budget": Budget(self.budget.run_id, monotonic() - 1)}))
+                self.assertEqual(self.inventory(), before)
+
+    def test_review_rejects_altered_artifacts_even_if_the_session_is_rehashed(self):
+        with self.recorded() as (result, pins):
+            originals = {p.name: p.read_bytes() for p in self.folder.iterdir()}
+            for name in result["artifacts"]:
+                with self.subTest(artifact=name):
+                    path = self.folder / name
+                    raw = originals[name]
+                    changed = bytes([raw[0] ^ 1]) + raw[1:]
+                    path.write_bytes(changed)
+                    artifacts = result["artifacts"] | {name: {"bytes": len(changed), "sha256": digest(changed)}}
+                    record = canonical_json(result | {"artifacts": artifacts})
+                    (self.folder / "session.json").write_bytes(record)
+                    before = self.inventory()
+                    with self.assertRaises(EvidenceError):
+                        verify_guest_session(**(pins | {"session_sha256": digest(record)}))
+                    self.assertEqual(self.inventory(), before)
+                    path.write_bytes(raw)
+
+    def test_review_rejects_new_claims_and_same_content_replacement_during_readback(self):
+        with self.recorded(version=2) as (result, pins):
+            path = self.folder / "session.json"
+            original = path.read_bytes()
+            for raw in (canonical_json(result | {"sender_verified": True}), original + b"\n"):
+                path.write_bytes(raw)
+                with self.assertRaises(EvidenceError):
+                    verify_guest_session(**(pins | {"session_sha256": digest(raw)}))
+            path.write_bytes(original)
+
+            def replace_session(value):
+                if value.get("kind") == "windows-export-session":
+                    other = self.folder / "replacement"
+                    other.write_bytes(original)
+                    other.chmod(0o600)
+                    other.replace(path)
+                return canonical_json(value)
+
+            previous = path.stat().st_ino
+            with patch("chameleon.windows_export_session.canonical_json", side_effect=replace_session):
+                with self.assertRaises(EvidenceError):
+                    verify_guest_session(**pins)
+            self.assertNotEqual(path.stat().st_ino, previous)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_review_preserves_incomplete_busy_or_aliased_evidence(self):
+        import fcntl
+
+        for fault in ("missing", "extra", "symlink", "hardlink", "busy"):
+            with self.subTest(fault=fault), self.recorded() as (_, pins), ExitStack() as stack:
+                path = self.folder / "trial.evtx"
+                other = Path(stack.enter_context(TemporaryDirectory())) / "other"
+                if fault == "extra":
+                    (self.folder / "extra").write_bytes(b"unrecognized")
+                elif fault == "hardlink":
+                    os.link(path, other)
+                elif fault == "busy":
+                    fd = os.open(self.folder, os.O_DIRECTORY | os.O_RDONLY)
+                    stack.callback(os.close, fd)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    path.rename(other)
+                    if fault == "symlink":
+                        path.symlink_to(other)
+                before = self.inventory()
+                with self.assertRaises(EvidenceError):
+                    verify_guest_session(**pins)
+                self.assertEqual(self.inventory(), before)
 
     def test_split_binary_frames_are_synced_and_retained_in_order_before_eof(self):
         # Neither binary region is line-delimited. This synthetic archive gives the trailer an LF too.
