@@ -16,6 +16,7 @@ from unittest.mock import Mock, call, patch
 from chameleon import windows_supervisor_roles as roles
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.host_link_identity import pin_network_namespace
+from chameleon.windows_inspection_policy import ControllerImage
 from chameleon.windows_inspection_threads import InspectionThreads, require_inspection_groups
 from chameleon.windows_supervision import _Process
 import test_windows_supervisor_scope as scopes
@@ -36,7 +37,13 @@ class SupervisorRolesTests(unittest.TestCase):
         self.base = base = scopes.WindowsSupervisorScopeTests()
         self.addCleanup(base.doCleanups)
         base.setUp()
-        self.budget, self.policy = base.budget, base.policy
+        self.budget = base.budget
+        pin = ControllerImage("/usr/local/libexec/inspection/python3", "d" * 64)
+        self.policy = base.policy = replace(base.policy, controller_image=pin)
+        base.enrollment = replace(base.enrollment, inspection_policy_sha256=self.policy.inspection_policy_sha256)
+        self.interpreter = Mock(facts=SimpleNamespace(path=pin.path, sha256=pin.sha256, device=3, inode=11))
+        self.opener = self.enterContext(patch.object(roles, "open_inspection_interpreter",
+                                                     return_value=nullcontext(self.interpreter)))
         self.stack = self.enterContext(ExitStack())
         self.processes = {pid: Mock(pid=pid, ticks=ticks, directory=pid + 30)
                           for pid, ticks in ((27, 300), (19, 310), (2, 305))}
@@ -93,8 +100,34 @@ class SupervisorRolesTests(unittest.TestCase):
             if pid != 27:
                 self.processes[pid].check.assert_any_call(201, parent=27)
                 self.processes[pid].check.assert_called_with(201, exited=True)
-        for pid, image in ((19, self.provider.qemu), (2, self.provider.swtpm)):
+        pin = self.policy.controller_image
+        self.opener.assert_called_once_with(pin.sha256, self.budget, executable_path=pin.path)
+        self.assertEqual(self.interpreter.recheck.call_count, 8)
+        for pid, image in ((27, self.interpreter), (19, self.provider.qemu), (2, self.provider.swtpm)):
             self.image.assert_any_call(pid + 30, image.facts, self.budget)
+
+    def test_historical_policy_is_insufficient_for_live_supervision(self):
+        policy = self.base.policy = replace(self.policy, controller_image=None)
+        self.base.enrollment = replace(self.base.enrollment, inspection_policy_sha256=policy.inspection_policy_sha256)
+        with self.assertRaises(ContainmentRejected):
+            self.start()
+        self.opener.assert_not_called()
+
+    def test_interpreter_must_be_independent_of_both_providers(self):
+        for image in (self.provider.qemu, self.provider.swtpm):
+            for facts in (SimpleNamespace(sha256="d" * 64, device=4, inode=12),
+                          SimpleNamespace(sha256="e" * 64, device=3, inode=11)):
+                with changed(image, "facts", facts), self.assertRaises(ContainmentRejected):
+                    self.start()
+        self.image.assert_not_called()
+
+    def test_controller_mapping_is_required_before_sampling_and_after_retirement(self):
+        with changed(self.image, "side_effect", PermissionError()), self.assertRaises(PermissionError):
+            self.start()
+        check = self.start(1)
+        self.interpreter.recheck.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            self.phase(check, 3)
 
     def test_wrong_target_namespace_shared_observer_or_wrong_images_prevent_start(self):
         for obj, name, value in (

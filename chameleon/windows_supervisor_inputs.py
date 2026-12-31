@@ -12,7 +12,7 @@ from .link_topology import NetworkNamespaceIdentity
 from .operator_files import read_operator_file
 from .windows_deployment import require_operator
 from .windows_inspection_capacity import InspectionCapacity
-from .windows_inspection_policy import LinuxInspectionPolicy
+from .windows_inspection_policy import ControllerImage, LinuxInspectionPolicy
 from .windows_inspection_review import _digest, _require
 from .windows_supervision import SupervisorEnrollment
 from .windows_supervisor_evidence import LinuxObservations
@@ -39,7 +39,7 @@ def supervised_inputs(
     _require(outgoing == incoming)
     raw = canonical_json({
         "kind": "windows-supervised-inspection-inputs", "schema_version": 1,
-        "enrollment": asdict(enrollment), "policy": asdict(policy),
+        "enrollment": asdict(enrollment), "policy": policy.to_dict(),
         "deployment_sha256": deployment_sha256, "snapshot_sha256": snapshot_sha256,
         "result_sha256": result_sha256, "trial_sha256": trial_sha256,
         "sent": outgoing, "received": incoming, "observations": _pins(observations), "site": _pins(site),
@@ -54,6 +54,8 @@ def _decode(raw: bytes) -> dict:
     policy = data["policy"].copy()
     policy["capacity"] = InspectionCapacity(**policy["capacity"])
     policy["namespace"] = NetworkNamespaceIdentity(**policy["namespace"])
+    if "controller_image" in policy:
+        policy["controller_image"] = ControllerImage(**policy["controller_image"])
     inputs = {
         "enrollment": SupervisorEnrollment(**data["enrollment"]), "policy": LinuxInspectionPolicy(**policy),
         "deployment_sha256": data["deployment_sha256"], "snapshot_sha256": data["snapshot_sha256"],

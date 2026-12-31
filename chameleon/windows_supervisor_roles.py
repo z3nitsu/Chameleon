@@ -8,7 +8,7 @@ import os
 
 from .controller import Budget, ContainmentRejected
 from .host_link_identity import _namespace_fd_identity_at, _open_proc_namespace, pin_network_namespace
-from .qemu_executable import PinnedQemuExecutable, _recheck_qemu_executable
+from .qemu_executable import PinnedQemuExecutable, _recheck_qemu_executable, open_inspection_interpreter
 from .windows_inspection_policy import LinuxInspectionPolicy
 from .windows_inspection_threads import InspectionThreads, ThreadGenerations, require_inspection_groups
 from .windows_provider import PinnedWindowsProvider, WindowsProviderPins, open_windows_provider
@@ -26,25 +26,23 @@ class _Role:
     process: _Process
     threads: InspectionThreads
     profile: str
-    image: PinnedQemuExecutable | None
+    image: PinnedQemuExecutable
+    controller: bool = False
 
     def observe(
         self, scope: SupervisorScope, account: tuple[int, tuple[int, ...]], budget: Budget,
     ) -> ThreadGenerations:
         proc, policy = scope.group.caller.proc, scope.policy
-        controller = self.image is None
-        parent = None if controller else scope.enrollment.controller_pid
+        parent = None if self.controller else scope.enrollment.controller_pid
         self.process.check(proc, parent=parent)
-        if self.image is not None:
-            _recheck_qemu_executable(self.process.directory, self.image.facts, budget)
+        _recheck_qemu_executable(self.process.directory, self.image.facts, budget)
         gid, groups = account
         generations = self.threads.observe_enrolled(
             proc, policy.namespace, budget, uid=policy.capacity.uid, gid=gid, groups=groups,
-            apparmor_profile=self.profile, controller=controller,
+            apparmor_profile=self.profile, controller=self.controller,
         )
         _require((self.process.pid, self.process.ticks) in generations)
-        if self.image is not None:
-            _recheck_qemu_executable(self.process.directory, self.image.facts, budget)
+        _recheck_qemu_executable(self.process.directory, self.image.facts, budget)
         self.process.check(proc, parent=parent)
         return generations
 
@@ -62,14 +60,22 @@ class SupervisorRoles:
         self.first: dict[str, ThreadGenerations] = {}
         group, policy = scope.group, scope.policy
         _require(provider.provider_sha256 == policy.provider_sha256)
+        pin = policy.controller_image
+        _require(pin is not None)
+        interpreter = stack.enter_context(open_inspection_interpreter(pin.sha256, budget, executable_path=pin.path))
+        facts = interpreter.facts
+        for other in (provider.qemu.facts, provider.swtpm.facts):
+            _require(facts.sha256 != other.sha256 and (facts.device, facts.inode) != (other.device, other.inode))
         self.observer = stack.enter_context(pin_network_namespace())
         _require(self.observer.identity.boot_id == group.boot_id and self.observer.identity != policy.namespace)
         self.network, identity = _open_proc_namespace(group.caller.proc, group.controller.directory, "net", stack)
         _require(identity == (policy.namespace.device, policy.namespace.inode))
         controller = group.controller
+        controller.check(group.caller.proc)
+        _recheck_qemu_executable(controller.directory, facts, budget)
         self.controller = _Role(
             controller, InspectionThreads.hold(stack, controller.directory, controller.pid, budget),
-            policy.controller_profile, None,
+            policy.controller_profile, interpreter, controller=True,
         )
 
     def _check(self, budget: Budget) -> None:
@@ -79,6 +85,7 @@ class SupervisorRoles:
         caller = group.caller
         _require(_namespace_fd_identity_at(caller.fdinfo, caller.descriptors, self.network, "net")
                  == (policy.namespace.device, policy.namespace.inode))
+        self.controller.image.recheck()
         self.provider.recheck()
         group._recheck(budget)
 

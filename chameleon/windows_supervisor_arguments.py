@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from .controller import ContainmentRejected
+from .qemu_executable import PinnedQemuExecutable
 from .qemu_runtime import _MAX_ARGV
 from .windows_deployment import read_deployment
 from .windows_installer import RestoredProfile
@@ -63,6 +64,7 @@ class SupervisorCommands:
     deployment: Path
     deployment_sha256: str
     provider: PinnedWindowsProvider
+    controller_image: PinnedQemuExecutable
 
     def load(self, deployment_sha256: str, vm_uuid: str, provider_sha256: str) -> dict:
         _require(type(self.provider) is PinnedWindowsProvider and deployment_sha256 == self.deployment_sha256)

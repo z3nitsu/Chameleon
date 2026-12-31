@@ -110,7 +110,8 @@ class SupervisedCommandTests(unittest.TestCase):
             return PinnedQemuExecutable(fd, facts, Mock())
 
         self.pair = PinnedWindowsProvider(pin(10, QEMU, 101), pin(11, TPM, 73))
-        self.policy = SupervisorCommands(Path("deployment.json"), "a" * 64, self.pair)
+        self.policy = SupervisorCommands(Path("deployment.json"), "a" * 64, self.pair,
+                                         pin(12, ("/usr/bin/python3.14", "e" * 64), 107))
         self.providers = (_Process(17, 20, 21, 40), _Process(18, 30, 31, 39))
         self.budget = Budget("provider-arguments", monotonic() + 5)
         self.plan = deployment()

@@ -224,12 +224,15 @@ def supervise_inspection(
                     for item in providers:
                         item.check(proc, parent=controller.pid)
                 claim.check()
-                controller.check(proc)
                 log.check()
                 if observation_journal is not None:
                     observation_journal.check()
                     _require(observation_journal.digests.keys() == log.digests.keys())
                     _require(observation_journal.digests[name] == digest)
+                if commands is not None:
+                    commands.controller_image.recheck()
+                    _recheck_qemu_executable(controller.directory, commands.controller_image.facts, budget)
+                controller.check(proc)
                 channel.send(reply, budget)
                 previous = decisions[stage] = sha256(reply).hexdigest()
                 if final:

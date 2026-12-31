@@ -2,6 +2,7 @@
 """Historical Windows supervision review through the public command parser."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
@@ -14,6 +15,7 @@ from chameleon.__main__ import main
 from chameleon.evidence_manifest import canonical_json
 from chameleon.config import ConfigurationError
 from chameleon.controller import ContainmentRejected
+from chameleon.windows_inspection_policy import ControllerImage
 from chameleon.windows_supervision import SupervisorEnrollment
 from chameleon.windows_supervisor_inputs import _decode, supervised_inputs
 from test_windows_deployment import invoke
@@ -21,6 +23,7 @@ import test_windows_supervised_evidence as evidence
 
 
 ACTION = "verify-supervised-inspection"
+IMAGE = ControllerImage("/usr/local/libexec/inspection/python3", "e" * 64)
 
 
 class SupervisedInspectionSyntaxTests(unittest.TestCase):
@@ -34,6 +37,18 @@ class SupervisedInspectionSyntaxTests(unittest.TestCase):
                       snapshot_sha256="f" * 64)
         raw = supervised_inputs(**inputs)
         self.assertEqual(_decode(raw), inputs)
+        self.assertNotIn("controller_image", json.loads(raw)["policy"])
+        pinned = replace(policy, controller_image=IMAGE)
+        updated = inputs | {"policy": pinned, "enrollment": replace(
+            enrollment, inspection_policy_sha256=pinned.inspection_policy_sha256)}
+        encoded = supervised_inputs(**updated)
+        self.assertEqual(_decode(encoded), updated)
+        for field, value in (("path", "/usr/bin/other"), ("sha256", "a" * 64), ("path", "/usr/../bin/python3"),
+                             ("sha256", "D" * 64)):
+            data = json.loads(encoded)
+            data["policy"]["controller_image"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises((ConfigurationError, ContainmentRejected)):
+                _decode(canonical_json(data))
         with self.assertRaises(ConfigurationError):
             supervised_inputs(**(inputs | {"received": pins | {"retired": "f" * 64}}))
         for path, value in (
@@ -77,8 +92,11 @@ class WindowsSupervisedCliTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         case.setUp()
         case.review.binding["run_id"] = run_id
+        case.policy = replace(case.policy, controller_image=IMAGE)
+        case.review.binding["inspection_policy_sha256"] = case.policy.inspection_policy_sha256
         for record in case.records.values():
             record["sample"]["run_id"] = run_id
+            record["sample"]["inspection_policy_sha256"] = case.policy.inspection_policy_sha256
         inputs = case.inputs(case.records)
         raw = supervised_inputs(
             policy=case.policy, site=case.site, **{key: inputs[key] for key in (

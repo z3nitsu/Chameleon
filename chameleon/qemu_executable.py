@@ -136,9 +136,18 @@ def open_libvirt_qemu_executable(expected_sha256: str, budget: Budget) -> Abstra
     return _open_qemu_executable(expected_sha256, budget, executable_path=_QEMU_EMULATOR, native_launch=False)
 
 
+def open_inspection_interpreter(
+    expected_sha256: str, budget: Budget, *, executable_path: str,
+) -> AbstractContextManager[PinnedQemuExecutable]:
+    """Pin a dedicated controller ELF under protected directories without listing their contents."""
+    return _open_qemu_executable(
+        expected_sha256, budget, executable_path=executable_path, native_launch=True, interpreter=True,
+    )
+
+
 @contextmanager
 def _open_qemu_executable(
-    expected_sha256: str, budget: Budget, *, executable_path: str, native_launch: bool,
+    expected_sha256: str, budget: Budget, *, executable_path: str, native_launch: bool, interpreter: bool = False,
 ) -> Iterator[PinnedQemuExecutable]:
     if not _native_abi() or (native_launch and (not hasattr(os, "getxattr") or not hasattr(os, "pread"))):
         raise QemuExecutableError("QEMU launch pinning requires native x86-64 Linux with descriptor inspection.")
@@ -154,12 +163,19 @@ def _open_qemu_executable(
     with ExitStack() as owner:
         try:
             directory_flags, file_flags = _linux_flags()
+            if interpreter:
+                if not hasattr(os, "O_PATH"):
+                    raise QemuExecutableError("Interpreter verification requires Linux path descriptors.")
+                # A deployment can grant traversal of a root-owned directory without granting enumeration.
+                directory_flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             chain = _directory_chain(str(path.parent), 0, directory_flags, owner)
             if any(directory.initial.st_mode & (stat.S_IWGRP | stat.S_IWOTH) for directory in chain):
                 raise QemuExecutableError("QEMU executable ancestors must deny group and other write access.")
             directory = chain[-1]
             initial = _entry_stat(path.name, directory.fd)
             _check_file(initial)
+            if interpreter and initial.st_nlink != 1:
+                raise QemuExecutableError("The controller interpreter requires a single protected name.")
             if native_launch and initial.st_dev != directory.initial.st_dev:
                 raise QemuExecutableError("QEMU executable differs from the protected directory filesystem.")
             descriptor = os.open(path.name, file_flags, dir_fd=directory.fd)

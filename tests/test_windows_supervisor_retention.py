@@ -28,6 +28,7 @@ class SupervisedRetentionTests(unittest.TestCase):
         self.observations = case.root / "samples"
         self.observations.mkdir(mode=0o700)
         self.roles = Mock()
+        self.image = self.enterContext(patch("chameleon.windows_supervision._recheck_qemu_executable"))
         self.roles.observe.side_effect = lambda stage, *_: {"stage": stage, "fixture": "x" * 5000}
         self.enterContext(patch("chameleon.windows_supervisor_evidence.open_supervisor_roles",
                                 return_value=nullcontext(self.roles)))
@@ -48,6 +49,8 @@ class SupervisedRetentionTests(unittest.TestCase):
         self.case.observe.side_effect = [(False, "1" * 64), (True, "2" * 64)]
         os.write(self.case.send, self.case.request("retired", nonce="b" * 32) + b"\n")
         sent, recorded = supervise_linux_inspection(**self.args)
+        self.assertEqual(self.image.call_count, 2)
+        self.assertEqual(self.roles.controller.image.recheck.call_count, 2)
         self.load.assert_called_once_with("d" * 64, peer.VM_UUID, "c" * 64)
         self.assertEqual(list(sent), ["preflight", "retired"])
         replies = os.read(self.case.read, 4096).splitlines()
@@ -61,6 +64,14 @@ class SupervisedRetentionTests(unittest.TestCase):
             self.assertEqual(json.loads(reply)["evidence_sha256"], sha256(decision).hexdigest())
             self.assertIs(json.loads(reply)["approved"], approved)
             self.assertEqual(sha256(reply).hexdigest(), sent[stage])
+
+    def test_controller_exec_after_decision_sync_withholds_reply(self):
+        self.image.side_effect = PermissionError()
+        with self.assertRaises(RecoveryRequired):
+            supervise_linux_inspection(**self.args)
+        self.assertTrue((self.case.journal / "preflight.json").is_file())
+        self.assertIs(self.image.call_args.args[1], self.roles.controller.image.facts)
+        self.no_reply()
 
     def test_missing_prior_decision_allows_cleanup_but_blocks_confirmation(self):
         original = _Pipes.send

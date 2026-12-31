@@ -47,7 +47,7 @@ def supervise_linux_inspection(
     try:
         with ExitStack() as stack:
             roles = stack.enter_context(open_supervisor_roles(enrollment, policy, provider_pins, budget))
-            commands = SupervisorCommands(deployment, deployment_sha256, roles.provider)
+            commands = SupervisorCommands(deployment, deployment_sha256, roles.provider, roles.controller.image)
             log = InspectionJournal.open(stack, observation_journal, state, registry)
 
             def observe(stage: str, qemu: int | None, tpm: int | None, phase: Budget) -> tuple[bool, str]:
