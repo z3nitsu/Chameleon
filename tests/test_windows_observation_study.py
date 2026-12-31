@@ -51,7 +51,7 @@ def study_receipt(**changes):
 
 
 def study_inputs(root, *, controls, candidates, edits=None, computer="lab.EXAMPLE", control_computer="LAB.example",
-                 other_world=False, quoted=True, drive="C", lab=None, world=None):
+                 other_world=False, quoted=True, drive="C", lab=None, world=None, users=None):
     """Prepare the same synthetic sources for library and installed CLI imports."""
     app = root / "private-app.exe"
     app.write_bytes(pe_image(3))
@@ -69,7 +69,8 @@ def study_inputs(root, *, controls, candidates, edits=None, computer="lab.EXAMPL
         for run in sorted(ids):
             guid = GUID.replace("0123", run[:4])
             rows = {
-                1: event(1, 1, Hashes="SHA256=" + pin, CommandLine=command, CurrentDirectory=directory),
+                1: event(1, 1, Hashes="SHA256=" + pin, CommandLine=command, CurrentDirectory=directory,
+                         User=(users or {}).get(run)),
                 2: event(11, 2, TargetFilename=CONTROL), 3: event(26, 3, TargetFilename=CONTROL),
                 4: event(12, 4, TargetObject=KEY), 5: event(3, 5, **UDP), 9: event(5, 9),
             }
@@ -310,6 +311,31 @@ class WindowsObservationStudyTests(unittest.TestCase):
             for trial in cohort["trials"]:
                 self.assertIn("registry-key-create", trial["missing"])
                 self.assertEqual(trial["unexpected"], ["windows-4"])
+
+    def test_start_user_consistency_is_independent_of_the_registry_target(self):
+        alice, bob = r"LAB\private-alice", r"LAB\private-bob"
+        receipt = study_receipt()
+        for users, status in (
+            ((alice, alice, bob), 1), ((alice, bob, alice), 1), ((None, alice, alice), 1),
+            ((alice, alice, "-"), 1), ((None, "-", None), 0), ((alice, alice.lower(), alice.upper()), 0),
+            ((alice, " ", alice), 1),
+            ((alice + "ß", alice + "ss", alice + "ß"), 1),
+        ):
+            self.prepare(users=dict(zip((FIRST, SECOND, CHANGE), users, strict=True)), lab=receipt["plan"]["lab"])
+            for args in (None, self.planned(receipt)):
+                with self.subTest(users=users, planned=args is not None):
+                    result = self.review(status, args=args)
+                    if not status:
+                        self.assertEqual(result["profile_status"], "matching")
+                    output = json.dumps(result).lower()
+                    for user in (alice, bob, alice.lower(), alice.upper(), bob.lower(), bob.upper()):
+                        self.assertNotIn(digest(user.encode()), output)
+
+    def test_start_user_case_variant_cannot_hide_a_mixed_account_study(self):
+        start = event(1, 1, Hashes="SHA256=" + digest(pe_image(3)), CommandLine=f'"{IMAGE}" --changed',
+                      CurrentDirectory=FOLDER + "\\", user=r"LAB\private-account")
+        self.prepare(edits={CHANGE: {1: start}})
+        self.assertIn("recorded launch user", self.review(1)["error"])
 
     def test_individually_valid_trials_can_still_be_incompatible(self):
         for options in ({"controls": (FIRST,)}, {"computer": "private-other"}, {"other_world": True},

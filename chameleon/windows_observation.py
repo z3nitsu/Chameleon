@@ -37,8 +37,8 @@ class TrialArchive:
 class _Trial:
     receipt: dict[str, object]
     operations: frozenset[str]
-    # Keep the computer and invocation out of the public receipt.
-    setting: tuple[str, str, str]
+    # Keep the computer, invocation and recorded user out of the public receipt.
+    setting: tuple[str, str, str, str | None]
     selection: dict | None
 
 
@@ -148,7 +148,9 @@ def _review_trial(
     events = read_verified_timeline(bundle).events
     _, context, launch = retained_invocation_inputs(bundle, invocation, invocation_sha256, verified_start=events[0])
     identity = validate_selection_context(context)
-    setting = (study_computer(identity[0]), *launch_setting(launch, condition))
+    user = launch.get("User")
+    setting = (study_computer(identity[0]), *launch_setting(launch, condition),
+               user.lower() if user is not None and user.isascii() else user)
     directory = setting[1]
     required = _BASE + (_CHANGE if condition == "changed" else ()) + ("process-exit",)
     allowed = {*required, "loopback-inbound", "unresolved-attempt"}

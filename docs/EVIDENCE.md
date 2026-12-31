@@ -380,6 +380,8 @@ If present, `IsExecutable` must be `true` or `false`. Invalid flags, malformed h
 
 Use one private evidence root for both conditions of the [Windows observation control](../fixtures/README.md#windows-observation-control). Keep the same deployment, world, computer, executable, working directory, command quoting and account. Change only the final argument from `--control` to `--changed`. Retain a pinned invocation record for each condition. Import each distinct launch separately and check the manifest digests against your original records.
 
+Study review compares the `User` field on each retained Sysmon process start. If one start identifies a user, all starts must identify the same user. ASCII names can differ in case. A name containing non-ASCII characters must match exactly. A missing, blank or `-` field leaves the account unknown. When all starts lack this field, review still works with the recorded operations. A matching registry target alone cannot establish which account launched the application. Verify that account and its SID independently.
+
 Create a [strict comparison](COMPARISON.md) with at least two controls as the baseline and one or more changed trials as the candidate. For example, in a private directory with a new output filename, run the following.
 
 ```sh

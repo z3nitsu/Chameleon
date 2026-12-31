@@ -195,8 +195,8 @@ def _retained_fields(raw: bytes, event: Event, identity: tuple[str, str], *kinds
     return record.fields
 
 
-def check_start_record(raw: bytes, start: Event, context: dict, invocation: dict[str, str]) -> None:
-    """Check the start element located by an already verified, single-process timeline."""
+def check_start_record(raw: bytes, start: Event, context: dict, invocation: dict[str, str]) -> str | None:
+    """Check a retained process start and return its optional recorded user for private comparison."""
     if start.event_type != EventType.PROCESS_START or not isinstance(start.payload, ProcessStart):
         raise EvidenceError("Invalid retained Sysmon process start")
     fields = _retained_fields(raw, start, validate_selection_context(context), 1)
@@ -207,6 +207,10 @@ def check_start_record(raw: bytes, start: Event, context: dict, invocation: dict
     if fields.get("Image") != start.payload.executable or digest != context["application_sha256"]:
         raise EvidenceError("Retained Sysmon application does not match the selected process")
     _check_invocation(fields, invocation)
+    # _fields already enforces uniqueness ignoring case. Keep older starts readable
+    # without letting a differently capitalized extension hide a conflicting user.
+    user = next((value for key, value in fields.items() if key.lower() == "user"), "")
+    return None if user.strip() in ("", "-") else user
 
 
 def retained_deletion_facts(
