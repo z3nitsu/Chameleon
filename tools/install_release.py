@@ -17,7 +17,7 @@ from .verify_release import (
 
 def install_release(
     directory: Path, *, version: str, signer_key: Path, signer_key_sha256: str,
-    ssh_keygen: Path, variant: str, install_venv: Path,
+    ssh_keygen: Path, variant: str, install_venv: Path, source_commit: str | None = None,
 ) -> dict[str, object]:
     """Pin the actual installation input to the authenticated inventory, including the outer core ZIP."""
     if variant not in ("core", "workspace") or not isinstance(install_venv, Path):
@@ -33,13 +33,18 @@ def install_release(
     except (ConfigurationError, OSError) as exc:
         raise ReleaseVerificationError("Choose an existing local installation parent without links") from exc
 
-    asset = release_assets(version)[variant]
-    pin = cast(dict[str, str], signed["assets"])[asset]
+    names = release_assets(version)
+    digests = cast(dict[str, str], signed["assets"])
+    asset = names[variant]
+    source = None
+    if source_commit is not None:
+        source = directory / names["source"], source_commit, digests[names["source"]]
     # The installer rechecks the digest on the bytes it actually copies into private storage.
-    if variant == "core":
-        installed = verify_package_install(directory / asset, core_zip_sha256=pin, install_venv=destination)
-    else:
-        installed = verify_package_install(directory / asset, workspace=True, wheel_sha256=pin, install_venv=destination)
+    installed = verify_package_install(
+        directory / asset, install_venv=destination, workspace=variant == "workspace", source_archive=source,
+        core_zip_sha256=digests[asset] if variant == "core" else None,
+        wheel_sha256=digests[asset] if variant == "workspace" else None,
+    )
     return {
         "ok": True, "scope": "signed-release-install", "release": signed,
         "asset": asset, "installation": installed,
@@ -51,12 +56,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--variant", action="append", choices=("core", "workspace"), required=True)
     parser.add_argument("--install-venv", type=Path, action="append", required=True,
                         help="New, unused virtual environment outside the checkout and signed download")
+    parser.add_argument("--source-commit", action="append",
+                        help="Match the package to the signed source archive at this independently reviewed full commit")
     args = parser.parse_args(argv)
     try:
         if len(args.variant) != 1 or len(args.install_venv) != 1:
             raise ReleaseVerificationError("Supply exactly one release variant and one destination")
+        if args.source_commit and len(args.source_commit) != 1:
+            raise ReleaseVerificationError("Supply --source-commit at most once")
         result = install_release(
             args.directory, **release_options(args), variant=args.variant[0], install_venv=args.install_venv[0],
+            source_commit=args.source_commit[0] if args.source_commit else None,
         )
     except (ReleaseVerificationError, PackageVerificationError) as exc:
         print(str(exc), file=sys.stderr)

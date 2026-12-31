@@ -38,12 +38,14 @@ class InstallReleaseTests(unittest.TestCase):
                           ssh_keygen=root / "private-tool")
         self.signature = self.enterContext(patch.object(verify_release, "_verify_signature"))
 
-    def invoke(self, variant="core", *, destination=None, repeat=None, success=False):
+    def invoke(self, variant="core", *, destination=None, repeat=None, success=False, commit=None):
         options = [
             ["--version", _VERSION], ["--signer-key", str(self.trust["signer_key"]), self.trust["signer_key_sha256"]],
             ["--ssh-keygen", str(self.trust["ssh_keygen"])], ["--variant", variant],
             ["--install-venv", str(destination or self.venv)],
         ]
+        if commit is not None:
+            options.append(["--source-commit", commit])
         if repeat is not None:
             options.append(options[repeat])
         if destination is False:
@@ -85,6 +87,35 @@ class InstallReleaseTests(unittest.TestCase):
                 self.assertIs(options.get("workspace", False), workspace)
                 self.assertEqual(options.get("wheel_sha256"), pin if workspace else None)
                 self.assertEqual(options.get("core_zip_sha256"), None if workspace else pin)
+                self.assertIsNone(options.get("source_archive"))
+
+    def test_source_pin_always_comes_from_the_authenticated_inventory(self):
+        source = self.directory / f"chameleon-{_VERSION}.tar.gz"
+        commit = "ab" * 20
+        with patch.object(install_release, "verify_package_install", return_value={}) as install:
+            self.invoke(commit=commit, repeat=5)
+            install.assert_not_called()
+            for variant in ("core", "workspace"):
+                with self.subTest(variant=variant):
+                    result = self.invoke(variant, commit=commit, success=True)
+                    pin = result["release"]["assets"][source.name]
+                    self.assertEqual(install.call_args.kwargs["source_archive"], (source, commit, pin))
+                    self.assertEqual(pin, sha256(source.read_bytes()).hexdigest())
+
+    def test_replaced_source_after_signature_check_stops_before_installation(self):
+        source = self.directory / f"chameleon-{_VERSION}.tar.gz"
+
+        def replace_after_verification(*args, **kwargs):
+            signed = verify_release.verify_release(*args, **kwargs)
+            source.write_bytes(b"replacement")
+            return signed
+
+        with (patch.object(install_release, "verify_release", side_effect=replace_after_verification),
+              patch.object(verify_package_install, "_reserve_venv") as reserve,
+              patch.object(verify_package_install, "_checkout_modules") as checkout):
+            self.invoke(commit="ab" * 20)
+            reserve.assert_not_called()
+            checkout.assert_not_called()
 
     def test_duplicate_options_missing_destination_and_nested_destination_refused(self):
         with patch.object(install_release, "verify_package_install") as install:

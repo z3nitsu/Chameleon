@@ -58,7 +58,9 @@ python -B -m tools.install_release $Download --version $ChameleonVersion `
 
 For the browser workspace, [build the matching workspace assets](#build-a-local-wheel) first and select `--variant workspace`. The installer compares the workspace wheel to that build. The core variant checks the signed ZIP before reading its single wheel. No fallback to an unsigned package is available.
 
-Require exit code zero and `scope` equal to `signed-release-install`. Keep the receipt. Its `release` object identifies the signer key, checksum file, detached signature and all asset digests at verification time. Installation rechecks only the download named in `asset`. Verify the directory again before using another asset.
+To [match the installed package to the signed source archive](#verify-a-wheel-against-a-source-archive), add `--source-commit` followed by the full, independently reviewed Git commit ID to either command. Run it from a clean checkout of that commit. The installer takes both digests from the same signed inventory. This option also works when Git has converted line endings in the checkout. A failed source check stops installation.
+
+Require exit code zero and `scope` equal to `signed-release-install`. Keep the receipt. Its `release` object identifies the signer key, checksum file, detached signature and all asset digests at verification time. Installation rechecks the download named in `asset` and, with `--source-commit`, the archive identified by `installation.source.source_sha256`. Check `installation.source.commit` against the reviewed commit. Verify the directory again before using another asset.
 
 Check that `installation.runtime_verified` and `installation.venv_retained` are true. Use `installation.wheel_sha256` for [runtime checks](#check-the-running-installation), including when the signed download was a ZIP. If installation fails, keep any partial destination unused and choose a new path for the retry.
 

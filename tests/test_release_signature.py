@@ -147,7 +147,7 @@ class SignedReleaseInstallTests(_TemporaryRelease):
         self.assertFalse(self.root.is_relative_to(ROOT))
         self.env["PIP_NO_INDEX"] = "1"
         wheel = build_package(self.root, workspace=variant == "workspace")
-        # Only the selected variant is a real package. Leave both other inventory entries inert.
+        # The unselected wheel variant stays inert.
         if variant == "core":
             asset = self.assets[0]
             with ZipFile(asset, "w") as archive:
@@ -155,6 +155,15 @@ class SignedReleaseInstallTests(_TemporaryRelease):
         else:
             asset = self.assets[2]
             asset.write_bytes(wheel.read_bytes())
+        commit = os.environ.get("CHAMELEON_SIGNED_SOURCE_COMMIT")
+        if commit is not None:
+            self.assertRegex(commit, r"\A[0-9a-f]{40}\Z")
+            subprocess.run(
+                ["git", "--no-replace-objects", "-c", "tar.umask=0002", "archive", "--format=tar.gz",
+                 f"--prefix=chameleon-{version}/", f"--output={self.assets[1]}", commit],
+                cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=True,
+            )
+            self.assets[1].chmod(0o600)
         self.write_checksums()
         self.sign()
         before = {p.name: digest(p) for p in self.directory.iterdir()}
@@ -162,6 +171,8 @@ class SignedReleaseInstallTests(_TemporaryRelease):
         args = [sys.executable, "-B", "-m", "tools.install_release", self.directory,
                 "--version", version, "--signer-key", self.key, digest(self.key), "--ssh-keygen", KEYGEN,
                 "--variant", variant, "--install-venv", venv]
+        if commit is not None:
+            args.extend(["--source-commit", commit])
         completed = subprocess.run(args, cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL,
                                    capture_output=True, timeout=240)
         self.assertEqual(completed.returncode, 0, completed.stderr[-512:])
@@ -177,6 +188,12 @@ class SignedReleaseInstallTests(_TemporaryRelease):
         self.assertIs(installed["venv_retained"], True)
         self.assertEqual(installed["variant"], variant)
         self.assertEqual(installed["wheel_sha256"], digest(wheel))
+        if commit is not None:
+            self.assertEqual(installed["source"]["scope"], "verified-release-source")
+            self.assertEqual(installed["source"]["commit"], commit)
+            self.assertEqual(installed["source"]["source_sha256"], result["release"]["assets"][self.assets[1].name])
+        else:
+            self.assertNotIn("source", installed)
         if variant == "core":
             self.assertEqual(installed["core_zip_sha256"], digest(asset))
         self.assertEqual(before, {p.name: digest(p) for p in self.directory.iterdir()})

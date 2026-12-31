@@ -154,6 +154,7 @@ jobs:
         env:
           PYTHONPATH: tests
           CHAMELEON_SIGNED_INSTALL: core
+          CHAMELEON_SIGNED_SOURCE_COMMIT: ${{ github.sha }}
           PIP_NO_INDEX: '1'
         run: python -B -m unittest -v test_release_signature.SignedReleaseInstallTests
       - name: Fetch the public 0.7.0 workspace for the digest-pinned test
@@ -194,6 +195,7 @@ jobs:
         env:
           PYTHONPATH: tests
           CHAMELEON_SIGNED_INSTALL: workspace
+          CHAMELEON_SIGNED_SOURCE_COMMIT: ${{ github.sha }}
           PIP_NO_INDEX: '1'
         run: python -B -m unittest -v test_release_signature.SignedReleaseInstallTests
       - name: Verify both wheels and test the installed workspace in Chrome
