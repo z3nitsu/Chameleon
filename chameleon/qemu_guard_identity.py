@@ -11,6 +11,7 @@ import select
 from threading import Event, get_native_id
 from uuid import UUID
 
+from .apparmor_label import matches_enforcing_label
 from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, ContainmentRejected
 from .host_link_identity import (
@@ -40,8 +41,8 @@ def _require_apparmor(
 ) -> None:
     attributes = _open_directory(stack, "attr", parent=task)
     apparmor = _open_directory(stack, "apparmor", parent=attributes)
-    label = _read_entry(apparmor, "current", _MAX_LABEL).removesuffix(b"\n")
-    if label != f"{profile} (enforce)".encode("ascii"):
+    label = _read_entry(apparmor, "current", _MAX_LABEL)
+    if not matches_enforcing_label(label, profile):
         raise ContainmentRejected("QEMU launch requires the enrolled enforcing AppArmor profile")
 
 

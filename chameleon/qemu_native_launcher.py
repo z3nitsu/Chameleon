@@ -16,6 +16,7 @@ from math import ceil, inf
 from threading import get_native_id
 from time import monotonic
 
+from .apparmor_label import _APPARMOR_NAME
 from .boot_artifacts import MAX_BOOT_ARTIFACT_BYTES, BootArtifactsPolicy, _PinnedBootArtifacts
 from .connected_qemu_runtime import _require_caller_pid_namespace, _thread_ids
 from .console_capture import LogIdentity, MAX_CONSOLE_BYTES
@@ -62,7 +63,6 @@ from .unix_diag_capability import hold_unix_diag_capability
 from .virtualization import LabBinding, _MAX_MEMORY_KIB, _MAX_VCPUS, _QEMU_EMULATOR, _is_canonical_executable_path
 
 
-_APPARMOR_NAME = re.compile(r"chameleon-[A-Za-z0-9._-]{1,83}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CLEANUP_SECONDS = 5
 _CHECK_INTERVAL_SECONDS = 0.025

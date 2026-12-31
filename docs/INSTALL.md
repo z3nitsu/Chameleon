@@ -459,6 +459,10 @@ Supply both options only when authorized to start one inert child. The initial s
 
 Read `checks.transport` together with `ok`. A failed prerequisite leaves the probe `NOT EXERCISED`. When available, `failed_transport_stage` identifies a blocked operation. For example, `kcmp_file` compares individual socket descriptions and `kcmp_files` compares the threads' complete descriptor tables. If `cleanup` is reported, confirm retirement independently before retrying. Keep a failed scope out of service, even when the socket checks passed. Enrollment output requires all requested checks to pass.
 
+If the controller profile check fails, run the standalone [label diagnostic](../chameleon/apparmor_label.py) in a separately authorized controller scope with the same profile, account and launcher settings. From a verified checkout use `python3 -I -S -B chameleon/apparmor_label.py "$CONTROLLER_PROFILE"`. A result from an ordinary login shell describes only that shell's diagnostic process.
+
+The diagnostic reads the calling thread and process AppArmor attributes without printing labels. Exit 0 requires identical bytes for the exact enrolled name in enforce mode. Exit 1 means a mismatch or an inconclusive read. Exit 2 means invalid arguments. Review the launcher and policy if the result is `unconfined`, `stacked`, `different_profile` or `different_mode`. Keep the original enrollment until independently verified. This check does not install a profile, open a transport or start a guest.
+
 Passing these checks grants no authorization. Independently verify the AppArmor policy, provider access, capacity for the actual machine, containment and supervision before any inspection.
 
 ### Coordinate a paused Windows inspection
