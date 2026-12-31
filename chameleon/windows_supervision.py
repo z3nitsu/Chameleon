@@ -28,6 +28,7 @@ from .windows_supervisor_claim import ControllerClaim
 from .windows_supervisor_files import StorageSample, observe_inherited_storage
 from .windows_supervisor_peers import check_pipe_peers
 from .windows_supervisor_pipe import _Pipes, _decision, _digest, _require
+from .windows_supervisor_sockets import LiveSockets, SocketTable, live_sockets, preflight_sockets
 
 
 Observer = Callable[[str, int | None, int | None, Budget], tuple[bool, str]]
@@ -172,17 +173,28 @@ def supervise_inspection(
             claim = None
             plan = None
             previous = None
-            storage: StorageSample | None = None
+            initial: SocketTable | None = None
+            handoff: tuple[StorageSample, LiveSockets] | None = None
 
-            def check_live() -> None:
-                nonlocal storage
+            def check_handoff(stage: str) -> None:
+                nonlocal initial, handoff
+                if stage == "preflight":
+                    if commands is not None:
+                        sockets = preflight_sockets(controller.directory, budget)
+                        _require(initial is None or sockets == initial)
+                        initial = sockets
+                    return
                 layout = _check_commands(providers, claim.arguments, commands, plan, budget)
                 if layout is not None:
-                    sample = observe_inherited_storage(
+                    _require(initial is not None)
+                    storage = observe_inherited_storage(
                         controller, *providers, layout, state=restore, state_identity=claim.state_identity, budget=budget,
                     )
-                    _require(storage is None or storage == sample)
-                    storage = sample
+                    sample = storage, live_sockets(
+                        controller.directory, providers[0].directory, providers[1].directory, layout, initial, budget,
+                    )
+                    _require(handoff is None or handoff == sample)
+                    handoff = sample
 
             while True:
                 raw = channel.receive(budget)
@@ -224,8 +236,8 @@ def supervise_inspection(
                 log.check()
                 claim.check()
                 if approved:
-                    if stage in ("before", "after"):
-                        check_live()
+                    if not final:
+                        check_handoff(stage)
                     for item in providers:
                         item.check(proc, parent=controller.pid, exited=final)
                 name = stage + ".json"
@@ -238,8 +250,7 @@ def supervise_inspection(
                 }, budget)
                 reply = _decision(sha256(raw).hexdigest(), approved, log.digests[name])
                 if approved and not final:
-                    if stage in ("before", "after"):
-                        check_live()
+                    check_handoff(stage)
                     for item in providers:
                         item.check(proc, parent=controller.pid)
                 claim.check()

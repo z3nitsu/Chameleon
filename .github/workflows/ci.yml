@@ -123,7 +123,7 @@ jobs:
             test_windows_inspection_storage test_windows_supervisor_files \
             test_windows_supervisor_pipe test_windows_supervision test_windows_supervisor_claim \
             test_windows_supervisor_scope test_windows_supervisor_roles test_windows_supervisor_credentials \
-            test_windows_controller_image test_windows_supervisor_peers \
+            test_windows_controller_image test_windows_supervisor_peers test_windows_supervisor_sockets \
             test_windows_supervisor_arguments test_windows_supervisor_retention test_windows_supervised_evidence \
             test_windows_supervised_cli \
             test_windows_channel_binding.WindowsChannelBindingTests.test_storage_recheck_without_peer_diagnostics \

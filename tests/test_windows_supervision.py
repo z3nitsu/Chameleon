@@ -21,6 +21,7 @@ from chameleon.host_link_identity import read_host_boot_id
 from chameleon.qemu_runtime import _start_ticks
 from chameleon.qemu_stream_attachment import _read_generation_argv
 from chameleon.windows_supervision import SupervisorEnrollment, supervise_inspection
+from chameleon.windows_supervisor_arguments import SupervisorCommands
 from chameleon.windows_supervisor_peers import check_pipe_peers
 from test_windows_deployment import VM_UUID
 
@@ -175,7 +176,9 @@ class WindowsSupervisionTests(unittest.TestCase):
             state=str(root / "state"), registry=root / "registry", controller_journal=root / "controller",
             observe=observe, budget=Budget(enrollment.run_id, monotonic() + 12),
         )
-        interrupted = mode in ("after-sync", "journal-change", "alias", "storage-drift")
+        if mode in ("storage-drift", "socket-drift"):
+            arguments["commands"] = SupervisorCommands(root / "deployment", "d" * 64, Mock(), Mock())
+        interrupted = mode in ("after-sync", "journal-change", "alias", "storage-drift", "socket-drift")
         if mode in ("early", "wrong", "retirement-alias") or mode.startswith(("argv-", "leak-")) or interrupted:
             def read_arguments(*args):
                 raw = _read_generation_argv(*args)
@@ -278,17 +281,27 @@ class WindowsSupervisionTests(unittest.TestCase):
     def test_reply_withheld_if_supervisor_acquires_a_pipe_alias_after_sync(self):
         self.exercise(True, mode="alias")
 
-    def test_storage_drift_after_the_last_live_record_prevents_acknowledgement(self):
-        with (
-            patch("chameleon.windows_supervision._check_commands", return_value=object()),
-            patch("chameleon.windows_supervision.observe_inherited_storage",
-                  side_effect=[(1,), (1,), (1,), (2,)]) as sample,
-        ):
-            self.exercise(True, mode="storage-drift")
-        self.assertEqual(sample.call_count, 4)
-        for call in sample.call_args_list:
-            info = Path(call.kwargs["state"]).stat()
-            self.assertEqual(call.kwargs["state_identity"], (info.st_dev, info.st_ino))
+    def test_handoff_drift_after_the_last_live_record_prevents_acknowledgement(self):
+        stable, drift = [(1,)] * 4, [(1,)] * 3 + [(2,)]
+        for mode in ("storage-drift", "socket-drift"):
+            with (
+                self.subTest(mode=mode),
+                patch.object(SupervisorCommands, "load", return_value={}),
+                patch("chameleon.windows_supervision._recheck_qemu_executable"),
+                patch("chameleon.windows_supervision._check_commands", return_value=object()),
+                patch("chameleon.windows_supervision.preflight_sockets", return_value=(3,)) as initial,
+                patch("chameleon.windows_supervision.live_sockets",
+                      side_effect=drift if mode == "socket-drift" else stable) as sockets,
+                patch("chameleon.windows_supervision.observe_inherited_storage",
+                      side_effect=drift if mode == "storage-drift" else stable) as sample,
+            ):
+                self.exercise(True, mode=mode)
+                self.assertEqual((initial.call_count, sample.call_count, sockets.call_count), (2, 4, 4))
+                for call in sample.call_args_list:
+                    info = Path(call.kwargs["state"]).stat()
+                    self.assertEqual(call.kwargs["state_identity"], (info.st_dev, info.st_ino))
+                for call in sockets.call_args_list:
+                    self.assertEqual(call.args[-2], (3,))
 
     def test_controller_pipe_alias_allows_cleanup_but_blocks_retirement_publication(self):
         self.exercise(True, mode="retirement-alias")

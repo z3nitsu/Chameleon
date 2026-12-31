@@ -29,6 +29,7 @@ class SupervisedRetentionTests(unittest.TestCase):
         self.observations.mkdir(mode=0o700)
         self.roles = Mock()
         self.image = self.enterContext(patch("chameleon.windows_supervision._recheck_qemu_executable"))
+        self.sockets = self.enterContext(patch("chameleon.windows_supervision.preflight_sockets", return_value=(1,)))
         self.roles.observe.side_effect = lambda stage, *_: {"stage": stage, "fixture": "x" * 5000}
         self.enterContext(patch("chameleon.windows_supervisor_evidence.open_supervisor_roles",
                                 return_value=nullcontext(self.roles)))
@@ -71,6 +72,14 @@ class SupervisedRetentionTests(unittest.TestCase):
             supervise_linux_inspection(**self.args)
         self.assertTrue((self.case.journal / "preflight.json").is_file())
         self.assertIs(self.image.call_args.args[1], self.roles.controller.image.facts)
+        self.no_reply()
+
+    def test_preflight_socket_change_after_sync_prevents_the_first_reply(self):
+        self.sockets.side_effect = [(1,), (2,)]
+        with self.assertRaises(RecoveryRequired):
+            supervise_linux_inspection(**self.args)
+        self.assertEqual(self.sockets.call_count, 2)
+        self.assertTrue((self.case.journal / "preflight.json").is_file())
         self.no_reply()
 
     def test_missing_prior_decision_allows_cleanup_but_blocks_confirmation(self):

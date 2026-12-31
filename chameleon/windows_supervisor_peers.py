@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Match the two inspection pipes to the enrolled controller without opening its descriptors."""
 
+from collections.abc import Iterator
 from contextlib import ExitStack
 import os
 import stat
@@ -13,11 +14,8 @@ from .qemu_console_attachment import _FD_NAME, _FDINFO
 from .windows_supervisor_pipe import _Pipes, _require
 
 
-def _matches(directory: int, channel: _Pipes, budget: Budget) -> dict[tuple[int, int], int]:
-    """Inspect procfs links only. Any occurrence in a provider, including stdio, is forbidden."""
-    endpoints = {f"pipe:[{inode}]": (device, inode) for device, inode in channel.identities}
-    _require(len(endpoints) == 2)
-    matches = {}
+def descriptor_links(directory: int, budget: Budget) -> Iterator[tuple[int, str]]:
+    """Scan one freshly opened procfs fd directory without following the returned paths."""
     seen = set()
     with os.scandir(directory) as entries:
         for entry in entries:
@@ -26,12 +24,20 @@ def _matches(directory: int, channel: _Pipes, budget: Budget) -> dict[tuple[int,
             slot = int(entry.name)
             _require(slot < 2**31 and slot not in seen)
             seen.add(slot)
-            target = os.readlink(entry.name, dir_fd=directory)
-            identity = endpoints.get(target)
-            if identity is not None:
-                _require(slot >= 3 and identity not in matches)
-                matches[identity] = slot
+            yield slot, os.readlink(entry.name, dir_fd=directory)
     _require(bool(seen))
+
+
+def _matches(directory: int, channel: _Pipes, budget: Budget) -> dict[tuple[int, int], int]:
+    """Inspect procfs links only. Any occurrence in a provider, including stdio, is forbidden."""
+    endpoints = {f"pipe:[{inode}]": (device, inode) for device, inode in channel.identities}
+    _require(len(endpoints) == 2)
+    matches = {}
+    for slot, target in descriptor_links(directory, budget):
+        identity = endpoints.get(target)
+        if identity is not None:
+            _require(slot >= 3 and identity not in matches)
+            matches[identity] = slot
     return matches
 
 
