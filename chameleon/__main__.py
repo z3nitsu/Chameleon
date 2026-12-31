@@ -351,6 +351,14 @@ def main(argv: list[str] | None = None) -> int:
                 output = verify_claimed_restore(
                     args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
                 )
+            elif args.action == "compare-claimed-restore":
+                from .windows_restored_files import compare_claimed_restore
+
+                output = compare_claimed_restore(
+                    args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
+                    registry=args.registry, claim_sha256=args.claim_sha256, baseline=args.baseline,
+                    confirm_processes_retired=args.confirm_processes_retired,
+                )
             elif args.action == "retire-claimed-restore":
                 from .windows_restored_files import retire_claimed_restore
 

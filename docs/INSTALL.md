@@ -759,6 +759,21 @@ The confirmation records the operator's check. The command cannot discover runni
 
 Keep the marker and any partial evidence after success or failure. Use a new restore and run ID for every subsequent launch. A guest that ran may have changed its storage legitimately. Changed state, uncertain shutdown, missing pins or incomplete records require separate investigation. Leave that UUID quarantined.
 
+### Compare a consumed Windows restore with its baseline
+
+After independently confirming that the guest, QEMU and swtpm have stopped, keep the original reservation active. Use the run ID and claim digest recorded before handoff. Supply the private cold snapshot directory separately from the consumed copy and registry.
+
+```sh
+chameleon windows compare-claimed-restore "$USED_STATE" --baseline "$COLD" \
+  --run-id "$RUN_ID" --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --snapshot-sha256 "$SNAPSHOT_SHA256" --registry "$WINDOWS_REGISTRY" \
+  --claim-sha256 "$CLAIM_SHA256" --confirm-processes-retired
+```
+
+This read-only Linux operation locks both sets of files, verifies the original v2 snapshot and checks the partition layout of the baseline. It hashes the consumed disk as opaque data, even if the guest damaged its partition table. The disk and firmware variable store must retain their planned lengths. TPM state may change size within the supported limit. Unexpected entries, missing files, a busy lock, a retired reservation or changes during inspection cause refusal.
+
+An exit code of zero means the comparison completed. Inspect `changed_files`, `baseline_files` and `files` for differences. The original `snapshot_sha256` stays separate from the measured `state_sha256`. Protect the receipt and both directories. Matching bytes cannot establish what ran or prove successful cleanup. The command never releases the reservation, repairs files or authorizes reuse. Keep changed copies quarantined for investigation.
+
 ### Capture and restore a powered-off Windows guest
 
 Use the Linux CLI as an unprivileged operator. Confirm independently that the VM is powered off, its software TPM has shut down cleanly and no process can change its storage. A paused or suspended machine does not meet this requirement. Keep the original files, snapshot, restored state and receipts private. The commands never boot a machine.

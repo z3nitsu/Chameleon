@@ -105,6 +105,131 @@ class WindowsRestoredFileTests(unittest.TestCase):
         return ["retire-claimed-restore", *self.verify_args()[1:], "--registry", self.registry,
                 "--claim-sha256", pin, "--confirm-processes-retired"]
 
+    def compare_args(self, pin):
+        return ["compare-claimed-restore", *self.retire_args(pin)[1:], "--baseline", self.cold]
+
+    def comparison_files(self):
+        return {
+            path: (path.stat().st_ino, path.stat().st_ctime_ns, sha256(path.read_bytes()).digest())
+            for directory in (self.state, self.cold, self.registry / VM_UUID) for path in directory.iterdir()
+        }
+
+    def test_comparison_reports_exact_changes_without_releasing_the_machine(self):
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        write(self.state / ".lock", b"")
+        current = STATE.copy()
+        baseline = {key: {"bytes": len(data), "sha256": sha256(data).hexdigest()}
+                    for key, data in STATE.items()}
+        # A guest can invalidate the GPT and resize the TPM state. Preserve both as evidence.
+        for name in (None, "disk.raw", "uefi-vars.fd", "tpm2-00.permall"):
+            with self.subTest(changed=name):
+                if name is not None:
+                    current[name] = b"new-tpm-state" if name == "tpm2-00.permall" else bytes(len(STATE[name]))
+                    write(self.state / name, current[name])
+                before = self.comparison_files()
+                result = invoke(*args)
+                self.assertEqual(self.comparison_files(), before)
+                files = {key: {"bytes": len(data), "sha256": sha256(data).hexdigest()}
+                         for key, data in current.items()}
+                manifest = {"schema_version": 2, "kind": "windows-cold-snapshot",
+                            "deployment_sha256": self.pin, "files": files}
+                self.assertEqual(result["files"], files)
+                self.assertEqual(result["baseline_files"], baseline)
+                self.assertEqual(result["claim_sha256"], claimed.claim_sha256)
+                self.assertEqual(result["process_retirement"], "operator-confirmed")
+                self.assertEqual(result["state_sha256"], sha256(canonical_json(manifest)).hexdigest())
+                self.assertEqual(result["snapshot_sha256"], self.snapshot)
+                self.assertEqual(result["changed_files"], sorted(key for key in STATE if current[key] != STATE[key]))
+                self.assertIs(result["unchanged"], name is None)
+                for field in ("reservation_retired", "execution_allowed", "reusable", "live_verified"):
+                    self.assertIs(result[field], False)
+        invoke(*self.verify_args(), expected=1)
+        invoke(*self.retire_args(claimed.claim_sha256), expected=1)
+        self.assertEqual(self.comparison_files(), before)
+
+    def test_comparison_requires_confirmation_all_external_pins_and_an_active_reservation(self):
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+            invoke(*args, expected=1)
+            claimed.recheck()
+        before = self.comparison_files()
+        invoke(*args[:-2], expected=2)
+        invoke(*args, "--baseline", self.cold, expected=2)
+        invoke(*(value for value in args if value != "--confirm-processes-retired"), expected=2)
+        for flag in ("--deployment-sha256", "--snapshot-sha256", "--claim-sha256"):
+            with self.subTest(flag=flag):
+                invoke(*replace(args, flag, "0" * 64), expected=1)
+        self.assertEqual(self.comparison_files(), before)
+        invoke(*self.retire_args(claimed.claim_sha256))
+        archived = self.comparison_files()
+        invoke(*args, expected=1)
+        self.assertEqual(self.comparison_files(), archived)
+
+    def test_comparison_checks_baseline_and_reservation_after_reading_the_used_disk(self):
+        from chameleon import windows_snapshot
+
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        digest = windows_snapshot._File.digest
+        disk_info = (self.state / "disk.raw").stat()
+
+        def replace_record(item, budget):
+            result = digest(item, budget)
+            if os.path.samestat(item.info, disk_info):
+                write(self.root / "replacement", path.read_bytes(), S_IMODE(path.stat().st_mode)).replace(path)
+            return result
+
+        for path in (self.cold / "uefi-vars.fd", self.registry / VM_UUID / "active.json"):
+            with self.subTest(entry=path.name), patch.object(windows_snapshot._File, "digest", replace_record):
+                original = path.stat()
+                invoke(*args, expected=1)
+                self.assertFalse(os.path.samestat(original, path.stat()))
+            invoke(*args)
+
+    def test_comparison_rejects_wrong_extents_busy_tpm_and_untrusted_baseline(self):
+        import fcntl
+
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        for name, extra in (("disk.raw", bytes(512)), ("uefi-vars.fd", b"x")):
+            with self.subTest(name=name):
+                path = write(self.state / name, STATE[name] + extra)
+                invoke(*args, expected=1)
+                self.assertEqual(path.read_bytes(), STATE[name] + extra)
+                path.write_bytes(STATE[name])
+        with write(self.state / ".lock", b"").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            invoke(*args, expected=1)
+        invoke(*args)
+        tpm = self.cold / "tpm2-00.permall"
+        tpm.chmod(0o600)
+        write(tpm, bytes(len(STATE[tpm.name])), 0o400)
+        before = self.comparison_files()
+        invoke(*args, expected=1)
+        self.assertEqual(self.comparison_files(), before)
+
+    def test_comparison_rejects_post_hash_mutation_of_consumed_disk(self):
+        from chameleon import windows_snapshot
+
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        disk_path = self.state / "disk.raw"
+        initial = disk_path.stat()
+        original = windows_snapshot._File.digest
+
+        def mutate(item, budget):
+            result = original(item, budget)
+            if os.path.samestat(initial, item.info):
+                disk_path.write_bytes(bytes(initial.st_size))
+                os.utime(disk_path, ns=(initial.st_atime_ns, initial.st_mtime_ns - 10_000_000_000))
+            return result
+
+        with patch.object(windows_snapshot._File, "digest", mutate):
+            invoke(*args, expected=1)
+        self.assertEqual(disk_path.read_bytes(), bytes(initial.st_size))
+        self.assertEqual((self.registry / VM_UUID / "active.json").read_bytes(), (self.state / MARKER).read_bytes())
+
     def test_capacity_refusal_before_or_after_hashing_preserves_unclaimed_restore(self):
         from chameleon import windows_snapshot
         from chameleon.windows_inspection_capacity import InspectionResources

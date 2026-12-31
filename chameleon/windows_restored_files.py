@@ -21,7 +21,7 @@ from .windows_gpt import has_windows_partitions, inspect_gpt
 from .windows_inspection_capacity import InspectionResources
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget, _file_states, _verify_bytes
-from .windows_machine import MachineClaim, MachineSlot
+from .windows_machine import _ACTIVE, MachineClaim, MachineSlot
 from .windows_study_trial import TrialClaim
 
 
@@ -224,6 +224,73 @@ def retire_claimed_restore(
     )
 
 
+def _open_claimed(
+    stack: ExitStack, state: str, plan: dict, deployment_sha256: str, snapshot_sha256: str, run_id: str,
+    pins: tuple[Path | str, str] | None,
+) -> tuple[list[boot._Directory], dict[str, cold._File], bytes, MachineClaim | None]:
+    slot = None if pins is None else MachineSlot.acquire(stack, pins[0], state, plan["vm_uuid"], run_id)
+    dirs, flags = boot._linux_flags()
+    chain = boot._directory_chain(str(cold._path(state)), os.geteuid(), dirs, stack)
+    root = chain[-1]
+    _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
+    record = _claim_record(root.initial, run_id, plan["vm_uuid"], deployment_sha256, snapshot_sha256)
+    reservation = None
+    if pins is not None and slot is not None:
+        _require(sha256(record).hexdigest() == pins[1])
+        reservation = slot.match(stack, record)
+    files = cold._open_state(stack, root.fd, flags, 0o600, capture=False, claim=record)
+    return chain, files, record, reservation
+
+
+def compare_claimed_restore(
+    state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
+    registry: Path | str, claim_sha256: str, baseline: str, confirm_processes_retired: bool,
+) -> dict[str, object]:
+    """Compare current bytes under the active reservation. Never release or reuse the copy."""
+    _validate_claim(run_id, snapshot_sha256)
+    _require(confirm_processes_retired is True and type(claim_sha256) is str
+             and boot._SHA256.fullmatch(claim_sha256) is not None)
+    plan = read_deployment(deployment, deployment_sha256)["deployment"]
+    source = cold._path(baseline)
+    for other in (cold._path(state), cold._path(str(registry))):
+        _require(not source.is_relative_to(other) and not other.is_relative_to(source))
+    budget = Budget(run_id, monotonic() + 7200)
+    try:
+        with ExitStack() as stack:
+            chain, files, _, reservation = _open_claimed(
+                stack, state, plan, deployment_sha256, snapshot_sha256, run_id, (registry, claim_sha256),
+            )
+            if reservation is None or reservation.name != _ACTIVE:
+                raise ConfigurationError("The Windows restore requires an active reservation")
+            dirs, flags = boot._linux_flags()
+            original = boot._directory_chain(str(source), os.geteuid(), dirs, stack)
+            _require(stat.S_IMODE(original[-1].initial.st_mode) == 0o700)
+            baseline_files = cold._open_state(stack, original[-1].fd, flags, 0o400, capture=False)
+            before, expected = cold._snapshot_manifest(baseline_files, plan, deployment_sha256, budget)
+            _require(expected == snapshot_sha256)
+            _check_layout(baseline_files["disk.raw"])
+            # Even a damaged partition table is evidence. Never mount or interpret the used disk.
+            after, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
+            for path, inventory in ((original, baseline_files), (chain, files)):
+                cold._check_set(path[-1].fd, inventory)
+                boot._check_chain(path)
+            reservation.check()
+            budget.check()
+    except TimeoutError:
+        raise ConfigurationError("Windows state comparison timed out") from None
+    except (boot.BootArtifactError, OSError, OverflowError, ValueError):
+        raise ConfigurationError("Cannot compare the reserved Windows copy with its pinned baseline") from None
+    changed = sorted(name for name, item in before["files"].items() if item != after["files"][name])
+    return {
+        "schema_version": 1, "action": "compare-claimed-restore", "ok": True, "run_id": run_id,
+        "deployment_sha256": deployment_sha256, "claim_sha256": claim_sha256,
+        "snapshot_sha256": expected, "state_sha256": actual, "baseline_files": before["files"],
+        "files": after["files"], "changed_files": changed, "unchanged": not changed,
+        "process_retirement": "operator-confirmed", "reservation_retired": False, "reusable": False,
+        "execution_allowed": False, "guest_started": False, "live_verified": False,
+    }
+
+
 def _check_claimed_restore(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
     retirement: tuple[Path | str, str] | None = None,
@@ -233,23 +300,13 @@ def _check_claimed_restore(
     budget = Budget(run_id, monotonic() + 7200)
     try:
         with ExitStack() as stack:
-            slot = None if retirement is None else MachineSlot.acquire(
-                stack, retirement[0], state, plan["vm_uuid"], run_id,
+            chain, files, record, reservation = _open_claimed(
+                stack, state, plan, deployment_sha256, snapshot_sha256, run_id, retirement,
             )
-            dirs, flags = boot._linux_flags()
-            chain = boot._directory_chain(str(cold._path(state)), os.geteuid(), dirs, stack)
-            root = chain[-1]
-            _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
-            record = _claim_record(root.initial, run_id, plan["vm_uuid"], deployment_sha256, snapshot_sha256)
-            reservation = None
-            if retirement is not None and slot is not None:
-                _require(sha256(record).hexdigest() == retirement[1])
-                reservation = slot.match(stack, record)
-            files = cold._open_state(stack, root.fd, flags, 0o600, capture=False, claim=record)
             manifest, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
             _require(actual == snapshot_sha256)
             _check_layout(files["disk.raw"])
-            cold._check_set(root.fd, files)
+            cold._check_set(chain[-1].fd, files)
             boot._check_chain(chain)
             budget.check()
             if reservation is not None:
