@@ -519,6 +519,23 @@ At both live checks the published guard intents must match the observed QEMU and
 
 Supply a deployment-specific `observe(stage, qemu_pid, swtpm_pid, budget)` function. It must perform the independent checks above, preserve the original evidence outside both journals and return a Boolean and the SHA-256 of that evidence. Only the live stages supply provider PIDs. At retirement verify the whole scope even if no live request arrived. The supervisor also checks direct parentage, holds provider pidfds across both observations and requires those processes to have exited before acknowledging retirement. A positive retirement decision alone says nothing about the inspection outcome.
 
+Use [`open_supervisor_scope`](../chameleon/windows_supervisor_scope.py) to independently sample the workload. Keep its context open across the entire call to `supervise_inspection`. The supervisor and controller need distinct cgroup v2 domains under the same unprivileged account. Both need a full hierarchy at `/sys/fs/cgroup` and the same PID, time and cgroup namespaces. Separate mount namespaces can expose that hierarchy under different mount IDs. The supervisor uses the controller's mount ID when checking the enrolled scope digest.
+
+```python
+from chameleon.windows_supervisor_scope import open_supervisor_scope
+
+with open_supervisor_scope(enrollment, policy, budget) as scope:
+    def observe(stage, qemu_pid, swtpm_pid, phase_budget):
+        sample = scope.observe(stage, qemu_pid, swtpm_pid, phase_budget)
+        return check_and_retain_site_evidence(stage, qemu_pid, swtpm_pid, sample, phase_budget)
+
+    sent = supervise_inspection(
+        enrollment=enrollment, observe=observe, budget=budget, **supervisor_inputs,
+    )
+```
+
+The deployment supplies `check_and_retain_site_evidence` and the pipe, journal, registry and state arguments in `supervisor_inputs`. Keep samples private. Each carries both roster reads, memory limit reads, counters and observer namespace identities. The observer checks a controller-only leaf at preflight and retirement, and the controller plus the same two providers at both live checks. It rejects an unlimited leaf, extra processes, descendants, counter rollback and any new local memory event. A failed sample requires independent reconciliation. Keep emergency cleanup available even when sampling fails.
+
 Each decision links to a synchronized supervisor record named for its stage. That record includes the exact request, process generations, observation digest and previous decision digest. The supervisor can record a decision before a failed send, and a successful write can precede a controller failure. Confirm delivery by comparing the sent decision digests with those retained by the controller. On an interrupted exchange preserve both journals and reconcile the deployment independently. The protocol does not install containment policy, implement the site's evidence collector or perform emergency cleanup.
 
 Once the controller calls the independent `preflight`, it calls `verify_retired` once during normal or exceptional cleanup. This includes refusal, cancellation and failures before the first child starts. The supervisor must handle partial reservations and confirm retirement of the scope within a fresh five-second budget. Failure to confirm retirement raises `RecoveryRequired`. The machine UUID stays reserved for separate reconciliation. A controller crash still requires independent supervision and [journal diagnosis](#diagnose-an-interrupted-windows-inspection).

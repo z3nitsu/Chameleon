@@ -5,11 +5,13 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 import json
+import os
 from os import getpid
 from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import monotonic, monotonic_ns
 from types import SimpleNamespace
 import unittest
@@ -23,7 +25,7 @@ from chameleon.cgroup_counters import (
     parse_cgroup_processes,
     parse_cgroup_stats,
 )
-from chameleon.cgroup_resources import _CurrentCgroup, _require_mount, observe_workload_cgroup, open_current_cgroup
+from chameleon.cgroup_resources import _CurrentCgroup, _Entry, _require_mount, observe_workload_cgroup, open_current_cgroup
 from chameleon.controller import Budget, ContainmentRejected
 from chameleon.evidence_manifest import canonical_json
 from chameleon.network_environment import MAX_MACHINES
@@ -40,6 +42,33 @@ def _run_cli() -> tuple[int, str, str]:
 
 
 class CgroupCounterTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Linux accounting descriptors")
+    def test_slot_replacement_cannot_supply_counters_from_another_file(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, root)
+        target = self.enterContext((directory / "memory.max").open("w+b", buffering=0))
+        substitute = self.enterContext((directory / "other").open("w+b", buffering=0))
+        target.write(b"4096\n")
+        substitute.write(b"8192\n")
+        info = os.fstat(target.fileno())
+        entry = _Entry(root, "memory.max", target.fileno(), (info.st_dev, info.st_ino), 21)
+        budget = Budget("held-counter", monotonic() + 5)
+        self.assertEqual(entry.read(budget), b"4096\n")
+        original_read = os.read
+
+        def substitute_after_read(fd, limit):
+            data = original_read(fd, limit)
+            if not data:
+                os.dup2(substitute.fileno(), fd, inheritable=False)
+            return data
+
+        with patch("chameleon.cgroup_resources.os.read", side_effect=substitute_after_read):
+            with self.assertRaises(CgroupResourceError):
+                entry.read(budget)
+        with self.assertRaises(CgroupResourceError):
+            entry.read(budget)
+
     def test_v2_non_root_membership_has_exact_path_components(self):
         self.assertEqual(parse_cgroup_membership(b"0::/user.slice/user-1000.slice/session-6.scope\n"), (
             "user.slice", "user-1000.slice", "session-6.scope",

@@ -32,6 +32,7 @@ ISOLATION_CGROUP_WORKLOAD_SCOPE = "native-udp-isolation-study-cgroup-v2"
 _SCOPE = "native-udp-batch-cgroup-v2"
 _SUPPORTED_SCOPES = (_SCOPE, ISOLATION_CGROUP_WORKLOAD_SCOPE)
 _SNAPSHOT_SCOPE = "current-cgroup-v2-counters"
+SUPERVISED_SCOPE = "supervised-cgroup-v2-counters"
 _MAX_PID = 2**31 - 1
 _MAX_U64 = 2**64 - 1
 _CPU_FIELDS = ("usage_usec", "user_usec", "system_usec")
@@ -170,12 +171,12 @@ def _observer_namespaces(value: object) -> dict[str, dict[str, int]]:
     return result
 
 
-def _counters(value: object, *, version: int) -> _Observation:
+def _counters(value: object, *, version: int, required_scope: str = _SNAPSHOT_SCOPE) -> _Observation:
     fields = _OBSERVATION_FIELDS if version == 1 else _OBSERVATION_FIELDS | {"membership"}
     if version >= 4:
         fields = fields | {"observer_namespaces"}
     row = _fields(value, "cgroup observation", fields)
-    if type(row["schema_version"]) is not int or row["schema_version"] != version or row["scope"] != _SNAPSHOT_SCOPE:
+    if type(row["schema_version"]) is not int or row["schema_version"] != version or row["scope"] != required_scope:
         raise EvidenceError("Invalid cgroup counter observation version or scope")
     scope = _matching(row["scope_sha256"], "cgroup scope digest", _SHA256)
     start, end = _time(row["window_start_ns"]), _time(row["window_end_ns"])
@@ -207,10 +208,12 @@ def _counters(value: object, *, version: int) -> _Observation:
     return _Observation(scope, start, end, peak, (cpu["usage_usec"], cpu["user_usec"], cpu["system_usec"]), control, namespaces)
 
 
-def _observation(value: object, expected_processes: frozenset[int], *, version: int) -> _Observation:
+def _observation(
+    value: object, expected_processes: frozenset[int], *, version: int, required_scope: str = _SNAPSHOT_SCOPE,
+) -> _Observation:
     if not isinstance(value, dict):
         raise EvidenceError("Invalid cgroup observation")
-    counters = _counters(value, version=version)
+    counters = _counters(value, version=version, required_scope=required_scope)
     if _unsigned(value["process_count"], "cgroup process count", _MAX_U64) != len(expected_processes):
         raise EvidenceError("The cgroup process count differs from the expected phase roster")
     if version >= 2:
@@ -222,12 +225,25 @@ def verify_workload_sample(
     snapshot: dict[str, object], expected_pids: frozenset[int], *, previous: dict[str, object] | None,
 ) -> MemoryControl:
     """Apply the packet checks before proceeding past each live measurement."""
-    current = _observation(snapshot, expected_pids, version=WORKLOAD_SAMPLE_VERSION)
+    return _verify_sample(snapshot, expected_pids, previous, _SNAPSHOT_SCOPE)
+
+
+def verify_supervised_sample(
+    snapshot: dict[str, object], expected_pids: frozenset[int], *, previous: dict[str, object] | None,
+) -> MemoryControl:
+    """Require counters obtained from outside the target cgroup."""
+    return _verify_sample(snapshot, expected_pids, previous, SUPERVISED_SCOPE)
+
+
+def _verify_sample(
+    snapshot: dict[str, object], expected_pids: frozenset[int], previous: dict[str, object] | None, scope: str,
+) -> MemoryControl:
+    current = _observation(snapshot, expected_pids, version=WORKLOAD_SAMPLE_VERSION, required_scope=scope)
     if current.memory_control is None:
         raise EvidenceError("The workload sample lacks memory controls")
     if previous is not None:
         # The previous phase checked its own roster, which differs from the current one.
-        _counters(previous, version=WORKLOAD_SAMPLE_VERSION).require_successor(current)
+        _counters(previous, version=WORKLOAD_SAMPLE_VERSION, required_scope=scope).require_successor(current)
     return current.memory_control
 
 

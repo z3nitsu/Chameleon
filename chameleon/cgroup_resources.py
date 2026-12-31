@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read resource counters from the calling process's pinned cgroup v2 domain."""
+"""Read resource counters from pinned Linux cgroup v2 domains."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 import ctypes
 from dataclasses import dataclass
@@ -85,6 +85,8 @@ class _Entry:
     limit: int
 
     def read(self, budget: Budget) -> bytes:
+        if _identity(os.fstat(self.fd)) != self.identity:
+            raise CgroupResourceError("A kernel accounting descriptor changed before sampling")
         os.lseek(self.fd, 0, os.SEEK_SET)
         data = bytearray()
         while len(data) <= self.limit:
@@ -95,6 +97,7 @@ class _Entry:
             data.extend(chunk)
         if (
             len(data) > self.limit
+            or _identity(os.fstat(self.fd)) != self.identity
             or _identity(os.stat(self.name, dir_fd=self.parent, follow_symlinks=False)) != self.identity
         ):
             raise CgroupResourceError("A kernel accounting entry changed or exceeded its read bound")
@@ -109,6 +112,32 @@ def _open_entry(stack: ExitStack, parent: int, name: str, limit: int, fdinfo: in
     if not stat.S_ISREG(info.st_mode) or info.st_dev != os.fstat(parent).st_dev or _mount_id(fdinfo, fd, info.st_ino) != mount:
         raise CgroupResourceError("A kernel accounting entry is outside its pinned filesystem mount")
     return _Entry(parent, name, fd, _identity(info), limit)
+
+
+def _open_domain(
+    stack: ExitStack, root: int, parts: tuple[str, ...], fdinfo: int, mount: int, budget: Budget, *,
+    workload_controls: bool,
+) -> tuple[tuple[int, ...], dict[str, _Entry]]:
+    chain = [root]
+    for part in parts:
+        budget.check()
+        child = _open_directory(stack, part, parent=chain[-1])
+        if _mount_id(fdinfo, child, os.fstat(child).st_ino) != mount:
+            raise CgroupResourceError("The cgroup path crossed its mount boundary")
+        chain.append(child)
+    limits = _COUNTER_LIMITS | _WORKLOAD_LIMITS if workload_controls else _COUNTER_LIMITS
+    entries = {name: _open_entry(stack, chain[-1], name, limit, fdinfo, mount) for name, limit in limits.items()}
+    return tuple(chain), entries
+
+
+def _scope_digest(
+    boot_id: str, mount: int, namespaces: dict[str, tuple[int, tuple[int, int]]], directory: int, parts: tuple[str, ...],
+) -> str:
+    return sha256(canonical_json({
+        "kind": "linux-cgroup-v2-domain-v1", "boot_id": boot_id, "mount_id": mount,
+        "namespaces": {name: identity for name, (_, identity) in namespaces.items()},
+        "directory": _identity(os.fstat(directory)), "parts": parts,
+    })).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,13 +205,33 @@ class _CurrentCgroup:
         if parse_cgroup_membership(self.membership.read(budget)) != self.parts:
             raise CgroupResourceError("The observer's cgroup membership changed")
 
+    def observe(
+        self, budget: Budget, *, expected_pids: frozenset[int] | None = None, retain_membership: bool = False,
+    ) -> dict[str, object]:
+        return _DomainCounters(
+            self.pid, self.entries, "current-cgroup-v2-counters", self.scope_sha256,
+            self._recheck, lambda: self.observer_namespaces,
+        ).observe(budget, expected_pids=expected_pids, retain_membership=retain_membership)
+
+
+@dataclass(frozen=True, slots=True)
+class _DomainCounters:
+    """Bracket a domain sample with checks of the reader and the selected workload."""
+
+    pid: int
+    entries: dict[str, _Entry]
+    scope: str
+    scope_sha256: str
+    recheck: Callable[[Budget], None]
+    observer_namespaces: Callable[[], dict[str, dict[str, int]]]
+
     def _roster(self, budget: Budget) -> tuple[frozenset[int], dict[str, int], bytes, bytes]:
         if self.entries["cgroup.type"].read(budget) != b"domain\n":
             raise CgroupResourceError("Cgroup inspection requires an ordinary cgroup v2 domain")
         process_text = self.entries["cgroup.procs"].read(budget)
         processes = parse_cgroup_processes(process_text)
         if self.pid not in processes:
-            raise CgroupResourceError("The observed cgroup does not contain the calling process")
+            raise CgroupResourceError("The observed cgroup does not contain the expected process")
         tree = self.entries["cgroup.stat"].read(budget)
         return processes, parse_cgroup_stats(tree, _TREE_FIELDS), tree, process_text
 
@@ -201,7 +250,7 @@ class _CurrentCgroup:
         if retain_membership and not _WORKLOAD_LIMITS.keys() <= self.entries.keys():
             raise CgroupResourceError("Workload measurement requires pinned memory controls")
         start = monotonic_ns()
-        self._recheck(budget)
+        self.recheck(budget)
         processes, tree, tree_raw, process_text = self._roster(budget)
         if expected_pids is not None and processes != expected_pids:
             raise CgroupResourceError("The cgroup process roster differs from the expected workload")
@@ -228,13 +277,13 @@ class _CurrentCgroup:
         final_processes, final_tree, _, final_process_text = self._roster(budget)
         if final_processes != processes or any(tree[name] != final_tree[name] for name in _TREE_FIELDS):
             raise CgroupResourceError("The observed cgroup roster or descendants changed during the read")
-        self._recheck(budget)
+        self.recheck(budget)
         end = monotonic_ns()
         if end <= start:
             raise CgroupResourceError("The cgroup observation clock did not advance")
         report: dict[str, object] = {
             "schema_version": WORKLOAD_SAMPLE_VERSION if retain_membership else 1,
-            "scope": "current-cgroup-v2-counters", "scope_sha256": self.scope_sha256,
+            "scope": self.scope, "scope_sha256": self.scope_sha256,
             "window_start_ns": start, "window_end_ns": end, "process_count": len(processes),
             "descendants": tree["nr_descendants"], "dying_descendants": tree["nr_dying_descendants"],
             "memory_current_bytes": current_bytes, "lifetime_memory_peak_bytes": peak_bytes,
@@ -243,7 +292,7 @@ class _CurrentCgroup:
                     "cpu.stat": cpu.decode("ascii"), "cgroup.stat": tree_raw.decode("ascii"), **controls},
         }
         if retain_membership:
-            report["observer_namespaces"] = self.observer_namespaces
+            report["observer_namespaces"] = self.observer_namespaces()
             report["membership"] = {"before": process_text.decode("ascii"), "after": final_process_text.decode("ascii")}
         return report
 
@@ -286,23 +335,12 @@ def open_current_cgroup(*, budget: Budget, workload_controls: bool = False) -> I
             mount = _mount_id(fdinfo, root, root_info.st_ino)
             _, file_flags = _linux_flags()
             _require_mount(_read_mountinfo(task, fdinfo, proc_mount, file_flags, budget), mount, root_info.st_dev)
-            chain = [root]
-            for part in parts:
-                budget.check()
-                child = _open_directory(stack, part, parent=chain[-1])
-                if _mount_id(fdinfo, child, os.fstat(child).st_ino) != mount:
-                    raise CgroupResourceError("The cgroup path crossed its mount boundary")
-                chain.append(child)
-            directory = chain[-1]
-            limits = _COUNTER_LIMITS | _WORKLOAD_LIMITS if workload_controls else _COUNTER_LIMITS
-            entries = {name: _open_entry(stack, directory, name, limit, fdinfo, mount) for name, limit in limits.items()}
-            scope = sha256(canonical_json({
-                "kind": "linux-cgroup-v2-domain-v1", "boot_id": boot_id, "mount_id": mount,
-                "namespaces": {name: identity for name, (_, identity) in namespaces.items()},
-                "directory": _identity(os.fstat(directory)), "parts": parts,
-            })).hexdigest()
+            chain, entries = _open_domain(
+                stack, root, parts, fdinfo, mount, budget, workload_controls=workload_controls,
+            )
+            scope = _scope_digest(boot_id, mount, namespaces, chain[-1], parts)
             pinned = _CurrentCgroup(proc, proc_mount, task, fdinfo, descriptors, namespace_dir, namespaces, pid, tid,
-                                    boot_id, mount, membership, parts, tuple(chain), entries, scope)
+                                    boot_id, mount, membership, parts, chain, entries, scope)
             pinned._recheck(budget)
             yield pinned
     except (CgroupResourceError, TimeoutError):

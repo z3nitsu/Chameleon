@@ -505,6 +505,8 @@ The [Windows scope diagnostic](INSTALL.md#check-the-windows-inspection-scope) st
 
 The live supervisor checks the controller's published claim, reservation and guard intents without taking the controller's locks. These reads establish agreement at the sample points. They cannot independently prove an earlier sync completed, continuous lock ownership, or the absence of other processes. Enforce role-specific file access outside the processes, keep the deployment lease through cleanup and verify the entire workload scope separately.
 
+The [external workload reader](../chameleon/windows_supervisor_scope.py) binds a controller generation and resolves its kernel-reported membership through the supervisor's own mount. It checks both namespace views and the enrolled controller scope before accepting a sample. External samples and controller-local samples have distinct scope labels. Neither establishes uninterrupted membership between observations. The deployment must prevent migration and cgroup reconfiguration. A controller-only retirement sample still includes the controller. Confirm final unit shutdown separately.
+
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
 ### Controller measurements
