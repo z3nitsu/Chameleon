@@ -274,6 +274,19 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     review.add_argument("source", help="Private directory containing the four completed inspection records")
     review.add_argument("--result-sha256", action=_Once, required=True,
                         help="Independent result digest from the confirmed controller return")
+    supervision = operations.add_parser(
+        "verify-supervised-inspection", allow_abbrev=False,
+        help="Reconcile a closed Linux supervisor's decisions and observations with the Windows controller journal",
+    )
+    supervision.add_argument("source", help="Private controller journal directory")
+    supervision.add_argument("--supervisor-journal", action=_Once, required=True,
+                             help="Separate private directory of supervisor decisions")
+    supervision.add_argument("--observation-journal", action=_Once, required=True,
+                             help="Separate private directory of Linux process observations")
+    supervision.add_argument("--deployment", type=Path, action=_Once, required=True,
+                             help="Private plan-deployment receipt")
+    supervision.add_argument("--pins", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"),
+                             help="Independent private supervision inputs and trusted digest")
     diagnosis = operations.add_parser(
         "diagnose-paused-inspection", allow_abbrev=False,
         help="List consistent records in a stopped Windows inspection journal without confirming the outcome",

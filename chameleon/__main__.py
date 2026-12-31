@@ -270,6 +270,14 @@ def main(argv: list[str] | None = None) -> int:
                     claim_sha256=args.claim_sha256, provider_sha256=args.provider_sha256,
                     trial_sha256=args.trial_sha256, inspection_policy_sha256=args.inspection_policy_sha256,
                 )
+            elif args.action == "verify-supervised-inspection":
+                from .windows_supervisor_inputs import review_supervised_inputs
+
+                output = review_supervised_inputs(
+                    journal=args.source, supervisor_journal=args.supervisor_journal,
+                    observation_journal=args.observation_journal, deployment=args.deployment,
+                    pins=_pinned_input(args.pins),
+                )
             elif args.action == "verify-paused-inspection":
                 from .windows_inspection_review import verify_paused_inspection
 

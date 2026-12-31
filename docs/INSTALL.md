@@ -670,6 +670,39 @@ Require `linux_observations_verified: true` for Linux samples. The reader checks
 
 Supply `trial_sha256` as well for a prepared trial. The reader checks the claim, boot and process generations, four distinct requests and the complete chain of approvals against both decision maps. A refusal followed by successful cleanup still fails this check. Retain `terminal_decision_sha256` alongside `result_sha256`. The two identify the reconciled records. Verify the substance of each observation and current shutdown separately before considering retirement.
 
+#### Repeat a supervised review from the installed CLI
+
+The operator can [encode the independent inputs](../chameleon/windows_supervisor_inputs.py) once for a completed Linux inspection. Use the original launch enrollment, policy and receipts. Recompute the site digests from the separately retained records. Never build this file by copying values out of the journals being checked.
+
+Choose a new absolute `Path` named `pins_path` under a separate, private `0700` directory. Use the prepared trial digest for `trial_sha256`, or `None` for an inspection outside a study.
+
+```python
+from hashlib import sha256
+from chameleon.linux_file_publication import private_receipt_output
+from chameleon.windows_supervisor_inputs import supervised_inputs
+
+raw = supervised_inputs(
+    enrollment=enrollment, policy=policy, deployment_sha256=deployment_sha256,
+    snapshot_sha256=snapshot_sha256, result_sha256=controller_result["result_sha256"],
+    trial_sha256=trial_sha256, sent=supervisor_decisions, received=controller_decisions,
+    observations=observation_digests, site=site_digests,
+)
+with private_receipt_output(pins_path) as publish:
+    publish(raw)
+print(sha256(raw).hexdigest())
+```
+
+Keep the printed SHA-256 independently. The file contains private account, process and namespace identifiers. Preserve its exact bytes and mode `0600`. On Linux, run the following as the unprivileged owner with the trusted digest and absolute journal paths.
+
+```sh
+chameleon windows verify-supervised-inspection "$CONTROLLER_JOURNAL" \
+  --supervisor-journal "$SUPERVISOR_JOURNAL" \
+  --observation-journal "$OBSERVATION_JOURNAL" \
+  --deployment "$DEPLOYMENT" --pins "$PINS" "$PINS_SHA256"
+```
+
+On success, `inputs_sha256` identifies the review inputs, and `linux_observations_verified` confirms reconciliation with the separate process observations. A missing journal, changed digest, incompatible policy or incomplete inspection fails verification. This command reads historical files only. It cannot confirm a current shutdown or release a reservation.
+
 ### Diagnose an interrupted Windows inspection
 
 If the controller stopped without a confirmed return, keep the machine reserved and preserve the entire private journal. After independently confirming that the writer has stopped, supply the original claim digest retained at preflight and the same deployment, snapshot and provider pins used for verification.
