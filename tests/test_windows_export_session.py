@@ -22,7 +22,7 @@ from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.host_link_identity import _identity, read_host_boot_id
 from chameleon.qemu_runtime import _start_ticks
 from chameleon.windows_export_channel import DIGEST_BYTES
-from chameleon.windows_export_session import receive_guest_session, verify_guest_session
+from chameleon.windows_export_session import diagnose_guest_session, receive_guest_session, verify_guest_session
 from chameleon.windows_export_writer import ExportWriter
 from test_windows_bundle import digest
 from test_windows_collector_profile import ARCHIVE
@@ -99,10 +99,19 @@ class WindowsExportSessionTests(unittest.TestCase):
         return {p.name: (p.lstat().st_ino, p.lstat().st_ctime_ns, os.readlink(p) if p.is_symlink() else p.read_bytes())
                 for p in self.folder.iterdir()}
 
-    def review_cli(self, args, status, result=None):
+    def prepared_args(self):
+        trial = self.binding.trial
+        return [
+            "--study-plan", *trial.study_plan, "--experiment-id", trial.experiment_id,
+            "--trial-sha256", trial.trial_sha256, "--copy-sha256", self.binding.copy_sha256,
+            "--trial-files", trial.application, trial.control, trial.changed,
+            "--collector", trial.collector, "--collector-config", trial.collector_config,
+        ]
+
+    def review_cli(self, args, status, result=None, *, action="verify-export-session"):
         with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
             try:
-                code = main(["windows", "verify-export-session", *map(str, args)])
+                code = main(["windows", action, *map(str, args)])
             except SystemExit as exc:
                 code = exc.code
         self.assertEqual(code, status, err.getvalue())
@@ -120,16 +129,12 @@ class WindowsExportSessionTests(unittest.TestCase):
                 self.assertIs(json.loads(err.getvalue())["ok"], False)
 
     def test_review_cli_requires_matching_policy_and_version_specific_pins(self):
-        trial = self.binding.trial
         for version in (1, 2):
             with self.subTest(version=version), self.recorded(version=version) as (result, pins):
                 session = ["--session", self.folder, pins["session_sha256"]]
                 handoff = ["--handoff-sha256", pins["handoff_sha256"]] if version == 2 else []
                 args = [
-                    "--study-plan", *trial.study_plan, "--experiment-id", trial.experiment_id,
-                    "--trial-sha256", trial.trial_sha256, "--copy-sha256", self.binding.copy_sha256,
-                    "--trial-files", trial.application, trial.control, trial.changed,
-                    "--collector", trial.collector, "--collector-config", trial.collector_config,
+                    *self.prepared_args(),
                     "--prelaunch-receipt-sha256", pins["prelaunch_receipt_sha256"],
                     "--trial-receipt-sha256", pins["trial_receipt_sha256"],
                 ]
@@ -146,6 +151,137 @@ class WindowsExportSessionTests(unittest.TestCase):
                     if duplicate:
                         self.review_cli(valid + duplicate, 2)
                 self.assertEqual(self.inventory(), before)
+
+    def diagnose(self, **changes):
+        options = dict(destination=self.folder, binding=self.binding, budget=self.budget,
+                       prelaunch_receipt_sha256=digest(self.line))
+        before = self.inventory()
+        try:
+            result = diagnose_guest_session(**(options | changes))
+        finally:
+            self.assertEqual(self.inventory(), before)
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["action"], "diagnose-export-session")
+        self.assertIs(result["ok"], True)
+        self.assertIs(result["requires_investigation"], True)
+        for flag in ("session_verified", "execution_allowed", "sender_verified"):
+            self.assertIs(result[flag], False)
+        self.assertEqual(result["coverage_status"], "partial")
+        self.assertEqual(result["prelaunch_receipt_sha256"], digest(self.line))
+        self.assertEqual(result["trial_receipt_sha256"], changes.get("trial_receipt_sha256"))
+        self.assertIs(result["trial_verified"], changes.get("trial_receipt_sha256") is not None)
+        self.assertEqual(result["artifacts"], {
+            name: {"bytes": len(raw), "sha256": digest(raw)} for name, (_, _, raw) in before.items()
+        })
+        return result
+
+    def test_diagnosis_preserves_empty_or_partial_trial_frame_after_pipe_eof(self):
+        for data in (b"", self.trial[:-1]):
+            with self.subTest(size=len(data)), self.channel() as sink:
+                def interrupt():
+                    if data:
+                        self.assertEqual(sink.write(data), len(data))
+                    sink.close()
+
+                sink.write(self.before)
+                retain = Mock(return_value=True)
+                with self.assertRaises(EvidenceError):
+                    self.receive(retain, after_pin=interrupt)
+                retain.assert_called_once_with("prelaunch", digest(self.line), self.budget)
+                self.assertEqual((self.folder / "trial.bin").read_bytes(), data)
+                result = self.diagnose()
+                with self.assertRaises(EvidenceError):
+                    self.diagnose(trial_receipt_sha256=digest(canonical_json(self.receipt) + b"\n"))
+                before = self.inventory()
+                args = [*self.prepared_args(), "--include-registry-values", "--session", self.folder,
+                        "--prelaunch-receipt-sha256", digest(self.line)]
+                self.review_cli(args, 0, result, action="diagnose-export-session")
+                self.review_cli(args[:-1] + ["0" * 64], 1, action="diagnose-export-session")
+                self.assertEqual(self.inventory(), before)
+
+    def test_diagnosis_requires_independent_pin_for_complete_unpublished_trial(self):
+        with self.channel() as sink:
+            pins = {}
+
+            def retain(phase, receipt_sha256, budget):
+                pins[phase] = receipt_sha256
+                return phase == "prelaunch"
+
+            sink.write(self.before)
+            with self.assertRaises(EvidenceError):
+                self.receive(retain, after_pin=lambda: sink.write(self.trial))
+            self.assertFalse((self.folder / "session.json").exists())
+            self.diagnose()
+            pinned = self.diagnose(trial_receipt_sha256=pins["trial"])
+            args = [*self.prepared_args(), "--include-registry-values", "--session", self.folder,
+                    "--prelaunch-receipt-sha256", pins["prelaunch"], "--trial-receipt-sha256", pins["trial"]]
+            before = self.inventory()
+            self.review_cli(args, 0, pinned, action="diagnose-export-session")
+            self.review_cli(args + args[-2:], 2, action="diagnose-export-session")
+            self.assertEqual(self.inventory(), before)
+            with self.assertRaises(EvidenceError):
+                self.diagnose(trial_receipt_sha256="0" * 64)
+            (self.folder / "trial.evtx").write_bytes(b"changed")
+            with self.assertRaises(EvidenceError):
+                self.diagnose(trial_receipt_sha256=pins["trial"])
+
+    def test_diagnosis_accepts_only_unpublished_prefixes_with_complete_prelaunch(self):
+        with self.recorded():
+            with self.assertRaises(EvidenceError):
+                self.diagnose()
+            (self.folder / "session.json").unlink()
+            pending = self.folder / (".receipt-" + "1" * 32 + ".pending")
+            pending.write_bytes(b"unfinished publication")
+            pending.chmod(0o600)
+            with self.assertRaises(EvidenceError):
+                self.diagnose()
+            pending.unlink()
+            for name in ("trial.json", "trial.evtx", "trial.bin"):
+                path = self.folder / name
+                path.write_bytes(b"")
+                self.diagnose()
+                path.unlink()
+            self.diagnose()
+            with self.assertRaises(EvidenceError):
+                self.diagnose(prelaunch_receipt_sha256="0" * 64)
+            with self.assertRaises(TimeoutError):
+                self.diagnose(budget=Budget(self.budget.run_id, monotonic() - 1))
+            (self.folder / "before.evtx").write_bytes(b"changed")
+            with self.assertRaises(EvidenceError):
+                self.diagnose()
+            (self.folder / "before.evtx").write_bytes(ARCHIVE)
+            (self.folder / "before.json").unlink()
+            with self.assertRaises(EvidenceError):
+                self.diagnose()
+
+    def test_diagnosis_refuses_busy_unsafe_unordered_or_unexpected_evidence(self):
+        import fcntl
+
+        with self.channel() as sink:
+            sink.write(self.before)
+            with self.assertRaises(EvidenceError):
+                self.receive(Mock(return_value=False))
+            self.diagnose()
+            fd = os.open(self.folder, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(EvidenceError):
+                    self.diagnose()
+            finally:
+                os.close(fd)
+            for name, mode in (("extra", 0o600), ("trial.evtx", 0o600), ("trial.bin", 0o644)):
+                with self.subTest(name=name):
+                    path = self.folder / name
+                    path.write_bytes(b"partial")
+                    path.chmod(mode)
+                    with self.assertRaises(EvidenceError):
+                        self.diagnose()
+                    path.unlink()
+            for name in ("trial.bin", "trial.evtx"):
+                path = self.folder / name
+                path.touch(mode=0o600)
+            with self.assertRaises(EvidenceError):
+                self.diagnose()
 
     def test_review_reproduces_both_sessions_only_with_the_independent_pins(self):
         for version in (1, 2):

@@ -902,6 +902,27 @@ Omit `--handoff-sha256` for version 1. Omit `--include-registry-values` when the
 
 When each session has an independently retained preflight review, [review the paired exports with the study](#review-a-study-from-paired-exports) on Windows.
 
+#### Inspect an interrupted Windows export
+
+After independently confirming that the receiver and writer have stopped, preserve the original directory. If it has no `session.json` and you independently retained the prelaunch line digest, run this read-only Linux check with the same prepared trial and registry query. Write any saved output outside the directory.
+
+```sh
+chameleon windows diagnose-export-session \
+  --session "$EXPORT_DIRECTORY" --prelaunch-receipt-sha256 "$BEFORE_SHA256" \
+  --study-plan "$PLAN" "$PLAN_SHA256" --experiment-id "$EXPERIMENT_ID" \
+  --trial-sha256 "$TRIAL_SHA256" --copy-sha256 "$COPY_SHA256" \
+  --trial-files "$APPLICATION" "$CONTROL_INVOCATION" "$CHANGED_INVOCATION" \
+  --collector "$COLLECTOR" --collector-config "$COLLECTOR_CONFIG" --include-registry-values
+```
+
+Omit `--include-registry-values` when the original query excluded event 13. The check requires the three prelaunch files and accepts an ordered prefix of `trial.bin`, `trial.evtx` and `trial.json`. The final trial file can be empty. The report lists byte counts and SHA-256 digests. Without a separate trial line digest, all trial bytes remain unverified.
+
+If the observer also retained the trial line digest, supply `--trial-receipt-sha256 "$TRIAL_LINE_SHA256"`. This requires all three trial files and checks their consistency with the original prelaunch, trial and copy. Even then, `trial_verified` covers only the transfer of that phase. It cannot establish a process outcome, sender identity, event coverage, shutdown or successful publication.
+
+A successful diagnosis leaves `session_verified` and `reusable` false. Keep the evidence quarantined and exclude it from completed studies. Never create a missing session receipt or infer an absent operation from a missing record. If any session receipt exists, preserve it and use the [complete session check](#recheck-both-retained-exports-on-linux) with independent pins.
+
+An interruption during publication can leave a hidden `.receipt-*.pending` file. Both checks reject this ambiguous inventory. Preserve the entire directory for investigation. Never rename or remove a staging file to make a check pass.
+
 #### Compare a guest capture after a trial
 
 After a separately authorized trial, preserve the original binary EVTX and prepare its [archive context](#bind-a-trial-to-a-prelaunch-archive) with the original `prelaunch` object. Use the same trial, service, computer and registry choices. Supply the binary archive digest in `$AfterDigest`. The following command reads the local channel again and writes no evidence.

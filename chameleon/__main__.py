@@ -196,26 +196,30 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
-            elif args.action == "verify-export-session":
+            elif args.action in ("verify-export-session", "diagnose-export-session"):
                 from time import monotonic
 
                 from .controller import Budget
                 from .evidence_manifest import EvidenceError
                 from .windows_export_frame import ExportBinding
-                from .windows_export_session import verify_guest_session
+                from .windows_export_session import diagnose_guest_session, verify_guest_session
 
-                destination, session_pin = _pinned_input(args.session)
                 try:
-                    output = verify_guest_session(
-                        destination=destination, session_sha256=session_pin,
+                    review = dict(
                         binding=ExportBinding(
                             trial=_guest_trial(args), copy_sha256=args.copy_sha256,
                             include_registry_values=args.include_registry_values is True,
                         ),
                         budget=Budget(args.experiment_id, monotonic() + 120),
                         prelaunch_receipt_sha256=args.prelaunch_receipt_sha256,
-                        trial_receipt_sha256=args.trial_receipt_sha256, handoff_sha256=args.handoff_sha256,
+                        trial_receipt_sha256=args.trial_receipt_sha256,
                     )
+                    if args.action == "diagnose-export-session":
+                        output = diagnose_guest_session(destination=args.session, **review)
+                    else:
+                        destination, session_pin = _pinned_input(args.session)
+                        output = verify_guest_session(destination=destination, session_sha256=session_pin,
+                                                      handoff_sha256=args.handoff_sha256, **review)
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
                 except TimeoutError as exc:
@@ -1407,7 +1411,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("compare", "summarize-report") or (
         args.command == "windows" and args.action in (
             "check-guest-account", "compare-guest-prelaunch", "compare-guest-capture", "verify-guest-preflight",
-            "export-guest-prelaunch", "export-guest-trial", "verify-export-session",
+            "export-guest-prelaunch", "export-guest-trial", "verify-export-session", "diagnose-export-session",
         )
     ) or (
         args.command == "evidence" and args.action in (

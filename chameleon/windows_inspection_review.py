@@ -45,12 +45,12 @@ def _inventory(directory: int, expected: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _open_record(
-    stack: ExitStack, root: boot._Directory, name: str, flags: int, *, limit: int = _LIMIT,
+    stack: ExitStack, root: boot._Directory, name: str, flags: int, *, limit: int = _LIMIT, allow_empty: bool = False,
 ) -> cold._File:
     info = boot._entry_stat(name, root.fd)
     _require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
              and info.st_uid == os.geteuid() and info.st_dev == root.initial.st_dev
-             and info.st_nlink == 1 and 0 < info.st_size <= limit)
+             and info.st_nlink == 1 and (0 if allow_empty else 1) <= info.st_size <= limit)
     item = cold._File(cold._open(stack, root.fd, name, flags), info)
     item.check(root.fd, name)
     return item
@@ -71,7 +71,7 @@ def _read(
 
 @contextmanager
 def _locked_files(
-    journal: str, limits: dict[str, int], *, allow_prefix: bool = False,
+    journal: str, limits: dict[str, int], *, allow_prefix: bool = False, allow_empty_tail: bool = False,
 ) -> Iterator[dict[str, cold._File]]:
     """Hold the journal lease and all file identities across the caller's checks."""
     dirs, flags = boot._linux_flags()
@@ -85,7 +85,11 @@ def _locked_files(
         expected = tuple(limits)
         names = _inventory(root.fd, expected)
         _require(allow_prefix or names == expected)
-        opened = {name: _open_record(stack, root, name, flags, limit=limits[name]) for name in names}
+        opened = {
+            name: _open_record(stack, root, name, flags, limit=limits[name],
+                               allow_empty=allow_prefix and allow_empty_tail and name == names[-1])
+            for name in names
+        }
         yield opened
         for name, item in opened.items():
             item.check(root.fd, name)

@@ -22,6 +22,80 @@ from .windows_export_writer import ExportWriter
 from .windows_inspection_journal import InspectionJournal
 from .windows_inspection_review import _locked_files, _read_bytes
 from .windows_installer_files import _check_budget
+from .windows_snapshot import _File
+
+
+_ARTIFACT_LIMITS = {
+    stem + suffix: limit
+    for stem in ("before", "trial")
+    for suffix, limit in ((".bin", MAX_FRAME_BYTES), (".evtx", MAX_ARCHIVE_BYTES), (".json", MAX_CONFIG_BYTES))
+}
+
+
+def _review_inputs(destination: Path, binding: ExportBinding, budget: Budget, pins: tuple[str, ...]) -> tuple:
+    require_operator()
+    _check_budget(budget)
+    _require(isinstance(destination, Path) and type(binding) is ExportBinding and binding.prelaunch is None)
+    _require(all(type(pin) is str and boot._SHA256.fullmatch(pin) for pin in pins))
+    expected = binding.expected()
+    _require(budget.run_id == expected[0]["experiment_id"])
+    budget.check()
+    return expected
+
+
+def _verified_phase(
+    files: dict[str, _File], stem: str, pin: str, binding: ExportBinding, budget: Budget,
+) -> dict:
+    _require(stem + ".json" in files)
+    frame = files[stem + ".bin"]
+    with os.fdopen(os.dup(frame.fd), "rb") as stream:
+        size, archive_sha256, line = inspect_frame(stream, binding=binding, check=budget.check)
+    archive = files[stem + ".evtx"]
+    _require(archive.info.st_size == size and archive.digest(budget) == archive_sha256)
+    _require(sha256(line).hexdigest() == pin and _read_bytes(files[stem + ".json"]) == line)
+    return {
+        stem + ".bin": {"bytes": frame.info.st_size, "sha256": frame.digest(budget)},
+        stem + ".evtx": {"bytes": size, "sha256": archive_sha256},
+        stem + ".json": {"bytes": len(line), "sha256": pin},
+    }
+
+
+def diagnose_guest_session(
+    *, destination: Path, binding: ExportBinding, budget: Budget, prelaunch_receipt_sha256: str,
+    trial_receipt_sha256: str | None = None,
+) -> dict:
+    """Inventory a stopped, unpublished pair. Never infer sender status or repair a missing session."""
+    try:
+        pins = (prelaunch_receipt_sha256,)
+        if trial_receipt_sha256 is not None:
+            pins += (trial_receipt_sha256,)
+        expected = _review_inputs(destination, binding, budget, pins)
+        # No session.json is admissible. Even an empty final file is evidence of an interrupted write.
+        with _locked_files(str(destination), _ARTIFACT_LIMITS, allow_prefix=True,
+                           allow_empty_tail=trial_receipt_sha256 is None) as files:
+            artifacts = _verified_phase(files, "before", prelaunch_receipt_sha256, binding, budget)
+            if trial_receipt_sha256 is not None:
+                second = replace(binding, prelaunch=(destination / "before.json", prelaunch_receipt_sha256))
+                artifacts.update(_verified_phase(files, "trial", trial_receipt_sha256, second, budget))
+            else:
+                # Do not parse an unpinned trial or treat a locally computed digest as a trusted receipt.
+                for name, item in files.items():
+                    if name not in artifacts:
+                        artifacts[name] = {"bytes": item.info.st_size, "sha256": item.digest(budget)}
+            _require(binding.expected() == expected)
+        budget.check()
+        return {
+            **expected[0], "ok": True, "schema_version": 1, "action": "diagnose-export-session",
+            "artifacts": artifacts, "prelaunch_receipt_sha256": prelaunch_receipt_sha256,
+            "trial_receipt_sha256": trial_receipt_sha256, "trial_verified": trial_receipt_sha256 is not None,
+            "session_verified": False, "sender_verified": False, "coverage_status": "partial",
+            "requires_investigation": True, "execution_allowed": False, "archive_rendered": False,
+            "live_verified": False, "guest_started": False, "reusable": False,
+        }
+    except TimeoutError:
+        raise
+    except (OSError, ValueError, OverflowError, boot.BootArtifactError, ContainmentRejected):
+        raise EvidenceError("Cannot diagnose the Windows export session. Preserve all original files") from None
 
 
 def verify_guest_session(
@@ -30,39 +104,18 @@ def verify_guest_session(
 ) -> dict:
     """Reproduce the paired receipt from the original frames and independent pins, without rendering EVTX."""
     try:
-        require_operator()
-        _check_budget(budget)
-        _require(isinstance(destination, Path) and type(binding) is ExportBinding and binding.prelaunch is None)
         pins = (session_sha256, prelaunch_receipt_sha256, trial_receipt_sha256)
         if handoff_sha256 is not None:
             pins += (handoff_sha256,)
-        _require(all(type(pin) is str and boot._SHA256.fullmatch(pin) for pin in pins))
-        expected = binding.expected()
+        expected = _review_inputs(destination, binding, budget, pins)
         common, _, _ = expected
-        _require(budget.run_id == common["experiment_id"])
-        limits = {"session.json": MAX_CONFIG_BYTES}
-        for stem in ("before", "trial"):
-            limits[stem + ".bin"] = MAX_FRAME_BYTES
-            limits[stem + ".evtx"] = MAX_ARCHIVE_BYTES
-            limits[stem + ".json"] = MAX_CONFIG_BYTES
-        budget.check()
+        limits = {"session.json": MAX_CONFIG_BYTES, **_ARTIFACT_LIMITS}
         with _locked_files(str(destination), limits) as files:
             raw = _read_bytes(files["session.json"])
             _require(sha256(raw).hexdigest() == session_sha256)
-            artifacts = {}
-            current = binding
-            for stem, pin in (("before", prelaunch_receipt_sha256), ("trial", trial_receipt_sha256)):
-                frame = files[stem + ".bin"]
-                with os.fdopen(os.dup(frame.fd), "rb") as stream:
-                    size, archive_sha256, line = inspect_frame(stream, binding=current, check=budget.check)
-                archive = files[stem + ".evtx"]
-                _require(archive.info.st_size == size and archive.digest(budget) == archive_sha256)
-                _require(sha256(line).hexdigest() == pin and _read_bytes(files[stem + ".json"]) == line)
-                artifacts[stem + ".bin"] = {"bytes": frame.info.st_size, "sha256": frame.digest(budget)}
-                artifacts[stem + ".evtx"] = {"bytes": size, "sha256": archive_sha256}
-                artifacts[stem + ".json"] = {"bytes": len(line), "sha256": pin}
-                if stem == "before":
-                    current = replace(binding, prelaunch=(destination / "before.json", pin))
+            artifacts = _verified_phase(files, "before", prelaunch_receipt_sha256, binding, budget)
+            second = replace(binding, prelaunch=(destination / "before.json", prelaunch_receipt_sha256))
+            artifacts.update(_verified_phase(files, "trial", trial_receipt_sha256, second, budget))
             result = _session_receipt(common, artifacts, handoff_sha256)
             _require(raw == canonical_json(result) and binding.expected() == expected)
         budget.check()
