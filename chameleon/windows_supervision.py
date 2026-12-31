@@ -23,8 +23,9 @@ from .windows_inspection_journal import InspectionJournal
 from .windows_installer_files import _check_budget
 from .windows_restored_files import _validate_claim
 from .windows_snapshot import _path
-from .windows_supervisor_arguments import SupervisorCommands, intent_digests, provider_arguments
+from .windows_supervisor_arguments import ProviderLayout, SupervisorCommands, intent_digests, provider_layout
 from .windows_supervisor_claim import ControllerClaim
+from .windows_supervisor_files import StorageSample, observe_inherited_storage
 from .windows_supervisor_peers import check_pipe_peers
 from .windows_supervisor_pipe import _Pipes, _decision, _digest, _require
 
@@ -115,21 +116,21 @@ class _Process:
 def _check_commands(
     providers: tuple[_Process, ...], expected: dict[str, str], commands: SupervisorCommands | None,
     plan: dict | None, budget: Budget,
-) -> None:
+) -> ProviderLayout | None:
     """The observer waits for negotiation before an approval can reach this check."""
     qemu, tpm = providers
     first = _read_generation_argv(qemu.directory, qemu.pid, qemu.ticks)
     second = _read_generation_argv(tpm.directory, tpm.pid, tpm.ticks)
-    if commands is None:
-        observed = intent_digests(first, second)
-    else:
+    layout = None
+    if commands is not None:
         _require(plan is not None)
         commands.provider.recheck()
         _recheck_qemu_executable(qemu.directory, commands.provider.qemu.facts, budget)
         _recheck_qemu_executable(tpm.directory, commands.provider.swtpm.facts, budget)
-        observed = provider_arguments(plan, commands.pins, first, second)
-    _require(observed == expected)
+        layout = provider_layout(plan, commands.pins, first, second)
+    _require(intent_digests(first, second) == expected)
     budget.check()
+    return layout
 
 
 def supervise_inspection(
@@ -171,6 +172,18 @@ def supervise_inspection(
             claim = None
             plan = None
             previous = None
+            storage: StorageSample | None = None
+
+            def check_live() -> None:
+                nonlocal storage
+                layout = _check_commands(providers, claim.arguments, commands, plan, budget)
+                if layout is not None:
+                    sample = observe_inherited_storage(
+                        controller, *providers, layout, state=restore, state_identity=claim.state_identity, budget=budget,
+                    )
+                    _require(storage is None or storage == sample)
+                    storage = sample
+
             while True:
                 raw = channel.receive(budget)
                 request = enrollment.request(raw, expected, seen)
@@ -212,7 +225,7 @@ def supervise_inspection(
                 claim.check()
                 if approved:
                     if stage in ("before", "after"):
-                        _check_commands(providers, claim.arguments, commands, plan, budget)
+                        check_live()
                     for item in providers:
                         item.check(proc, parent=controller.pid, exited=final)
                 name = stage + ".json"
@@ -226,7 +239,7 @@ def supervise_inspection(
                 reply = _decision(sha256(raw).hexdigest(), approved, log.digests[name])
                 if approved and not final:
                     if stage in ("before", "after"):
-                        _check_commands(providers, claim.arguments, commands, plan, budget)
+                        check_live()
                     for item in providers:
                         item.check(proc, parent=controller.pid)
                 claim.check()

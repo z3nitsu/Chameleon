@@ -120,7 +120,7 @@ jobs:
           CHAMELEON_TEST_WINDOWS_CHANNELS=1 python -B -m unittest \
             test_qemu_transport_preflight test_windows_inspection_host test_windows_scope_cli \
             test_windows_exec_guard test_windows_guard_probe \
-            test_windows_inspection_storage \
+            test_windows_inspection_storage test_windows_supervisor_files \
             test_windows_supervisor_pipe test_windows_supervision test_windows_supervisor_claim \
             test_windows_supervisor_scope test_windows_supervisor_roles test_windows_supervisor_credentials \
             test_windows_controller_image test_windows_supervisor_peers \

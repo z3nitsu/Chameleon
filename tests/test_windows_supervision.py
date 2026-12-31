@@ -175,7 +175,7 @@ class WindowsSupervisionTests(unittest.TestCase):
             state=str(root / "state"), registry=root / "registry", controller_journal=root / "controller",
             observe=observe, budget=Budget(enrollment.run_id, monotonic() + 12),
         )
-        interrupted = mode in ("after-sync", "journal-change", "alias")
+        interrupted = mode in ("after-sync", "journal-change", "alias", "storage-drift")
         if mode in ("early", "wrong", "retirement-alias") or mode.startswith(("argv-", "leak-")) or interrupted:
             def read_arguments(*args):
                 raw = _read_generation_argv(*args)
@@ -277,6 +277,18 @@ class WindowsSupervisionTests(unittest.TestCase):
 
     def test_reply_withheld_if_supervisor_acquires_a_pipe_alias_after_sync(self):
         self.exercise(True, mode="alias")
+
+    def test_storage_drift_after_the_last_live_record_prevents_acknowledgement(self):
+        with (
+            patch("chameleon.windows_supervision._check_commands", return_value=object()),
+            patch("chameleon.windows_supervision.observe_inherited_storage",
+                  side_effect=[(1,), (1,), (1,), (2,)]) as sample,
+        ):
+            self.exercise(True, mode="storage-drift")
+        self.assertEqual(sample.call_count, 4)
+        for call in sample.call_args_list:
+            info = Path(call.kwargs["state"]).stat()
+            self.assertEqual(call.kwargs["state_identity"], (info.st_dev, info.st_ino))
 
     def test_controller_pipe_alias_allows_cleanup_but_blocks_retirement_publication(self):
         self.exercise(True, mode="retirement-alias")

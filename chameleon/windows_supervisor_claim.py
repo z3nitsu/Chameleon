@@ -44,7 +44,7 @@ def _claim(raw: bytes, enrollment: "SupervisorEnrollment") -> dict:
     return data
 
 
-def _check_active(raw: bytes, claim: dict) -> None:
+def _check_active(raw: bytes, claim: dict) -> tuple[int, int]:
     _require(sha256(raw).hexdigest() == claim["claim_sha256"])
     marker = decode_json_object(raw)
     device, inode = marker["device"], marker["inode"]
@@ -54,6 +54,7 @@ def _check_active(raw: bytes, claim: dict) -> None:
         "vm_uuid": claim["vm_uuid"], "deployment_sha256": claim["deployment_sha256"],
         "snapshot_sha256": claim["snapshot_sha256"], "device": device, "inode": inode,
     }))
+    return device, inode
 
 
 def _recheck(directory: int, name: str, record: tuple[_File, bytes]) -> None:
@@ -89,7 +90,7 @@ class ControllerClaim:
         _require(self.slot[-1].initial.st_dev == self.slot[-2].initial.st_dev)
         self.retired = _retired_name(enrollment.run_id)
         self.active = _read(stack, self.slot[-1], _ACTIVE, self.flags)
-        _check_active(self.active[1], claim)
+        self.state_identity = _check_active(self.active[1], claim)
         self.check()
 
     def pin_intents(self, providers: tuple[tuple[int, int], ...] | None) -> None:

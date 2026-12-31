@@ -37,10 +37,18 @@ def intent_digests(qemu: bytes, swtpm: bytes) -> dict[str, str]:
     return {role: sha256(_arguments(raw)).hexdigest() for role, raw in (("qemu", qemu), ("swtpm", swtpm))}
 
 
-def provider_arguments(plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm: bytes) -> dict[str, str]:
+@dataclass(frozen=True, slots=True)
+class ProviderLayout:
+    """Descriptor numbers from two fully reconstructed, disk-only provider commands."""
+
+    profile: RestoredProfile
+    state_fd: int
+    control_fd: int
+
+
+def provider_layout(plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm: bytes) -> ProviderLayout:
     """Only slot numbers are dynamic. Never open a descriptor or path obtained from these bytes."""
     _require(type(pins) is WindowsProviderPins)
-    digests = intent_digests(qemu, swtpm)
     try:
         monitor, link, code, variables, disk = map(int, _SLOT.findall(_arguments(qemu)))
         state, control = map(int, _SLOT.findall(_arguments(swtpm)))
@@ -54,7 +62,13 @@ def provider_arguments(plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm
             _require(raw == b"".join(word.encode("ascii") + b"\0" for word in (pin[0], *child.arguments)))
     except (KeyError, ValueError, TypeError) as exc:
         raise ContainmentRejected(_ERROR) from exc
-    return digests
+    return ProviderLayout(profile, state, control)
+
+
+def provider_arguments(plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm: bytes) -> dict[str, str]:
+    """Check the complete layout before returning the guard argument digests."""
+    provider_layout(plan, pins, qemu, swtpm)
+    return intent_digests(qemu, swtpm)
 
 
 @dataclass(frozen=True, slots=True)

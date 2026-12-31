@@ -151,3 +151,15 @@ class SupervisedCommandTests(unittest.TestCase):
             image.side_effect = PermissionError
             with self.assertRaises(PermissionError):
                 check(argv, pins)
+
+    def test_validated_layout_keeps_every_slot_in_its_assigned_role(self):
+        slots = (34, 20, 41, 16, 58, 9, 7)
+        argv = commands(self.plan, slots)
+        with (
+            patch("chameleon.windows_supervision._read_generation_argv", side_effect=list(argv.values())),
+            patch("chameleon.windows_supervision._recheck_qemu_executable"),
+        ):
+            layout = _check_commands(self.providers, intent_digests(**argv), self.policy, self.plan, self.budget)
+        profile = layout.profile
+        self.assertEqual((profile.monitor_fd, profile.tpm_fd, profile.code_fd, profile.vars_fd,
+                          profile.disk_fd, layout.control_fd, layout.state_fd), slots)
