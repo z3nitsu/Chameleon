@@ -488,6 +488,16 @@ In channel record order, event 4 must report `Started`, then event 16 must repor
 
 The receipt adds `service_sequence`, `configuration_sequence` and `collector_config_sha256`. Use the two record IDs to inspect the original archive. A truncated log, missing hash or different record order can prevent verification even when the service ran. Preserve the failed source. Replaying an older `sysmon-v1` context checks interruptions only. Neither policy verifies the running binary, proves complete delivery or upgrades partial coverage.
 
+#### Bind a trial to a prelaunch archive
+
+Two exports of the same growing log can have different digests and include the same application starts. For a single-launch trial, save the Sysmon archive before launching the reviewed application. Run [process lookup](#find-process-starts-for-a-reviewed-application) on that archive with `--report-final-profile`, the planned configuration digest and the same collector and registry options you will use after the trial. Require `profile_at_end.status` to be `matching`, an empty `candidates` list and zero `starts_without_sha256`. Keep the archive, its digest and the lookup receipt independently of the guest.
+
+In the original post-trial EVTX context, add a `prelaunch` object containing exactly the earlier lookup's `source_records` and `rendered_xml_sha256`. Use the count of returned records, which can differ from the last channel record number. Use the digest of the rendered XML here. Keep the binary post-trial archive digest in `trace_sha256`. Pin the updated context.
+
+With `sysmon-v2` or `sysmon-v3`, selection reproduces the earlier rendering through that many complete records and checks the recorded profile at that boundary. The only start with the reviewed digest must follow it. A start without SHA-256 anywhere in the query or a collector change or error after the boundary fails the check, even after process exit. An unrelated start with a different digest is allowed. Use the same check for every archive in a study.
+
+Compare `selection.collector_window.prelaunch` with your independent receipt. The sealed process projection omits these source fields. Recheck the original archives during review. A log rollover or rendering change can prevent reproduction. Preserve both sources if that happens. A matching prefix cannot establish the time of capture, an independent restore or complete delivery.
+
 #### Check an initial Sysmon installation
 
 Sysmon can log the configuration before its first service start. To accept that ordering, add `--accept-initial-collector-pair` alongside `--require-collector-profile` when creating the study plan. Keep the version 3 plan and its new lab binding. Use `"collector_window": "sysmon-v3"` and the same independent `collector_config_sha256` in every original archive context. Earlier plans cannot opt in during import or review.

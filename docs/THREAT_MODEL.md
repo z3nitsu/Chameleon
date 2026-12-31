@@ -90,6 +90,8 @@ The [Windows fixture review](EVIDENCE.md#review-a-windows-observation-trial) che
 
 [Process lookup](EVIDENCE.md#find-process-starts-for-a-reviewed-application) returns only matching lifetimes and summary counts. Keep these identifiers, times and record numbers private. A matching file hash may occur in multiple runs. The lookup cannot decide which launch belongs to a study or infer a registry view. It neither allocates evidence nor reads a path supplied by the log.
 
+The [prelaunch archive check](EVIDENCE.md#bind-a-trial-to-a-prelaunch-archive) depends on an independently retained lookup from before the trial. A party controlling both exports or supplying a replacement pin could present a consistent earlier history. Verify the pin outside the guest. Even a matching prefix and a single recorded start leave the restore, process origin and collection completeness unverified.
+
 [Process selection](EVIDENCE.md#select-one-process-from-a-mixed-sysmon-export) limits which XML elements enter the bundle. It preserves complete elements, including any references to other processes and sensitive fields inside them. The selection receipt binds the input and output digests only when retained independently. Treat the original export and context as private evidence. The selector never queries a live log or follows paths in event data.
 
 [Source verification](EVIDENCE.md#reproduce-a-windows-selection) requires independently retained pins for the manifest and original context. A saved archive also requires the original rendered XML digest. Recomputing pins from replacement files could hide changes to excluded records even when every retained element matches. The verifier checks the supplied originals without adding them to the bundle.

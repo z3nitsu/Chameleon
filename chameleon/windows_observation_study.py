@@ -105,9 +105,9 @@ def review_study(
                     raise EvidenceError("Windows archive review requires a pinned study plan")
                 window = trial.selection["collector_window"]
                 check_collector_policy(plan, window["policy"], window.get("collector_config_sha256"))
-                collector_policies.add(window["policy"])
+                collector_policies.add((window["policy"], "prelaunch" in window))
                 if len(collector_policies) != 1:
-                    raise EvidenceError("Use the same Sysmon collector window policy for every trial")
+                    raise EvidenceError("Use the same Sysmon collector window policy and prelaunch checks for every trial")
                 archive_queries.add(trial.selection["policy"])
                 if len(archive_queries) != 1:
                     raise EvidenceError("Use the same Sysmon archive query for every trial")

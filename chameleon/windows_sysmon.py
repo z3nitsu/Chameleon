@@ -300,6 +300,24 @@ class _RecordedProfile:
                 self.status = "matching" if digest == "sha256=" + pin else "different-configuration"
 
 
+@dataclass(frozen=True, slots=True)
+class Prelaunch:
+    """Independently retained lookup fields for the same saved query before launch."""
+
+    source_records: int
+    rendered_xml_sha256: str
+
+    @classmethod
+    def from_mapping(cls, value: object) -> "Prelaunch":
+        if (
+            type(value) is not dict or value.keys() != {"source_records", "rendered_xml_sha256"}
+            or type(value["source_records"]) is not int or not 2 <= value["source_records"] < MAX_WINDOWS_TRACE_EVENTS
+            or type(value["rendered_xml_sha256"]) is not str or not _SHA256.fullmatch(value["rendered_xml_sha256"])
+        ):
+            raise EvidenceError("Invalid Sysmon prelaunch record count or rendering digest")
+        return cls(**value)
+
+
 @dataclass(slots=True)
 class CollectorWindow:
     """Record boundaries use channel sequence numbers, independent of the guest clock."""
@@ -309,12 +327,28 @@ class CollectorWindow:
     outside_records: int = 0
     collector_config_sha256: str | None = None
     accept_initial_pair: bool = False
+    prelaunch: Prelaunch | None = None
+    _matched_prefix: bool = field(default=False, init=False)
     profile: _RecordedProfile = field(default_factory=_RecordedProfile, init=False)
 
     def __post_init__(self) -> None:
         validate_profile_options(self.collector_config_sha256, True, self.accept_initial_pair)
+        if self.prelaunch is not None and self.collector_config_sha256 is None:
+            raise EvidenceError("A Sysmon prelaunch check requires a pinned configuration")
+
+    def check_prefix(self, raw: bytes, count: int, end: int) -> None:
+        if self.prelaunch is None or count != self.prelaunch.source_records:
+            return
+        # Each native record starts at '<Event'. Include any trailing whitespace from the previous handle.
+        digest = sha256(memoryview(raw)[:end])
+        digest.update(b"</Events>")
+        if digest.hexdigest() != self.prelaunch.rendered_xml_sha256 or self.profile.status != "matching":
+            raise EvidenceError("The archive does not reproduce the matching Sysmon prelaunch profile and records")
+        self._matched_prefix = True
 
     def observe(self, kind: int, sequence: int, fields: dict[str, str]) -> None:
+        if self._matched_prefix:
+            raise EvidenceError("Sysmon collector change or error after the prelaunch check")
         if self.start_sequence is not None and self.exit_sequence is None:
             raise EvidenceError(f"Sysmon collector change or error during the selected process at record {sequence}")
         self.outside_records += 1
@@ -322,6 +356,8 @@ class CollectorWindow:
             self.profile.observe(kind, sequence, fields, self.collector_config_sha256, self.accept_initial_pair)
 
     def start(self, sequence: int) -> None:
+        if self.prelaunch is not None and not self._matched_prefix:
+            raise EvidenceError("Selected Sysmon start must follow the verified prelaunch records")
         if self.collector_config_sha256 is not None and self.profile.status != "matching":
             raise EvidenceError("Missing Sysmon service start and matching configuration before the selected process")
         self.start_sequence = sequence
@@ -336,6 +372,8 @@ class CollectorWindow:
                           collector_config_sha256=self.collector_config_sha256,
                           service_sequence=self.profile.service_sequence,
                           configuration_sequence=self.profile.configuration_sequence)
+        if self.prelaunch is not None:
+            result["prelaunch"] = asdict(self.prelaunch)
         return result
 
 
@@ -345,6 +383,7 @@ def select_process(
     """Keep the exact selected elements and their coordinates in the pinned source."""
     if window is not None and window != CollectorWindow(
         collector_config_sha256=window.collector_config_sha256, accept_initial_pair=window.accept_initial_pair,
+        prelaunch=window.prelaunch,
     ):
         raise EvidenceError("Use a new collector window for each Windows selection")
     events, total = _parse(raw, context, mixed=True, window=window)
@@ -408,18 +447,19 @@ class _Record:
 
 def _walk(
     raw: bytes, computer: str, trace_sha256: str, visit: Callable[[_Record], None],
-    *, collector: _CollectorVisitor | None = None,
+    *, collector: _CollectorVisitor | None = None, before_record: Callable[[bytes, int, int], None] | None = None,
 ) -> int:
     """Apply bounds, provider and record ordering checks to every input record."""
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_WINDOWS_TRACE_BYTES:
         raise EvidenceError("Invalid Sysmon selection size")
     if sha256(raw).hexdigest() != trace_sha256:
         raise EvidenceError("Windows trace does not match the expected SHA-256")
-    return _walk_xml(raw, computer, visit, collector=collector)
+    return _walk_xml(raw, computer, visit, collector=collector, before_record=before_record)
 
 
 def _walk_xml(
     raw: bytes, computer: str, visit: Callable[[_Record], None], *, collector: _CollectorVisitor | None = None,
+    before_record: Callable[[bytes, int, int], None] | None = None,
 ) -> int:
     # No declarations, entity definitions, processing instructions or alternate encodings.
     if any(token in raw for token in (b"\0", b"<!", b"<?")):
@@ -443,6 +483,8 @@ def _walk_xml(
             if tag != "Event" or attributes != {"xmlns": _NAMESPACE} or records >= MAX_WINDOWS_TRACE_EVENTS:
                 raise ValueError
             offset = parser.CurrentByteIndex
+            if before_record is not None:
+                before_record(raw, records, offset)
             elements = 0
             builder = TreeBuilder()
         elif any(key == "xmlns" or ":" in key for key in attributes):
@@ -522,6 +564,10 @@ def _parse(
             # Only explicit selection can discard records. PIDs may be reused.
             if not mixed:
                 raise ValueError
+            if kind == 1 and window is not None and window.prelaunch is not None:
+                other = _recorded_sha256(fields.get("Hashes", ""))
+                if other is None or other == context["application_sha256"]:
+                    raise EvidenceError("Ambiguous application start in the Sysmon prelaunch or trial records")
             return
         if not events:
             if kind != 1:
@@ -551,7 +597,8 @@ def _parse(
             elif kind == 5:
                 window.exit_sequence = sequence
 
-    records = _walk(raw, computer, context["trace_sha256"], collect, collector=window.observe if window else None)
+    records = _walk(raw, computer, context["trace_sha256"], collect, collector=window.observe if window else None,
+                    before_record=window.check_prefix if window and window.prelaunch else None)
     if not events or views or value_names:
         raise EvidenceError("Empty Sysmon selection or unused registry metadata")
     return tuple(events), records

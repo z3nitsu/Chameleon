@@ -17,7 +17,9 @@ from .evidence_manifest import (
     EvidenceError, EvidenceManifest, ImportStatus, RunMetadata, _SHA256, _utc, canonical_json,
 )
 from .local_input import local_evidence_root, read_local_input
-from .windows_sysmon import COLLECTOR_POLICY, INITIAL_PAIR_POLICY, PROFILE_POLICY, CollectorWindow, validate_collector_pin
+from .windows_sysmon import (
+    COLLECTOR_POLICY, INITIAL_PAIR_POLICY, PROFILE_POLICY, CollectorWindow, Prelaunch, validate_collector_pin,
+)
 from .windows_trace import (
     EVTX_POLICY, EVTX_VALUE_POLICY, MAX_TRACE_BYTES, parse_windows_trace, read_windows_invocation, selected_record,
 )
@@ -79,6 +81,9 @@ def _context(
             if data["collector_window"] in (PROFILE_POLICY, INITIAL_PAIR_POLICY):
                 validate_collector_pin(data.get("collector_config_sha256"))
                 fields = fields - {"collector_config_sha256"}
+                if "prelaunch" in fields:
+                    Prelaunch.from_mapping(data["prelaunch"])
+                    fields = fields - {"prelaunch"}
         if type(version) is not int or not (
             not archive and version == 1 and data.keys() == _CONTEXT_FIELDS
             or version == 2 and fields in (_SYSMON_FIELDS, _SYSMON_FIELDS | {"registry_value_names"})
@@ -261,8 +266,11 @@ def _selection(data: dict, trace: bytes, context_sha256: str) -> ProcessSelectio
     window = None
     policy = xml_context.pop("collector_window", None)
     if policy is not None:
-        window = CollectorWindow(collector_config_sha256=xml_context.pop("collector_config_sha256", None),
-                                 accept_initial_pair=policy == INITIAL_PAIR_POLICY)
+        window = CollectorWindow(
+            collector_config_sha256=xml_context.pop("collector_config_sha256", None),
+            accept_initial_pair=policy == INITIAL_PAIR_POLICY,
+            prelaunch=Prelaunch.from_mapping(xml_context.pop("prelaunch")) if "prelaunch" in xml_context else None,
+        )
     selected, ranges, total = select_process(trace, xml_context, window=window)
     derived = canonical_json(xml_context | {"trace_sha256": sha256(selected).hexdigest()})
     return ProcessSelection(

@@ -23,7 +23,8 @@ from test_windows_trace import line
 
 
 class WindowsStudyArchiveTests(unittest.TestCase):
-    def prepare(self, *, missing_exit=False, profile=False, require_profile=False, initial=False, extended=()):
+    def prepare(self, *, missing_exit=False, profile=False, require_profile=False, initial=False, extended=(),
+                prelaunch=False):
         root = self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-study-"))).resolve()
         receipt = study_receipt(require_collector_profile=require_profile, accept_initial_pair=initial)
         plan = root / "private-plan.json"
@@ -48,16 +49,16 @@ class WindowsStudyArchiveTests(unittest.TestCase):
             archive.write_bytes(b"private-archive-" + run.encode())
             data = json.loads(raw) | dict(source_format="sysmon-evtx", trace_sha256=digest(archive.read_bytes()),
                                           collector_window="sysmon-v1")
-            if run == FIRST:
+            if run == FIRST and not prelaunch:
                 trace = controls
-            if run == SECOND:
+            if run == SECOND and not prelaunch:
                 data["registry_views"] = {"14": "64-bit"}
                 trace = controls.replace(b"</Events>", collector_event(4, 20) + b"</Events>")
             if run in extended:
                 data["registry_value_names"] = {}
             if run == CHANGE:
                 self.signal = collector_event(255, 10).replace(b"LAB.example", data["computer"].encode())
-                if not missing_exit:
+                if not missing_exit and not prelaunch:
                     trace = trace.replace(b"</Events>", self.signal + b"</Events>")
             if profile or require_profile:
                 pin = receipt["plan"]["inputs"]["collector_config_sha256"]
@@ -69,6 +70,10 @@ class WindowsStudyArchiveTests(unittest.TestCase):
                 prefix = collector_event(4, 1) + configuration(2, "SHA256=" + pin)
                 prefix = prefix.replace(b"LAB.example", data["computer"].encode())
                 trace = trace.replace(b"<Events>", b"<Events>" + prefix)
+                if prelaunch:
+                    trace = trace.replace(b"\r\n", b"")
+                    data["prelaunch"] = {"source_records": 2,
+                                         "rendered_xml_sha256": digest(b"<Events>" + prefix + b"</Events>")}
             self.xml[archive] = trace
             context.write_bytes(line(data))
             pin = digest(context.read_bytes())
@@ -135,6 +140,25 @@ class WindowsStudyArchiveTests(unittest.TestCase):
         self.assertEqual(result["archive_selections"], self.selections)
         self.assertEqual({row["policy"] for row in self.selections.values()}, {"sysmon-saved-evtx-values"})
         self.assertTrue(all(call.kwargs["include_registry_values"] for call in self.render.call_args_list))
+
+    def test_review_rechecks_each_prelaunch_prefix_and_refuses_mixed_checks(self):
+        self.prepare(require_profile=True, prelaunch=True)
+        result = self.review(*self.rows.values(), success=True)
+        self.assertEqual(result["archive_selections"], self.selections)
+        self.assertEqual(result["evidence_status"], "partial")
+        self.assertFalse(result["execution_allowed"])
+        row = self.rows[SECOND]
+        context = Path(row[2])
+        data = json.loads(context.read_bytes())
+        self.assertEqual(self.selections[SECOND]["collector_window"]["prelaunch"], data["prelaunch"])
+        data["prelaunch"]["rendered_xml_sha256"] = "ab" * 32
+        context.write_bytes(line(data))
+        row[3] = digest(context.read_bytes())
+        self.assertIn("prelaunch", self.review(*self.rows.values())["error"])
+        del data["prelaunch"]
+        context.write_bytes(line(data))
+        row[3] = digest(context.read_bytes())
+        self.assertIn("same Sysmon", self.review(*self.rows.values())["error"])
 
     def test_mixed_archive_queries_fail_across_cohorts_and_between_controls(self):
         for version, extended in ((1, (CHANGE,)), (2, (FIRST, SECOND)), (3, (SECOND,))):
