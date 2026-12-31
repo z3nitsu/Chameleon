@@ -77,6 +77,10 @@ class ControllerClaim:
         _require(stat.S_IMODE(root.initial.st_mode) == 0o700)
         item, raw = _read(stack, root, "claim.json", self.flags)
         claim = _claim(raw, enrollment)
+        self.deployment_sha256 = claim["deployment_sha256"]
+        self.vm_uuid = claim["vm_uuid"]
+        self.provider_sha256 = claim["provider_sha256"]
+        self.arguments: dict[str, str] = {}
         self.files = {"claim.json": (item, raw)}
         self.slot = boot._directory_chain(str(registry / claim["vm_uuid"]), os.geteuid(), dirs, stack)
         _require(len(self.slot) >= 3)
@@ -108,6 +112,7 @@ class ControllerClaim:
         if providers is not None:
             # The journal publishes swtpm first. Live requests carry QEMU first.
             _require(len(providers) == 2 and tuple((g.pid, g.ticks) for g in reversed(guards)) == providers)
+            self.arguments = {"qemu": guards[1].arguments, "swtpm": guards[0].arguments}
 
     def check(self) -> None:
         slot, root = self.slot[-1].fd, self.journal[-1].fd

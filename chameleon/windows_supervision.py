@@ -16,12 +16,14 @@ from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, RecoveryRequired
 from .evidence_manifest import canonical_json
 from .host_link_identity import _boot_id, _open_directory, _read_entry, _require_procfs
+from .qemu_executable import _recheck_qemu_executable
 from .qemu_runtime import _MAX_STAT, _start_ticks
-from .qemu_stream_attachment import _require_process_anchor
+from .qemu_stream_attachment import _read_generation_argv, _require_process_anchor
 from .windows_inspection_journal import InspectionJournal
 from .windows_installer_files import _check_budget
 from .windows_restored_files import _validate_claim
 from .windows_snapshot import _path
+from .windows_supervisor_arguments import SupervisorCommands, intent_digests, provider_arguments
 from .windows_supervisor_claim import ControllerClaim
 from .windows_supervisor_pipe import _Pipes, _decision, _digest, _require
 
@@ -109,9 +111,29 @@ class _Process:
         _require(not poll.poll(0))
 
 
+def _check_commands(
+    providers: tuple[_Process, ...], expected: dict[str, str], commands: SupervisorCommands | None,
+    plan: dict | None, budget: Budget,
+) -> None:
+    """The observer waits for negotiation before an approval can reach this check."""
+    qemu, tpm = providers
+    first = _read_generation_argv(qemu.directory, qemu.pid, qemu.ticks)
+    second = _read_generation_argv(tpm.directory, tpm.pid, tpm.ticks)
+    if commands is None:
+        observed = intent_digests(first, second)
+    else:
+        _require(plan is not None)
+        commands.provider.recheck()
+        _recheck_qemu_executable(qemu.directory, commands.provider.qemu.facts, budget)
+        _recheck_qemu_executable(tpm.directory, commands.provider.swtpm.facts, budget)
+        observed = provider_arguments(plan, commands.pins, first, second)
+    _require(observed == expected)
+    budget.check()
+
+
 def supervise_inspection(
     *, requests: int, replies: int, enrollment: SupervisorEnrollment, journal: Path, state: str, registry: Path,
-    controller_journal: Path, observe: Observer, budget: Budget,
+    controller_journal: Path, observe: Observer, budget: Budget, commands: SupervisorCommands | None = None,
 ) -> dict[str, str]:
     """Return digests of sent decisions, including refusals. Never start or signal a process.
 
@@ -119,6 +141,7 @@ def supervise_inspection(
     cleanup path. Its observer returns a Boolean and a retained evidence digest.
     """
     _require(type(enrollment) is SupervisorEnrollment and callable(observe))
+    _require(commands is None or type(commands) is SupervisorCommands)
     _check_budget(budget)
     _require(budget.run_id == enrollment.run_id and os.getpid() != enrollment.controller_pid)
     location, controller_log = _path(str(journal)), _path(str(controller_journal))
@@ -142,6 +165,7 @@ def supervise_inspection(
             decisions: dict[str, str] = {}
             providers: tuple[_Process, ...] = ()
             claim = None
+            plan = None
             previous = None
             while True:
                 raw = channel.receive(budget)
@@ -151,6 +175,8 @@ def supervise_inspection(
                 qemu, tpm = request["qemu_pid"], request["swtpm_pid"]
                 if stage == "preflight":
                     claim = ControllerClaim(stack, controller_log, slots, enrollment)
+                    if commands is not None:
+                        plan = commands.load(claim.deployment_sha256, claim.vm_uuid, claim.provider_sha256)
                 _require(claim is not None)
                 if stage == "before":
                     providers = tuple(_Process.hold(stack, proc, pid) for pid in (qemu, tpm))
@@ -176,6 +202,8 @@ def supervise_inspection(
                     claim.pin_intents(None)
                 claim.check()
                 if approved:
+                    if stage in ("before", "after"):
+                        _check_commands(providers, claim.arguments, commands, plan, budget)
                     for item in providers:
                         item.check(proc, parent=controller.pid, exited=final)
                 name = stage + ".json"
@@ -190,6 +218,8 @@ def supervise_inspection(
                 claim.check()
                 controller.check(proc)
                 if approved and not final:
+                    if stage in ("before", "after"):
+                        _check_commands(providers, claim.arguments, commands, plan, budget)
                     for item in providers:
                         item.check(proc, parent=controller.pid)
                 channel.send(reply, budget)

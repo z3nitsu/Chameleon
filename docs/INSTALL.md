@@ -526,9 +526,12 @@ For process checks, [`open_supervisor_roles`](../chameleon/windows_supervisor_ro
 Use a single-threaded controller with no new privileges, no tracer, no effective, permitted, ambient or inheritable capabilities and the unfiltered recovery scope. The two providers require seccomp filtering and their own enforcing profiles. The observer keeps their original task directories open between live observations and checks both mapped executables against the pinned files. Confirm negotiation before sampling provider roles.
 
 ```python
+from chameleon.windows_supervisor_arguments import SupervisorCommands
 from chameleon.windows_supervisor_roles import open_supervisor_roles
 
 with open_supervisor_roles(enrollment, policy, provider_pins, budget) as roles:
+    commands = SupervisorCommands(deployment_path, deployment_sha256, roles.provider)
+
     def observe(stage, qemu_pid, swtpm_pid, phase_budget):
         if stage == "before":
             require_negotiated_channels(qemu_pid, swtpm_pid, phase_budget)
@@ -536,9 +539,11 @@ with open_supervisor_roles(enrollment, policy, provider_pins, budget) as roles:
         return check_and_retain_site_evidence(stage, qemu_pid, swtpm_pid, sample, phase_budget)
 
     sent = supervise_inspection(
-        enrollment=enrollment, observe=observe, budget=budget, **supervisor_inputs,
+        enrollment=enrollment, observe=observe, commands=commands, budget=budget, **supervisor_inputs,
     )
 ```
+
+Use the same independently pinned deployment receipt as the launcher. [`SupervisorCommands`](../chameleon/windows_supervisor_arguments.py) matches the deployment, machine UUID and provider inventory to the claim at preflight. For each approved live observation it reconstructs both argument vectors using only the seven variable descriptor numbers from the observed commands. It requires exact executable paths, the paused disk-only machine, disabled networking, locked TPM state and distinct slots. The supervisor checks the mapped images and command bytes before recording approval and again before replying. Verify the objects behind those slots separately. The low-level exchange without `commands` compares the argument digests to the two guard records only and cannot verify the deployment's command policy.
 
 The deployment supplies `require_negotiated_channels`, `check_and_retain_site_evidence` and the pipe, journal, registry and state arguments in `supervisor_inputs`. Keep samples private. They include thread IDs and start ticks for each role. The `workload` field carries both roster reads, memory limit reads, counters and observer namespace identities. The observer checks a controller-only leaf at preflight and retirement, and the controller plus the same two providers at both live checks. It rejects an unlimited leaf, extra processes, descendants, counter rollback and any new local memory event. A failed sample requires independent reconciliation. Keep emergency cleanup available even when sampling fails.
 

@@ -18,6 +18,7 @@ from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import read_host_boot_id
 from chameleon.qemu_runtime import _start_ticks
+from chameleon.qemu_stream_attachment import _read_generation_argv
 from chameleon.windows_supervision import SupervisorEnrollment, supervise_inspection
 from test_windows_deployment import VM_UUID
 
@@ -45,12 +46,19 @@ def _claims(root, run_id):
     return claim, record
 
 
-def _intent(root, plan, role, pid, *, mismatch=False):
+def _child_arguments(role):
+    return ["-I", "-c", "import select; select.select([0], [], [], 15)", role]
+
+
+def _intent(root, plan, role, pid, *, mismatch=False, different_args=False):
     ticks = _start_ticks(Path(f"/proc/{pid}/stat").read_bytes(), pid)
+    arguments = b"".join(word.encode("ascii") + b"\0" for word in _child_arguments(role))
+    if different_args:
+        arguments += b"unexpected\0"
     _write(root / "controller" / f"{role}.json", {
         "schema_version": 1, "kind": "windows-guard-intent", "role": role, "run_id": plan.run_id,
         "claim_sha256": plan.claim_sha256, "boot_id": read_host_boot_id(), "pid": pid,
-        "start_ticks": ticks + int(mismatch), "arguments_sha256": sha256(role.encode()).hexdigest(),
+        "start_ticks": ticks + int(mismatch), "arguments_sha256": sha256(arguments).hexdigest(),
     })
 
 
@@ -77,13 +85,14 @@ def _controller():
                 pids = {}
                 for role in ("swtpm", "qemu"):
                     child = subprocess.Popen(
-                        [sys.executable, "-I", "-c", "import select; select.select([0], [], [], 15)"],
+                        [sys.executable, *_child_arguments(role)],
                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     )
                     stack.callback(child.wait, timeout=10)
                     stack.callback(child.stdin.close)
                     pids[role] = child.pid
-                    _intent(root, plan, role, child.pid, mismatch=mode == "wrong" and role == "qemu")
+                    _intent(root, plan, role, child.pid, mismatch=mode == "wrong" and role == "qemu",
+                            different_args=mode == "argv-" + role)
                     if mode == "partial":
                         break
                 try:
@@ -153,20 +162,28 @@ class WindowsSupervisionTests(unittest.TestCase):
             state=str(root / "state"), registry=root / "registry", controller_journal=root / "controller",
             observe=observe, budget=Budget(enrollment.run_id, monotonic() + 12),
         )
-        if mode in ("early", "wrong"):
+        if mode in ("early", "wrong", "argv-qemu", "argv-swtpm", "after-sync"):
+            def read_arguments(*args):
+                raw = _read_generation_argv(*args)
+                if mode == "after-sync" and (journal / "after.json").is_file():
+                    return raw + b"unexpected\0"
+                return raw
+
+            self.enterContext(patch("chameleon.windows_supervision._read_generation_argv", read_arguments))
             with self.assertRaises(RecoveryRequired) as caught:
                 supervise_inspection(**arguments)
             expected = ["preflight"]
-            if mode == "early":
-                self.assertIsInstance(caught.exception.__cause__, ContainmentRejected)
+            self.assertIsInstance(caught.exception.__cause__, ContainmentRejected)
+            if mode in ("early", "after-sync"):
                 expected.extend(["before", "after"])
-            self.assertEqual(list(observations), expected + (["retired"] if mode == "early" else []))
+            extra = ["before"] if mode.startswith("argv-") else ["retired"] if mode == "early" else []
+            self.assertEqual(list(observations), expected + extra)
             self.assertEqual({p.name for p in journal.iterdir()}, {f"{s}.json" for s in expected})
             # Close the response end so the controller unwinds both children.
             response.close()
             output, _ = controller.communicate(timeout=6)
             self.assertEqual(controller.returncode, 23)
-            self.assertEqual(list(json.loads(output)), expected)
+            self.assertEqual(list(json.loads(output)), expected[:-1] if mode == "after-sync" else expected)
             return
         decisions = supervise_inspection(**arguments)
         output, _ = controller.communicate(timeout=10)
@@ -216,6 +233,14 @@ class WindowsSupervisionTests(unittest.TestCase):
 
     def test_wrong_guard_generation_blocks_the_first_live_observation(self):
         self.exercise(True, mode="wrong")
+
+    def test_either_mismatched_argument_digest_prevents_the_first_live_approval(self):
+        for role in ("qemu", "swtpm"):
+            with self.subTest(role=role):
+                self.exercise(True, mode="argv-" + role)
+
+    def test_changed_arguments_after_the_second_live_record_block_the_reply(self):
+        self.exercise(True, mode="after-sync")
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
@@ -331,7 +356,8 @@ class SupervisorFailureTests(unittest.TestCase):
 
         pids = {}
         for role in ("swtpm", "qemu"):
-            sibling = subprocess.Popen(self.controller.args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+            sibling = subprocess.Popen([sys.executable, *_child_arguments(role)],
+                                       stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
             self.addCleanup(sibling.wait, timeout=4)
             self.addCleanup(sibling.stdin.close)
             pids[role] = sibling.pid

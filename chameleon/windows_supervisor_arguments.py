@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Reconstruct both paused provider commands from an independently verified deployment."""
+
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+import re
+
+from .controller import ContainmentRejected
+from .qemu_runtime import _MAX_ARGV
+from .windows_deployment import read_deployment
+from .windows_installer import RestoredProfile
+from .windows_paused_inspection import _inspection_children
+from .windows_provider import PinnedWindowsProvider, WindowsProviderPins
+
+
+_SLOT = re.compile(rb"(?:,fd=|,clientfd=|=/proc/self/fd/)([1-9][0-9]{0,9})(?=[,\x00])")
+_ERROR = "The paused Windows provider commands differ from the approved deployment"
+
+
+def _require(ok: bool) -> None:
+    if not ok:
+        raise ContainmentRejected(_ERROR)
+
+
+def _arguments(raw: bytes) -> bytes:
+    _require(type(raw) is bytes and 0 < len(raw) <= _MAX_ARGV)
+    executable, _, arguments = raw.partition(b"\0")
+    _require(bool(executable) and arguments.endswith(b"\0") and not arguments.startswith(b"\0")
+             and b"\0\0" not in arguments)
+    return arguments
+
+
+def intent_digests(qemu: bytes, swtpm: bytes) -> dict[str, str]:
+    """Match the guard record format, which excludes the separately enrolled executable path."""
+    return {role: sha256(_arguments(raw)).hexdigest() for role, raw in (("qemu", qemu), ("swtpm", swtpm))}
+
+
+def provider_arguments(plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm: bytes) -> dict[str, str]:
+    """Only slot numbers are dynamic. Never open a descriptor or path obtained from these bytes."""
+    _require(type(pins) is WindowsProviderPins)
+    digests = intent_digests(qemu, swtpm)
+    try:
+        monitor, link, code, variables, disk = map(int, _SLOT.findall(_arguments(qemu)))
+        state, control = map(int, _SLOT.findall(_arguments(swtpm)))
+        slots = monitor, link, code, variables, disk, state, control
+        _require(all(3 <= number < 2**31 for number in slots) and len(set(slots)) == len(slots))
+        profile = RestoredProfile._from_plan(
+            plan, monitor_fd=monitor, tpm_fd=link, code_fd=code, vars_fd=variables, disk_fd=disk,
+        )
+        children = _inspection_children(profile, state, control, None)
+        for child, pin, raw in zip(children, (pins.qemu, pins.swtpm), (qemu, swtpm), strict=True):
+            _require(raw == b"".join(word.encode("ascii") + b"\0" for word in (pin[0], *child.arguments)))
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ContainmentRejected(_ERROR) from exc
+    return digests
+
+
+@dataclass(frozen=True, slots=True)
+class SupervisorCommands:
+    """Independent startup inputs for the Linux process observer."""
+
+    deployment: Path
+    deployment_sha256: str
+    provider: PinnedWindowsProvider
+
+    def load(self, deployment_sha256: str, vm_uuid: str, provider_sha256: str) -> dict:
+        _require(type(self.provider) is PinnedWindowsProvider and deployment_sha256 == self.deployment_sha256)
+        self.provider.recheck()
+        _require(self.provider.provider_sha256 == provider_sha256)
+        plan = read_deployment(self.deployment, self.deployment_sha256)["deployment"]
+        _require(plan["vm_uuid"] == vm_uuid)
+        return plan
+
+    @property
+    def pins(self) -> WindowsProviderPins:
+        q, t = self.provider.qemu.facts, self.provider.swtpm.facts
+        return WindowsProviderPins((q.path, q.sha256), (t.path, t.sha256))
