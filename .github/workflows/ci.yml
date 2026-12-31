@@ -134,7 +134,7 @@ jobs:
             test_windows_supervisor_scope test_windows_supervisor_roles test_windows_supervisor_credentials \
             test_windows_controller_image test_windows_supervisor_peers test_windows_supervisor_sockets \
             test_windows_supervisor_arguments test_windows_supervisor_retention test_windows_supervised_evidence \
-            test_windows_supervised_cli test_windows_export_receiver test_windows_export_session \
+            test_windows_supervised_cli test_windows_export_receiver test_windows_export_session test_windows_export_writer \
             test_windows_channel_binding.WindowsChannelBindingTests.test_storage_recheck_without_peer_diagnostics \
             test_windows_provider.WindowsProviderTests.test_second_open_of_the_same_inode_is_not_the_inherited_description \
             test_windows_provider.WindowsProviderTests.test_supervised_children_reject_same_inode_reopens_after_release

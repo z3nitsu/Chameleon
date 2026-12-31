@@ -745,6 +745,26 @@ The receiver writes `frame.bin` before decoding the receipt. After EOF it reads 
 
 Preserve the directory on every error. A failed or interrupted transfer can leave a bounded prefix and partially extracted files. If the final publication is uncertain, the receiver raises `RecoveryRequired`. Quarantine the directory and reconcile the retained bytes with the independently recorded sender and controller outcomes. File presence alone cannot confirm publication. Never reuse a nonempty destination.
 
+#### Check a provider writer before receiving Windows evidence
+
+On unprivileged x86-64 Linux, [handoff_export_writer](../chameleon/windows_export_writer.py) checks the output pipe shared with a direct child of the calling thread. Run it while the provider is quiet, before starting receiver threads. Keep both descriptor tables stable. The launcher must independently verify the provider image, start ticks, paused state, device assignment and isolation. The existing paused inspection profile has no export device.
+
+Use an anonymous pipe created with `os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)`. Set `O_APPEND` on the write end while preserving `O_NONBLOCK`. Wrap that end in an owning, unbuffered binary file with `os.fdopen(write_fd, "wb", buffering=0)`. Supply only that end to the provider. The supported descriptor layout requires two non-inheritable write-only duplicates in the provider, above standard I/O. The original slot number can change.
+
+```python
+from chameleon.windows_export_writer import handoff_export_writer
+
+handoff = handoff_export_writer(
+    reader=read_fd, writer=writer, provider_pid=provider.pid,
+    provider_start_ticks=approved_start_ticks, budget=trial_budget,
+    operator_authorized=operator_authorized,
+)
+```
+
+The check compares the open file descriptions before closing the launcher's writer. It repeats the pipe, task and slot checks after closure. It never reads stream bytes, launches a process or signals the child. On any error stop the trial, close the launcher writer if still open and preserve the reader for bounded evidence recovery. The caller owns the reader throughout.
+
+Pass the returned object directly as `reader=handoff` to the [two-phase receiver](#retain-both-exports-on-one-open-pipe) to check the experiment ID and held pipe identity before the first read. A bare descriptor has no handoff binding. Keep the observation private. It cannot establish continuous custody, identify the guest application or authorize execution.
+
 #### Retain both exports on one open pipe
 
 When one provider owns the writer for the lifetime of the guest, use [receive_guest_session](../chameleon/windows_export_session.py) on a dedicated receiver thread. Use the same Linux descriptor controls as for a [single export](#retain-a-guest-export-on-linux), a fresh directory with space for both recordings and extractions (about 258 MiB plus overhead), and an initial binding with `prelaunch=None`. Keep the writer open between the two exports. No other console traffic is allowed.
