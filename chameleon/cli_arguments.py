@@ -224,6 +224,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         ("check-guest-account", "Check the calling Windows token against a prepared observation trial"),
         ("verify-guest-preflight", "Reproduce both guest checks offline against the prepared trial and saved EVTX"),
         ("export-guest-prelaunch", "Save and compare a new Sysmon archive in the authorized Windows guest"),
+        ("export-guest-trial", "Save the guest trial archive and verify the recorded invocation and collector window"),
         ("compare-guest-prelaunch", "Compare a prepared trial's saved EVTX with the local guest Sysmon channel"),
         ("compare-guest-capture", "Compare a trial's saved process selection with the local guest Sysmon channel"),
     ):
@@ -234,11 +235,14 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             trial.add_argument("--trial-sha256", action=_Once, required=True, help="Independent preparation digest")
         if action not in ("prepare-study-trial", "verify-study-trial"):
             trial.add_argument("--copy-sha256", action=_Once, required=True, help="Digest from the host trial preparation")
-        if action in ("compare-guest-prelaunch", "compare-guest-capture", "verify-guest-preflight", "export-guest-prelaunch"):
-            if action == "export-guest-prelaunch":
+        exporting = action in ("export-guest-prelaunch", "export-guest-trial")
+        channel_check = exporting or action in ("compare-guest-prelaunch", "compare-guest-capture")
+        if channel_check or action == "verify-guest-preflight":
+            if exporting:
+                target = "before.evtx" if action == "export-guest-prelaunch" else "trial.evtx"
                 trial.add_argument("--archive-directory", type=Path, action=_Once, required=True,
-                                   help="Existing empty private local directory for before.evtx")
-            else:
+                                   help=f"Existing empty private local directory for {target}")
+            if action != "export-guest-prelaunch":
                 trial.add_argument("--prelaunch-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
             trial.add_argument("--computer", action=_Once, required=True, help="Exact computer name in the export")
             trial.add_argument("--include-registry-values", action=_Once, nargs=0, help="Include Sysmon event 13")
@@ -254,16 +258,17 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                                help="Account receipt including both fixture and registry access checks")
             trial.add_argument("--prelaunch-receipt", action=_Once, nargs=2, required=True, metavar=("JSON", "SHA256"),
                                help="Prelaunch receipt including the running collector observation")
-        elif action in ("compare-guest-prelaunch", "compare-guest-capture", "export-guest-prelaunch"):
-            capture = action == "compare-guest-capture"
+        elif channel_check:
+            permission = "read and export" if exporting else "read"
             trial.add_argument("--operator-authorized", action=_Once, nargs=0, required=True,
-                               help="Confirm permission to read this guest's local Sysmon channel")
+                               help=f"Confirm permission to {permission} this guest's local Sysmon channel")
             trial.add_argument("--running-collector", action=_Once, nargs=2, required=action != "compare-guest-prelaunch",
                                metavar=("SERVICE", "IMAGE"),
                                help="Check Sysmon or Sysmon64 and its absolute installed executable path")
-            if capture:
+            if action in ("compare-guest-capture", "export-guest-trial"):
                 trial.add_argument("--prelaunch-receipt-sha256", action=_Once, required=True,
                                    help="Digest of the original version 2 guest prelaunch output including its final LF")
+            if action == "compare-guest-capture":
                 trial.add_argument("--trial-context", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"))
                 trial.add_argument("--trial-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
         else:

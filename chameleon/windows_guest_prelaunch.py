@@ -12,7 +12,7 @@ from .evidence_manifest import EvidenceError
 from .windows_channel_status import require_sysmon_channel
 from .windows_collector_process import CollectorInstance, observe_collector
 from .windows_event_reader import read_guest_sysmon_xml
-from .windows_guest_capture import GuestCapture, capture_receipt
+from .windows_guest_capture import GuestCapture, TrialExport, capture_receipt, require_prelaunch_receipt
 from .windows_guest_export import export_sample
 from .windows_observation import study_computer
 from .windows_observation_plan import check_prelaunch_archive, computer_digest
@@ -90,13 +90,13 @@ def prelaunch_receipt(saved: dict, copy_sha256: str, trial_sha256: str, collecto
 def compare_guest_prelaunch(
     *, trial: StudyTrialPin, copy_sha256: str, archive: tuple[Path, str] | None, computer: str,
     operator_authorized: bool, include_registry_values: bool = False,
-    running_collector: tuple[str, Path] | None = None, capture: GuestCapture | None = None,
+    running_collector: tuple[str, Path] | None = None, capture: GuestCapture | TrialExport | None = None,
     export_directory: Path | None = None,
 ) -> dict:
-    """Check a supplied archive or create a fresh service-bound prelaunch export."""
+    """Bracket archive checks and optional exports with the same trial and service observations."""
     if operator_authorized is not True or type(include_registry_values) is not bool:
         raise EvidenceError("Guest channel comparison requires explicit authorization and a registry selection")
-    if capture is not None and (type(capture) is not GuestCapture or running_collector is None):
+    if capture is not None and (type(capture) not in (GuestCapture, TrialExport) or running_collector is None):
         raise EvidenceError("A Windows capture comparison requires a running collector observation")
     if (archive is None) == (export_directory is None) or (
         export_directory is not None and (running_collector is None or capture is not None)
@@ -135,23 +135,39 @@ def compare_guest_prelaunch(
             ))
             require_sysmon_channel(operator_authorized=operator_authorized)
             _check_deadline(deadline)
-        if saved is None:
+
+        def save(directory: Path, name: str) -> tuple[bytes, tuple[Path, str]]:
             initial = read_guest_sysmon_xml(
                 operator_authorized=operator_authorized, include_registry_values=include_registry_values,
             )
             _check_deadline(deadline)
             exported = stack.enter_context(export_sample(
-                export_directory, "before.evtx", initial, computer, include_registry_values=include_registry_values,
+                directory, name, initial, computer, include_registry_values=include_registry_values,
                 operator_authorized=operator_authorized, deadline=deadline,
             ))
             _check_deadline(deadline)
+            return initial, exported
+
+        if saved is None:
+            initial, exported = save(export_directory, "before.evtx")
             saved = check_archive(exported)
             if sha256(initial).hexdigest() != saved["prelaunch"]["rendered_xml_sha256"]:
                 raise EvidenceError("The exported Sysmon archive differs from the original channel sample")
         before = prelaunch_receipt(saved, copy_sha256, trial.trial_sha256, instance.summary() if instance else None)
+        result = before
         digest = saved["prelaunch"]["rendered_xml_sha256"]
-        if capture is not None:
+        if isinstance(capture, TrialExport):
+            require_prelaunch_receipt(before, capture.prelaunch_receipt_sha256)
+            initial, exported = save(capture.directory, "trial.evtx")
+            result = capture.review(
+                trial, assignment, before, exported, computer=computer, include_registry_values=include_registry_values,
+                initial=initial,
+            )
+            digest = result["rendered_xml_sha256"]
+            _check_deadline(deadline)
+        elif isinstance(capture, GuestCapture):
             selection = capture.select(trial, assignment, before, include_registry_values=include_registry_values)
+            result = capture_receipt(before, assignment, selection, capture.prelaunch_receipt_sha256)
             digest = selection["rendered_xml_sha256"]
             _check_deadline(deadline)
         raw = read_guest_sysmon_xml(
@@ -167,4 +183,4 @@ def compare_guest_prelaunch(
             _check_service_start(raw, computer, digest, saved["profile_at_end"]["service_sequence"], instance, observed_ns)
             require_sysmon_channel(operator_authorized=operator_authorized)
     _check_deadline(deadline)
-    return before if capture is None else capture_receipt(before, assignment, selection, capture.prelaunch_receipt_sha256)
+    return result

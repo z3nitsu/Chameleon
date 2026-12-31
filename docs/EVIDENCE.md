@@ -678,6 +678,29 @@ $review | ConvertFrom-Json | Select-Object condition, prelaunch, collector_error
 
 The review reconstructs the preparation digest, compares both receipts byte for byte and checks the reported collector image against the plan. Retain the original review line with its final line feed and record its SHA-256 independently. Investigate any earlier collector errors. A match still leaves actual privileges, collector health, isolation and restoration to independent checks. It never authorizes execution.
 
+#### Save the trial archive in the guest
+
+After a separately authorized trial, use a **different empty directory** with the [prelaunch export permissions](#save-the-prelaunch-archive-in-the-guest). Use the original binary archive and independently retained version 2 receipt digest. Keep the service name, installed image and registry query choice unchanged.
+
+```powershell
+$export = chameleon windows export-guest-trial --operator-authorized `
+  --study-plan .\study.json $PlanDigest --experiment-id $TrialId `
+  --copy-sha256 $CopyDigest --trial-sha256 $TrialDigest `
+  --trial-files $Application .\control.json .\changed.json `
+  --collector $CollectorCopy --collector-config .\sysmon.xml `
+  --running-collector Sysmon $InstalledImage --computer $GuestComputer `
+  --prelaunch-archive (Join-Path $BeforeDirectory before.evtx) $BeforeDigest `
+  --prelaunch-receipt-sha256 $ReceiptDigest --archive-directory $AfterDirectory
+if ($LASTEXITCODE -ne 0) { throw "Preserve both archive directories and investigate" }
+$summary = $export | ConvertFrom-Json
+$AfterDigest = $summary.source_trace_sha256
+$summary | Select-Object source_records, exit_recorded, collector_window, coverage_status
+```
+
+This creates `trial.evtx` with the same storage and time limits as the prelaunch export. Before sampling the live channel, the command verifies the original receipt against the running collector. It checks the saved query against both live samples, reproduces the prelaunch prefix and requires one matching application start with the planned invocation. An ambiguous start, inconsistent lifetime or later collector change prevents a successful receipt. A missing exit yields `exit_recorded: false` and an open observation window. A recorded exit does not establish its status.
+
+Retain both archives and the original receipt lines privately. Check `source_trace_sha256` against the binary file and `rendered_xml_sha256` against the [saved selection](#reproduce-a-windows-selection). Use the latter digest for `--trial-evtx`. Review the process identity, registry views and any registry value names before constructing the archive context. The export leaves those choices to the operator and creates no experiment bundle.
+
 #### Compare a guest capture after a trial
 
 After a separately authorized trial, preserve the original binary EVTX and prepare its [archive context](#bind-a-trial-to-a-prelaunch-archive) with the original `prelaunch` object. Use the same trial, service, computer and registry choices. Supply the binary archive digest in `$AfterDigest`. The following command reads the local channel again and writes no evidence.

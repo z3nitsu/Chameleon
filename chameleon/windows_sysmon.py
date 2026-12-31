@@ -105,6 +105,14 @@ def _recorded_sha256(hashes: str) -> str | None:
     return seen["SHA256"].lower()
 
 
+def _registry_target(kind: int, fields: dict[str, str]) -> tuple[EventType, str, str]:
+    operation = _REGISTRY_OPERATIONS[kind, fields["EventType"]]
+    hive, subkey = fields["TargetObject"].split("\\", 1)
+    if not subkey:
+        raise ValueError
+    return operation, {"HKLM": "HKEY_LOCAL_MACHINE", "HKU": "HKEY_USERS"}[hive], subkey
+
+
 def _operation(
     kind: int, sequence: int, fields: dict[str, str], views: dict[str, str], value_names: dict[str, str],
 ) -> tuple[EventType, dict[str, object]]:
@@ -132,9 +140,7 @@ def _operation(
     if kind in (23, 26):
         return EventType.FILE_DELETE, {"path": fields["TargetFilename"]}
     if kind in (12, 13):
-        operation = _REGISTRY_OPERATIONS[kind, fields["EventType"]]
-        hive, subkey = fields["TargetObject"].split("\\", 1)
-        resolved = {"HKLM": "HKEY_LOCAL_MACHINE", "HKU": "HKEY_USERS"}[hive]
+        operation, resolved, subkey = _registry_target(kind, fields)
         details: dict[str, object] = {"view": views.pop(str(sequence))}
         if operation in (EventType.REGISTRY_VALUE_SET, EventType.REGISTRY_VALUE_DELETE):
             # Value names can contain backslashes. Only the recorded name disambiguates the boundary.
@@ -382,6 +388,48 @@ class CollectorWindow:
         return result
 
 
+def check_trial_window(
+    raw: bytes, *, experiment_id: str, computer: str, trace_sha256: str, application_sha256: str, invocation: dict[str, str],
+    collector_config_sha256: str, accept_initial_pair: bool, prelaunch: Prelaunch,
+) -> tuple[int, dict[str, object]]:
+    """Check the sole planned start before an operator supplies process and registry metadata."""
+    window = CollectorWindow(
+        collector_config_sha256=collector_config_sha256, accept_initial_pair=accept_initial_pair, prelaunch=prelaunch,
+    )
+    seen = set()
+    launch: _Record | None = None
+
+    def observe(record: _Record) -> None:
+        nonlocal launch
+        if record.kind == 1:
+            digest = _recorded_sha256(record.fields.get("Hashes", ""))
+            if (digest is None or (launch is not None and record.process == launch.process)
+                    or (digest == application_sha256 and (launch is not None or record.process in seen))):
+                raise EvidenceError("Ambiguous application start in the Sysmon trial records")
+            if digest == application_sha256:
+                _check_invocation(record.fields, invocation)
+                window.start(record.sequence)
+                launch = record
+        elif launch is not None and record.process == launch.process:
+            if (window.exit_sequence is not None or record.pid != launch.pid
+                    or record.fields["Image"] != launch.fields["Image"]):
+                raise EvidenceError("Inconsistent Windows trial process lifetime")
+            if record.kind == 5:
+                window.exit_sequence = record.sequence
+        if launch is not None and record.process == launch.process:
+            if record.kind in (12, 13):
+                # Registry views and value names require independent operator metadata.
+                _registry_target(record.kind, record.fields)
+            else:
+                _event(record, experiment_id, {}, {})
+        seen.add(record.process)
+
+    count = _walk(raw, computer, trace_sha256, observe, collector=window.observe, before_record=window.check_prefix)
+    if launch is None:
+        raise EvidenceError("No planned Windows trial start was recorded")
+    return count, window.receipt()
+
+
 def select_process(
     raw: bytes, context: dict, *, window: CollectorWindow | None = None,
 ) -> tuple[bytes, dict[int, tuple[int, int]], int]:
@@ -552,6 +600,19 @@ def _walk_xml(
     return records
 
 
+def _event(record: _Record, experiment_id: str, views: dict[str, str], value_names: dict[str, str]) -> Event:
+    operation, details = _operation(record.kind, record.sequence, record.fields, views, value_names)
+    return Event.from_mapping({
+        "schema_version": 1, "experiment_id": experiment_id, "event_id": f"windows-{record.sequence}",
+        "source_sequence": record.sequence, "event_type": operation.value, "payload": {"pid": record.pid, **details},
+        "collector": SYSMON_COLLECTOR.to_dict(),
+        "observed_at": {
+            "clock_domain": "windows-guest", "basis": "utc", "timestamp": record.fields["UtcTime"].replace(" ", "T") + "Z",
+        },
+        "raw_ref": {"artifact_id": WINDOWS_TRACE, "offset": record.offset, "length": record.length},
+    })
+
+
 def _parse(
     raw: bytes, context: dict, *, mixed: bool, invocation: dict[str, str] | None = None,
     window: CollectorWindow | None = None,
@@ -585,16 +646,7 @@ def _parse(
             identity = pid, fields["Image"]
         elif kind == 1 or identity != (pid, fields["Image"]) or events[-1].event_type == EventType.PROCESS_EXIT:
             raise ValueError
-        operation, details = _operation(kind, sequence, fields, views, value_names)
-        events.append(Event.from_mapping({
-            "schema_version": 1, "experiment_id": context["experiment_id"], "event_id": f"windows-{sequence}",
-            "source_sequence": sequence, "event_type": operation.value, "payload": {"pid": pid, **details},
-            "collector": SYSMON_COLLECTOR.to_dict(),
-            "observed_at": {
-                "clock_domain": "windows-guest", "basis": "utc", "timestamp": fields["UtcTime"].replace(" ", "T") + "Z",
-            },
-            "raw_ref": {"artifact_id": WINDOWS_TRACE, "offset": record.offset, "length": record.length},
-        }))
+        events.append(_event(record, context["experiment_id"], views, value_names))
 
         if window is not None:
             if kind == 1:

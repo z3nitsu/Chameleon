@@ -222,25 +222,34 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
-            elif args.action in ("compare-guest-prelaunch", "compare-guest-capture", "export-guest-prelaunch"):
+            elif args.action in (
+                "compare-guest-prelaunch", "compare-guest-capture", "export-guest-prelaunch", "export-guest-trial",
+            ):
                 from .evidence_manifest import EvidenceError
-                from .windows_guest_capture import GuestCapture
+                from .windows_guest_capture import GuestCapture, TrialExport
                 from .windows_guest_prelaunch import compare_guest_prelaunch
 
                 try:
+                    capture = None
+                    if args.action == "compare-guest-capture":
+                        capture = GuestCapture(
+                            prelaunch_receipt_sha256=args.prelaunch_receipt_sha256,
+                            context=_pinned_input(args.trial_context), archive=_pinned_input(args.trial_archive),
+                        )
+                    elif args.action == "export-guest-trial":
+                        capture = TrialExport(
+                            directory=args.archive_directory, prelaunch_receipt_sha256=args.prelaunch_receipt_sha256,
+                        )
                     output = compare_guest_prelaunch(
                         trial=_guest_trial(args),
                         copy_sha256=args.copy_sha256, archive=_optional_pin(getattr(args, "prelaunch_archive", None)),
-                        export_directory=getattr(args, "archive_directory", None),
+                        export_directory=args.archive_directory if args.action == "export-guest-prelaunch" else None,
                         computer=args.computer, operator_authorized=args.operator_authorized is True,
                         include_registry_values=args.include_registry_values is True,
                         running_collector=None if args.running_collector is None else (
                             args.running_collector[0], Path(args.running_collector[1]),
                         ),
-                        capture=GuestCapture(
-                            prelaunch_receipt_sha256=args.prelaunch_receipt_sha256,
-                            context=_pinned_input(args.trial_context), archive=_pinned_input(args.trial_archive),
-                        ) if args.action == "compare-guest-capture" else None,
+                        capture=capture,
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
@@ -1354,7 +1363,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("compare", "summarize-report") or (
         args.command == "windows" and args.action in (
             "check-guest-account", "compare-guest-prelaunch", "compare-guest-capture", "verify-guest-preflight",
-            "export-guest-prelaunch",
+            "export-guest-prelaunch", "export-guest-trial",
         )
     ) or (
         args.command == "evidence" and args.action in (

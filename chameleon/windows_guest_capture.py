@@ -11,6 +11,59 @@ from .local_input import read_local_input
 from .windows_bundle import check_sysmon_invocation, select_saved_archive
 from .windows_observation_plan import check_planned_import
 from .windows_study_trial import StudyTrialPin
+from .windows_sysmon import INITIAL_PAIR_POLICY, Prelaunch, check_trial_window
+from .windows_trace import read_windows_invocation
+
+
+def require_prelaunch_receipt(before: dict, pin: str) -> None:
+    """Reproduce the exact CLI line using the currently sampled collector instance."""
+    if before["schema_version"] != 2 or sha256(canonical_json(before) + b"\n").hexdigest() != pin:
+        raise EvidenceError("The prelaunch receipt or running Windows collector changed")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TrialExport:
+    """Save an archive before an operator constructs its private selection context."""
+
+    directory: Path
+    prelaunch_receipt_sha256: str
+
+    def review(
+        self, trial: StudyTrialPin, assignment: dict, before: dict, archive: tuple[Path, str], *,
+        computer: str, include_registry_values: bool, initial: bytes,
+    ) -> dict:
+        from .windows_evtx import render_archive
+
+        raw = render_archive(
+            archive[0], sha256_pin=archive[1], include_registry_values=include_registry_values,
+            include_collector_events=True,
+        )
+        if raw != initial:
+            raise EvidenceError("The exported trial differs from the initial Sysmon sample")
+        launch = trial.control if assignment["condition"] == "control" else trial.changed
+        invocation = read_windows_invocation(assignment["application_sha256"], launch, assignment["invocation_sha256"])
+        digest = sha256(raw).hexdigest()
+        count, window = check_trial_window(
+            raw, experiment_id=trial.experiment_id, computer=computer, trace_sha256=digest,
+            application_sha256=assignment["application_sha256"],
+            invocation=invocation, collector_config_sha256=assignment["collector_config_sha256"],
+            accept_initial_pair=before["collector_window"] == INITIAL_PAIR_POLICY,
+            prelaunch=Prelaunch.from_mapping(before["prelaunch"]),
+        )
+        return {
+            "ok": True, "schema_version": 1, "mode": "windows-guest-trial-export", "action": "export-guest-trial",
+            "experiment_id": trial.experiment_id, "plan_sha256": assignment["plan_sha256"],
+            "condition": assignment["condition"], "invocation_sha256": assignment["invocation_sha256"],
+            "trial_sha256": trial.trial_sha256, "copy_sha256": before["copy_sha256"],
+            "prelaunch_receipt_sha256": self.prelaunch_receipt_sha256, "archive_policy": before["archive_policy"],
+            "source_trace_sha256": archive[1], "rendered_xml_sha256": digest, "source_records": count,
+            "collector_window": window, "exit_recorded": window["exit_sequence"] is not None,
+            "coverage_status": "partial", "live_verified": False, "execution_allowed": False, "guest_started": False,
+            "limitations": [
+                "Verify the process identity and registry metadata independently before import.",
+                "Matching records cannot prove continuous delivery, execution outcome or cleanup.",
+            ],
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -22,10 +75,7 @@ class GuestCapture:
     archive: tuple[Path, str]
 
     def select(self, trial: StudyTrialPin, assignment: dict, before: dict, *, include_registry_values: bool) -> dict:
-        # Reproduce the exact CLI bytes, including the final LF, using the *current* service instance.
-        if (before["schema_version"] != 2
-                or sha256(canonical_json(before) + b"\n").hexdigest() != self.prelaunch_receipt_sha256):
-            raise EvidenceError("The prelaunch receipt or running Windows collector changed")
+        require_prelaunch_receipt(before, self.prelaunch_receipt_sha256)
         path, pin = self.context
         context = read_local_input(path, limit=MAX_CONFIG_BYTES, label="Windows archive context")
         launch = trial.control if assignment["condition"] == "control" else trial.changed

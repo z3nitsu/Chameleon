@@ -82,7 +82,7 @@ jobs:
           test_windows_study_import test_windows_study_archives test_windows_study_captures
           test_windows_account_token test_windows_guest_account test_windows_fixture_acl test_windows_fixture_access
           test_windows_fixture_registry test_windows_guest_preflight test_windows_study_preflight
-          test_windows_guest_export test_windows_archive_output
+          test_windows_guest_export test_windows_archive_output test_windows_trial_export
           test_normalization test_comparison test_research_api
 
   observation-compatibility:
@@ -112,7 +112,7 @@ jobs:
           test_windows_guest_prelaunch test_windows_guest_capture
           test_windows_account_token test_windows_guest_account test_windows_fixture_acl test_windows_fixture_access
           test_windows_fixture_registry test_windows_guest_preflight test_windows_study_preflight
-          test_windows_guest_export test_windows_archive_output
+          test_windows_guest_export test_windows_archive_output test_windows_trial_export
           test_windows_service_status test_windows_channel_status test_windows_collector_process test_windows_locked_input
           test_windows_observation_plan test_windows_study_trial
           test_windows_inspection_diagnosis test_windows_provider
