@@ -34,6 +34,7 @@ from .windows_deployment import require_operator
 from .windows_inspection_capacity import InspectionResources
 from .windows_inspection_channels import InspectionChannels, OriginalChannels, inspect_windows_channels
 from .windows_inspection_journal import InspectionJournal
+from .windows_inspection_policy import LinuxInspectionPolicy
 from .windows_inspection_threads import require_inspection_groups
 from .windows_installer import RestoredProfile
 from .windows_installer_files import _channel, _check_budget
@@ -60,6 +61,7 @@ class InspectionPlan:
     tpm: InspectionChild
     # Endpoint inodes in controller, QEMU monitor, QEMU TPM and swtpm order.
     channel_inodes: tuple[int, int, int, int]
+    inspection_policy_sha256: str | None = None
 
     def recheck_executables(self) -> None:
         for spec in (self.qemu, self.tpm):
@@ -137,14 +139,14 @@ def _check_guard_scope(
 
 def _plan(
     claim: RestoredFiles, run_id: str, controller: int, tpm_control: int, version: tuple[int, int, int],
-    provider: PinnedWindowsProvider | None,
+    provider: PinnedWindowsProvider | None, inspection_policy_sha256: str | None,
 ) -> InspectionPlan:
     p = claim.profile
     channels = (_channel(controller), _channel(p.monitor_fd), _channel(p.tpm_fd), _channel(tpm_control))
     _require(len(set(channels)) == 4)
     qemu, tpm = _inspection_children(p, claim.state_fd, tpm_control, provider)
     return InspectionPlan(run_id, p, claim.claim_sha256, version, qemu, tpm,
-                          (channels[0][1], channels[1][1], channels[2][1], channels[3][1]))
+                          (channels[0][1], channels[1][1], channels[2][1], channels[3][1]), inspection_policy_sha256)
 
 
 def _inspection_children(
@@ -478,7 +480,7 @@ def inspect_paused_restore(
     provider_pins: WindowsProviderPins | None = None, expected_namespace: NetworkNamespaceIdentity | None = None,
     expected_provider_sha256: str | None = None, verify_scripted_channels: bool = False,
     profiles: tuple[str, str] | None = None, resources: InspectionResources | None = None,
-    trial: StudyTrialPin | None = None,
+    trial: StudyTrialPin | None = None, inspection_policy: LinuxInspectionPolicy | None = None,
 ) -> dict[str, object]:
     """Consume one restore for a prelaunch inspection. Never continue the CPU or retire the UUID."""
     require_operator()
@@ -500,6 +502,15 @@ def inspect_paused_restore(
               and type(expected_namespace) is NetworkNamespaceIdentity)
              or (kind == "scripted" and provider_pins is None and expected_namespace is None
                  and profiles is None and resources is None and expected_provider_sha256 is None))
+    policy_sha256 = None
+    if inspection_policy is not None:
+        _require(kind == "supervised" and type(inspection_policy) is LinuxInspectionPolicy)
+        _require(type(expected_provider_sha256) is str and expected_provider_sha256 == inspection_policy.provider_sha256
+                 and expected_namespace == inspection_policy.namespace
+                 and type(profiles) is tuple and profiles == (inspection_policy.qemu_profile, inspection_policy.swtpm_profile)
+                 and type(resources) is InspectionResources and resources.capacity == inspection_policy.capacity
+                 and resources.namespace.identity == inspection_policy.namespace)
+        policy_sha256 = inspection_policy.inspection_policy_sha256
     if kind == "supervised":
         _require(callable(getattr(host, "verify_waiting", None)))
         require_inspection_groups()
@@ -537,7 +548,7 @@ def inspect_paused_restore(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, code_fd=code_fd,
             monitor_fd=monitor.fileno(), tpm_fd=link.fileno(), budget=budget, resources=resources, trial=trial_claim,
         ))
-        plan = _plan(claim, budget.run_id, controller.fileno(), control.fileno(), expected_version, provider)
+        plan = _plan(claim, budget.run_id, controller.fileno(), control.fileno(), expected_version, provider, policy_sha256)
         binding = {
             "schema_version": 1, "run_id": budget.run_id, "claim_sha256": claim.claim_sha256,
             "vm_uuid": plan.profile.vm_uuid, "deployment_sha256": deployment_sha256,
@@ -548,6 +559,8 @@ def inspect_paused_restore(
             binding.update(schema_version=2, provider_sha256=provider.provider_sha256)
         if trial_claim is not None:
             binding.update(schema_version=3, trial_sha256=trial_claim.trial_sha256)
+        if policy_sha256 is not None:
+            binding.update(schema_version=4, inspection_policy_sha256=policy_sha256)
         log.publish("claim.json", {**binding, "kind": "windows-paused-claim"}, budget)
         stage = Budget(budget.run_id, min(budget.deadline, monotonic() + 60), budget.cancellation)
         stage.check()

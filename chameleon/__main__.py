@@ -267,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = diagnose_paused_inspection(
                     args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
                     claim_sha256=args.claim_sha256, provider_sha256=args.provider_sha256,
-                    trial_sha256=args.trial_sha256,
+                    trial_sha256=args.trial_sha256, inspection_policy_sha256=args.inspection_policy_sha256,
                 )
             elif args.action == "verify-paused-inspection":
                 from .windows_inspection_review import verify_paused_inspection
@@ -276,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
                     claim_sha256=args.claim_sha256, result_sha256=args.result_sha256,
                     provider_sha256=args.provider_sha256, trial_sha256=args.trial_sha256,
+                    inspection_policy_sha256=args.inspection_policy_sha256,
                 )
             elif args.action == "verify-claimed-restore":
                 from .windows_restored_files import verify_claimed_restore

@@ -12,7 +12,7 @@ import sys
 from tempfile import TemporaryFile
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon.controller import Budget, ContainmentRejected
 from chameleon.evidence_manifest import canonical_json
@@ -23,6 +23,8 @@ from chameleon.qemu_executable import (
 from chameleon.qemu_guard_identity import _require_guest_namespace
 from chameleon.qemu_runtime import _MAX_STAT, _start_ticks
 from chameleon.route_netlink import RouteNetlinkError
+from chameleon.windows_inspection_capacity import InspectionCapacity, InspectionResources
+from chameleon.windows_inspection_host import LinuxInspectionPolicy
 from chameleon.windows_paused_inspection import InspectionChild, _OwnedChild
 from chameleon.windows_provider import WindowsProviderPins
 from test_windows_deployment import invoke
@@ -32,6 +34,9 @@ import test_windows_paused_inspection as paused
 ACTION = "verify-inspection-provider"
 QEMU = ("/usr/bin/qemu-system-x86_64", "ab" * 32)
 TPM = ("/usr/bin/swtpm", "cd" * 32)
+PROVIDER_SHA256 = sha256(canonical_json({
+    "qemu": {"bytes": 101, "sha256": QEMU[1]}, "swtpm": {"bytes": 73, "sha256": TPM[1]},
+})).hexdigest()
 OPENER = "chameleon.windows_provider.open_qemu_launch_executable"
 INVENTORY = "chameleon.windows_paused_inspection.require_loopback_only"
 PEERS = "chameleon.windows_inspection_channels.inspect_unix_stream_pair"
@@ -196,9 +201,7 @@ class WindowsProviderTests(unittest.TestCase):
         from chameleon.config import ConfigurationError
         from test_windows_study_trial import FIRST, SECOND, WindowsStudyTrialTests
 
-        provider = sha256(canonical_json({
-            "qemu": {"bytes": 101, "sha256": QEMU[1]}, "swtpm": {"bytes": 73, "sha256": TPM[1]},
-        })).hexdigest()
+        provider = PROVIDER_SHA256
         study = WindowsStudyTrialTests()
         self.addCleanup(study.doCleanups)
         study.setUp(provider)
@@ -243,6 +246,68 @@ class WindowsProviderTests(unittest.TestCase):
                         "--run-id", "paused-test", "--claim-sha256", claim["claim_sha256"],
                         "--provider-sha256", provider, "--trial-sha256", trial.trial_sha256)
         self.assertEqual(review["outcome"], "unconfirmed")
+
+    def policy_case(self):
+        case = paused.WindowsPausedInspectionTests()
+        self.addCleanup(case.doCleanups)
+        case.prepare("refused")
+        namespace = self.enterContext(pin_network_namespace())
+        capacity = InspectionCapacity(os.geteuid(), 6 * 2**30, 512 * 2**20, "e" * 64)
+        policy = LinuxInspectionPolicy(
+            capacity, namespace.identity, PROVIDER_SHA256, "chameleon-guard", "chameleon-emulator", "chameleon-tpm",
+        )
+        resources = InspectionResources(capacity, Mock(), namespace)
+        self.enterContext(patch.object(resources, "observe"))
+        return case, dict(
+            inspection_policy=policy, provider_pins=WindowsProviderPins(QEMU, TPM),
+            expected_namespace=namespace.identity, expected_provider_sha256=PROVIDER_SHA256,
+            profiles=(policy.qemu_profile, policy.swtpm_profile), resources=resources,
+        )
+
+    def test_policy_requires_matching_supervised_pins_and_resources_before_open(self):
+        case, options = self.policy_case()
+        policy = options["inspection_policy"]
+        with self.assertRaises(ContainmentRejected):
+            case.inspect(inspection_policy=policy)
+        case.host.kind = "supervised"
+        other = replace(policy.namespace, inode=policy.namespace.inode + 1)
+        other_capacity = replace(policy.capacity, overhead_bytes=policy.capacity.overhead_bytes + 1)
+        for changed in (
+            {"inspection_policy": policy.inspection_policy_sha256},
+            {"provider_pins": None}, {"expected_provider_sha256": None}, {"expected_provider_sha256": "0" * 64},
+            {"expected_namespace": None}, {"expected_namespace": other},
+            {"profiles": None}, {"profiles": (policy.swtpm_profile, policy.qemu_profile)},
+            {"resources": None}, {"inspection_policy": replace(policy, capacity=other_capacity)},
+            {"inspection_policy": replace(policy, namespace=other), "expected_namespace": other},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ContainmentRejected):
+                case.inspect(**(options | changed))
+        self.opener.assert_not_called()
+        options["resources"].observe.assert_not_called()
+        self.assertFalse(case.active.exists())
+        self.assertFalse((case.fixture.state / paused.restored.MARKER).exists())
+        self.assertEqual(list(case.journal.iterdir()), [])
+        self.assertEqual(case.host.checks, [])
+        self.assertEqual(case.host.starts, [])
+
+    def test_policy_binding_survives_supervised_preflight_refusal(self):
+        case, options = self.policy_case()
+        case.host.kind = "supervised"
+        with patch(INVENTORY), patch(PEERS), self.assertRaises(ContainmentRejected):
+            case.inspect(**options)
+        case.assert_stopped_and_reserved()
+        self.assertEqual(case.host.checks, ["preflight", "retired"])
+        self.assertEqual(case.host.starts, [])
+        self.assert_released()
+        self.assertEqual([p.name for p in case.journal.iterdir()], ["claim.json"])
+        claim = json.loads((case.journal / "claim.json").read_bytes())
+        policy = options["inspection_policy"]
+        self.assertEqual(claim["schema_version"], 4)
+        self.assertEqual(claim["provider_sha256"], PROVIDER_SHA256)
+        self.assertEqual(claim["inspection_policy_sha256"], policy.inspection_policy_sha256)
+        self.assertEqual(case.host.plan.inspection_policy_sha256, policy.inspection_policy_sha256)
+        self.assertNotIn("trial_sha256", claim)
+        self.assertNotIn(policy.controller_profile, json.dumps(claim))
 
     def test_network_inventory_must_pass_before_claim_and_before_each_release(self):
         ns = self.enterContext(pin_network_namespace()).identity
@@ -343,9 +408,7 @@ class WindowsProviderTests(unittest.TestCase):
         self.assertEqual([p.name for p in case.journal.iterdir()], ["claim.json"])
         claim = json.loads((case.journal / "claim.json").read_bytes())
         self.assertEqual(claim["schema_version"], 2)
-        self.assertEqual(claim["provider_sha256"], sha256(canonical_json({
-            "qemu": {"bytes": 101, "sha256": QEMU[1]}, "swtpm": {"bytes": 73, "sha256": TPM[1]},
-        })).hexdigest())
+        self.assertEqual(claim["provider_sha256"], PROVIDER_SHA256)
 
     def test_supervised_guard_requires_the_exact_ready_descriptor_table_before_release(self):
         self.check_faults(("file", "directory", "pipe", "stderr", "inheritable-image"))

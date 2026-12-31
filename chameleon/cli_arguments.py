@@ -20,7 +20,7 @@ _PRIVATE_IDENTITIES = {
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--management-namespace",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
-    "--trial-files", "--trial-sha256", "--experiment-id",
+    "--trial-files", "--trial-sha256", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
     "--windows-application", "--windows-invocation", "--application-sha256", "--windows-xml", "--windows-evtx",
@@ -278,9 +278,11 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     diagnosis.add_argument("source", help="Private journal directory after the controller has stopped")
     for command in (review, diagnosis):
         command.add_argument("--provider-sha256", action=_Once,
-                             help="Required for v2 and v3 records, from independent verify-inspection-provider output")
+                             help="Required for v2 through v4 records, from independent verify-inspection-provider output")
         command.add_argument("--trial-sha256", action=_Once,
-                             help="Required for v3 records, from independent prepare-study-trial output")
+                             help="Required for trial records, from independent prepare-study-trial output")
+        command.add_argument("--inspection-policy-sha256", action=_Once,
+                             help="Required for v4 records, from the independently enrolled Linux inspection policy")
     retire = operations.add_parser(
         "retire-claimed-restore", allow_abbrev=False,
         help="Archive a Windows reservation after an unchanged paused inspection and confirmed shutdown",

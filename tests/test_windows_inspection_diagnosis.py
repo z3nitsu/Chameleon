@@ -26,6 +26,7 @@ class DiagnosisSyntaxTests(unittest.TestCase):
         invoke(*args, "--result-sha256", "d" * 64, expected=2)
         invoke(*args, "--provider-sha256", "e" * 64, "--provider-sha256", "f" * 64, expected=2)
         invoke(*args, "--trial-sha256", "e" * 64, "--trial-sha256", "f" * 64, expected=2)
+        invoke(*args, "--inspection-policy-sha256", "e" * 64, "--inspection-policy-sha256", "f" * 64, expected=2)
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
@@ -37,11 +38,13 @@ class WindowsInspectionDiagnosisTests(unittest.TestCase):
         self.journal = self.case.journal
         self.args = [ACTION, *self.case.args[1:self.case.args.index("--result-sha256")]]
 
-    def diagnose(self, count, *, provider=None, trial=None):
+    def diagnose(self, count, *, provider=None, trial=None, policy=None):
         before = self.case.snapshot()
         flags = [] if provider is None else ["--provider-sha256", provider]
         if trial is not None:
             flags.extend(["--trial-sha256", trial])
+        if policy is not None:
+            flags.extend(["--inspection-policy-sha256", policy])
         result = invoke(*self.args, *flags)
         self.assertEqual(self.case.snapshot(), before)
         expected = {
@@ -115,6 +118,7 @@ class WindowsInspectionDiagnosisTests(unittest.TestCase):
         strict = self.case.bind_journal(schema_version=3, provider_kind="supervised",
                                         provider_sha256=provider, trial_sha256=trial)
         self.diagnose(4, provider=provider, trial=trial)
+        invoke(*self.args, *flags, "--inspection-policy-sha256", "d" * 64, expected=1)
         for name in ORDER[1:]:
             (self.journal / name).unlink()
         before = self.case.snapshot()
@@ -124,3 +128,24 @@ class WindowsInspectionDiagnosisTests(unittest.TestCase):
             invoke(*self.args, *invalid, expected=1)
         self.assertEqual(self.case.snapshot(), before)
         self.diagnose(1, provider=provider, trial=trial)
+
+    def test_v4_checks_the_policy_on_every_prefix_without_certifying_retirement(self):
+        provider, policy, trial = "b" * 64, "d" * 64, "c" * 64
+        option = "--inspection-policy-sha256"
+        flags = ["--provider-sha256", provider, option, policy]
+        binding = dict(schema_version=4, provider_sha256=provider, inspection_policy_sha256=policy)
+        self.case.bind_journal(provider_kind="scripted", **binding)
+        invoke(*self.args, *flags, expected=1)
+        self.case.bind_journal(provider_kind="supervised", **binding)
+        self.diagnose(4, provider=provider, policy=policy)
+        self.case.bind_journal(provider_kind="supervised", trial_sha256=trial, **binding)
+        flags.extend(["--trial-sha256", trial])
+        self.diagnose(4, provider=provider, trial=trial, policy=policy)
+        path = self.journal / "result.json"
+        path.write_bytes(canonical_json(json.loads(path.read_bytes()) | {"inspection_policy_sha256": "0" * 64}))
+        invoke(*self.args, *flags, expected=1)
+        for count in (3, 2, 1):
+            (self.journal / ORDER[count]).unlink()
+            self.diagnose(count, provider=provider, trial=trial, policy=policy)
+        for invalid in (flags[2:], flags[:2] + flags[4:], flags[:4], replace(flags, option, "0" * 64)):
+            invoke(*self.args, *invalid, expected=1)

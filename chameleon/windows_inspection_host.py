@@ -2,26 +2,22 @@
 """One paused Windows inspection in an enrolled Linux cgroup and network namespace."""
 
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
 import os
 from pathlib import Path
 from subprocess import Popen
 from threading import get_native_id
 from time import monotonic, sleep
 
-from .boot_artifacts import _SHA256
 from .cgroup_resources import open_current_cgroup
-from .controller import Budget, ContainmentRejected
+from .controller import Budget
 from .host_link_identity import PinnedNetworkNamespace, _open_directory, _read_entry, pin_network_namespace
-from .link_topology import NetworkNamespaceIdentity
 from .qemu_executable import _recheck_qemu_executable
-from .qemu_native_launcher import _APPARMOR_NAME
 from .qemu_runtime import _MAX_ARGV
 from .qemu_transport_preflight import _require_controller_apparmor, _require_platform, require_native_transport_access
 from .windows_deployment import require_operator
 from .windows_exec_guard import _provider_for, _spawn_guard
-from .windows_inspection_capacity import InspectionCapacity, InspectionResources, require_inspection_descriptors
-from .windows_inspection_channels import require_provider_profiles
+from .windows_inspection_capacity import InspectionResources, require_inspection_descriptors
+from .windows_inspection_policy import LinuxInspectionPolicy
 from .windows_inspection_threads import InspectionThreads, require_inspection_groups
 from .windows_installer_files import _check_budget
 from .windows_paused_inspection import (
@@ -29,26 +25,6 @@ from .windows_paused_inspection import (
 )
 from .windows_provider import WindowsProviderPins
 from .windows_study_trial import StudyTrialPin
-
-
-@dataclass(frozen=True, slots=True)
-class LinuxInspectionPolicy:
-    """Independent operator enrollment. Do not derive these pins from the candidate guest."""
-
-    capacity: InspectionCapacity
-    namespace: NetworkNamespaceIdentity
-    provider_sha256: str
-    controller_profile: str
-    qemu_profile: str
-    swtpm_profile: str
-
-    def __post_init__(self) -> None:
-        _require(type(self.capacity) is InspectionCapacity and type(self.namespace) is NetworkNamespaceIdentity)
-        _require(type(self.provider_sha256) is str and _SHA256.fullmatch(self.provider_sha256) is not None)
-        providers = self.qemu_profile, self.swtpm_profile
-        require_provider_profiles(providers)
-        _require(type(self.controller_profile) is str and _APPARMOR_NAME.fullmatch(self.controller_profile) is not None
-                 and self.controller_profile not in providers)
 
 
 def _check_process(
@@ -113,6 +89,7 @@ class _LinuxHost:
     def preflight(self, plan: InspectionPlan, budget: Budget) -> bool:
         _require(self.plan is None and not self.retired)
         self.plan = plan
+        _require(plan.inspection_policy_sha256 == self.policy.inspection_policy_sha256)
         provider = _provider_for(plan)
         _require(provider.provider_sha256 == self.policy.provider_sha256)
         provider.recheck()
@@ -206,6 +183,6 @@ def inspect_linux_restore(
             state, deployment, deployment_sha256, snapshot_sha256, registry=registry, journal=journal,
             code_fd=code_fd, expected_version=expected_version, budget=budget, host=host,
             operator_authorized=True, provider_pins=provider_pins, expected_namespace=policy.namespace,
-            expected_provider_sha256=policy.provider_sha256, trial=trial,
+            expected_provider_sha256=policy.provider_sha256, inspection_policy=policy, trial=trial,
             profiles=(policy.qemu_profile, policy.swtpm_profile), resources=resources,
         )

@@ -476,7 +476,8 @@ For a dedicated x86-64 Linux controller with AppArmor and cgroup v2, [`inspect_l
 1. Independently provision a private loopback-only network namespace and a dedicated leaf cgroup with finite `memory.max`. Use the [private scope check](#check-the-windows-inspection-scope) for `enrollment.cgroup_sha256` or obtain the same `scope_sha256` from `open_current_cgroup(budget=budget, workload_controls=True)` in [cgroup_resources](../chameleon/cgroup_resources.py). Workload enrollment includes PID and time namespaces. The ordinary counter digest omits them and is incompatible.
 2. Construct [`InspectionCapacity`](../chameleon/windows_inspection_capacity.py) with the unprivileged UID, the exact leaf byte limit, measured provider overhead in bytes and that workload digest. Reserve enough memory for the controller, file cache, guest RAM and both providers. The controller checks headroom before and after hashing the restore, then again at admission. It requires CPU capacity for the requested vCPUs, room for both providers' thread limits and 216 free controller descriptor slots. File cache charged during verification counts against the available budget.
 3. Construct `LinuxInspectionPolicy` with that capacity, the enrolled network namespace identity, the independent provider digest and the enforcing AppArmor profile names for the controller, QEMU and swtpm, in that order. Use three distinct `chameleon-` profiles. The Python guards inherit the controller profile. The providers must enter their own enrolled profiles at exec. A repeated name prevents admission. When supplying a profile pair to the lower-level channel checks, use the two distinct provider names in QEMU and swtpm order.
-4. Supply independent `InspectionChecks`. Its `preflight` must validate the deployment lease, containment tests, resource reservation, cleanup arrangements and durable claim receipt. Its `verify_live` must wait for negotiation and confirm the full descriptor and process policy on both checks. Each decision must return the Boolean `True` to proceed. Keep the evidence separately.
+4. Save `policy.inspection_policy_sha256` separately from the inspection journal before admission. This digest covers the capacity, namespace identity, provider digest and all three profile names in their assigned roles. Keep the policy and the independently reviewed AppArmor rules with your private deployment inventory.
+5. Supply independent `InspectionChecks`. Its `preflight` must compare `plan.inspection_policy_sha256` with the saved digest and validate the deployment lease, containment tests, resource reservation, cleanup arrangements and durable claim receipt. Its `verify_live` must wait for negotiation and confirm the full descriptor and process policy on both checks. Each decision must return the Boolean `True` to proceed. Keep the evidence separately.
 
 Once the controller calls the independent `preflight`, it calls `verify_retired` once during normal or exceptional cleanup. This includes refusal, cancellation and failures before the first child starts. The supervisor must handle partial reservations and confirm retirement of the scope within a fresh five-second budget. Failure to confirm retirement raises `RecoveryRequired`. The machine UUID stays reserved for separate reconciliation. A controller crash still requires independent supervision and [journal diagnosis](#diagnose-an-interrupted-windows-inspection).
 
@@ -518,7 +519,7 @@ trial = StudyTrialPin(
 )
 ```
 
-The controller rechecks the staged inputs and matches the opened provider to the plan and policy. It reconstructs the trial digest under the restore locks before writing the one-use marker. A different assignment, VM or copy fails before consumption. Scripted providers cannot accept a trial. The resulting version 3 claim and any completed result bind the trial digest. These records cover a paused inspection only. They cannot establish application execution or collector readiness.
+The controller rechecks the staged inputs and matches the opened provider to the plan and policy. It reconstructs the trial digest under the restore locks before writing the one-use marker. A different assignment, VM or copy fails before consumption. Scripted providers cannot accept a trial. The claim and any completed result bind the trial digest. The Linux entry point also binds the inspection policy in version 4. These records cover a paused inspection only. They cannot establish application execution or collector readiness.
 
 #### Verify the private monitor and TPM channels
 
@@ -555,10 +556,18 @@ As the unprivileged Linux operator, check a closed journal using the deployment 
 chameleon windows verify-paused-inspection "$JOURNAL" --run-id "$RUN_ID" \
   --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
   --snapshot-sha256 "$SNAPSHOT_SHA256" --claim-sha256 "$CLAIM_SHA256" \
-  --result-sha256 "$RESULT_SHA256" --provider-sha256 "$PROVIDER_SHA256"
+  --result-sha256 "$RESULT_SHA256" --provider-sha256 "$PROVIDER_SHA256" \
+  --inspection-policy-sha256 "$INSPECTION_POLICY_SHA256"
 ```
 
-Versions 2 and 3 require the independent digest from [the executable check](#check-windows-inspection-executables). For version 3 also supply `--trial-sha256 "$TRIAL_SHA256"` from [trial preparation](EVIDENCE.md#prepare-a-windows-trial-copy). Omit the trial pin for earlier versions. Version 1, including scripted runs, has no executable binding and rejects `--provider-sha256`.
+Use the independently retained digests for the inspection you scheduled. The example covers a version 4 Linux inspection without a trial. For a trial add `--trial-sha256 "$TRIAL_SHA256"` from [trial preparation](EVIDENCE.md#prepare-a-windows-trial-copy). Obtain the provider pin from [the executable check](#check-windows-inspection-executables). Missing and unexpected pins both fail review.
+
+| Journal version | Additional pins for verification and diagnosis |
+| --- | --- |
+| 1, including scripted runs | None |
+| 2 | Provider |
+| 3 | Provider and trial |
+| 4 | Provider, [inspection policy](#coordinate-a-paused-windows-inspection) and the trial if scheduled |
 
 The reader requires exactly four private records. It rejects an active writer, incomplete or altered records, inconsistent process identities and any result that describes a resumed guest. `records_verified: true` confirms consistency with the supplied pins. Check `provider_kind` to distinguish scripted runs. The command reads no guest disks or process tables and leaves reservations unchanged. It cannot establish containment, current shutdown or custody of the expected digests. If the controller never returned a confirmed receipt, keep the copy and reservation out of service pending an independent investigation.
 
@@ -570,10 +579,10 @@ If the controller stopped without a confirmed return, keep the machine reserved 
 chameleon windows diagnose-paused-inspection "$JOURNAL" --run-id "$RUN_ID" \
   --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
   --snapshot-sha256 "$SNAPSHOT_SHA256" --claim-sha256 "$CLAIM_SHA256" \
-  --provider-sha256 "$PROVIDER_SHA256"
+  --provider-sha256 "$PROVIDER_SHA256" --inspection-policy-sha256 "$INSPECTION_POLICY_SHA256"
 ```
 
-Omit `--provider-sha256` only for version 1. Add `--trial-sha256 "$TRIAL_SHA256"` for version 3 even if only the claim survived. The reader requires `claim.json` followed by zero or more records in publication order, without gaps. It checks every file present and rejects unexpected, malformed or inconsistent records. Preserve a failed journal as found. Never delete a damaged record to obtain a shorter report.
+Supply the [same pins as verification](#verify-a-paused-inspection-journal) for the scheduled inspection, including the trial digest when applicable, even if only the claim survived. The reader requires `claim.json` followed by zero or more records in publication order, without gaps. It checks every file present and rejects unexpected, malformed or inconsistent records. Preserve a failed journal as found. Never delete a damaged record to obtain a shorter report.
 
 | Last entry in `observed_records` | What the record describes |
 | --- | --- |

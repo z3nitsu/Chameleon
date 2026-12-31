@@ -33,6 +33,7 @@ class LinuxHostTests(unittest.TestCase):
             NetworkNamespaceIdentity(boot_id=VM_UUID, device=3, inode=700), _provider_for(self.plan).provider_sha256,
             "chameleon-guard", "chameleon-emulator", "chameleon-tpm",
         )
+        self.plan = replace(self.plan, inspection_policy_sha256=self.policy.inspection_policy_sha256)
         self.budget = Budget(self.plan.run_id, monotonic() + 12)
         self.checks = Mock()
         self.checks.preflight.return_value = True
@@ -115,6 +116,37 @@ class LinuxHostTests(unittest.TestCase):
             self.subject.start_guarded(self.plan.tpm, 30, self.budget)
         self.spawn.assert_not_called()
 
+    def test_policy_digest_binds_scope_resource_limits_provider_and_ordered_roles(self):
+        policy, capacity, namespace = self.policy, self.policy.capacity, self.policy.namespace
+        pin = "376c5f6a0e2792439664a05b6c284ce0ceb9f01b9ae2f4de943a302d79fbb157"
+        self.assertEqual(policy.inspection_policy_sha256, pin)
+        self.assertEqual(replace(policy).inspection_policy_sha256, pin)
+        for other in (
+            replace(policy, capacity=replace(capacity, uid=1002)),
+            replace(policy, capacity=replace(capacity, memory_limit_bytes=capacity.memory_limit_bytes + 1)),
+            replace(policy, capacity=replace(capacity, overhead_bytes=capacity.overhead_bytes + 1)),
+            replace(policy, capacity=replace(capacity, cgroup_sha256="0" * 64)),
+            replace(policy, namespace=replace(namespace, boot_id="22345678-1234-4234-8234-123456789abc")),
+            replace(policy, namespace=replace(namespace, device=4)),
+            replace(policy, namespace=replace(namespace, inode=701)),
+            replace(policy, provider_sha256="0" * 64),
+            replace(policy, controller_profile="chameleon-new"),
+            replace(policy, qemu_profile=policy.swtpm_profile, swtpm_profile=policy.qemu_profile),
+        ):
+            self.assertNotEqual(other.inspection_policy_sha256, pin)
+
+    def test_missing_or_changed_plan_policy_prevents_supervisor_admission(self):
+        for digest in (None, "a" * 64):
+            subject = host._LinuxHost(self.policy, self.checks, self.resources)
+            plan = replace(self.plan, inspection_policy_sha256=digest)
+            with self.assertRaises(ContainmentRejected):
+                subject.preflight(plan, self.budget)
+            self.assertTrue(subject.verify_retired(plan, self.budget))
+        self.checks.preflight.assert_not_called()
+        self.checks.verify_retired.assert_not_called()
+        self.resources.observe.assert_not_called()
+        self.spawn.assert_not_called()
+
     def test_bad_profile_or_provider_binding_never_reaches_checks(self):
         for name, value in (("capacity", None), ("namespace", "default"), ("provider_sha256", "bad"),
                             ("controller_profile", "unconfined"), ("qemu_profile", "chameleon-a (complain)"),
@@ -123,9 +155,10 @@ class LinuxHostTests(unittest.TestCase):
                 replace(self.policy, **{name: value})
         policy = replace(self.policy, provider_sha256="0" * 64)
         rejected = host._LinuxHost(policy, self.checks, self.resources)
+        plan = replace(self.plan, inspection_policy_sha256=policy.inspection_policy_sha256)
         with self.assertRaises(ContainmentRejected):
-            rejected.preflight(self.plan, self.budget)
-        self.assertTrue(rejected.verify_retired(self.plan, self.budget))
+            rejected.preflight(plan, self.budget)
+        self.assertTrue(rejected.verify_retired(plan, self.budget))
         self.checks.preflight.assert_not_called()
         self.checks.verify_retired.assert_not_called()
 
@@ -242,6 +275,7 @@ class LinuxHostTests(unittest.TestCase):
         self.assertIs(options["trial"], trial)
         self.assertIsInstance(options["host"], host._LinuxHost)
         self.assertEqual(options["expected_provider_sha256"], self.policy.provider_sha256)
+        self.assertIs(options["inspection_policy"], self.policy)
         self.assertIs(options["expected_namespace"], self.policy.namespace)
         self.assertEqual(options["profiles"], (self.policy.qemu_profile, self.policy.swtpm_profile))
         self.assertIs(options["resources"], self.resources)

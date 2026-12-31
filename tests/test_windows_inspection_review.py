@@ -25,6 +25,7 @@ class WindowsInspectionArgumentTests(unittest.TestCase):
                 invoke(*args[:i], *args[i + 2:], expected=2)
                 invoke(*args, *args[i:i + 2], expected=2)
         invoke(*args, "--trial-sha256", "e" * 64, "--trial-sha256", "f" * 64, expected=2)
+        invoke(*args, "--inspection-policy-sha256", "e" * 64, "--inspection-policy-sha256", "f" * 64, expected=2)
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires unprivileged Linux")
@@ -126,6 +127,7 @@ class WindowsInspectionReviewTests(unittest.TestCase):
         invoke(*scripted, *flags, expected=1)
         args = self.bind_journal(provider_kind="supervised", **binding)
         before = self.snapshot()
+        invoke(*args, *flags, "--inspection-policy-sha256", "d" * 64, expected=1)
         for invalid in ([], flags[:2], flags[2:], replace(flags, "--provider-sha256", "0" * 64),
                         replace(flags, "--trial-sha256", "0" * 64)):
             invoke(*args, *invalid, expected=1)
@@ -139,6 +141,42 @@ class WindowsInspectionReviewTests(unittest.TestCase):
         changed = canonical_json(json.loads(path.read_bytes()) | {"trial_sha256": "d" * 64})
         path.write_bytes(changed)
         invoke(*replace(args, "--result-sha256", sha256(changed).hexdigest()), *flags, expected=1)
+
+    def test_v4_requires_independent_policy_and_provider_with_or_without_trial(self):
+        provider, policy, trial = "b" * 64, "d" * 64, "c" * 64
+        option = "--inspection-policy-sha256"
+        flags = ["--provider-sha256", provider, option, policy]
+        binding = dict(schema_version=4, inspection_policy_sha256=policy)
+        missing = self.bind_journal(provider_kind="supervised", **binding)
+        invoke(*missing, option, policy, expected=1)
+        binding.update(provider_sha256=provider)
+        scripted = self.bind_journal(provider_kind="scripted", **binding)
+        invoke(*scripted, *flags, expected=1)
+        invalid_pin = binding | {"inspection_policy_sha256": policy.upper()}
+        malformed = self.bind_journal(provider_kind="supervised", **invalid_pin)
+        invoke(*malformed, *replace(flags, option, policy.upper()), expected=1)
+        for with_trial in (False, True):
+            if with_trial:
+                binding.update(trial_sha256=trial)
+                flags.extend(["--trial-sha256", trial])
+            args = self.bind_journal(provider_kind="supervised", **binding)
+            before = self.snapshot()
+            wrong_trial = flags[:-2] if with_trial else [*flags, "--trial-sha256", trial]
+            if with_trial:
+                invoke(*args, *replace(flags, "--trial-sha256", "0" * 64), expected=1)
+            for invalid in (flags[2:], flags[:2] + flags[4:], wrong_trial, replace(flags, option, "0" * 64),
+                            replace(flags, "--provider-sha256", "0" * 64)):
+                invoke(*args, *invalid, expected=1)
+            receipt = invoke(*args, *flags)
+            self.assertEqual(self.snapshot(), before)
+            for key, value in binding.items():
+                self.assertEqual(receipt[key], value)
+            self.assertIs(receipt["records_verified"], True)
+            self.assertIs(receipt["retirement_verified"], False)
+            path = self.journal / "result.json"
+            changed = canonical_json(json.loads(path.read_bytes()) | {"inspection_policy_sha256": "0" * 64})
+            path.write_bytes(changed)
+            invoke(*replace(args, "--result-sha256", sha256(changed).hexdigest()), *flags, expected=1)
 
     def test_private_regular_complete_inventory_is_required(self):
         path = self.journal / "qemu.json"

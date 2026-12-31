@@ -106,6 +106,7 @@ def _check_records(records: dict[str, bytes], binding: dict) -> None:
 def _review(
     journal: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
     claim_sha256: str, provider_sha256: str | None, result_sha256: str | None, trial_sha256: str | None,
+    inspection_policy_sha256: str | None,
 ) -> tuple[dict, tuple[str, ...]]:
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     _validate_claim(run_id, snapshot_sha256)
@@ -143,6 +144,10 @@ def _review(
                 _digest(trial_sha256)
                 _require(provider_sha256 is not None)
                 binding.update(schema_version=3, trial_sha256=trial_sha256)
+            if inspection_policy_sha256 is not None:
+                _digest(inspection_policy_sha256)
+                _require(provider_sha256 is not None)
+                binding.update(schema_version=4, inspection_policy_sha256=inspection_policy_sha256)
             _check_records({name: raw for name, (_, raw) in opened.items()}, binding)
             for name, (item, _) in opened.items():
                 item.check(root.fd, name)
@@ -156,11 +161,13 @@ def _review(
 def diagnose_paused_inspection(
     journal: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
     claim_sha256: str, provider_sha256: str | None = None, trial_sha256: str | None = None,
+    inspection_policy_sha256: str | None = None,
 ) -> dict[str, object]:
     """Report the visible prefix only. A published result can predate a failed final check."""
     binding, names = _review(
         journal, deployment, deployment_sha256, snapshot_sha256, run_id,
         claim_sha256=claim_sha256, provider_sha256=provider_sha256, result_sha256=None, trial_sha256=trial_sha256,
+        inspection_policy_sha256=inspection_policy_sha256,
     )
     return {
         "schema_version": 1, "action": "diagnose-paused-inspection", "ok": True,
@@ -174,12 +181,14 @@ def diagnose_paused_inspection(
 def verify_paused_inspection(
     journal: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
     claim_sha256: str, result_sha256: str, provider_sha256: str | None = None, trial_sha256: str | None = None,
+    inspection_policy_sha256: str | None = None,
 ) -> dict[str, object]:
     """Verify historical consistency only. Never inspect processes or change reservations."""
     _digest(result_sha256)
     binding, _ = _review(
         journal, deployment, deployment_sha256, snapshot_sha256, run_id,
         claim_sha256=claim_sha256, provider_sha256=provider_sha256, result_sha256=result_sha256, trial_sha256=trial_sha256,
+        inspection_policy_sha256=inspection_policy_sha256,
     )
     return {
         **binding, "action": "verify-paused-inspection", "result_sha256": result_sha256,
