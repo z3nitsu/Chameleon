@@ -61,6 +61,7 @@ def verify_trial_handoff(
         resources = record["resources_sha256"]
         for digest in (qemu_arguments_sha256, swtpm_arguments_sha256, resources):
             _require(type(digest) is str and _SHA256.fullmatch(digest) is not None)
+        _require(qemu_arguments_sha256 != swtpm_arguments_sha256)
         common, plan, _ = binding.expected()
         _require(enrollment.run_id == common["experiment_id"] == handoff.run_id)
         _require(policy.provider_sha256 == plan["inputs"]["provider_sha256"])

@@ -11,7 +11,7 @@ from .qemu_executable import PinnedQemuExecutable
 from .qemu_runtime import _MAX_ARGV
 from .windows_deployment import read_deployment
 from .windows_installer import RestoredProfile
-from .windows_paused_inspection import _inspection_children
+from .windows_paused_inspection import _inspection_children, guard_arguments_sha256
 from .windows_provider import PinnedWindowsProvider, WindowsProviderPins
 from .windows_trial_hardware import TrialProfile
 
@@ -79,6 +79,18 @@ class TrialProviderLayout:
     profile: TrialProfile
     state_fd: int
     control_fd: int
+
+    def require_intents(self, qemu_sha256: str, swtpm_sha256: str) -> None:
+        """Bind the controller's own machine settings and launch slots to both guard records."""
+        _require(type(self.profile) is TrialProfile)
+        base = self.profile.restored
+        slots = (base.monitor_fd, base.tpm_fd, base.code_fd, base.vars_fd, base.disk_fd,
+                 self.profile.writer_fd, self.state_fd, self.control_fd)
+        _require(all(type(number) is int and 3 <= number < 2**31 for number in slots))
+        _require(len(set(slots)) == len(slots))
+        _, tpm = _inspection_children(base, self.state_fd, self.control_fd, None)
+        _require(guard_arguments_sha256(self.profile.qemu_arguments()) == qemu_sha256)
+        _require(guard_arguments_sha256(tpm.arguments) == swtpm_sha256)
 
 
 def trial_provider_layout(plan: dict, pins: WindowsProviderPins, qemu: bytes, swtpm: bytes) -> TrialProviderLayout:

@@ -13,7 +13,6 @@ from .windows_inspection_storage import InspectionStorage
 from .windows_installer_files import _check_budget
 from .windows_supervision import _Process
 from .windows_supervisor_arguments import TrialProviderLayout
-from .windows_trial_hardware import TrialProfile
 from .windows_trial_receipt import verify_trial_handoff
 from .windows_trial_resources import TrialResources
 
@@ -41,7 +40,8 @@ def inspect_trial_channels(
     _require(type(policy) is LinuxInspectionPolicy and policy.controller_image is not None)
     _require(type(original) is OriginalChannels and original.profiles == (policy.qemu_profile, policy.swtpm_profile))
     _require(original.namespace.identity == policy.namespace)
-    _require(type(layout) is TrialProviderLayout and type(layout.profile) is TrialProfile)
+    _require(type(layout) is TrialProviderLayout)
+    layout.require_intents(qemu_arguments_sha256, swtpm_arguments_sha256)
     lease = resources.reservation
     enrollment = lease.enrollment
     _require(lease.state_fd == layout.state_fd and enrollment.run_id == budget.run_id)

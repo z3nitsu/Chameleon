@@ -106,6 +106,22 @@ class TrialChannelTests(unittest.TestCase):
             self.inspect(policy=policy)
         self.io.inspect.assert_not_called()
 
+    def test_changed_machine_or_tpm_command_blocks_sampling_even_with_matching_receipt(self):
+        machine = self.layout.profile
+        restored = machine.restored
+        for layout in (
+            replace(self.layout, profile=replace(machine, restored=replace(restored, memory_mib=8192))),
+            replace(self.layout, profile=replace(machine, restored=replace(restored, vcpus=4))),
+            replace(self.layout, profile=replace(machine, writer_fd=51)),
+            replace(self.layout, control_fd=52),
+            replace(self.layout, control_fd=machine.writer_fd),
+            replace(self.layout, control_fd=True),
+        ):
+            with self.subTest(layout=layout), self.assertRaises(ContainmentRejected):
+                self.inspect(layout=layout)
+        self.io.writer.assert_not_called()
+        self.io.observe.assert_not_called()
+
     def test_changed_resource_digest_prevents_peer_inspection(self):
         self.io.observe.return_value = "7" * 64
         with self.assertRaises(ContainmentRejected):

@@ -44,6 +44,11 @@ from .windows_restored_files import RestoredFiles, claim_restored_files
 from .windows_study_trial import StudyTrialPin
 
 
+def guard_arguments_sha256(arguments: tuple[str, ...]) -> str:
+    """Hash NUL-terminated guard arguments without the separately verified executable path."""
+    return sha256(b"".join(arg.encode("ascii") + b"\0" for arg in arguments)).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class InspectionChild:
     role: Literal["qemu", "swtpm"]
@@ -385,7 +390,7 @@ def _start(
             "schema_version": 1, "kind": "windows-guard-intent", "role": spec.role,
             "run_id": budget.run_id, "claim_sha256": plan.claim_sha256, "boot_id": _boot_id(proc),
             "pid": child.pid, "start_ticks": ticks,
-            "arguments_sha256": sha256(b"".join(arg.encode("ascii") + b"\0" for arg in spec.arguments)).hexdigest(),
+            "arguments_sha256": guard_arguments_sha256(spec.arguments),
         }, budget)
         before_release()
         if spec.executable is not None:

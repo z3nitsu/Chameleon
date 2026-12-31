@@ -919,7 +919,7 @@ channels = inspect_trial_channels(
 )
 ```
 
-The [receipt verifier](../chameleon/windows_trial_receipt.py) checks the complete record before sampling the channels. It matches the enrollment, trial, launch intents, controller and provider generations. It verifies the preflight and both paused process samples, including workload membership, memory limits and counter continuity. The controller requires the same provider thread rosters in its own measurement.
+The controller reconstructs the arguments from its local machine settings and launch slots and compares them with the two distinct guard digests. The [receipt verifier](../chameleon/windows_trial_receipt.py) checks the complete record before sampling the channels. It matches the enrollment, trial, launch intents, controller and provider generations. It verifies the preflight and both paused process samples, including workload membership, memory limits and counter continuity. The controller requires the same provider thread rosters in its own measurement.
 
 Repeat the call with `previous=channels` after the paused inventory and before requesting quit. The controller rechecks the quiet writer, original monitor and TPM control pairs, negotiated data pair and inherited storage. It requires enforcing provider profiles. If a check fails, stop the trial, preserve evidence and use the site's retirement procedure. These checks neither start a guest nor prove retirement.
 

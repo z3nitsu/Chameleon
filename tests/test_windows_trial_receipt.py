@@ -101,6 +101,14 @@ class TrialReceiptTests(unittest.TestCase):
             with self.subTest(size=len(raw)), self.assertRaises(ContainmentRejected):
                 verify_trial_handoff(raw, observed_sha256=sha256(raw).hexdigest(), **self.pins)
 
+    def test_identical_provider_intents_are_impossible_even_when_every_pin_matches(self):
+        shared = self.pins["qemu_arguments_sha256"]
+        self.record["arguments_sha256"]["swtpm"] = shared
+        raw = canonical_json(self.record)
+        pins = self.pins | {"swtpm_arguments_sha256": shared}
+        with self.assertRaises(ContainmentRejected):
+            verify_trial_handoff(raw, observed_sha256=sha256(raw).hexdigest(), **pins)
+
     def test_oversized_pinned_record_is_rejected_before_decoding(self):
         raw = self.raw.ljust(_LIMIT + 1)
         with patch("chameleon.windows_trial_receipt.decode_json_object") as decode:
