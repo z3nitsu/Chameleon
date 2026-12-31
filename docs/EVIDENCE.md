@@ -837,6 +837,29 @@ recheck_export_writer(
 
 Perform this check before starting the receiver thread. Supply only the digest from the verified observer record. An error blocks the trial. Preserve the reader and any early bytes. The function never releases the provider. Independently verify provider arguments, hardware and isolation before any release. The site owns the final `retired` role check and cleanup even on error. The descriptor tests use inert Linux processes. Live Windows transport remains unqualified.
 
+#### Reserve a Windows export trial
+
+Use [claim_trial_files](../chameleon/windows_trial_reservation.py) on the unprivileged Linux controller for a [fresh trial copy](#prepare-a-windows-trial-copy) with a version 4 study plan. Use the initial export binding, the provider digest from the held executables and a budget whose run ID is the experiment ID. A disk-only rehearsal uses a separate run ID and consumes a different copy.
+
+```python
+from chameleon.windows_trial_reservation import claim_trial_files
+
+with claim_trial_files(
+    trials=trial_root, deployment=deployment_path, registry=machine_registry,
+    binding=initial_binding, provider_sha256=provider.provider_sha256,
+    code_fd=firmware_fd, monitor_fd=monitor_fd, tpm_fd=tpm_fd,
+    budget=trial_budget, resources=resources, operator_authorized=operator_authorized,
+) as held:
+    held.recheck()
+    reservation_digest = held.claim_sha256
+    state_slot, machine_slot = held.state_fd, held.reservation_fd
+    # Keep this context open throughout independent observation and provider retirement.
+```
+
+The controller recomputes the prepared copy identity while holding the restore locks, before writing the one-use marker. It verifies the staged inputs again before returning the handles. If any marker was written, preserve the state and registry for reconciliation even if the context failed to open. Closing the context releases the local locks. The durable machine reservation stays active until explicit retirement.
+
+Give the observer the digest and slot **numbers** over the private control channel. Never transfer the registry descriptor. The [reservation observer](../chameleon/windows_trial_leases.py) matches the controller generation, both directory locks, the state directory identity and both marker files. It checks each retained duplicate with `KCMP_FILE` and requires stable descriptor numbers and mounts. It reads process metadata and marker files without taking locks or opening the disk. Missing lock metadata, replacement markers or a retirement record invalidate the observation. These point-in-time checks cannot prove uninterrupted custody or grant guest execution.
+
 #### Bind a trial to both provider commands
 
 For a trial with an export port, use [observe_trial_handoff](../chameleon/windows_export_observer.py) in place of the pipe-only observation. Use a fresh enrollment. Before controller preflight, independently verify the active restore reservation and prepare the following private claim using the initial export binding.

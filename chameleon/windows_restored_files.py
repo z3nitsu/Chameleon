@@ -87,6 +87,11 @@ class RestoredFiles:
         return sha256(self._reservation.record).hexdigest()
 
     @property
+    def reservation_fd(self) -> int:
+        """Report the locked registry slot number to the observer. Never pass this handle to a child."""
+        return self._reservation.slot.fd
+
+    @property
     def state_fd(self) -> int:
         """Directory descriptor for the TPM child's inherited state directory."""
         return self._chain[-1].fd
