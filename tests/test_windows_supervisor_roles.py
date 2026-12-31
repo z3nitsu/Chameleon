@@ -23,7 +23,7 @@ from chameleon.windows_inspection_policy import ControllerImage
 from chameleon.windows_inspection_threads import InspectionThreads, require_inspection_groups
 from chameleon.windows_installer import RestoredProfile
 from chameleon.windows_supervision import _Process
-from chameleon.windows_supervisor_arguments import intent_digests
+from chameleon.windows_supervisor_arguments import TrialProviderLayout, intent_digests
 from chameleon.windows_trial_hardware import TrialProfile
 from test_windows_export_frame import transfer
 from test_windows_supervisor_arguments import PINS, commands, deployment
@@ -85,7 +85,7 @@ class SupervisorRolesTests(unittest.TestCase):
         self.group.observe.return_value = self.base.sample(roster)
         return check.observe(stage, qemu, tpm, self.budget)
 
-    def export_case(self, *, trial=False, fault=None):
+    def export_case(self, *, trial=False, fault=None, preflight=True):
         if not hasattr(self, "binding"):
             self.binding, _, _, _ = self.enterContext(transfer())
             common, plan, _ = self.binding.expected()
@@ -105,7 +105,7 @@ class SupervisorRolesTests(unittest.TestCase):
             self.base.enrollment = replace(enrollment, claim_record_sha256=sha256(claim).hexdigest())
             if fault in ("claim_sha256", "claim_record_sha256"):
                 self.base.enrollment = replace(self.base.enrollment, **{fault: "0" * 64})
-        check = self.start(1)
+        check = self.start(1 if preflight else 0)
         self.group.observe.side_effect = lambda budget, *, expected_pids: self.base.sample(expected_pids)
         sample = export.ExportWriter(
             self.budget.run_id, 12, (15, 41), 19, 310, (8, 14), 17, self.base.enrollment.boot_id, 27, 300,
@@ -115,8 +115,8 @@ class SupervisorRolesTests(unittest.TestCase):
         return check, sample, options
 
     @contextmanager
-    def trial_case(self, fault=None):
-        check, sample, options = self.export_case(trial=True, fault=fault)
+    def trial_case(self, fault=None, *, preflight=True):
+        check, sample, options = self.export_case(trial=True, fault=fault, preflight=preflight)
         if fault == "archive":
             options["binding"] = replace(self.binding, include_registry_values=True)
         plan = deployment() | {"vm_uuid": self.binding.expected()[1]["lab"]["vm_uuid"]}
@@ -139,6 +139,7 @@ class SupervisorRolesTests(unittest.TestCase):
         if fault == "missing":
             reads[-1] = FileNotFoundError()
         observations = Mock()
+        observations.layout = TrialProviderLayout(machine, state_fd=47, control_fd=46)
         observations.argv.side_effect = reads
         observations.pipe.return_value = sample
         with (
@@ -147,6 +148,81 @@ class SupervisorRolesTests(unittest.TestCase):
             patch.object(export, "_sample_export_roles", observations.pipe),
         ):
             yield check, options, observations
+
+    @contextmanager
+    def resource_case(self, fault=None):
+        with self.trial_case(fault, preflight=False) as (check, options, observations):
+            reservation = Mock(controller=check.controller.process, enrollment=check.scope.enrollment)
+            sockets = tuple((fd, (1, fd + 100)) for fd in (40, 41, 42, 46))
+            initial = self.group.observe.call_count
+            stages = []
+
+            def preflight(directory, budget):
+                self.assertEqual((directory, budget), (check.controller.process.directory, self.budget))
+                stages.append(self.group.observe.call_count - initial)
+                if fault == "sockets" and len(stages) == 2:
+                    return sockets[:-1] + ((46, (1, 999)),)
+                return sockets
+
+            def sample(*args):
+                stages.append((self.group.observe.call_count - initial, observations.pipe.call_count))
+                return "a" * 64 if observations.resources.call_count != fault else "b" * 64
+
+            observations.resources.side_effect = sample
+            with (
+                patch.object(export, "TrialReservation", return_value=reservation),
+                patch.object(export, "preflight_sockets", side_effect=preflight),
+                patch.object(export.TrialResources, "observe", observations.resources),
+            ):
+                context = export.open_trial_resources(
+                    check, trials=Path("/trials"), registry=Path("/registry"), state_fd=47, reservation_fd=51,
+                    expected_inodes=(140, 141, 142, 146),
+                    binding=options["binding"], budget=self.budget, operator_authorized=True,
+                )
+                yield check, options, observations, context, stages
+
+    def test_trial_resources_bracket_preflight_and_pipe_and_follow_final_role_check(self):
+        with self.resource_case() as (check, options, observations, context, stages), context as resources:
+            result = export.observe_trial_handoff(check, resources=resources, **options)
+            self.assertEqual(stages, [0, 1, (2, 0), (2, 1), (3, 1)])
+            sample = call(self.processes[19], self.processes[2], observations.layout, self.budget)
+            self.assertEqual(observations.resources.call_args_list, [sample] * 3)
+            self.assertEqual(result["kind"], "windows-supervised-trial-handoff")
+            self.assertEqual(result["schema_version"], 2)
+            self.assertEqual(result["resources_sha256"], "a" * 64)
+            self.assertEqual(result["preflight"]["stage"], "preflight")
+            self.assertEqual(result["preflight"]["workload"]["process_count"], 1)
+            for field in ("execution_allowed", "sender_verified", "live_verified"):
+                self.assertIs(result[field], False)
+            self.phase(check, 3)
+
+    def test_resource_change_during_handoff_or_after_live_observation_blocks_approval(self):
+        for index in (2, 3):
+            with self.subTest(index=index), self.resource_case(index) as (check, options, seen, context, _):
+                with context as resources, self.assertRaises(ContainmentRejected):
+                    export.observe_trial_handoff(check, resources=resources, **options)
+                self.assertEqual(seen.resources.call_count, index)
+                self.assertTrue(check.failed)
+                self.phase(check, 3)
+
+    def test_preflight_socket_drift_or_wrong_trial_claim_prevents_live_observation(self):
+        for fault in ("sockets", "claim_record_sha256"):
+            with self.subTest(fault=fault), self.resource_case(fault) as (_, _, seen, context, _):
+                with self.assertRaises(ContainmentRejected), context:
+                    self.fail("unverified trial resources admitted")
+                seen.resources.assert_not_called()
+                seen.pipe.assert_not_called()
+
+    def test_closed_resource_context_cannot_supply_a_live_observation(self):
+        with self.resource_case() as (check, options, seen, context, _):
+            with context as resources:
+                pass
+            with self.assertRaises(ContainmentRejected):
+                export.observe_trial_handoff(check, **options)
+            with self.assertRaises(ContainmentRejected):
+                export.observe_trial_handoff(check, resources=resources, **options)
+            seen.resources.assert_not_called()
+            seen.pipe.assert_not_called()
 
     def test_enrollment_pins_only_the_initial_trial_binding_and_independent_host_inputs(self):
         pins = dict(claim_sha256="1" * 64, inspection_policy_sha256="2" * 64)
@@ -172,6 +248,8 @@ class SupervisorRolesTests(unittest.TestCase):
         pipe = call.pipe(self.processes[27], self.processes[19], self.processes[2], reader=12, budget=self.budget)
         self.assertEqual(observations.mock_calls, [*pair, pipe, *pair])
         self.assertEqual(result["kind"], "windows-supervised-trial-handoff")
+        self.assertEqual(result["schema_version"], 1)
+        self.assertNotIn("resources_sha256", result)
         self.assertEqual(result["claim_record_sha256"], check.scope.enrollment.claim_record_sha256)
         self.assertEqual(result["arguments_sha256"], {
             role: options[role + "_arguments_sha256"] for role in ("qemu", "swtpm")
@@ -205,6 +283,14 @@ class SupervisorRolesTests(unittest.TestCase):
                 self.assertTrue(check.failed)
                 with self.assertRaises(ContainmentRejected):
                     self.phase(check, 2)
+                self.phase(check, 3)
+
+    def test_reader_cannot_overlap_the_provider_launch_slots(self):
+        for slot in range(41, 49):
+            with self.subTest(slot=slot), self.trial_case() as (check, options, seen):
+                with self.assertRaises(ContainmentRejected):
+                    export.observe_trial_handoff(check, **(options | {"reader": slot}))
+                seen.pipe.assert_not_called()
                 self.phase(check, 3)
 
     def test_export_observation_brackets_external_pipe_checks_with_the_enrolled_roster(self):

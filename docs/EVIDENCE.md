@@ -866,7 +866,7 @@ For a trial with an export port, use [observe_trial_handoff](../chameleon/window
 
 ```python
 from hashlib import sha256
-from chameleon.windows_export_observer import observe_trial_handoff, trial_claim_record
+from chameleon.windows_export_observer import observe_trial_handoff, open_trial_resources, trial_claim_record
 
 claim = trial_claim_record(
     observer_binding, claim_sha256=reservation_digest,
@@ -877,19 +877,28 @@ claim_record_sha256 = sha256(claim).hexdigest()
 
 Retain the exact claim bytes. Enroll the digest as `SupervisorEnrollment.claim_record_sha256` and use the experiment ID as the run ID. The claim binds the reservation and host policy to the VM, baseline, provider, deployment, prepared copy, study assignment and registry collection choice. The disk-only inspection journal uses a different claim format.
 
-After controller-only preflight, obtain both argument digests from independently retained launch intents for these process generations. Never derive the trusted digests from the live command lines being checked. Keep the providers paused and execute one observation.
+Enter `open_trial_resources` before either provider exists. Supply the four socket inode numbers from the controller's original verified pairs in order of controller, QEMU monitor, QEMU TPM link and software TPM control. The observer checks that inventory around controller-only preflight and matches each role to the subsequent commands. Keep the context open while the site coordinates the paused handoff. Obtain both argument digests from independently retained launch intents for these process generations. Never derive the trusted digests from the live command lines being checked.
 
 ```python
-record = observe_trial_handoff(
-    roles, reader=controller_reader_slot, qemu_pid=qemu_pid, swtpm_pid=swtpm_pid,
-    handoff_sha256=trusted_launcher_digest, binding=observer_binding,
-    deployment=deployment_path, qemu_arguments_sha256=qemu_intent,
-    swtpm_arguments_sha256=swtpm_intent, budget=trial_budget,
-    operator_authorized=operator_authorized,
-)
+with open_trial_resources(
+    roles, trials=trial_root, registry=machine_registry, state_fd=state_slot,
+    reservation_fd=machine_slot, expected_inodes=channel_inodes, binding=observer_binding,
+    budget=trial_budget, operator_authorized=operator_authorized,
+) as resources:
+    # Wait for the site to confirm paused negotiation and close sampling duplicates.
+    record = observe_trial_handoff(
+        roles, resources=resources, reader=controller_reader_slot,
+        qemu_pid=qemu_pid, swtpm_pid=swtpm_pid,
+        handoff_sha256=trusted_launcher_digest, binding=observer_binding,
+        deployment=deployment_path, qemu_arguments_sha256=qemu_intent,
+        swtpm_arguments_sha256=swtpm_intent, budget=trial_budget,
+        operator_authorized=operator_authorized,
+    )
 ```
 
-The observer reconstructs the complete commands and checks both argument digests before and after the pipe scans. Require a `windows-supervised-trial-handoff` record with the enrolled claim digest, both intent digests and the matching handoff digest. A failed authorized attempt leaves only retirement available. The site must verify the reservation, intent origin, socket peers, inherited storage and [paused hardware](#inspect-the-paused-windows-trial-port) separately. This observation cannot authorize a launch.
+Require a version 2 `windows-supervised-trial-handoff` record with the controller preflight, enrolled claim digest, both intent digests, matching handoff digest and `resources_sha256`. Version 1 covers the commands and pipe only. A failed authorized attempt leaves only retirement available. Always verify retirement separately.
+
+The observer reconstructs the complete commands and checks both argument digests before and after the pipe scans. It [compares inherited resources](../chameleon/windows_trial_resources.py) on both sides of those scans and once more after the final live process check. All three observations must agree on the leases, firmware, variable store, disk, TPM state directory and socket slots. Verify the intent origin, actual reciprocal socket peers and [paused hardware](#inspect-the-paused-windows-trial-port) separately. This diagnostic cannot authorize execution.
 
 #### Inspect the paused Windows trial port
 

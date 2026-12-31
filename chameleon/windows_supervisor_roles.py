@@ -56,6 +56,7 @@ class SupervisorRoles:
         self.stack, self.scope, self.provider = stack, scope, provider
         self.account = require_inspection_groups()
         self.failed = False
+        self.trial_resources: object | None = None
         self.live: dict[str, _Role] = {}
         self.first: dict[str, ThreadGenerations] = {}
         group, policy = scope.group, scope.policy

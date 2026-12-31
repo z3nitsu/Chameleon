@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reconstruct a Windows export handoff from outside the enrolled Linux workload."""
 
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 
 from .boot_artifacts import _SHA256
+from .config import decode_json_object
 from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, ContainmentRejected
 from .evidence_manifest import canonical_json
@@ -21,11 +23,15 @@ from .windows_export_writer import ExportWriter, _same, _slots, _tables
 from .windows_inspection_threads import InspectionThreads
 from .windows_installer_files import _check_budget
 from .windows_supervision import _Process
-from .windows_supervisor_arguments import SupervisorCommands, intent_digests, trial_provider_layout
+from .windows_supervisor_arguments import SupervisorCommands, TrialProviderLayout, intent_digests, trial_provider_layout
 from .windows_supervisor_roles import SupervisorRoles
+from .windows_supervisor_sockets import preflight_sockets
+from .windows_trial_leases import TrialReservation
+from .windows_trial_resources import TrialResources
 
 
 _ERROR = "Cannot confirm the supervised Windows export pipe"
+_CLOSED = object()
 
 
 def _require(ok: bool) -> None:
@@ -113,6 +119,56 @@ def trial_claim_record(binding: ExportBinding, *, claim_sha256: str, inspection_
     return _claim(common, plan, claim_sha256, inspection_policy_sha256)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _TrialPreflight:
+    resources: TrialResources
+    record: bytes
+
+    def sample(self, roles: SupervisorRoles, layout: TrialProviderLayout | None, budget: Budget) -> str:
+        lease = self.resources.reservation
+        _require(layout is not None and roles.trial_resources is self and lease.controller is roles.controller.process
+                 and lease.enrollment == roles.scope.enrollment)
+        return self.resources.observe(roles.live["qemu"].process, roles.live["swtpm"].process, layout, budget)
+
+
+@contextmanager
+def open_trial_resources(
+    roles: SupervisorRoles, *, trials: Path, registry: Path, state_fd: int, reservation_fd: int,
+    expected_inodes: tuple[int, int, int, int], binding: ExportBinding, budget: Budget, operator_authorized: bool,
+) -> Iterator[_TrialPreflight]:
+    """Pin both leases and the four initial socket slots around controller-only preflight."""
+    _require(type(roles) is SupervisorRoles and roles.trial_resources is None and operator_authorized is True)
+    try:
+        _check_budget(budget)
+        enrollment = roles.scope.enrollment
+        _require(type(binding) is ExportBinding and binding.prelaunch is None)
+        common, plan, _ = binding.expected()
+        _require(common["experiment_id"] == enrollment.run_id == budget.run_id)
+        _require(plan["inputs"]["provider_sha256"] == roles.scope.policy.provider_sha256)
+        claim = _claim(common, plan, enrollment.claim_sha256, enrollment.inspection_policy_sha256)
+        _require(sha256(claim).hexdigest() == enrollment.claim_record_sha256)
+        with ExitStack() as stack:
+            controller = roles.controller.process
+            lease = TrialReservation(
+                stack, controller=controller, trials=trials, registry=registry, state_fd=state_fd,
+                reservation_fd=reservation_fd, enrollment=enrollment, plan=plan, budget=budget,
+            )
+            initial = preflight_sockets(controller.directory, budget)
+            resources = TrialResources(lease, initial, expected_inodes)
+            record = roles.observe("preflight", None, None, budget)
+            _require(preflight_sockets(controller.directory, budget) == initial)
+            lease.check(budget)
+            context = _TrialPreflight(resources, canonical_json(record))
+            roles.trial_resources = context
+            yield context
+    except BaseException:
+        roles.failed = True
+        raise
+    finally:
+        # Closing an unused context must not make the weaker records available again.
+        roles.trial_resources = _CLOSED
+
+
 @dataclass(frozen=True, slots=True)
 class _TrialCommands:
     deployment: Path
@@ -128,7 +184,7 @@ class _TrialCommands:
     def arguments(self) -> dict[str, str]:
         return {"qemu": self.qemu, "swtpm": self.swtpm}
 
-    def check(self, roles: SupervisorRoles, plan: dict, budget: Budget) -> None:
+    def check(self, roles: SupervisorRoles, plan: dict, budget: Budget) -> TrialProviderLayout:
         """Compare both full process generations against the site deployment and retained guard intents."""
         budget.check()
         inputs = plan["inputs"]
@@ -140,19 +196,20 @@ class _TrialCommands:
             qemu, tpm = roles.live["qemu"].process, roles.live["swtpm"].process
             first = _read_generation_argv(qemu.directory, qemu.pid, qemu.ticks)
             second = _read_generation_argv(tpm.directory, tpm.pid, tpm.ticks)
-            trial_provider_layout(machine, commands.pins, first, second)
+            layout = trial_provider_layout(machine, commands.pins, first, second)
             _require(intent_digests(first, second) == self.arguments)
         except TimeoutError:
             raise
         except (HostLinkIdentityError, OSError, ValueError) as exc:
             raise ContainmentRejected(_ERROR) from exc
         budget.check()
+        return layout
 
 
 def observe_trial_handoff(
     roles: SupervisorRoles, *, reader: int, qemu_pid: int, swtpm_pid: int, handoff_sha256: str,
     binding: ExportBinding, deployment: Path, qemu_arguments_sha256: str, swtpm_arguments_sha256: str,
-    budget: Budget, operator_authorized: bool,
+    budget: Budget, operator_authorized: bool, resources: _TrialPreflight | None = None,
 ) -> dict:
     """Check trial enrollment and both commands on either side of the export pipe observation."""
     _require(type(roles) is SupervisorRoles and operator_authorized is True)
@@ -160,7 +217,7 @@ def observe_trial_handoff(
         return _observe(
             roles, reader=reader, qemu_pid=qemu_pid, swtpm_pid=swtpm_pid, handoff_sha256=handoff_sha256,
             binding=binding, budget=budget, operator_authorized=operator_authorized,
-            commands=_TrialCommands(deployment, qemu_arguments_sha256, swtpm_arguments_sha256),
+            commands=_TrialCommands(deployment, qemu_arguments_sha256, swtpm_arguments_sha256), resources=resources,
         )
     except BaseException:
         # Even a failed enrollment check must preclude fallback to a pipe-only observation.
@@ -179,15 +236,17 @@ def observe_export_handoff(
     """
     return _observe(
         roles, reader=reader, qemu_pid=qemu_pid, swtpm_pid=swtpm_pid, handoff_sha256=handoff_sha256,
-        binding=binding, budget=budget, operator_authorized=operator_authorized, commands=None,
+        binding=binding, budget=budget, operator_authorized=operator_authorized, commands=None, resources=None,
     )
 
 
 def _observe(
     roles: SupervisorRoles, *, reader: int, qemu_pid: int, swtpm_pid: int, handoff_sha256: str,
     binding: ExportBinding, budget: Budget, operator_authorized: bool, commands: _TrialCommands | None,
+    resources: _TrialPreflight | None,
 ) -> dict:
     _require(type(roles) is SupervisorRoles and operator_authorized is True)
+    _require(resources is roles.trial_resources and (resources is None or type(resources) is _TrialPreflight))
     _require(type(handoff_sha256) is str and _SHA256.fullmatch(handoff_sha256) is not None)
     _require(type(binding) is ExportBinding and binding.prelaunch is None)
     _check_budget(budget)
@@ -196,19 +255,27 @@ def _observe(
     common, plan, _ = expected
     _require(budget.run_id == enrollment.run_id == common["experiment_id"])
     _require(plan["inputs"]["provider_sha256"] == roles.scope.policy.provider_sha256)
-    identity: dict[str, object] = {"kind": "windows-supervised-export-handoff"}
+    identity: dict[str, object] = {"kind": "windows-supervised-export-handoff", "schema_version": 1}
     if commands is not None:
         record = _claim(common, plan, enrollment.claim_sha256, enrollment.inspection_policy_sha256)
         _require(sha256(record).hexdigest() == enrollment.claim_record_sha256)
         identity = {
-            "kind": "windows-supervised-trial-handoff", "claim_record_sha256": enrollment.claim_record_sha256,
+            "kind": "windows-supervised-trial-handoff", "schema_version": 1,
+            "claim_record_sha256": enrollment.claim_record_sha256,
             "arguments_sha256": commands.arguments,
         }
     before = roles.observe("before", qemu_pid, swtpm_pid, budget)
     # If the comparison fails, allow only retirement on this set of pins.
     roles.failed = True
-    if commands is not None:
-        commands.check(roles, plan, budget)
+    layout = commands.check(roles, plan, budget) if commands is not None else None
+    if layout is not None:
+        base = layout.profile.restored
+        _require(reader not in (layout.profile.writer_fd, base.code_fd, base.vars_fd, base.disk_fd,
+                                base.monitor_fd, base.tpm_fd, layout.state_fd, layout.control_fd))
+    digest = None
+    if resources is not None:
+        digest = resources.sample(roles, layout, budget)
+        identity.update(schema_version=2, preflight=decode_json_object(resources.record), resources_sha256=digest)
     sample = _sample_export_roles(
         roles.controller.process, roles.live["qemu"].process, roles.live["swtpm"].process,
         reader=reader, budget=budget,
@@ -220,12 +287,16 @@ def _observe(
              and sample.handoff_sha256 == handoff_sha256)
     _require(binding.expected() == expected)
     if commands is not None:
-        commands.check(roles, plan, budget)
+        _require(commands.check(roles, plan, budget) == layout)
+    if resources is not None:
+        _require(resources.sample(roles, layout, budget) == digest)
     budget.check()
     roles.failed = False
     after = roles.observe("after", qemu_pid, swtpm_pid, budget)
+    if resources is not None:
+        _require(resources.sample(roles, layout, budget) == digest)
     return {
-        **identity, "schema_version": 1, "run_id": enrollment.run_id,
+        **identity, "run_id": enrollment.run_id,
         "handoff_sha256": handoff_sha256, "claim_sha256": enrollment.claim_sha256, **common,
         "before": before, "after": after, "sender_verified": False, "execution_allowed": False,
         "live_verified": False,
