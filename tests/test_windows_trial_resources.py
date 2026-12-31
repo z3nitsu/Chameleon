@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from chameleon.controller import ContainmentRejected
 from chameleon.host_link_identity import _boot_id, _open_directory, pin_network_namespace
-from chameleon.windows_boot_assignment import hold_boot_assignment
+from chameleon.windows_export_writer import recheck_export_writer
 from chameleon.windows_inspection_channels import OriginalChannels, inspect_windows_channels
 from chameleon.windows_inspection_storage import InspectionStorage
 from chameleon.windows_supervision import SupervisorEnrollment, _Process
@@ -25,6 +25,7 @@ from chameleon.windows_trial_hardware import TrialProfile
 from chameleon.windows_trial_leases import TrialReservation
 from chameleon.windows_trial_reservation import claim_trial_files
 from chameleon.windows_trial_resources import TrialResources
+from chameleon.windows_trial_transport import open_trial_transport
 from test_windows_deployment import VM_UUID
 from test_windows_inspection_channels import held_channels
 import test_windows_restored_files as files
@@ -38,14 +39,18 @@ class _TrialFixture(unittest.TestCase):
         if any(entry.is_socket() for entry in Path("/proc/self/fd").iterdir()):
             self.skipTest("Controller test requires an otherwise socket-free process")
 
-    def prepare(self, local, monitor, link, control):
+    def prepare(self, local, monitor, link, control, *, assigned=False):
         with patch.object(files.WindowsRestoredFileTests, "channel", side_effect=[monitor.fileno(), link.fileno()]):
             suite, options = prepared(self)
         self.binding = options["binding"]
         self.active = suite.fixture.registry / VM_UUID / "active.json"
         self.budget = budget = options["budget"]
         stack = self.enterContext(ExitStack())
-        restored = stack.enter_context(claim_trial_files(**options))
+        if assigned:
+            self.transport = stack.enter_context(open_trial_transport(control_fd=control.fileno(), **options))
+            restored = self.transport.restored
+        else:
+            restored = stack.enter_context(claim_trial_files(**options))
         proc = _open_directory(stack, "/proc")
         controller = _Process.hold(stack, proc, os.getpid())
         enrollment = SupervisorEnrollment(
@@ -60,10 +65,15 @@ class _TrialFixture(unittest.TestCase):
         )
         profile = restored.profile
         expected = tuple(os.fstat(s.fileno()).st_ino for s in (local, monitor, link, control))
-        self.resources = TrialResources(reservation, preflight_sockets(controller.directory, budget), expected)
-        # Reserve a distinct synthetic launch number only. No export writer is exercised.
-        writer = stack.enter_context(open(os.devnull, "wb")).fileno()
-        self.layout = TrialProviderLayout(TrialProfile(profile, writer), restored.state_fd, control.fileno())
+        if assigned:
+            self.layout = self.transport.layout
+        else:
+            # Unassigned cases reserve a distinct launch number without an export.
+            writer = stack.enter_context(open(os.devnull, "wb")).fileno()
+            self.layout = TrialProviderLayout(TrialProfile(profile, writer), restored.state_fd, control.fileno())
+        self.resources = TrialResources(
+            reservation, preflight_sockets(controller.directory, budget), expected, self.layout.profile.assignment,
+        )
         return stack, proc
 
     def observe(self):
@@ -153,16 +163,14 @@ class TrialPeerTests(_TrialFixture):
         slots = SimpleNamespace()
 
         def enroll(local, monitor, link, control):
-            self.prepare(local, monitor, link, control)
+            self.prepare(local, monitor, link, control, assigned=assigned)
             base = self.layout.profile.restored
             slots.code_fd, slots.vars_fd, slots.disk_fd = base.code_fd, base.vars_fd, base.disk_fd
             slots.state_fd = self.layout.state_fd
             if assigned:
-                source = self.enterContext(hold_boot_assignment(self.binding))
-                source.recheck(self.binding)
-                slots.assignment = source
-                self.layout = replace(self.layout, profile=replace(self.layout.profile, assignment=source))
-                self.resources = replace(self.resources, assignment=source)
+                self.transport.recheck()
+                slots.assignment = self.layout.profile.assignment
+                slots.writer_fd = self.layout.profile.writer_fd
             self.original = OriginalChannels.observe(
                 namespace, local, monitor, link, control, self.budget, operator_authorized=True,
             )
@@ -171,6 +179,10 @@ class TrialPeerTests(_TrialFixture):
             proc = _open_directory(stack, "/proc")
             self.qemu = _Process.hold(stack, proc, held["qemu_pid"])
             self.swtpm = _Process.hold(stack, proc, held["tpm_pid"])
+            if assigned:
+                handoff = self.transport.handoff(provider_pid=self.qemu.pid, provider_start_ticks=self.qemu.ticks)
+                self.assertEqual(handoff.reader, self.transport.reader)
+                del slots.writer_fd
             digest = self.observe()
             proof = inspect_windows_channels(
                 **held, namespace=namespace, budget=self.budget, operator_authorized=True, verify_threads=True,
@@ -186,6 +198,8 @@ class TrialPeerTests(_TrialFixture):
 
             self.assertIsNone(confirm(proof))
             if assigned:
+                recheck_export_writer(handoff, observed_sha256=handoff.handoff_sha256,
+                                      budget=self.budget, operator_authorized=True)
                 rows = tuple(row for row in proof.storage[0] if row[0] != slots.assignment.fd)
                 self.assertEqual(len(rows), len(proof.storage[0]) - 1)
                 with self.assertRaises(ContainmentRejected):

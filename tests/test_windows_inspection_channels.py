@@ -14,9 +14,12 @@ import unittest
 _CHILD = r"""
 import os, signal, socket, sys
 signal.alarm(20)
-role, fault, channel, ready, release, alternate = sys.argv[1:]
+role, fault, channel, ready, release, alternate, output = sys.argv[1:]
 control = socket.socket(fileno=int(channel))
 if role == "qemu":
+    if output != "-1":
+        os.set_inheritable(int(output), False)
+        os.dup(int(output))
     data, remote = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     if socket.send_fds(control, [b"F"], [remote.fileno()]) != 1:
         sys.exit(10)
@@ -124,7 +127,7 @@ def held_channels(test, fault="", before_handoff=None, *, storage=None):
             before_handoff(controller, monitor, link, control)
 
         def spawn(role, fd, *others):
-            alternate = -1
+            alternate = output = -1
             if fault in ("late-split", "late-storage") and role == "qemu":
                 alternate = monitor_fd
             if storage is not None:
@@ -132,6 +135,9 @@ def held_channels(test, fault="", before_handoff=None, *, storage=None):
                     others = (*others, storage.code_fd, storage.vars_fd, storage.disk_fd)
                     if getattr(storage, "assignment", None) is not None:
                         others = (*others, storage.assignment.fd)
+                    output = getattr(storage, "writer_fd", -1)
+                    if output != -1:
+                        others = (*others, output)
                 else:
                     others = (*others, storage.state_fd)
             if fault == "unrelated":
@@ -148,7 +154,7 @@ def held_channels(test, fault="", before_handoff=None, *, storage=None):
                 with os.fdopen(gate, "rb", buffering=0):
                     child = subprocess.Popen(
                         [sys.executable, "-I", "-S", "-B", "-c", _CHILD, role, fault,
-                         str(fd), str(ack), str(gate), str(alternate)],
+                         str(fd), str(ack), str(gate), str(alternate), str(output)],
                         pass_fds=(fd, *others, ack, gate), stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )

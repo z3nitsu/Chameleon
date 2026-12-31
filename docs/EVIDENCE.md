@@ -895,6 +895,16 @@ The controller recomputes the prepared copy identity while holding the restore l
 
 Give the observer the digest and slot **numbers** over the private control channel. Never transfer the registry descriptor. The [reservation observer](../chameleon/windows_trial_leases.py) matches the controller generation, both directory locks, the state directory identity and both marker files. It checks each retained duplicate with `KCMP_FILE` and requires stable descriptor numbers and mounts. It reads process metadata and marker files without taking locks or opening the disk. Missing lock metadata, replacement markers or a retirement record invalidate the observation. These point-in-time checks cannot prove uninterrupted custody or grant guest execution.
 
+#### Prepare an assigned trial transport
+
+On unprivileged x86-64 Linux with kernel 6.10 or later, [open_trial_transport](../chameleon/windows_trial_transport.py) combines the [reservation](#reserve-a-windows-export-trial), [sealed assignment](#supply-a-windows-trial-assignment-after-restore) and [writer handoff](../chameleon/windows_export_writer.py). Use it once in place of a separate `claim_trial_files` call. It consumes the same fresh restore and takes the same keyword arguments plus `control_fd`, the TPM emulator's endpoint of the private TPM control pair.
+
+Keep the context on the controller's main thread through provider retirement. With `open_trial_transport(**options, control_fd=control.fileno()) as transport`, use `transport.restored` for the locked claim and `transport.layout` for the assigned trial profile and descriptor numbers. Call `transport.recheck()` before transferring any endpoints. Only QEMU receives the export writer and the read-only assignment. Keep the reader, the reservation and the assignment anchor private to the controller.
+
+After a separately supervised paused start, call `transport.handoff(provider_pid=pid, provider_start_ticks=ticks)` with the pinned QEMU generation. This consumes the local writer in one attempt. Check the returned handoff with the independent observer and hardware inventory before starting a receiver. The helper performs no provider launch, resume, application dispatch or automatic retirement.
+
+A failed prelaunch check or handoff closes the local writer. Abort the trial and keep `transport.reader` available for bounded recovery inside the context. Never close or replace this borrowed descriptor. If bytes remain or EOF is unconfirmed at context exit, catch `TrialOutputPending` and take ownership of its nonblocking `stream`. Preserve pending data in private storage within the evidence budget and explicitly close the stream. An empty nonblocking read with a live writer can return `None`. Only `b""` indicates EOF. Leave the machine reserved for reconciliation on any failure.
+
 #### Bind a trial to both provider commands
 
 For a trial with an export port, use [observe_trial_handoff](../chameleon/windows_export_observer.py) in place of the pipe-only observation. Use a fresh enrollment. Before controller preflight, independently verify the active restore reservation and prepare the following private claim using the initial export binding.
