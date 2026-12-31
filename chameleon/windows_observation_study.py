@@ -9,7 +9,8 @@ from .comparison_verification import ReportVerificationError, _parse_saved_repor
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .windows_observation import TrialArchive, _BASE, _CHANGE, _review_trial
 from .windows_observation_plan import check_collector_policy, computer_digest, read_observation_plan
-from .windows_study_capture import TrialCapture, index_captures
+from .windows_study_capture import TrialCapture, index_captures, index_preflights
+from .windows_study_trial import StudyTrialPin
 
 
 _OPERATIONS = _BASE + _CHANGE + ("process-exit", "loopback-inbound", "unresolved-attempt")
@@ -41,6 +42,8 @@ def review_study(
     study_plan: tuple[Path, str] | None = None,
     archives: Sequence[TrialArchive] | None = None,
     captures: Sequence[TrialCapture] | None = None,
+    preflights: Sequence[tuple[str, str]] | None = None,
+    collector_files: tuple[Path, Path] | None = None,
 ) -> dict[str, object]:
     """Count trials with a recorded operation. Missing observations cannot establish absence."""
     if any(not isinstance(pin, str) or not _SHA256.fullmatch(pin)
@@ -49,6 +52,14 @@ def review_study(
     plan = None if study_plan is None else read_observation_plan(*study_plan)
     sources = {} if archives is None else _by_trial(plan, archives)
     observations = {} if captures is None else index_captures(plan, set(sources), captures)
+    if (preflights is None) != (collector_files is None) or (
+        collector_files is not None and (
+            not isinstance(collector_files, tuple) or len(collector_files) != 2
+            or not all(isinstance(path, Path) for path in collector_files)
+        )
+    ):
+        raise EvidenceError("Supply the reviewed Windows collector files together with all preflight digests")
+    reviews = {} if preflights is None else index_preflights(set(observations), preflights)
     if plan is not None:
         if "collector_window" in plan and archives is None:
             raise EvidenceError("Supply every planned Windows archive to verify the recorded Sysmon profile")
@@ -124,9 +135,20 @@ def review_study(
                 selections[run.experiment_id] = trial.selection
                 remaining -= len(canonical_json(trial.selection))
                 if observations and study_plan is not None:
-                    capture = observations[run.experiment_id].reproduce(
+                    observation = observations[run.experiment_id]
+                    preflight = None
+                    if collector_files is not None:
+                        if trial.setting[4] != "medium":
+                            raise EvidenceError("Windows preflight review requires a recorded Medium integrity launch")
+                        prepared = StudyTrialPin(
+                            study_plan=study_plan, experiment_id=run.experiment_id, trial_sha256=observation.trial_sha256,
+                            application=application[0], control=control[0], changed=changed[0],
+                            collector=collector_files[0], collector_config=collector_files[1],
+                        )
+                        preflight = (prepared, reviews[run.experiment_id])
+                    capture = observation.reproduce(
                         study_plan=study_plan, application=application, computer=trial.computer,
-                        inputs=plan["inputs"], selection=trial.selection,
+                        inputs=plan["inputs"], selection=trial.selection, preflight=preflight,
                     )
                     guest_captures[run.experiment_id] = capture
                     remaining -= len(canonical_json(capture))
@@ -167,6 +189,11 @@ def review_study(
         result.update(schema_version=4, guest_captures=guest_captures)
         result["limitations"].append(
             "Guest observations cannot authenticate the service instance, preparation, restore or capture time."
+        )
+    if preflights is not None:
+        result.update(schema_version=5)
+        result["limitations"].append(
+            "Reproduced preflight reports cannot prove file custody, actual account privileges or launch identity."
         )
     if len(canonical_json({"ok": True, **result})) + 1 > MAX_REPORT_BYTES:
         raise EvidenceError(_LIMIT)

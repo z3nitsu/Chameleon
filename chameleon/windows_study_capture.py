@@ -8,9 +8,10 @@ from typing import Sequence
 
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .windows_guest_capture import capture_receipt
-from .windows_guest_preflight import collector_claim, read_guest_receipt
+from .windows_guest_preflight import collector_claim, read_guest_receipt, reproduce_preflight
 from .windows_guest_prelaunch import prelaunch_receipt
 from .windows_observation_plan import check_prelaunch_archive
+from .windows_study_trial import StudyTrialPin
 from .windows_trace import EVTX_VALUE_POLICY
 
 
@@ -29,7 +30,7 @@ class TrialCapture:
 
     def reproduce(
         self, *, study_plan: tuple[Path, str], application: tuple[Path, str], computer: str,
-        inputs: dict, selection: dict,
+        inputs: dict, selection: dict, preflight: tuple[StudyTrialPin, str] | None = None,
     ) -> dict:
         raw = read_guest_receipt(self.capture, self.capture_sha256)
         collector = collector_claim(raw, inputs["collector_sha256"])
@@ -49,12 +50,38 @@ class TrialCapture:
         expected = capture_receipt(before, assignment, selection, self.prelaunch_receipt_sha256)
         if raw != canonical_json(expected) + b"\n":
             raise EvidenceError("The Windows study cannot reproduce the guest capture")
-        return {
+        result = {
             "prelaunch_archive_sha256": self.prelaunch_archive_sha256,
             "prelaunch_receipt_sha256": self.prelaunch_receipt_sha256, "capture_sha256": self.capture_sha256,
             "trial_sha256": self.trial_sha256, "copy_sha256": self.copy_sha256,
             "exit_recorded": expected["exit_recorded"], "coverage_status": expected["coverage_status"],
         }
+        if preflight is not None:
+            trial, pin = preflight
+            if (trial.study_plan != study_plan or trial.experiment_id != self.experiment_id
+                    or trial.trial_sha256 != self.trial_sha256 or trial.application != application[0]):
+                raise EvidenceError("The Windows guest capture and prepared trial differ")
+            result.update(reproduce_preflight(trial, before, self.prelaunch_receipt_sha256, pin))
+        return result
+
+
+def index_preflights(captured: set[str], preflights: Sequence[tuple[str, str]]) -> dict[str, str]:
+    """Match each complete capture to one independent review before opening any archive."""
+    if not captured:
+        raise EvidenceError("Windows preflight review requires every guest capture")
+    indexed = {}
+    for row in preflights:
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            raise EvidenceError("Supply a Windows trial ID and preflight digest")
+        run, pin = row
+        if type(run) is not str or run not in captured or run in indexed:
+            raise EvidenceError("Duplicate or unplanned Windows preflight review")
+        if type(pin) is not str or not _SHA256.fullmatch(pin) or pin in indexed.values():
+            raise EvidenceError("Invalid or repeated Windows preflight digest")
+        indexed[run] = pin
+    if indexed.keys() != captured:
+        raise EvidenceError("Supply one preflight review for every planned Windows trial")
+    return indexed
 
 
 def index_captures(

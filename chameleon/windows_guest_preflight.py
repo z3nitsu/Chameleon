@@ -59,6 +59,20 @@ def preflight_receipt(assignment: dict, before: dict, account_sha256: str, prela
     }
 
 
+def reproduce_preflight(
+    trial: StudyTrialPin, before: dict, prelaunch_sha256: str, preflight_sha256: str,
+) -> dict[str, str]:
+    """Rebuild the operator's review from the prepared files and the reproduced prelaunch sample."""
+    copy_sha256 = before["copy_sha256"]
+    _, assignment = trial.verify_inputs_for_copy(copy_sha256)
+    account = account_receipt(trial, assignment, copy_sha256, check_fixture_access=True, check_registry_access=True)
+    account_sha256 = sha256(canonical_json(account) + b"\n").hexdigest()
+    review = preflight_receipt(assignment, before, account_sha256, prelaunch_sha256)
+    if sha256(canonical_json(review) + b"\n").hexdigest() != preflight_sha256:
+        raise EvidenceError("The Windows study cannot reproduce the preflight review")
+    return {"preflight_sha256": preflight_sha256, "account_receipt_sha256": account_sha256}
+
+
 def verify_guest_preflight(
     *, trial: StudyTrialPin, copy_sha256: str, account: tuple[Path, str], prelaunch: tuple[Path, str],
     archive: tuple[Path, str], computer: str, include_registry_values: bool = False,

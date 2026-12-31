@@ -1025,6 +1025,8 @@ def main(argv: list[str] | None = None) -> int:
                             TrialCapture(run, Path(before), pin, receipt, Path(capture), digest, trial, copy)
                             for run, before, pin, receipt, capture, digest, trial, copy in args.trial_capture
                         ],
+                        preflights=args.trial_preflight,
+                        collector_files=None if args.study_collector is None else tuple(args.study_collector),
                     )}
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc

@@ -20,7 +20,7 @@ _PRIVATE_IDENTITIES = {
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--probe-guard",
     "--management-namespace", "--running-collector", "--trial-archive", "--trial-context", "--prelaunch-receipt-sha256",
-    "--account-receipt", "--prelaunch-receipt",
+    "--account-receipt", "--prelaunch-receipt", "--trial-preflight", "--study-collector",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx", "--trial-capture",
     "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
@@ -1015,6 +1015,14 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         metavar=("ID", "BEFORE_EVTX", "BEFORE_SHA256", "PRELAUNCH_RECEIPT_SHA256",
                  "CAPTURE_JSON", "CAPTURE_SHA256", "TRIAL_SHA256", "COPY_SHA256"),
         help="Reproduce both guest receipts from saved evidence. Supply once per trial with --trial-evtx",
+    )
+    study.add_argument(
+        "--trial-preflight", action="append", nargs=2, metavar=("ID", "SHA256"),
+        help="Digest of the offline preflight review including its final LF. Supply once per capture with --study-collector",
+    )
+    study.add_argument(
+        "--study-collector", type=Path, action=_Once, nargs=2, metavar=("EXE", "PROFILE"),
+        help="Reviewed collector and configuration for checking all prepared trial digests",
     )
     for operation in (ingest, preview, study, prelaunch):
         operation.add_argument("--study-plan", action=_Once, nargs=2, required=operation is prelaunch, metavar=("PATH", "SHA256"),

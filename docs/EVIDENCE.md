@@ -483,6 +483,21 @@ Review renders the prelaunch export with the same query as the trial archive. It
 
 The version 4 result adds `guest_captures` keyed by trial ID, with the five digest inputs, `exit_recorded` and partial coverage. Keep this result private. The checks establish consistency with the retained evidence. Verify the service, prepared files, restore, isolation, outcome and cleanup independently.
 
+#### Match each capture to its preparation
+
+For a study that retained [offline preflight reviews](#reproduce-the-guest-checks-before-a-trial), keep the archive and capture arguments. Add the reviewed collector executable and profile once, plus one preflight digest per trial. Use the SHA-256 of each original `windows verify-guest-preflight` output including its final line feed. For two controls and one changed trial, append these arguments to the same review command.
+
+```sh
+--study-collector "$COLLECTOR_COPY" sysmon.xml \
+  --trial-preflight "$CONTROL_1" "$C1_PREFLIGHT_SHA256" \
+  --trial-preflight "$CONTROL_2" "$C2_PREFLIGHT_SHA256" \
+  --trial-preflight "$CHANGED_1" "$CHANGED_PREFLIGHT_SHA256"
+```
+
+This review reconstructs every trial digest from the plan, application, launch records, collector files and restore digest. It reproduces the account receipt with both access checks and combines it with the original prelaunch observation. Each selected process start must record Medium integrity. An unknown or conflicting integrity level prevents this additional check. Preserve the evidence for investigation.
+
+The version 5 result adds `preflight_sha256` and `account_receipt_sha256` to each `guest_captures` entry. A match leaves coverage partial. The integrity level alone cannot identify the account that launched the process. Without these additional arguments the version 4 review keeps its original scope.
+
 ### Select one process from a mixed Sysmon export
 
 Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 13, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file and `root_process_guid` set to the reviewed process. Supply registry views and value names only for the selected process. Keep the pinned context and the mixed source private.
