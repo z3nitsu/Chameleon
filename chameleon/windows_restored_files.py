@@ -191,6 +191,20 @@ def _check_layout(disk: cold._File) -> None:
     _require(has_windows_partitions(layout))
 
 
+def _check_trial_copy(
+    trial: TrialClaim, chain: list[boot._Directory], files: dict[str, cold._File],
+    state: str, run_id: str, vm_uuid: str, deployment_sha256: str, snapshot_sha256: str,
+) -> None:
+    # Match the assignment to the held directory, even after an earlier read-only check.
+    parent, root = chain[-2:]
+    _require(parent.initial.st_dev == root.initial.st_dev and parent.initial.st_uid == os.geteuid()
+             and stat.S_IMODE(parent.initial.st_mode) == 0o700)
+    _require(trial.matches(
+        state, run_id, vm_uuid, deployment_sha256, snapshot_sha256,
+        cold._copy_identity(parent.fd, root.fd, files),
+    ))
+
+
 def verify_claimed_restore(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str,
 ) -> dict[str, object]:
@@ -291,14 +305,8 @@ def _claim(
     boot._check_chain(chain)
     slot.require_free()
     if trial is not None:
-        # A preflight read of the path cannot establish which directory is now locked.
-        parent = chain[-2]
-        _require(parent.initial.st_dev == root.initial.st_dev and parent.initial.st_uid == os.geteuid()
-                 and stat.S_IMODE(parent.initial.st_mode) == 0o700)
-        _require(trial.matches(
-            state, budget.run_id, profile.vm_uuid, deployment_sha256, snapshot_sha256,
-            cold._copy_identity(parent.fd, root.fd, files),
-        ))
+        _check_trial_copy(trial, chain, files, state, budget.run_id, profile.vm_uuid,
+                          deployment_sha256, snapshot_sha256)
     budget.check()
 
     # Consume the restore before exposing any descriptors. Even a partial marker

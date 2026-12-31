@@ -28,6 +28,7 @@ from chameleon.windows_inspection_host import LinuxInspectionPolicy
 from chameleon.windows_inspection_storage import InspectionStorage
 from chameleon.windows_paused_inspection import InspectionChild, _OwnedChild
 from chameleon.windows_provider import WindowsProviderPins
+from chameleon.windows_supervisor_plan import plan_supervision
 from test_windows_deployment import invoke
 import test_windows_paused_inspection as paused
 
@@ -293,6 +294,11 @@ class WindowsProviderTests(unittest.TestCase):
 
     def test_policy_binding_survives_supervised_preflight_refusal(self):
         case, options = self.policy_case()
+        f = case.fixture
+        planned = plan_supervision(
+            str(f.state), f.plan, f.pin, f.snapshot, budget=Budget("paused-test", monotonic() + 30),
+            expected_version=paused.VERSION, inspection_policy=options["inspection_policy"],
+        )
         case.host.kind = "supervised"
         with patch(INVENTORY), patch(PEERS), self.assertRaises(ContainmentRejected):
             case.inspect(**options)
@@ -308,6 +314,8 @@ class WindowsProviderTests(unittest.TestCase):
         self.assertEqual(claim["inspection_policy_sha256"], policy.inspection_policy_sha256)
         self.assertEqual(case.host.plan.inspection_policy_sha256, policy.inspection_policy_sha256)
         self.assertEqual(case.host.plan.claim_record_sha256, sha256((case.journal / "claim.json").read_bytes()).hexdigest())
+        self.assertEqual(planned.claim_sha256, case.host.plan.claim_sha256)
+        self.assertEqual(planned.claim_record_sha256, case.host.plan.claim_record_sha256)
         self.assertNotIn("trial_sha256", claim)
         self.assertNotIn(policy.controller_profile, json.dumps(claim))
 

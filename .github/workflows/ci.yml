@@ -124,7 +124,7 @@ jobs:
           python -B -m unittest \
             test_windows_machine_reservation test_windows_restored_files \
             test_windows_paused_inspection test_windows_paused_crash test_windows_inspection_review \
-            test_windows_supervisor_review
+            test_windows_supervisor_review test_windows_supervisor_plan
       - name: Verify detached release signatures with disposable keys
         env:
           PYTHONPATH: tests

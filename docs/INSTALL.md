@@ -494,6 +494,19 @@ For a dedicated x86-64 Linux controller with AppArmor and cgroup v2, [`inspect_l
 
 During preflight retain both claim digests outside the controller's journal. `plan.claim_sha256` identifies the machine reservation and the restore marker. `plan.claim_record_sha256` identifies the exact synchronized `claim.json`, including the inspection version, provider and any policy and trial pins. Independently check that record against the expected deployment. On completion compare its digest with `records_sha256["claim.json"]` in the confirmed result. Keep the journal exclusively for controller records. Unexpected entries block inspection even if the expected records are unchanged.
 
+Before starting a controller, the trusted launcher can [compute both expected claim digests](../chameleon/windows_supervisor_plan.py) from a fresh, powered-off copy as its unprivileged owner. Supply the enrolled policy and version, a budget with the inspection run ID and, for a prepared trial, the same `StudyTrialPin` used at handoff.
+
+```python
+from chameleon.windows_supervisor_plan import plan_supervision
+
+planned = plan_supervision(
+    str(state), deployment_path, deployment_sha256, snapshot_sha256,
+    budget=planning_budget, expected_version=qemu_version, inspection_policy=policy, trial=trial,
+)
+```
+
+Planning checks the disk layout, all three file digests and any trial assignment under shared locks. It leaves the copy unclaimed. Maintain exclusive custody of the state between planning and handoff. Once the launcher holds the new controller generation, call `planned.bind_controller(controller_pid=pid, controller_start_ticks=ticks, boot_id=boot_id)` with independently observed values. This returns the supervisor enrollment and rejects a different boot. Give the supervisor the enrollment without granting it access to the guest files. The controller must still check the restore, provider and containment under the actual deployment.
+
 An external supervisor can supply these checks through [`SupervisorChecks`](../chameleon/windows_supervisor_pipe.py). Provision two exclusive anonymous pipes with `O_NONBLOCK | O_CLOEXEC` for one inspection. Pass the request writer and decision reader to the controller as `checks=SupervisorChecks(requests=writer, replies=reader)`. The deployment owns the descriptors. Keep them above standard streams, restore close-on-exec after any handoff and close unused ends. Verify that the supervisor alone holds the opposite ends outside the inspection scope. Do not forward either pipe to a provider.
 
 Each message is one canonical ASCII JSON object followed by LF, at most 2048 bytes including LF. The controller requests `preflight`, `before` and `after` in order, then `retired`. Retirement can follow any preflight attempt, including refusal or partial startup. Requests bind the run, both claim digests, inspection policy, controller PID, live provider PIDs and a fresh nonce. The supervisor must independently check each request and durably retain its evidence before sending the corresponding decision. Save the controller's `checks.decisions` separately. It maps each completed stage to the digest of the decision bytes without LF. A supervisor failure or missing retirement decision requires independent cleanup and reconciliation.
