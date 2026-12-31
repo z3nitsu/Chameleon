@@ -195,8 +195,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
-            elif args.action == "compare-guest-prelaunch":
+            elif args.action in ("compare-guest-prelaunch", "compare-guest-capture"):
                 from .evidence_manifest import EvidenceError
+                from .windows_guest_capture import GuestCapture
                 from .windows_guest_prelaunch import compare_guest_prelaunch
                 from .windows_study_trial import StudyTrialPin
 
@@ -214,6 +215,10 @@ def main(argv: list[str] | None = None) -> int:
                         running_collector=None if args.running_collector is None else (
                             args.running_collector[0], Path(args.running_collector[1]),
                         ),
+                        capture=GuestCapture(
+                            prelaunch_receipt_sha256=args.prelaunch_receipt_sha256,
+                            context=_pinned_input(args.trial_context), archive=_pinned_input(args.trial_archive),
+                        ) if args.action == "compare-guest-capture" else None,
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
@@ -1318,7 +1323,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(failure), file=sys.stderr)
         return 1
     if args.command in ("compare", "summarize-report") or (
-        args.command == "windows" and args.action == "compare-guest-prelaunch"
+        args.command == "windows" and args.action in ("compare-guest-prelaunch", "compare-guest-capture")
     ) or (
         args.command == "evidence" and args.action in (
             "review-windows-observation", "review-windows-study", "check-windows-prelaunch",

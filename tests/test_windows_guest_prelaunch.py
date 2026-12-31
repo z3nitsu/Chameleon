@@ -23,7 +23,7 @@ from test_windows_source_link import collector_event
 from test_windows_study_collector import COLLECTOR, PROFILE
 
 
-class GuestPrelaunchTests(unittest.TestCase):
+class GuestChannelInputs:
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix="private-guest-"))).resolve()
         self.machine = self.enterContext(patch.object(guest, "_computer", return_value="lab.EXAMPLE"))
@@ -80,6 +80,8 @@ class GuestPrelaunchTests(unittest.TestCase):
             self.assertEqual(text.encode(), canonical_json(data) + b"\n")
         return data
 
+
+class GuestPrelaunchTests(GuestChannelInputs, unittest.TestCase):
     def test_control_and_change_reproduce_the_exact_archive_boundary(self):
         for values, run, condition in ((False, FIRST, "control"), (True, CHANGE, "changed")):
             args = self.arguments(run)

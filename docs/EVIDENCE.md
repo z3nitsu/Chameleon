@@ -548,6 +548,39 @@ Require a version 2 result with `channel_enabled_at_both_checks` true and a `run
 
 Preserve both the archive and the result if any check fails. Verify driver operation and actual delivery independently. Repeat the observation after any restart, clock discontinuity, profile change or gap. An earlier success cannot authorize another trial.
 
+#### Compare a guest capture after a trial
+
+Before the trial, retain the exact version 2 prelaunch output and its SHA-256 independently of the guest. In PowerShell, use the original single line in `$check` from the command with `--running-collector`. Save it as UTF-8 without a byte order mark and with one final line feed. Use a new private file. Do not reserialize the JSON or derive the original digest from the post-trial channel.
+
+```powershell
+if (($check | ConvertFrom-Json).schema_version -ne 2) { throw "Running collector observation required" }
+$receipt = [IO.File]::Open($NewReceiptPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+try {
+  $bytes = [Text.Encoding]::UTF8.GetBytes($check + "`n")
+  $receipt.Write($bytes, 0, $bytes.Length)
+} finally { $receipt.Dispose() }
+$ReceiptDigest = (Get-FileHash -LiteralPath $NewReceiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+```
+
+After a separately authorized trial, preserve the original binary EVTX and prepare its [archive context](#bind-a-trial-to-a-prelaunch-archive) with the original `prelaunch` object. Use the same trial, service, computer and registry choices. Supply the binary archive digest in `$AfterDigest`. The following command reads the local channel again and writes no evidence.
+
+```powershell
+$capture = chameleon windows compare-guest-capture --operator-authorized `
+  --study-plan .\study.json $PlanDigest --experiment-id $TrialId `
+  --copy-sha256 $CopyDigest --trial-sha256 $TrialDigest `
+  --trial-files $Application .\control.json .\changed.json `
+  --collector $CollectorCopy --collector-config .\sysmon.xml `
+  --running-collector Sysmon $InstalledImage --computer $GuestComputer `
+  --prelaunch-archive .\before.evtx $BeforeDigest --prelaunch-receipt-sha256 $ReceiptDigest `
+  --trial-context .\after.json $ContextDigest --trial-archive .\after.evtx $AfterDigest
+if ($LASTEXITCODE -ne 0) { throw "Guest capture comparison failed" }
+$capture | ConvertFrom-Json | Select-Object condition, selection, exit_recorded, coverage_status
+```
+
+The comparison requires the same service instance, the original prefix and a unique application start matching the assigned invocation. The full rendered query must match the post-trial export. A missing exit leaves `exit_recorded` false. Coverage stays partial even with a recorded exit. Preserve both samples and the raw exports on failure. A new event after export can cause a mismatch.
+
+During independent study review compare `selection` with `archive_selections` for this experiment. Supply `selection.rendered_xml_sha256` as the final digest for `--trial-evtx`. Verify the operator, restore, isolation, outcome and cleanup separately.
+
 #### Check an initial Sysmon installation
 
 Sysmon can log the configuration before its first service start. To accept that ordering, add `--accept-initial-collector-pair` alongside `--require-collector-profile` when creating the study plan. Keep the resulting plan and its new lab binding. The plan uses version 3, or version 4 with `--require-prelaunch`. Use `"collector_window": "sysmon-v3"` and the same independent `collector_config_sha256` in every original archive context. Earlier plans cannot opt in during import or review.

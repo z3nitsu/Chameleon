@@ -19,7 +19,7 @@ _PRIVATE_IDENTITIES = {
     *_WINDOWS_INPUTS, "--deployment", "--deployment-sha256", "--snapshot-sha256", "--require-state-sha256",
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--probe-guard",
-    "--management-namespace", "--running-collector",
+    "--management-namespace", "--running-collector", "--trial-archive", "--trial-context", "--prelaunch-receipt-sha256",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx",
     "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
@@ -221,21 +221,28 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         ("prepare-study-trial", "Restore one Windows study trial without launching a guest"),
         ("verify-study-trial", "Recheck an unclaimed Windows trial against its preparation digest"),
         ("compare-guest-prelaunch", "Compare a prepared trial's saved EVTX with the local guest Sysmon channel"),
+        ("compare-guest-capture", "Compare a trial's saved process selection with the local guest Sysmon channel"),
     ):
         trial = operations.add_parser(action, help=description, allow_abbrev=False)
         if action == "prepare-study-trial":
             trial.add_argument("cold", help="Private read-only Windows snapshot directory")
         else:
             trial.add_argument("--trial-sha256", action=_Once, required=True, help="Independent preparation digest")
-        if action == "compare-guest-prelaunch":
+        if action in ("compare-guest-prelaunch", "compare-guest-capture"):
+            capture = action == "compare-guest-capture"
             trial.add_argument("--operator-authorized", action=_Once, nargs=0, required=True,
                                help="Confirm permission to read this guest's local Sysmon channel")
             trial.add_argument("--prelaunch-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
             trial.add_argument("--copy-sha256", action=_Once, required=True, help="Digest from the host trial preparation")
             trial.add_argument("--computer", action=_Once, required=True, help="Exact computer name in the export")
             trial.add_argument("--include-registry-values", action=_Once, nargs=0, help="Include Sysmon event 13")
-            trial.add_argument("--running-collector", action=_Once, nargs=2, metavar=("SERVICE", "IMAGE"),
-                               help="Also check Sysmon or Sysmon64 and its absolute installed executable path")
+            trial.add_argument("--running-collector", action=_Once, nargs=2, required=capture, metavar=("SERVICE", "IMAGE"),
+                               help="Check Sysmon or Sysmon64 and its absolute installed executable path")
+            if capture:
+                trial.add_argument("--prelaunch-receipt-sha256", action=_Once, required=True,
+                                   help="Digest of the original version 2 guest prelaunch output including its final LF")
+                trial.add_argument("--trial-context", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"))
+                trial.add_argument("--trial-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
         else:
             trial.add_argument("trials", help="Existing private parent of the trial directories")
             trial.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private deployment receipt")

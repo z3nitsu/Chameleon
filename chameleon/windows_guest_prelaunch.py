@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Compare a prepared Windows trial's pinned prelaunch export with the local Sysmon channel."""
+"""Compare a prepared trial's prelaunch boundary with a local Sysmon sample before or after a run."""
 
 from contextlib import ExitStack
 from datetime import datetime, timedelta
@@ -12,6 +12,7 @@ from .evidence_manifest import EvidenceError
 from .windows_channel_status import require_sysmon_channel
 from .windows_collector_process import CollectorInstance, observe_collector
 from .windows_event_reader import read_guest_sysmon_xml
+from .windows_guest_capture import GuestCapture
 from .windows_observation import study_computer
 from .windows_observation_plan import check_prelaunch_archive
 from .windows_study_trial import StudyTrialPin
@@ -20,13 +21,13 @@ from .windows_sysmon import _walk, validate_computer
 
 def _check_deadline(deadline: float) -> None:
     if monotonic() >= deadline:
-        raise EvidenceError("Windows guest prelaunch comparison timed out")
+        raise EvidenceError("Windows guest channel comparison timed out")
 
 
 def _computer() -> str:
     """Read the guest's local DNS computer name without a network lookup."""
     if sys.platform != "win32":
-        raise EvidenceError("Guest prelaunch comparison requires Windows")
+        raise EvidenceError("Guest channel comparison requires Windows")
     import ctypes
     from ctypes import wintypes as win
 
@@ -49,10 +50,9 @@ def _computer() -> str:
 
 
 def _check_service_start(
-    raw: bytes, computer: str, saved: dict, instance: CollectorInstance, observed_ns: int,
+    raw: bytes, computer: str, digest: str, start: int, instance: CollectorInstance, observed_ns: int,
 ) -> None:
     """Compare the recorded service start with the process creation time at Sysmon millisecond precision."""
-    start = saved["profile_at_end"]["service_sequence"]
     earliest = instance.created // 10_000
     latest = observed_ns // 1_000_000 + 11_644_473_600_000
     matched = False
@@ -63,19 +63,38 @@ def _check_service_start(
             stamp = datetime.fromisoformat(fields["UtcTime"]) - datetime(1601, 1, 1)
             matched = earliest <= stamp // timedelta(milliseconds=1) <= latest
 
-    _walk(raw, computer, saved["prelaunch"]["rendered_xml_sha256"], lambda _: None, collector=observe)
+    _walk(raw, computer, digest, lambda _: None, collector=observe)
     if not matched:
         raise EvidenceError("The Sysmon start record is outside the observed service process lifetime")
+
+
+def _prelaunch_receipt(saved: dict, copy_sha256: str, trial_sha256: str, instance: CollectorInstance | None) -> dict:
+    result = {
+        **saved, "mode": "windows-guest-prelaunch", "action": "compare-guest-prelaunch",
+        "copy_sha256": copy_sha256, "trial_sha256": trial_sha256, "channel_matches_archive": True,
+        "limitations": [
+            *saved["limitations"],
+            "The guest cannot attest its own restore or isolation. A matching query cannot establish service health.",
+        ],
+    }
+    if instance is not None:
+        result.update(schema_version=2, running_collector=instance.summary(), channel_enabled_at_both_checks=True)
+        result["limitations"].append(
+            "Service and file samples cannot prove loaded code, driver health or continuous event delivery."
+        )
+    return result
 
 
 def compare_guest_prelaunch(
     *, trial: StudyTrialPin, copy_sha256: str, archive: tuple[Path, str], computer: str,
     operator_authorized: bool, include_registry_values: bool = False,
-    running_collector: tuple[str, Path] | None = None,
+    running_collector: tuple[str, Path] | None = None, capture: GuestCapture | None = None,
 ) -> dict:
     """Read one local channel only after checking the planned inputs and retained EVTX boundary."""
     if operator_authorized is not True or type(include_registry_values) is not bool:
-        raise EvidenceError("Guest prelaunch comparison requires explicit authorization and a registry selection")
+        raise EvidenceError("Guest channel comparison requires explicit authorization and a registry selection")
+    if capture is not None and (type(capture) is not GuestCapture or running_collector is None):
+        raise EvidenceError("A Windows capture comparison requires a running collector observation")
     if type(trial) is not StudyTrialPin:
         raise EvidenceError("A pinned Windows study trial is required")
     deadline = monotonic() + 90
@@ -92,8 +111,6 @@ def compare_guest_prelaunch(
         application=(trial.application, assignment["application_sha256"]),
         include_registry_values=include_registry_values,
     )
-    # The archive reader already validated every selected record and the final profile.
-    # Require exactly the same native rendering, including ordering and collector signals.
     _check_deadline(deadline)
     instance = None
     with ExitStack() as stack:
@@ -105,30 +122,23 @@ def compare_guest_prelaunch(
             ))
             require_sysmon_channel(operator_authorized=operator_authorized)
             _check_deadline(deadline)
+        before = _prelaunch_receipt(saved, copy_sha256, trial.trial_sha256, instance)
+        digest = saved["prelaunch"]["rendered_xml_sha256"]
+        if capture is not None:
+            selection = capture.select(trial, assignment, before, include_registry_values=include_registry_values)
+            digest = selection["rendered_xml_sha256"]
+            _check_deadline(deadline)
         raw = read_guest_sysmon_xml(
             operator_authorized=operator_authorized, include_registry_values=include_registry_values,
         )
         observed_ns = time_ns()
         _check_deadline(deadline)
-        if sha256(raw).hexdigest() != saved["prelaunch"]["rendered_xml_sha256"]:
-            raise EvidenceError("The current Sysmon query differs from the saved prelaunch archive")
+        if sha256(raw).hexdigest() != digest:
+            raise EvidenceError("The current Sysmon query differs from the saved archive")
         if _computer() != local or trial.verify_inputs_for_copy(copy_sha256) != (plan, assignment):
-            raise EvidenceError("The guest or prepared trial changed during prelaunch comparison")
+            raise EvidenceError("The guest or prepared trial changed during channel comparison")
         if instance is not None:
-            _check_service_start(raw, computer, saved, instance, observed_ns)
+            _check_service_start(raw, computer, digest, saved["profile_at_end"]["service_sequence"], instance, observed_ns)
             require_sysmon_channel(operator_authorized=operator_authorized)
     _check_deadline(deadline)
-    result = {
-        **saved, "mode": "windows-guest-prelaunch", "action": "compare-guest-prelaunch",
-        "copy_sha256": copy_sha256, "trial_sha256": trial.trial_sha256, "channel_matches_archive": True,
-        "limitations": [
-            *saved["limitations"],
-            "The guest cannot attest its own restore or isolation. A matching query cannot establish service health.",
-        ],
-    }
-    if instance is not None:
-        result.update(schema_version=2, running_collector=instance.summary(), channel_enabled_at_both_checks=True)
-        result["limitations"].append(
-            "Service and file samples cannot prove loaded code, driver health or continuous event delivery."
-        )
-    return result
+    return before if capture is None else capture._receipt(before, assignment, selection)
