@@ -196,6 +196,30 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action == "verify-export-session":
+                from time import monotonic
+
+                from .controller import Budget
+                from .evidence_manifest import EvidenceError
+                from .windows_export_frame import ExportBinding
+                from .windows_export_session import verify_guest_session
+
+                destination, session_pin = _pinned_input(args.session)
+                try:
+                    output = verify_guest_session(
+                        destination=destination, session_sha256=session_pin,
+                        binding=ExportBinding(
+                            trial=_guest_trial(args), copy_sha256=args.copy_sha256,
+                            include_registry_values=args.include_registry_values is True,
+                        ),
+                        budget=Budget(args.experiment_id, monotonic() + 120),
+                        prelaunch_receipt_sha256=args.prelaunch_receipt_sha256,
+                        trial_receipt_sha256=args.trial_receipt_sha256, handoff_sha256=args.handoff_sha256,
+                    )
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+                except TimeoutError as exc:
+                    raise ConfigurationError("The Windows export session review deadline elapsed") from exc
             elif args.action == "verify-guest-preflight":
                 from .evidence_manifest import EvidenceError
                 from .windows_guest_preflight import verify_guest_preflight
@@ -1371,7 +1395,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("compare", "summarize-report") or (
         args.command == "windows" and args.action in (
             "check-guest-account", "compare-guest-prelaunch", "compare-guest-capture", "verify-guest-preflight",
-            "export-guest-prelaunch", "export-guest-trial",
+            "export-guest-prelaunch", "export-guest-trial", "verify-export-session",
         )
     ) or (
         args.command == "evidence" and args.action in (

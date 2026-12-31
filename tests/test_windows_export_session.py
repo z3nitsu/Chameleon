@@ -2,9 +2,11 @@
 """Receive two synthetic Windows exports over a single private Linux pipe."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from io import StringIO
 from itertools import cycle
+import json
 import os
 from pathlib import Path
 import sys
@@ -14,6 +16,7 @@ from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
+from chameleon.__main__ import main
 from chameleon.controller import Budget
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.host_link_identity import _identity, read_host_boot_id
@@ -95,6 +98,54 @@ class WindowsExportSessionTests(unittest.TestCase):
     def inventory(self):
         return {p.name: (p.lstat().st_ino, p.lstat().st_ctime_ns, os.readlink(p) if p.is_symlink() else p.read_bytes())
                 for p in self.folder.iterdir()}
+
+    def review_cli(self, args, status, result=None):
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            try:
+                code = main(["windows", "verify-export-session", *map(str, args)])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, status, err.getvalue())
+        self.assertNotIn("private-", out.getvalue() + err.getvalue())
+        if status == 0:
+            self.assertEqual(out.getvalue().encode(), canonical_json(result) + b"\n")
+            self.assertEqual(err.getvalue(), "")
+        else:
+            self.assertEqual(out.getvalue(), "")
+            self.assertTrue(err.getvalue())
+            for value in args:
+                if len(str(value)) == 64:
+                    self.assertNotIn(str(value), err.getvalue())
+            if status == 1:
+                self.assertIs(json.loads(err.getvalue())["ok"], False)
+
+    def test_review_cli_requires_matching_policy_and_version_specific_pins(self):
+        trial = self.binding.trial
+        for version in (1, 2):
+            with self.subTest(version=version), self.recorded(version=version) as (result, pins):
+                session = ["--session", self.folder, pins["session_sha256"]]
+                handoff = ["--handoff-sha256", pins["handoff_sha256"]] if version == 2 else []
+                args = [
+                    "--study-plan", *trial.study_plan, "--experiment-id", trial.experiment_id,
+                    "--trial-sha256", trial.trial_sha256, "--copy-sha256", self.binding.copy_sha256,
+                    "--trial-files", trial.application, trial.control, trial.changed,
+                    "--collector", trial.collector, "--collector-config", trial.collector_config,
+                    "--prelaunch-receipt-sha256", pins["prelaunch_receipt_sha256"],
+                    "--trial-receipt-sha256", pins["trial_receipt_sha256"],
+                ]
+                policy = ["--include-registry-values"]
+                valid = args + session + policy + handoff
+                before = self.inventory()
+                self.review_cli(valid, 0, result)
+                with patch("chameleon.windows_export_session.verify_guest_session", side_effect=TimeoutError):
+                    self.review_cli(valid, 1)
+                self.review_cli(args + session + handoff, 1)
+                self.review_cli(args + session + policy + ([] if handoff else ["--handoff-sha256", "0" * 64]), 1)
+                self.review_cli(args[:-1] + ["0" * 64] + session + policy + handoff, 1)
+                for duplicate in (session, args[-2:], policy, handoff):
+                    if duplicate:
+                        self.review_cli(valid + duplicate, 2)
+                self.assertEqual(self.inventory(), before)
 
     def test_review_reproduces_both_sessions_only_with_the_independent_pins(self):
         for version in (1, 2):

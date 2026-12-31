@@ -223,6 +223,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         ("verify-study-trial", "Recheck an unclaimed Windows trial against its preparation digest"),
         ("check-guest-account", "Check the calling Windows token against a prepared observation trial"),
         ("verify-guest-preflight", "Reproduce both guest checks offline against the prepared trial and saved EVTX"),
+        ("verify-export-session", "Recheck both retained Windows exports on Linux without rendering events"),
         ("export-guest-prelaunch", "Save and compare a new Sysmon archive in the authorized Windows guest"),
         ("export-guest-trial", "Save the guest trial archive and verify the recorded invocation and collector window"),
         ("compare-guest-prelaunch", "Compare a prepared trial's saved EVTX with the local guest Sysmon channel"),
@@ -245,6 +246,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             if action != "export-guest-prelaunch":
                 trial.add_argument("--prelaunch-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
             trial.add_argument("--computer", action=_Once, required=True, help="Exact computer name in the export")
+        if channel_check or action in ("verify-guest-preflight", "verify-export-session"):
             trial.add_argument("--include-registry-values", action=_Once, nargs=0, help="Include Sysmon event 13")
         if action == "check-guest-account":
             trial.add_argument("--operator-authorized", action=_Once, nargs=0, required=True,
@@ -253,6 +255,15 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                                help="Check the planned fixture image and private directory under this token")
             trial.add_argument("--check-registry-access", action=_Once, nargs=0,
                                help="Check the 64-bit registry destination without creating the fixture key")
+        elif action == "verify-export-session":
+            trial.add_argument("--session", action=_Once, nargs=2, required=True, metavar=("DIRECTORY", "SHA256"),
+                               help="Private export directory and independent digest of session.json without a newline")
+            trial.add_argument("--prelaunch-receipt-sha256", action=_Once, required=True,
+                               help="Retained digest of the original prelaunch line including its final LF")
+            trial.add_argument("--trial-receipt-sha256", action=_Once, required=True,
+                               help="Retained digest of the original trial line including its final LF")
+            trial.add_argument("--handoff-sha256", action=_Once,
+                               help="Independent observer digest, required for version 2 and omitted for version 1")
         elif action == "verify-guest-preflight":
             trial.add_argument("--account-receipt", action=_Once, nargs=2, required=True, metavar=("JSON", "SHA256"),
                                help="Account receipt including both fixture and registry access checks")

@@ -842,6 +842,21 @@ verified = verify_guest_session(
 
 Use a fresh review budget for the same experiment. The verifier takes a nonblocking shared lock on the private directory, checks all seven files and reconstructs the receipt from the original frames. It compares the extracted archives and guest lines without rendering events. A match preserves the original partial coverage and unverified sender status. If a transfer stopped early or any check fails, keep the directory intact for investigation. A partial transfer cannot produce a verified session.
 
+To repeat the review from a Linux terminal, supply the same staged inputs and independent digests. This example checks a version 2 session that included registry values.
+
+```sh
+chameleon windows verify-export-session \
+  --session "$EXPORT_DIRECTORY" "$SESSION_SHA256" \
+  --prelaunch-receipt-sha256 "$BEFORE_SHA256" --trial-receipt-sha256 "$TRIAL_LINE_SHA256" \
+  --handoff-sha256 "$HANDOFF_SHA256" --include-registry-values \
+  --study-plan "$PLAN" "$PLAN_SHA256" --experiment-id "$EXPERIMENT_ID" \
+  --trial-sha256 "$TRIAL_SHA256" --copy-sha256 "$COPY_SHA256" \
+  --trial-files "$APPLICATION" "$CONTROL_INVOCATION" "$CHANGED_INVOCATION" \
+  --collector "$COLLECTOR" --collector-config "$COLLECTOR_CONFIG"
+```
+
+Omit `--handoff-sha256` for version 1. Omit `--include-registry-values` when the original archive policy excluded event 13. The session digest covers canonical `session.json` **without** a trailing newline. Each phase digest covers the original guest line **including** its final LF. The CLI prints the verified session with a final LF for terminal use. Keep that output outside the export directory. The CLI checks a two-minute budget between reads. Use an external watchdog where a blocking filesystem operation could exceed that budget.
+
 #### Compare a guest capture after a trial
 
 After a separately authorized trial, preserve the original binary EVTX and prepare its [archive context](#bind-a-trial-to-a-prelaunch-archive) with the original `prelaunch` object. Use the same trial, service, computer and registry choices. Supply the binary archive digest in `$AfterDigest`. The following command reads the local channel again and writes no evidence.
