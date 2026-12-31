@@ -22,6 +22,7 @@ _PRIVATE_IDENTITIES = {
     "--management-namespace", "--running-collector", "--trial-archive", "--trial-context", "--prelaunch-receipt-sha256",
     "--account-receipt", "--prelaunch-receipt", "--trial-preflight", "--study-collector", "--archive-directory",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx", "--trial-capture",
+    "--trial-export",
     "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
@@ -1061,8 +1062,14 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         help="Reproduce both guest receipts from saved evidence. Supply once per trial with --trial-evtx",
     )
     study.add_argument(
+        "--trial-export", action="append", nargs=8,
+        metavar=("ID", "DIRECTORY", "SESSION_SHA256", "PRELAUNCH_RECEIPT_SHA256", "TRIAL_RECEIPT_SHA256",
+                 "TRIAL_SHA256", "COPY_SHA256", "HANDOFF_SHA256_OR_NONE"),
+        help="Reproduce a paired export per trial with --trial-evtx and --trial-preflight. Use none for a v1 session",
+    )
+    study.add_argument(
         "--trial-preflight", action="append", nargs=2, metavar=("ID", "SHA256"),
-        help="Digest of the offline preflight review including its final LF. Supply once per capture with --study-collector",
+        help="Digest of the offline preflight review including its final LF. Supply per capture or export with --study-collector",
     )
     study.add_argument(
         "--study-collector", type=Path, action=_Once, nargs=2, metavar=("EXE", "PROFILE"),

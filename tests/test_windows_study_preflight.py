@@ -41,7 +41,7 @@ class WindowsStudyPreflightTests(unittest.TestCase):
             with self.assertRaises(EvidenceError):
                 index_preflights({FIRST}, [row])
 
-    def prepare(self, *, level="Medium", missing_exit=False, forged_trial=False, partial_account=False):
+    def prepare(self, *, level="Medium", missing_exit=False, forged_trial=False, partial_account=False, values=False):
         for module, checks in (
             (account, ("_computer", "current_account", "fixture_access")),
             (guest, ("_computer", "observe_collector", "require_sysmon_channel", "read_guest_sysmon_xml")),
@@ -57,6 +57,7 @@ class WindowsStudyPreflightTests(unittest.TestCase):
         ):
             suite.WindowsStudyArchiveTests.prepare(
                 self, require_profile=True, prelaunch=True, require_prelaunch=True, missing_exit=missing_exit,
+                extended=(FIRST, SECOND, CHANGE) if values else (),
             )
 
         study = Path(self.plan[1]), self.plan[2]
@@ -89,6 +90,7 @@ class WindowsStudyPreflightTests(unittest.TestCase):
             saved = check_prelaunch_archive(
                 before, archive_pin, json.loads(Path(row[2]).read_bytes())["computer"],
                 study_plan=study, experiment_id=run, application=(trial.application, inputs["application_sha256"]),
+                include_registry_values=values,
             )
             instance = guest.CollectorInstance("Sysmon", 8173 + index, 133000000000000000, inputs["collector_sha256"])
             start = guest.prelaunch_receipt(saved, copy_pin, trial_pin, instance.summary())

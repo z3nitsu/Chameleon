@@ -498,6 +498,26 @@ This review reconstructs every trial digest from the plan, application, launch r
 
 The version 5 result adds `preflight_sha256` and `account_receipt_sha256` to each `guest_captures` entry. A match leaves coverage partial. The integrity level alone cannot identify the account that launched the process. Without these additional arguments the version 4 review keeps its original scope.
 
+#### Review a study from paired exports
+
+Use this path when the guest has shut down after sending two exports and you have the original preflight review for each trial. A trial export records the planned process before the operator selects a process and supplies registry metadata. It cannot replace a separate `compare-guest-capture` observation.
+
+First [verify each retained session on Linux](#recheck-both-retained-exports-on-linux). Keep the original recordings and independently held digests. On the Windows review system, use a private local copy of each complete seven-file directory. Preserve the exact bytes. Keep the operator's context, application, launch records, collector files and reports outside these directories.
+
+In `evidence review-windows-study`, keep the version 4 plan, `--study-collector` and every `--trial-preflight` argument described above. For each trial supply both rows below with its own ID, context and digests. Omit all `--trial-capture` rows.
+
+```sh
+--trial-evtx "$CONTROL_1" c1-context.json "$C1_CONTEXT_SHA256" "$C1_DIR/trial.evtx" "$C1_RENDERED_SHA256" \
+  --trial-export "$CONTROL_1" "$C1_DIR" "$C1_SESSION_SHA256" "$C1_RECEIPT_SHA256" \
+    "$C1_TRIAL_LINE_SHA256" "$C1_TRIAL_SHA256" "$C1_COPY_SHA256" "$C1_HANDOFF_SHA256"
+```
+
+Use the digest of `session.json` without a final newline, then the independently retained digests of the prelaunch and trial lines **including** their final LF. Supply the prepared trial and copy digests from the original preparation record. Use the observer's handoff digest for version 2 sessions. For version 1 use the literal `none` as the last argument. Keep one session version across both cohorts.
+
+Review compares the frames with the guest lines, checks the extracted archives and reproduces the preflight review. It checks the full Sysmon query for a single planned application start, then matches the rendered digest, record count and collector window to the sealed process selection. A conflicting start or a missing trial fails the study. A missing exit remains visible.
+
+The version 6 report records `guest_exports` by trial ID. Coverage stays partial and `sender_verified` stays false. File agreement cannot establish sender identity, timing, isolation, successful execution or cleanup. Keep the report private.
+
 ### Select one process from a mixed Sysmon export
 
 Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 13, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file and `root_process_guid` set to the reviewed process. Supply registry views and value names only for the selected process. Keep the pinned context and the mixed source private.
@@ -879,6 +899,8 @@ chameleon windows verify-export-session \
 ```
 
 Omit `--handoff-sha256` for version 1. Omit `--include-registry-values` when the original archive policy excluded event 13. The session digest covers canonical `session.json` **without** a trailing newline. Each phase digest covers the original guest line **including** its final LF. The CLI prints the verified session with a final LF for terminal use. Keep that output outside the export directory. The CLI checks a two-minute budget between reads. Use an external watchdog where a blocking filesystem operation could exceed that budget.
+
+When each session has an independently retained preflight review, [review the paired exports with the study](#review-a-study-from-paired-exports) on Windows.
 
 #### Compare a guest capture after a trial
 

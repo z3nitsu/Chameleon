@@ -40,6 +40,13 @@ class TrialExport:
         )
         if raw != initial:
             raise EvidenceError("The exported trial differs from the initial Sysmon sample")
+        return self.reproduce(trial, assignment, before, archive[1], computer=computer, raw=raw)
+
+    def reproduce(
+        self, trial: StudyTrialPin, assignment: dict, before: dict, archive_sha256: str, *,
+        computer: str, raw: bytes,
+    ) -> dict:
+        """Rebuild the export from the entire query, including starts outside the selected process."""
         launch = trial.control if assignment["condition"] == "control" else trial.changed
         invocation = read_windows_invocation(assignment["application_sha256"], launch, assignment["invocation_sha256"])
         digest = sha256(raw).hexdigest()
@@ -56,7 +63,7 @@ class TrialExport:
             "condition": assignment["condition"], "invocation_sha256": assignment["invocation_sha256"],
             "trial_sha256": trial.trial_sha256, "copy_sha256": before["copy_sha256"],
             "prelaunch_receipt_sha256": self.prelaunch_receipt_sha256, "archive_policy": before["archive_policy"],
-            "source_trace_sha256": archive[1], "rendered_xml_sha256": digest, "source_records": count,
+            "source_trace_sha256": archive_sha256, "rendered_xml_sha256": digest, "source_records": count,
             "collector_window": window, "exit_recorded": window["exit_sequence"] is not None,
             "coverage_status": "partial", "live_verified": False, "execution_allowed": False, "guest_started": False,
             "limitations": [

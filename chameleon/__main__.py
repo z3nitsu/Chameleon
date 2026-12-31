@@ -1057,6 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
                 from .windows_observation import TrialArchive
                 from .windows_observation_study import review_study
                 from .windows_study_capture import TrialCapture
+                from .windows_study_export import StudyExport
 
                 try:
                     output = {"ok": True, **review_study(
@@ -1072,6 +1073,11 @@ def main(argv: list[str] | None = None) -> int:
                         captures=None if args.trial_capture is None else [
                             TrialCapture(run, Path(before), pin, receipt, Path(capture), digest, trial, copy)
                             for run, before, pin, receipt, capture, digest, trial, copy in args.trial_capture
+                        ],
+                        exports=None if args.trial_export is None else [
+                            StudyExport(run, Path(directory), session, before, after, trial, copy,
+                                        None if handoff == "none" else handoff)
+                            for run, directory, session, before, after, trial, copy, handoff in args.trial_export
                         ],
                         preflights=args.trial_preflight,
                         collector_files=None if args.study_collector is None else tuple(args.study_collector),

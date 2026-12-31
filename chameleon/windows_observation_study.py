@@ -10,6 +10,7 @@ from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .windows_observation import TrialArchive, _BASE, _CHANGE, _review_trial
 from .windows_observation_plan import check_collector_policy, computer_digest, read_observation_plan
 from .windows_study_capture import TrialCapture, index_captures, index_preflights
+from .windows_study_export import StudyExport, index_exports
 from .windows_study_trial import StudyTrialPin
 
 
@@ -42,6 +43,7 @@ def review_study(
     study_plan: tuple[Path, str] | None = None,
     archives: Sequence[TrialArchive] | None = None,
     captures: Sequence[TrialCapture] | None = None,
+    exports: Sequence[StudyExport] | None = None,
     preflights: Sequence[tuple[str, str]] | None = None,
     collector_files: tuple[Path, Path] | None = None,
 ) -> dict[str, object]:
@@ -51,7 +53,12 @@ def review_study(
         raise EvidenceError("Invalid Windows study digest")
     plan = None if study_plan is None else read_observation_plan(*study_plan)
     sources = {} if archives is None else _by_trial(plan, archives)
-    observations = {} if captures is None else index_captures(plan, set(sources), captures)
+    if exports is not None:
+        if captures is not None or preflights is None:
+            raise EvidenceError("Review Windows exports with all preflight digests and without separate captures")
+        observations = index_exports(plan, sources, exports)
+    else:
+        observations = {} if captures is None else index_captures(plan, set(sources), captures)
     if (preflights is None) != (collector_files is None) or (
         collector_files is not None and (
             not isinstance(collector_files, tuple) or len(collector_files) != 2
@@ -90,6 +97,7 @@ def review_study(
     ):
         raise EvidenceError("World or lab identity differs from the Windows study plan")
 
+    inventories = {item.experiment_id: item.inventory() for item in observations.values() if isinstance(item, StudyExport)}
     settings = set()
     statuses = set()
     cohorts = {}
@@ -146,10 +154,18 @@ def review_study(
                             collector=collector_files[0], collector_config=collector_files[1],
                         )
                         preflight = (prepared, reviews[run.experiment_id])
-                    capture = observation.reproduce(
-                        study_plan=study_plan, application=application, computer=trial.computer,
-                        inputs=plan["inputs"], selection=trial.selection, preflight=preflight,
-                    )
+                    if isinstance(observation, StudyExport):
+                        if preflight is None:
+                            raise EvidenceError("Missing Windows export preflight")
+                        capture = observation.reproduce(
+                            trial=preflight[0], preflight_sha256=preflight[1],
+                            computer=trial.computer, selection=trial.selection,
+                        )
+                    else:
+                        capture = observation.reproduce(
+                            study_plan=study_plan, application=application, computer=trial.computer,
+                            inputs=plan["inputs"], selection=trial.selection, preflight=preflight,
+                        )
                     guest_captures[run.experiment_id] = capture
                     remaining -= len(canonical_json(capture))
             if remaining < 0:
@@ -194,6 +210,15 @@ def review_study(
         result.update(schema_version=5)
         result["limitations"].append(
             "Reproduced preflight reports cannot prove file custody, actual account privileges or launch identity."
+        )
+    if exports is not None:
+        if guest_captures.keys() != sources.keys():
+            raise EvidenceError("Incomplete Windows study export verification")
+        if any(observations[run].inventory() != original for run, original in inventories.items()):
+            raise EvidenceError("A retained Windows session changed during study review")
+        result.update(schema_version=6, guest_exports=guest_captures)
+        result["limitations"].append(
+            "Reproduced exports cannot authenticate the sender, transfer time, service instance or live deployment."
         )
     if len(canonical_json({"ok": True, **result})) + 1 > MAX_REPORT_BYTES:
         raise EvidenceError(_LIMIT)
