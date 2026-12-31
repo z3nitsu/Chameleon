@@ -49,10 +49,13 @@ def _api():
 
 
 @contextmanager
-def _hold(kernel, path: Path, *, directory: bool) -> Iterator[int]:
+def _hold(kernel, path: Path, *, directory: bool, read_only: bool = False) -> Iterator[int]:
     # OPEN_EXISTING, no delete sharing. The image also denies write sharing.
     flags = _OPEN_REPARSE_POINT | (_BACKUP_SEMANTICS if directory else 0)
     rights = DIRECTORY_ACCESS if directory else IMAGE_ACCESS
+    if read_only:
+        # Include data access so share restrictions apply even to ancestor handles.
+        rights = 0x81 if directory else 0x80000000  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, or GENERIC_READ
     handle = kernel.CreateFileW(str(path), rights, 3 if directory else 1, None, 3, flags, None)
     _require(handle not in (None, 0, win.HANDLE(-1).value))
     try:

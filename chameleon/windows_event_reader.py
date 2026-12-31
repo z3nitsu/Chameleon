@@ -74,14 +74,17 @@ def _render(api, event: int, source: str) -> bytes:
     return raw
 
 
-def _query(include_registry_values: bool, include_collector_events: bool) -> str:
+def _query(include_registry_values: bool, include_collector_events: bool, *, last_record: int | None = None) -> str:
     ids = _PROCESS_IDS
     if include_registry_values:
         ids += (13,)
     if include_collector_events:
         ids += COLLECTOR_EVENT_IDS
     events = " or ".join(f"EventID={kind}" for kind in sorted(ids))
-    return f"*[System[Provider[@Name='Microsoft-Windows-Sysmon'] and ({events})]]"
+    if last_record is not None and (type(last_record) is not int or not 0 < last_record < 2**53):
+        raise EvidenceError("Invalid Sysmon export boundary")
+    boundary = "" if last_record is None else f" and EventRecordID <= {last_record}"
+    return f"*[System[Provider[@Name='Microsoft-Windows-Sysmon'] and ({events}){boundary}]]"
 
 
 def _events(api, query, deadline: float, source: str) -> bytes:

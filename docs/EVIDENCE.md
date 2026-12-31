@@ -594,6 +594,30 @@ With `sysmon-v2` or `sysmon-v3`, selection reproduces the earlier rendering thro
 
 Compare `selection.collector_window.prelaunch` with your independent receipt. The sealed process projection omits these source fields. Recheck the original archives during review. A log rollover or rendering change can prevent reproduction. Preserve both sources if that happens. A matching prefix cannot establish the time of capture, an independent restore or complete delivery.
 
+#### Save the prelaunch archive in the guest
+
+Use `windows export-guest-prelaunch` only in the authorized, isolated Windows guest. Run collection separately from the standard account used for the fixture. Prepare an empty private directory on a fixed local drive with an absolute path, no links and at most 15 components below the drive root. Reserve a separate directory for each export.
+
+The directory must belong to SYSTEM or Administrators and have a protected access list with exactly two explicit full-control grants, one to SYSTEM and one to Administrators. Both grants must apply to the directory, subdirectories and files. The file must have the same trusted owner choices and exactly those two full-control grants, explicit or inherited. The command never changes permissions.
+
+Use the version 4 plan and the original digests from the [prepared trial](INSTALL.md#inspect-a-prepared-trial-while-paused). Supply the staged collector and the actual installed image separately. For a service named `Sysmon64`, use that name in place of `Sysmon`. Use `--include-registry-values` only if that query is intended for the whole study.
+
+```powershell
+$check = chameleon windows export-guest-prelaunch --operator-authorized `
+  --study-plan .\study.json $PlanDigest --experiment-id $TrialId `
+  --copy-sha256 $CopyDigest --trial-sha256 $TrialDigest `
+  --trial-files $Application .\control.json .\changed.json `
+  --collector $CollectorCopy --collector-config .\sysmon.xml `
+  --running-collector Sysmon $InstalledImage --computer $GuestComputer `
+  --archive-directory $BeforeDirectory
+if ($LASTEXITCODE -ne 0) { throw "Preserve the directory and investigate the prelaunch export" }
+$BeforeDigest = ($check | ConvertFrom-Json).source_trace_sha256
+```
+
+The command samples the local Sysmon channel, limits [EvtExportLog](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtexportlog) to the selected event types through the last observed record ID and creates `before.evtx`. It requires the saved rendering to match both the initial and final channel samples. On success, retain the original file and the same version 2 receipt used by [offline preflight review](#reproduce-the-guest-checks-before-a-trial). Independently verify the file digest and protect the receipt outside the guest.
+
+The 64 MiB binary limit is checked after Windows writes the file. Provide a separate storage limit and external deadline for native calls. An error can leave an incomplete archive. Preserve it as unverified evidence and use a new directory for any authorized retry. The command never clears the channel or overwrites an earlier archive.
+
 #### Compare the guest channel with the prelaunch export
 
 Use `windows compare-guest-prelaunch` only inside an independently isolated, authorized Windows guest. It reads the local Sysmon operational channel. Keep using `evidence check-windows-prelaunch` for offline review. Neither command starts an application or changes the collector.

@@ -20,7 +20,7 @@ _PRIVATE_IDENTITIES = {
     "--vm-uuid", "--run-id", "--claim-sha256", "--result-sha256", "--registry", "--confirm-processes-retired",
     "--qemu", "--swtpm", "--provider-sha256", "--include-enrollment", "--probe-transport", "--probe-guard",
     "--management-namespace", "--running-collector", "--trial-archive", "--trial-context", "--prelaunch-receipt-sha256",
-    "--account-receipt", "--prelaunch-receipt", "--trial-preflight", "--study-collector",
+    "--account-receipt", "--prelaunch-receipt", "--trial-preflight", "--study-collector", "--archive-directory",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx", "--trial-capture",
     "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
@@ -223,6 +223,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         ("verify-study-trial", "Recheck an unclaimed Windows trial against its preparation digest"),
         ("check-guest-account", "Check the calling Windows token against a prepared observation trial"),
         ("verify-guest-preflight", "Reproduce both guest checks offline against the prepared trial and saved EVTX"),
+        ("export-guest-prelaunch", "Save and compare a new Sysmon archive in the authorized Windows guest"),
         ("compare-guest-prelaunch", "Compare a prepared trial's saved EVTX with the local guest Sysmon channel"),
         ("compare-guest-capture", "Compare a trial's saved process selection with the local guest Sysmon channel"),
     ):
@@ -231,10 +232,14 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             trial.add_argument("cold", help="Private read-only Windows snapshot directory")
         else:
             trial.add_argument("--trial-sha256", action=_Once, required=True, help="Independent preparation digest")
-        if action in ("check-guest-account", "compare-guest-prelaunch", "compare-guest-capture", "verify-guest-preflight"):
+        if action not in ("prepare-study-trial", "verify-study-trial"):
             trial.add_argument("--copy-sha256", action=_Once, required=True, help="Digest from the host trial preparation")
-        if action in ("compare-guest-prelaunch", "compare-guest-capture", "verify-guest-preflight"):
-            trial.add_argument("--prelaunch-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
+        if action in ("compare-guest-prelaunch", "compare-guest-capture", "verify-guest-preflight", "export-guest-prelaunch"):
+            if action == "export-guest-prelaunch":
+                trial.add_argument("--archive-directory", type=Path, action=_Once, required=True,
+                                   help="Existing empty private local directory for before.evtx")
+            else:
+                trial.add_argument("--prelaunch-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
             trial.add_argument("--computer", action=_Once, required=True, help="Exact computer name in the export")
             trial.add_argument("--include-registry-values", action=_Once, nargs=0, help="Include Sysmon event 13")
         if action == "check-guest-account":
@@ -249,11 +254,12 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
                                help="Account receipt including both fixture and registry access checks")
             trial.add_argument("--prelaunch-receipt", action=_Once, nargs=2, required=True, metavar=("JSON", "SHA256"),
                                help="Prelaunch receipt including the running collector observation")
-        elif action in ("compare-guest-prelaunch", "compare-guest-capture"):
+        elif action in ("compare-guest-prelaunch", "compare-guest-capture", "export-guest-prelaunch"):
             capture = action == "compare-guest-capture"
             trial.add_argument("--operator-authorized", action=_Once, nargs=0, required=True,
                                help="Confirm permission to read this guest's local Sysmon channel")
-            trial.add_argument("--running-collector", action=_Once, nargs=2, required=capture, metavar=("SERVICE", "IMAGE"),
+            trial.add_argument("--running-collector", action=_Once, nargs=2, required=action != "compare-guest-prelaunch",
+                               metavar=("SERVICE", "IMAGE"),
                                help="Check Sysmon or Sysmon64 and its absolute installed executable path")
             if capture:
                 trial.add_argument("--prelaunch-receipt-sha256", action=_Once, required=True,

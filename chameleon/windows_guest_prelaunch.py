@@ -13,8 +13,9 @@ from .windows_channel_status import require_sysmon_channel
 from .windows_collector_process import CollectorInstance, observe_collector
 from .windows_event_reader import read_guest_sysmon_xml
 from .windows_guest_capture import GuestCapture, capture_receipt
+from .windows_guest_export import export_sample
 from .windows_observation import study_computer
-from .windows_observation_plan import check_prelaunch_archive
+from .windows_observation_plan import check_prelaunch_archive, computer_digest
 from .windows_study_trial import StudyTrialPin
 from .windows_sysmon import _walk, validate_computer
 
@@ -87,15 +88,20 @@ def prelaunch_receipt(saved: dict, copy_sha256: str, trial_sha256: str, collecto
 
 
 def compare_guest_prelaunch(
-    *, trial: StudyTrialPin, copy_sha256: str, archive: tuple[Path, str], computer: str,
+    *, trial: StudyTrialPin, copy_sha256: str, archive: tuple[Path, str] | None, computer: str,
     operator_authorized: bool, include_registry_values: bool = False,
     running_collector: tuple[str, Path] | None = None, capture: GuestCapture | None = None,
+    export_directory: Path | None = None,
 ) -> dict:
-    """Read one local channel only after checking the planned inputs and retained EVTX boundary."""
+    """Check a supplied archive or create a fresh service-bound prelaunch export."""
     if operator_authorized is not True or type(include_registry_values) is not bool:
         raise EvidenceError("Guest channel comparison requires explicit authorization and a registry selection")
     if capture is not None and (type(capture) is not GuestCapture or running_collector is None):
         raise EvidenceError("A Windows capture comparison requires a running collector observation")
+    if (archive is None) == (export_directory is None) or (
+        export_directory is not None and (running_collector is None or capture is not None)
+    ):
+        raise EvidenceError("Choose a pinned archive or a new Windows prelaunch export with a running collector")
     if type(trial) is not StudyTrialPin:
         raise EvidenceError("A pinned Windows study trial is required")
     deadline = monotonic() + 90
@@ -105,14 +111,20 @@ def compare_guest_prelaunch(
     if not plan.get("require_prelaunch"):
         raise EvidenceError("Use a Windows study plan with the prelaunch requirement")
     local = _computer()
-    if study_computer(local) != study_computer(computer):
+    if (study_computer(local) != study_computer(computer)
+            or computer_digest(study_computer(local)) != plan["inputs"]["computer_sha256"]):
         raise EvidenceError("The Windows study computer differs from the local guest")
-    saved = check_prelaunch_archive(
-        *archive, computer, study_plan=trial.study_plan, experiment_id=trial.experiment_id,
-        application=(trial.application, assignment["application_sha256"]),
-        include_registry_values=include_registry_values,
-    )
-    _check_deadline(deadline)
+
+    def check_archive(source: tuple[Path, str]) -> dict:
+        result = check_prelaunch_archive(
+            *source, computer, study_plan=trial.study_plan, experiment_id=trial.experiment_id,
+            application=(trial.application, assignment["application_sha256"]),
+            include_registry_values=include_registry_values,
+        )
+        _check_deadline(deadline)
+        return result
+
+    saved = check_archive(archive) if archive is not None else None
     instance = None
     with ExitStack() as stack:
         if running_collector is not None:
@@ -123,6 +135,19 @@ def compare_guest_prelaunch(
             ))
             require_sysmon_channel(operator_authorized=operator_authorized)
             _check_deadline(deadline)
+        if saved is None:
+            initial = read_guest_sysmon_xml(
+                operator_authorized=operator_authorized, include_registry_values=include_registry_values,
+            )
+            _check_deadline(deadline)
+            exported = stack.enter_context(export_sample(
+                export_directory, "before.evtx", initial, computer, include_registry_values=include_registry_values,
+                operator_authorized=operator_authorized, deadline=deadline,
+            ))
+            _check_deadline(deadline)
+            saved = check_archive(exported)
+            if sha256(initial).hexdigest() != saved["prelaunch"]["rendered_xml_sha256"]:
+                raise EvidenceError("The exported Sysmon archive differs from the original channel sample")
         before = prelaunch_receipt(saved, copy_sha256, trial.trial_sha256, instance.summary() if instance else None)
         digest = saved["prelaunch"]["rendered_xml_sha256"]
         if capture is not None:
