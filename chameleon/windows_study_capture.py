@@ -6,13 +6,11 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Sequence
 
-from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
-from .local_input import read_local_input
 from .windows_guest_capture import capture_receipt
+from .windows_guest_preflight import collector_claim, read_guest_receipt
 from .windows_guest_prelaunch import prelaunch_receipt
 from .windows_observation_plan import check_prelaunch_archive
-from .windows_service_status import SYSMON_SERVICES
 from .windows_trace import EVTX_VALUE_POLICY
 
 
@@ -29,27 +27,12 @@ class TrialCapture:
     trial_sha256: str
     copy_sha256: str
 
-    def _read(self, collector_sha256: str) -> tuple[bytes, dict]:
-        try:
-            raw = read_local_input(self.capture, limit=MAX_CONFIG_BYTES, label="Windows guest capture")
-            if sha256(raw).hexdigest() != self.capture_sha256:
-                raise EvidenceError("The Windows guest capture differs from its pinned digest")
-            collector = decode_json_object(raw).get("running_collector")
-        except ConfigurationError:
-            raise EvidenceError("Cannot read the Windows guest capture") from None
-        # Only the guest can supply the service instance digest. Bind this same claim to
-        # the independently retained prelaunch receipt before comparing the whole capture.
-        if (not isinstance(collector, dict) or collector.keys() != {"service", "image_sha256", "instance_sha256"}
-                or collector["service"] not in SYSMON_SERVICES or collector["image_sha256"] != collector_sha256
-                or type(collector["instance_sha256"]) is not str or not _SHA256.fullmatch(collector["instance_sha256"])):
-            raise EvidenceError("Unexpected Windows guest collector observation")
-        return raw, collector
-
     def reproduce(
         self, *, study_plan: tuple[Path, str], application: tuple[Path, str], computer: str,
         inputs: dict, selection: dict,
     ) -> dict:
-        raw, collector = self._read(inputs["collector_sha256"])
+        raw = read_guest_receipt(self.capture, self.capture_sha256)
+        collector = collector_claim(raw, inputs["collector_sha256"])
         saved = check_prelaunch_archive(
             self.prelaunch_archive, self.prelaunch_archive_sha256, computer, study_plan=study_plan,
             experiment_id=self.experiment_id, application=application,

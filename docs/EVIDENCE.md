@@ -606,7 +606,7 @@ Require a version 2 result with `channel_enabled_at_both_checks` true and a `run
 
 Preserve both the archive and the result if any check fails. Verify driver operation and actual delivery independently. Repeat the observation after any restart, clock discontinuity, profile change or gap. An earlier success cannot authorize another trial.
 
-#### Compare a guest capture after a trial
+#### Reproduce the guest checks before a trial
 
 Before the trial, retain the exact version 2 prelaunch output and its SHA-256 independently of the guest. In PowerShell, use the original single line in `$check` from the command with `--running-collector`. Save it as UTF-8 without a byte order mark and with one final line feed. Use a new private file. Do not reserialize the JSON or derive the original digest from the post-trial channel.
 
@@ -619,6 +619,27 @@ try {
 } finally { $receipt.Dispose() }
 $ReceiptDigest = (Get-FileHash -LiteralPath $NewReceiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
 ```
+
+Save the `windows check-guest-account` output the same way. Require both `--check-fixture-access` and `--check-registry-access` for that command. A version 3 account receipt can cover the registry alone, so check both flags. Keep the two receipt files, their digests and the original binary EVTX outside the guest.
+
+On an isolated Windows review machine, use the independently retained version 4 plan, host preparation digests and reviewed files. The following command reads the saved EVTX without querying a live channel or service. Repeat the original `--include-registry-values` choice.
+
+```powershell
+$review = chameleon windows verify-guest-preflight `
+  --study-plan .\study.json $PlanDigest --experiment-id $TrialId `
+  --copy-sha256 $CopyDigest --trial-sha256 $TrialDigest `
+  --trial-files $Application .\control.json .\changed.json `
+  --collector $CollectorCopy --collector-config .\sysmon.xml `
+  --prelaunch-archive .\before.evtx $BeforeDigest --computer $GuestComputer `
+  --account-receipt .\account.json $AccountDigest `
+  --prelaunch-receipt $NewReceiptPath $ReceiptDigest
+if ($LASTEXITCODE -ne 0) { throw "Guest checks could not be reproduced" }
+$review | ConvertFrom-Json | Select-Object condition, prelaunch, collector_errors
+```
+
+The review reconstructs the preparation digest, compares both receipts byte for byte and checks the reported collector image against the plan. Retain the original review line with its final line feed and record its SHA-256 independently. Investigate any earlier collector errors. A match still leaves actual privileges, collector health, isolation and restoration to independent checks. It never authorizes execution.
+
+#### Compare a guest capture after a trial
 
 After a separately authorized trial, preserve the original binary EVTX and prepare its [archive context](#bind-a-trial-to-a-prelaunch-archive) with the original `prelaunch` object. Use the same trial, service, computer and registry choices. Supply the binary archive digest in `$AfterDigest`. The following command reads the local channel again and writes no evidence.
 

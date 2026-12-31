@@ -38,6 +38,16 @@ def check_guest_account(
             ))
         if trial.verify_inputs_for_copy(copy_sha256) != (plan, assignment) or _computer() != computer:
             raise EvidenceError("The Windows guest or prepared trial changed during the account check")
+    return account_receipt(
+        trial, assignment, copy_sha256, check_fixture_access=check_fixture_access,
+        check_registry_access=check_registry_access,
+    )
+
+
+def account_receipt(
+    trial: StudyTrialPin, assignment: dict, copy_sha256: str, *, check_fixture_access: bool, check_registry_access: bool,
+) -> dict:
+    """Build identical bytes for guest output and independent comparison."""
     result = {
         "ok": True, "schema_version": 1, "mode": "windows-guest-account", "action": "check-guest-account",
         "experiment_id": trial.experiment_id, "plan_sha256": trial.study_plan[1], "condition": assignment["condition"],

@@ -196,6 +196,19 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action == "verify-guest-preflight":
+                from .evidence_manifest import EvidenceError
+                from .windows_guest_preflight import verify_guest_preflight
+
+                try:
+                    output = verify_guest_preflight(
+                        trial=_guest_trial(args), copy_sha256=args.copy_sha256,
+                        account=_pinned_input(args.account_receipt), prelaunch=_pinned_input(args.prelaunch_receipt),
+                        archive=_pinned_input(args.prelaunch_archive), computer=args.computer,
+                        include_registry_values=args.include_registry_values is True,
+                    )
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "check-guest-account":
                 from .evidence_manifest import EvidenceError
                 from .windows_guest_account import check_guest_account
@@ -1336,7 +1349,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(failure), file=sys.stderr)
         return 1
     if args.command in ("compare", "summarize-report") or (
-        args.command == "windows" and args.action in ("check-guest-account", "compare-guest-prelaunch", "compare-guest-capture")
+        args.command == "windows" and args.action in (
+            "check-guest-account", "compare-guest-prelaunch", "compare-guest-capture", "verify-guest-preflight",
+        )
     ) or (
         args.command == "evidence" and args.action in (
             "review-windows-observation", "review-windows-study", "check-windows-prelaunch",
