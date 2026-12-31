@@ -2,6 +2,7 @@
 """Synthetic resource boundaries for one paused Windows inspection."""
 
 from dataclasses import FrozenInstanceError, replace
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -19,10 +20,34 @@ NEEDED = 4096 * 2**20 + OVERHEAD
 LIMIT = CURRENT + NEEDED
 
 
+class WindowsInspectionFileLimitTests(unittest.TestCase):
+    def test_soft_limit_must_cover_both_provider_extents_without_raising_it(self):
+        resource = SimpleNamespace(RLIMIT_FSIZE=1, RLIM_INFINITY=-1, getrlimit=Mock(), setrlimit=Mock())
+        self.enterContext(patch.dict(sys.modules, {"resource": resource}))
+        sample = dict(host_available_bytes=NEEDED, cgroup_remaining_bytes=NEEDED,
+                      cgroup_remaining_tasks=128, cpu_guest_limit=2)
+        self.enterContext(patch("chameleon.windows_inspection_capacity.shared_capacity", return_value=sample))
+        policy = InspectionCapacity(1001, LIMIT, OVERHEAD, PIN)
+        for profile, extent in ((restored(), 64 * 2**30), (replace(restored(), disk_bytes=512), 16 * 2**20)):
+            with self.subTest(extent=extent):
+                for soft in (resource.RLIM_INFINITY, extent):
+                    resource.getrlimit.return_value = soft, resource.RLIM_INFINITY
+                    policy.require_headroom(profile, CURRENT)
+                    resource.getrlimit.assert_called_with(resource.RLIMIT_FSIZE)
+                resource.getrlimit.return_value = extent - 1, extent
+                with self.assertRaises(ContainmentRejected):
+                    policy.require_headroom(profile, CURRENT)
+        resource.getrlimit.side_effect = OSError("limit unavailable")
+        with self.assertRaises(ContainmentRejected):
+            policy.require_headroom(restored(), CURRENT)
+        resource.setrlimit.assert_not_called()
+
+
 class WindowsInspectionCapacityTests(unittest.TestCase):
     def setUp(self):
         self.profile = restored()
         self.policy = InspectionCapacity(1001, LIMIT, OVERHEAD, PIN)
+        self.enterContext(patch("chameleon.windows_inspection_capacity._file_size_limit", return_value=None))
         self.capacity = self.enterContext(patch("chameleon.windows_inspection_capacity.shared_capacity"))
         self.sample = {
             "ok": True, "execution_allowed": False, "version": 1,
@@ -98,6 +123,7 @@ class WindowsInspectionResourceTests(unittest.TestCase):
         sample = dict(host_available_bytes=NEEDED, cgroup_remaining_bytes=NEEDED,
                       cgroup_remaining_tasks=128, cpu_guest_limit=2)
         with (
+            patch("chameleon.windows_inspection_capacity._file_size_limit", return_value=None),
             patch("chameleon.windows_inspection_capacity.shared_capacity", return_value=sample) as capacity,
             patch("chameleon.windows_inspection_capacity.require_descriptor_headroom") as descriptors,
         ):

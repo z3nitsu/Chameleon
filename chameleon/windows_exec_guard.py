@@ -12,11 +12,11 @@ from .qemu_exec_guard import _ISOLATED_PYTHON
 from .qemu_executable import PinnedQemuExecutable
 from .qemu_runtime import _MAX_NUMBER
 from .qemu_transport_preflight import _require_platform
+from .windows_inspection_capacity import provider_file_extent
 from .windows_inspection_threads import require_inspection_groups
 from .windows_installer import RestoredProfile
 from .windows_paused_inspection import InspectionChild, InspectionPlan, _check_network, _inspection_children
 from .windows_provider import PinnedWindowsProvider, WindowsProviderPins
-from .windows_snapshot import _LIMITS
 
 
 # The interpreter runs without site or import paths supplied by the controller.
@@ -160,8 +160,7 @@ def _spawn_guard(
     _require(len(set(inherited)) == len(inherited) and not any(os.get_inheritable(fd) for fd in inherited))
     _require(stat.S_ISFIFO(os.fstat(release_fd).st_mode))
     _require(fcntl.fcntl(release_fd, fcntl.F_GETFL) & (os.O_ACCMODE | os.O_PATH | os.O_NONBLOCK) == os.O_RDONLY)
-    extent = (max(plan.profile.disk_bytes, plan.profile.vars_bytes) if child is plan.qemu
-              else _LIMITS["tpm2-00.permall"])
+    extent = provider_file_extent(plan.profile, child.role)
     _check_network(namespace, budget)
     provider.recheck()
     budget.check()

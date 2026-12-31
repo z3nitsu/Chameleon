@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon.config import ConfigurationError
 from chameleon.controller import Budget, ContainmentRejected, RunCancelled
@@ -125,6 +125,30 @@ class WindowsRestoredFileTests(unittest.TestCase):
                 self.assertFalse((self.registry / VM_UUID / "active.json").exists())
         with self.claim() as claimed:
             self.assertEqual(claimed.profile.vm_uuid, VM_UUID)
+
+    def test_inherited_file_limit_refuses_small_restore_before_hashing_or_reservation(self):
+        import resource
+        from chameleon import windows_inspection_capacity as capacity
+
+        policy = capacity.InspectionCapacity(os.geteuid(), 8 * 2**30, 2**28, "ab" * 32)
+        group = Mock(pid=os.getpid(), scope_sha256=policy.cgroup_sha256)
+        resources = capacity.InspectionResources(policy, group, Mock())
+        sample = dict(host_available_bytes=8 * 2**30, cgroup_remaining_bytes=8 * 2**30,
+                      cgroup_remaining_tasks=128, cpu_guest_limit=2)
+        # The synthetic disk is tiny. The TPM still needs its full 16 MiB extent.
+        with (
+            patch.object(capacity, "observe_workload_cgroup", return_value={"memory_current_bytes": 0}),
+            patch.object(capacity, "shared_capacity", return_value=sample),
+            patch.object(capacity, "require_inspection_descriptors"),
+            patch.object(resource, "getrlimit", return_value=(16 * 2**20 - 1, resource.RLIM_INFINITY)) as limit,
+            patch("chameleon.windows_snapshot._snapshot_manifest") as digest,
+        ):
+            with self.assertRaises(ContainmentRejected), self.claim(resources=resources):
+                self.fail("file size refusal exposed the restore")
+            limit.assert_called_with(resource.RLIMIT_FSIZE)
+            digest.assert_not_called()
+        self.assertEqual({p.name for p in self.state.iterdir()}, STATE.keys())
+        self.assertFalse((self.registry / VM_UUID / "active.json").exists())
 
     def test_machine_reservation_follows_uuid_across_plans_without_blocking_other_machines(self):
         other = "23456789-1234-4234-8234-123456789abc"

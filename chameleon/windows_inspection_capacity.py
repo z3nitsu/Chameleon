@@ -13,6 +13,7 @@ from .controller import Budget, ContainmentRejected
 from .host_link_identity import PinnedNetworkNamespace
 from .qemu_descriptor_capacity import require_descriptor_headroom
 from .windows_installer import RestoredProfile
+from .windows_snapshot import _LIMITS
 
 
 def _require(ok: bool) -> None:
@@ -28,6 +29,27 @@ def require_inspection_descriptors(namespace: PinnedNetworkNamespace, budget: Bu
     # Both task directories remain open through socket inspection.
     # Include the child pidfds, process and fd directories and five samples.
     require_descriptor_headroom(namespace, retained=2 * _MAX_THREADS + 24, budget=budget)
+
+
+def provider_file_extent(profile: RestoredProfile, role: str) -> int:
+    """Return the file size the guard must be able to set for this role."""
+    if role == "qemu":
+        return max(profile.disk_bytes, profile.vars_bytes)
+    _require(role == "swtpm")
+    return _LIMITS["tpm2-00.permall"]
+
+
+def _file_size_limit() -> int | None:
+    try:
+        import resource
+
+        soft, _ = resource.getrlimit(resource.RLIMIT_FSIZE)
+        if type(soft) is int and soft == resource.RLIM_INFINITY:
+            return None
+    except (ImportError, AttributeError, OSError, TypeError, ValueError) as exc:
+        raise ContainmentRejected("The inspection file size limit is unavailable") from exc
+    _require(_number(soft))
+    return soft
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +69,11 @@ class InspectionCapacity:
 
     def require_headroom(self, profile: RestoredProfile, current_bytes: int) -> None:
         _require(type(profile) is RestoredProfile and _number(current_bytes))
+        # Neither guard raises its inherited soft limit. Refuse a shortfall before
+        # hashing and again before spending the one-use restore.
+        limit = _file_size_limit()
+        if limit is not None:
+            _require(limit >= max(provider_file_extent(profile, role) for role in ("qemu", "swtpm")))
         required = profile.memory_mib * 2**20 + self.overhead_bytes
         _require(current_bytes + required <= self.memory_limit_bytes)
         try:
