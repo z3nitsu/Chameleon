@@ -83,11 +83,13 @@ def _check_contents(fd: int, path: Path, original: os.stat_result, opened: os.st
 @contextmanager
 def locked_windows_input(
     path: Path, pin: str, *, limit: int, installed_image: bool = False,
+    expected_file_id: tuple[int, int] | None = None,
 ) -> Iterator[Path]:
     """Recheck the file and its independent digest before and after observation.
 
     An installed system component can have a second name in the component store.
     Its name, file identity and link count must stay fixed under the same share lock.
+    An independently opened fixture handle requires the same volume and file ID and one link.
     """
     if (
         sys.platform != "win32" or not isinstance(path, Path) or ".." in path.parts
@@ -101,6 +103,9 @@ def locked_windows_input(
         if (
             not stat.S_ISREG(original.st_mode) or not 0 < original.st_size <= limit
             or original.st_nlink < 1 or (not installed_image and original.st_nlink != 1)
+            or (expected_file_id is not None and (
+                original.st_nlink != 1 or (original.st_dev, original.st_ino) != expected_file_id
+            ))
         ):
             raise EvidenceError(_ERROR)
         fd = _open_readonly(absolute)

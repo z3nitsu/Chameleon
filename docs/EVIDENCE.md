@@ -361,6 +361,22 @@ The fixture policy permits only `SeChangeNotifyPrivilege`, `SeShutdownPrivilege`
 
 Keep the result private. It identifies the trial without reporting the username or SID. It cannot establish account provenance, directory permissions, collector readiness or the identity of a later process. It does not start the fixture or authorize execution.
 
+#### Verify access to the Windows fixture
+
+Add `--check-fixture-access` to `windows check-guest-account`. Supply the actual absolute guest executable as the application in `--trial-files`. Its spelling must match the reviewed invocation, for example `C:\ChameleonFixture\windows_observation.exe`. Keep the other inputs outside that directory. Require a version 2 result with `fixture_access_checked` true.
+
+The directory must be directly under a fixed drive and contain only the single-link executable. Both objects must have a protected access list owned by SYSTEM or the built-in Administrators group. Use only explicit allow entries with the following access masks.
+
+| Principal | Object | Access mask | Inheritance |
+| --- | --- | --- | --- |
+| SYSTEM and Administrators, one entry each | Directory | `0x1f01ff` | None, or both files and subdirectories |
+| SYSTEM and Administrators, one entry each | Image | `0x1f01ff` | None |
+| Trial user | Directory | `0x1200ab` | None |
+| Trial user | New files | `0x13019f` | Object inherit and inherit only on the directory |
+| Trial user | Image | `0x1200a9` | None |
+
+The checker opens the existing directory with file creation rights and the image with read and execute rights. It binds both [file identities](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info) to the inventory and verifies the image digest under a share lock. It checks the [owner and permissions](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getkernelobjectsecurity) again before returning. It creates no file, changes no permissions and never loads the image. Preserve unexpected entries for review.
+
 ### Review a Windows observation trial
 
 Use this offline review after importing the [Windows observation fixture](../fixtures/README.md#windows-observation-control) as a version 2 Sysmon bundle. Keep a separate manifest digest and [invocation record](#verify-a-windows-invocation) for each trial. Use the independently reviewed console executable. Obtain the disposable account's SID from the guest provisioning record. Set `USER_SID_SHA256` to the SHA-256 of the exact ASCII SID without whitespace, a byte order mark or a line ending. Do not take the expected SID from the trace being checked.

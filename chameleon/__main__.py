@@ -204,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
                     output = check_guest_account(
                         trial=_guest_trial(args), copy_sha256=args.copy_sha256,
                         operator_authorized=args.operator_authorized is True,
+                        check_fixture_access=args.check_fixture_access is True,
                     )
                 except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc

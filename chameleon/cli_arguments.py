@@ -234,6 +234,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         if action == "check-guest-account":
             trial.add_argument("--operator-authorized", action=_Once, nargs=0, required=True,
                                help="Confirm permission to check the calling process's Windows account")
+            trial.add_argument("--check-fixture-access", action=_Once, nargs=0,
+                               help="Check the planned fixture image and private directory under this token")
         elif action in ("compare-guest-prelaunch", "compare-guest-capture"):
             capture = action == "compare-guest-capture"
             trial.add_argument("--operator-authorized", action=_Once, nargs=0, required=True,

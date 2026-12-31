@@ -11,6 +11,7 @@ from struct import Struct
 import sys
 
 from .evidence_manifest import EvidenceError, _SHA256
+from .windows_sid import read_sid
 
 
 _ERROR = "Cannot verify the Windows trial account"
@@ -80,12 +81,8 @@ def _sid(raw: bytes, base: int, entry: int, minimum: int) -> str:
     _require(0 <= entry <= len(raw) - _SID_ENTRY.size)
     pointer, _ = _SID_ENTRY.unpack_from(raw, entry)
     start = pointer - base
-    _require(minimum <= start <= len(raw) - 8 and start % 4 == 0 and raw[start] == 1)
-    count = raw[start + 1]
-    _require(1 <= count <= 15 and start + 8 + count * 4 <= len(raw))
-    authority = int.from_bytes(raw[start + 2:start + 8], "big")
-    parts = (_DWORD.unpack_from(raw, start + 8 + i * 4)[0] for i in range(count))
-    return f"S-1-{authority}-" + "-".join(map(str, parts))
+    _require(start >= minimum)
+    return read_sid(raw, start)[0]
 
 
 def _groups(raw: bytes, base: int) -> tuple[str, ...]:

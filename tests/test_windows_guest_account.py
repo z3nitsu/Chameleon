@@ -10,6 +10,7 @@ from chameleon import windows_guest_account as account
 from chameleon.evidence_manifest import EvidenceError
 from test_windows_guest_prelaunch import GuestChannelInputs
 from test_windows_observation import SID
+from test_windows_observation_review import IMAGE
 from test_windows_observation_study import CHANGE, FIRST, SID_PIN
 
 
@@ -74,6 +75,41 @@ class GuestAccountTests(GuestChannelInputs, unittest.TestCase):
         self.local.return_value = "other.example"
         self.check_result(self.command(), 1)
         self.current.assert_not_called()
+
+    def test_requested_access_check_uses_the_enrolled_image_inside_the_account_check(self):
+        stages = []
+
+        @contextmanager
+        def observe(name):
+            stages.append(name)
+            yield
+            stages.append("closed " + name)
+
+        args = self.command(CHANGE)
+        with patch.object(account, "fixture_access") as fixture:
+            self.check_result(args)
+            fixture.assert_not_called()
+            self.current.return_value = observe("account")
+            fixture.return_value = observe("fixture")
+            result = self.check_result(args + ["--check-fixture-access"])
+            self.assertEqual(stages, ["account", "fixture", "closed fixture", "closed account"])
+            pin = json.loads(self.study[0].read_bytes())["plan"]["inputs"]["application_sha256"]
+            fixture.assert_called_once_with(self.app, IMAGE, pin, SID_PIN)
+            self.assertEqual(result["schema_version"], 2)
+            self.assertIs(result["fixture_access_checked"], True)
+            self.assertIs(result["execution_allowed"], False)
+
+    def test_fixture_refusal_or_drift_withholds_all_checks(self):
+        @contextmanager
+        def drift():
+            yield
+            raise EvidenceError("Changed fixture")
+
+        args = self.command() + ["--check-fixture-access"]
+        self.invoke(args + ["--check-fixture-access"], 2)
+        with patch.object(account, "fixture_access", side_effect=[EvidenceError("Access denied"), drift()]):
+            for _ in range(2):
+                self.assertNotIn("fixture_access_checked", self.check_result(args, 1))
 
     def test_rejected_or_lost_token_withholds_account_receipt(self):
         @contextmanager
