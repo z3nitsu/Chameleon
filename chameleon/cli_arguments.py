@@ -364,19 +364,35 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         "compare-claimed-restore", allow_abbrev=False,
         help="Compare a stopped Windows copy with its cold baseline while retaining the reservation",
     )
-    compare_claim.add_argument("--baseline", action=_Once, required=True, help="Private read-only cold snapshot directory")
-    for command in (retire, compare_claim):
+    prepare_replacement = operations.add_parser(
+        "prepare-replacement", allow_abbrev=False,
+        help="Restore a new copy from a pinned Windows baseline under the original active reservation",
+    )
+    verify_replacement = operations.add_parser(
+        "verify-replacement", allow_abbrev=False,
+        help="Recheck a replacement and the reserved Windows copy against independent pins",
+    )
+    verify_replacement.add_argument("--copy-sha256", action=_Once, required=True,
+                                    help="Independent copy identity from prepare-replacement")
+    for command in (prepare_replacement, verify_replacement):
+        command.add_argument("--replacement", action=_Once, required=True, help="Separate private restore directory")
+        command.add_argument("--state-sha256", action=_Once, required=True,
+                             help="Consumed state digest retained from compare-claimed-restore")
+    comparisons = compare_claim, prepare_replacement, verify_replacement
+    for command in comparisons:
+        command.add_argument("--baseline", action=_Once, required=True, help="Private read-only cold snapshot directory")
+    for command in (retire, *comparisons):
         command.add_argument("--registry", type=Path, action=_Once, required=True, help="Shared private Windows reservation root")
         command.add_argument("--confirm-processes-retired", action=_Once, nargs=0, required=True,
                              help="Confirm independent verification that QEMU and swtpm have exited")
-    for command in (review, diagnosis, retire, compare_claim):
+    for command in (review, diagnosis, retire, *comparisons):
         command.add_argument("--claim-sha256", action=_Once, required=True, help="Independent digest of the original provider claim")
-    for command in (claimed, retire, compare_claim):
+    for command in (claimed, retire, *comparisons):
         command.add_argument("source", help="Powered-off, previously claimed restore directory")
-    for command in (claimed, retire, compare_claim, review, diagnosis):
+    for command in (claimed, retire, *comparisons, review, diagnosis):
         command.add_argument("--run-id", action=_Once, required=True, help="Independently recorded claim run ID")
         command.add_argument("--snapshot-sha256", action=_Once, required=True, help="Independently retained v2 snapshot digest")
-    for command in (verify, prepare, claimed, retire, compare_claim, review, diagnosis, observation):
+    for command in (verify, prepare, claimed, retire, *comparisons, review, diagnosis, observation):
         command.add_argument("--deployment", type=Path, action=_Once, required=True, help="Private plan-deployment receipt")
         command.add_argument("--deployment-sha256", action=_Once, required=True, help="Independently retained deployment digest")
     for option, description in _WINDOWS_INPUTS.items():

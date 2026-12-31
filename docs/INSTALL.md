@@ -774,6 +774,30 @@ This read-only Linux operation locks both sets of files, verifies the original v
 
 An exit code of zero means the comparison completed. Inspect `changed_files`, `baseline_files` and `files` for differences. The original `snapshot_sha256` stays separate from the measured `state_sha256`. Protect the receipt and both directories. Matching bytes cannot establish what ran or prove successful cleanup. The command never releases the reservation, repairs files or authorizes reuse. Keep changed copies quarantined for investigation.
 
+#### Prepare and recheck a replacement under quarantine
+
+Keep the consumed copy and its active UUID reservation intact. Retain the original comparison's `state_sha256` separately as `USED_STATE_SHA256`. Choose a new destination under an existing private directory outside the registry, baseline and used state. The operation needs capacity for a complete fresh copy. Keep all paths and mounts under exclusive operator control. Independently verify shutdown before each command.
+
+```sh
+chameleon windows prepare-replacement "$USED_STATE" --baseline "$COLD" \
+  --run-id "$RUN_ID" --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --snapshot-sha256 "$SNAPSHOT_SHA256" --registry "$WINDOWS_REGISTRY" \
+  --claim-sha256 "$CLAIM_SHA256" --state-sha256 "$USED_STATE_SHA256" \
+  --replacement "$REPLACEMENT" --confirm-processes-retired
+```
+
+Preparation checks the reservation and both sets of original bytes. It copies only the verified cold disk, UEFI variables and persistent TPM state. It reads the new files back before publishing the directory without overwriting an existing entry. Record the returned `copy_sha256` independently as `REPLACEMENT_COPY_SHA256`. This local identity binds the directory and its files. A byte-identical substitute cannot serve as the recorded replacement.
+
+```sh
+chameleon windows verify-replacement "$USED_STATE" --baseline "$COLD" \
+  --run-id "$RUN_ID" --deployment "$DEPLOYMENT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --snapshot-sha256 "$SNAPSHOT_SHA256" --registry "$WINDOWS_REGISTRY" \
+  --claim-sha256 "$CLAIM_SHA256" --state-sha256 "$USED_STATE_SHA256" \
+  --replacement "$REPLACEMENT" --copy-sha256 "$REPLACEMENT_COPY_SHA256" --confirm-processes-retired
+```
+
+Verification reopens all three directories and checks the new copy against the cold bytes. The receipt's `files`, `changed_files` and `unchanged` still describe the consumed state relative to the baseline. `replacement_verified` concerns only the separate copy. Neither operation releases the reservation, starts a VM or establishes successful guest cleanup. A failed sync can leave a complete-looking directory with no trustworthy receipt. Preserve all staging and final files, block scheduling and investigate any failure before retrying with a new destination.
+
 ### Capture and restore a powered-off Windows guest
 
 Use the Linux CLI as an unprivileged operator. Confirm independently that the VM is powered off, its software TPM has shut down cleanly and no process can change its storage. A paused or suspended machine does not meet this requirement. Keep the original files, snapshot, restored state and receipts private. The commands never boot a machine.

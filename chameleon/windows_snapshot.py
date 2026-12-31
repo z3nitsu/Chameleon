@@ -228,9 +228,21 @@ def _copy_identity(parent: int, directory: int, files: dict[str, _File]) -> str:
     return sha256(canonical_json(identity)).hexdigest()
 
 
+def _confirm_copy(
+    parents: list[boot._Directory], name: str, directory: int, files: dict[str, _File], copy_id: str,
+) -> None:
+    """Recheck a held replacement after the last inspection of the quarantined state."""
+    boot._check_chain(parents, exact_private=False)
+    parent = parents[-1].fd
+    _require(os.path.samestat(os.fstat(directory), boot._entry_stat(name, parent)))
+    _check_set(directory, files)
+    _require(_copy_identity(parent, directory, files) == copy_id)
+
+
 def _publish(
     stack: ExitStack, destination: PurePosixPath, mode: int, outputs: dict[str, _Output], budget: Budget,
     *, source: tuple[list[boot._Directory], dict[str, _File]] | None = None,
+    check_destination: Callable[[list[boot._Directory]], None] | None = None,
 ) -> tuple[dict[str, dict], str]:
     """Publish a new machine directory only after reading every file back through its own descriptor."""
     import fcntl
@@ -242,6 +254,8 @@ def _publish(
     if source is not None:
         chain, originals = source
         _require(not any(os.path.samestat(item.initial, chain[-1].initial) for item in parents))
+    if check_destination is not None:
+        check_destination(parents)
     fcntl.flock(parent.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         boot._entry_stat(destination.name, parent.fd)
@@ -276,6 +290,8 @@ def _publish(
         if source is not None:
             _check_set(chain[-1].fd, originals)
             boot._check_chain(chain)
+        if check_destination is not None:
+            check_destination(parents)
         budget.check()
 
     recheck(temporary)
@@ -297,6 +313,8 @@ def _publish(
         os.fsync(parent.fd)
         recheck(destination.name)
         copy_id = _copy_identity(parent.fd, directory, copies)
+        if check_destination is not None:
+            stack.callback(_confirm_copy, parents, destination.name, directory, copies, copy_id)
     except (OSError, boot.BootArtifactError, ConfigurationError):
         raise ConfigurationError("Windows state publication unconfirmed. Preserve both directories and verify before reuse") from None
     return inventory, copy_id
@@ -346,6 +364,14 @@ def _snapshot_manifest(
                 "deployment_sha256": deployment_sha256, "files": inventory}
     digest = sha256(canonical_json(manifest)).hexdigest()
     return manifest, digest
+
+
+def _copy_outputs(files: dict[str, _File], manifest: dict, budget: Budget) -> dict[str, _Output]:
+    return {
+        name: _Output(files[name].info.st_size, partial(_copy, files[name], budget=budget),
+                      manifest["files"][name]["sha256"])
+        for name in _LIMITS
+    }
 
 
 def windows_snapshot(
@@ -424,11 +450,7 @@ def windows_snapshot(
                 boot._check_chain(chain)
                 budget.check()
             if target is not None:
-                outputs = {
-                    name: _Output(files[name].info.st_size, partial(_copy, files[name], budget=budget),
-                                  manifest["files"][name]["sha256"])
-                    for name in _LIMITS
-                }
+                outputs = _copy_outputs(files, manifest, budget)
                 mode = 0o400 if action == "capture-snapshot" else 0o600
                 _, copy_id = _publish(stack, target, mode, outputs, budget, source=(chain, files))
             elif study_vm_uuid is not None:

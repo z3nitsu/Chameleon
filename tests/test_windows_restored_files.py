@@ -148,6 +148,172 @@ class WindowsRestoredFileTests(unittest.TestCase):
         invoke(*self.retire_args(claimed.claim_sha256), expected=1)
         self.assertEqual(self.comparison_files(), before)
 
+    def test_replacement_preserves_consumed_state_and_reservation_through_repeated_verification(self):
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        write(self.state / ".lock", b"")
+        for name, data in STATE.items():
+            write(self.state / name, b"changed-tpm-state" if name == "tpm2-00.permall" else bytes(len(data)))
+        comparison = invoke(*args)
+        self.assertEqual(comparison["changed_files"], sorted(STATE))
+        before = self.comparison_files()
+        target = self.root / "replacement"
+        prepare = ["prepare-replacement", *args[1:], "--state-sha256", comparison["state_sha256"],
+                   "--replacement", target]
+        result = invoke(*prepare)
+        pin = result["copy_sha256"]
+        self.assertRegex(pin, r"^[0-9a-f]{64}$")
+        self.assertEqual(result, comparison | {"action": "prepare-replacement", "schema_version": 1,
+                                              "copy_sha256": pin, "replacement_verified": True})
+        for field in ("reservation_retired", "reusable", "execution_allowed", "guest_started", "live_verified"):
+            self.assertIs(result[field], False)
+        self.assertEqual(S_IMODE(target.stat().st_mode), 0o700)
+        self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, STATE)
+        verify = ["verify-replacement", *prepare[1:], "--copy-sha256", pin]
+        expected = result | {"action": "verify-replacement"}
+        self.assertEqual(invoke(*verify), expected)
+        invoke(*prepare, expected=1)
+        invoke(*replace(verify, "--copy-sha256", "0" * 64), expected=1)
+        self.assertEqual(invoke(*verify), expected)
+        self.assertEqual(self.comparison_files(), before)
+        self.assertEqual((self.registry / VM_UUID / "active.json").read_bytes(), (self.state / MARKER).read_bytes())
+
+    def test_replacement_rejects_byte_equal_substitution_and_stale_consumed_state(self):
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        tpm = write(self.state / "tpm2-00.permall", b"changed")
+        target = self.root / "replacement"
+        prepare = ["prepare-replacement", *args[1:], "--state-sha256", invoke(*args)["state_sha256"],
+                   "--replacement", target]
+        verify = ["verify-replacement", *prepare[1:], "--copy-sha256", invoke(*prepare)["copy_sha256"]]
+        invoke(*verify)
+        tpm.write_bytes(b"changed-again")
+        before = self.comparison_files()
+        invoke(*verify, expected=1)
+        other = self.root / "stale"
+        invoke(*replace(prepare, "--replacement", other), expected=1)
+        self.assertFalse(other.exists())
+        self.assertEqual(self.comparison_files(), before)
+        tpm.write_bytes(b"changed")
+        invoke(*verify)
+        path = target / "uefi-vars.fd"
+        original = path.stat()
+        write(self.root / "equal-vars", path.read_bytes(), S_IMODE(original.st_mode)).replace(path)
+        self.assertFalse(os.path.samestat(original, path.stat()))
+        invoke(*verify, expected=1)
+        self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, STATE)
+
+    def test_replacement_refuses_overlap_and_occupied_destination_without_writing(self):
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        write(self.state / "tpm2-00.permall", b"changed")
+        prepare = ["prepare-replacement", *args[1:], "--state-sha256", invoke(*args)["state_sha256"]]
+        before = self.comparison_files()
+        for parent in (self.state, self.cold, self.registry, self.registry / VM_UUID):
+            with self.subTest(parent=parent.name):
+                target = parent / "replacement"
+                invoke(*prepare, "--replacement", target, expected=1)
+                self.assertFalse(target.exists())
+        occupied = self.root / "occupied"
+        occupied.mkdir(mode=0o700)
+        write(occupied / "disk.raw", b"keep")
+        invoke(*prepare, "--replacement", occupied, expected=1)
+        self.assertEqual({p.name: p.read_bytes() for p in occupied.iterdir()}, {"disk.raw": b"keep"})
+        self.assertEqual(self.comparison_files(), before)
+
+    def test_replacement_refuses_a_changed_reservation_before_publication(self):
+        from chameleon import windows_snapshot as cold
+
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        target = self.root / "candidate"
+        pin = invoke(*args)["state_sha256"]
+        active = self.registry / VM_UUID / "active.json"
+        copy = cold._copy
+
+        def substitute(source, fd, budget):
+            copy(source, fd, budget)
+            if source.info.st_size == len(STATE["disk.raw"]):
+                write(self.root / "replacement-record", active.read_bytes()).replace(active)
+
+        with patch.object(cold, "_copy", side_effect=substitute):
+            invoke("prepare-replacement", *args[1:], "--state-sha256", pin, "--replacement", target, expected=1)
+        self.assertFalse(target.exists())
+        self.assertEqual(active.read_bytes(), (self.state / MARKER).read_bytes())
+        staging, = self.root.glob(".chameleon-cold-*")
+        self.assertEqual((staging / "disk.raw").read_bytes(), STATE["disk.raw"])
+
+    def test_failed_replacement_sync_preserves_publication_and_blocks_overwrite(self):
+        from chameleon.windows_restored_files import ReplacementRequest, compare_claimed_restore
+
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        target = self.root / "candidate"
+        prepare = ["prepare-replacement", *args[1:], "--state-sha256", invoke(*args)["state_sha256"],
+                   "--replacement", target]
+        before = self.comparison_files()
+        sync = os.fsync
+
+        def fail_sync(fd):
+            if os.path.samestat(self.root.stat(), os.fstat(fd)) and target.exists():
+                raise OSError("private-sync")
+            sync(fd)
+
+        request = ReplacementRequest(
+            action="prepare-replacement", directory=str(target), state_sha256=invoke(*args)["state_sha256"],
+        )
+        with patch.object(os, "fsync", side_effect=fail_sync), self.assertRaisesRegex(
+            ConfigurationError, "publication unconfirmed",
+        ):
+            compare_claimed_restore(
+                str(self.state), self.plan, self.pin, self.snapshot, "restore-test",
+                registry=self.registry, claim_sha256=claimed.claim_sha256, baseline=str(self.cold),
+                replacement=request, confirm_processes_retired=True,
+            )
+        self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, STATE)
+        invoke(*prepare, expected=1)
+        self.assertEqual(self.comparison_files(), before)
+
+    def test_final_replacement_check_rejects_same_byte_substitution_after_copy_or_review(self):
+        from chameleon import windows_restored_files as restored
+
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        prepare = ["prepare-replacement", *args[1:], "--state-sha256", invoke(*args)["state_sha256"]]
+        copy = restored._replacement_copy
+        before = self.comparison_files()
+        for action in ("prepare-replacement", "verify-replacement"):
+            target = self.root / action
+            command = [action, *prepare[1:], "--replacement", target]
+            if action == "verify-replacement":
+                command.extend(["--copy-sha256", invoke(*prepare, "--replacement", target)["copy_sha256"]])
+
+            def substitute(*options):
+                pin = copy(*options)
+                path = target / "uefi-vars.fd"
+                write(self.root / "same", path.read_bytes()).replace(path)
+                return pin
+
+            with self.subTest(action=action), patch.object(restored, "_replacement_copy", side_effect=substitute):
+                invoke(*command, expected=1)
+            self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, STATE)
+            self.assertEqual(self.comparison_files(), before)
+
+    def test_verification_requires_the_reserved_and_fresh_copies_to_remain_locked(self):
+        import fcntl
+
+        with self.claim() as claimed:
+            args = self.compare_args(claimed.claim_sha256)
+        target = self.root / "candidate"
+        prepare = ["prepare-replacement", *args[1:], "--state-sha256", invoke(*args)["state_sha256"],
+                   "--replacement", target]
+        verify = ["verify-replacement", *prepare[1:], "--copy-sha256", invoke(*prepare)["copy_sha256"]]
+        for path in (self.state, target, self.cold):
+            with self.subTest(root=path.name), (path / "disk.raw").open("rb") as busy:
+                fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                invoke(*verify, expected=1)
+        invoke(*verify)
+
     def test_comparison_requires_confirmation_all_external_pins_and_an_active_reservation(self):
         with self.claim() as claimed:
             args = self.compare_args(claimed.claim_sha256)

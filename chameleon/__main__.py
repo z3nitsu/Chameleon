@@ -375,13 +375,19 @@ def main(argv: list[str] | None = None) -> int:
                 output = verify_claimed_restore(
                     args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
                 )
-            elif args.action == "compare-claimed-restore":
-                from .windows_restored_files import compare_claimed_restore
+            elif args.action in ("compare-claimed-restore", "prepare-replacement", "verify-replacement"):
+                from .windows_restored_files import ReplacementRequest, compare_claimed_restore
 
+                replacement = None
+                if args.action != "compare-claimed-restore":
+                    replacement = ReplacementRequest(
+                        action=args.action, directory=args.replacement, state_sha256=args.state_sha256,
+                        copy_sha256=getattr(args, "copy_sha256", None),
+                    )
                 output = compare_claimed_restore(
                     args.source, args.deployment, args.deployment_sha256, args.snapshot_sha256, args.run_id,
                     registry=args.registry, claim_sha256=args.claim_sha256, baseline=args.baseline,
-                    confirm_processes_retired=args.confirm_processes_retired,
+                    confirm_processes_retired=args.confirm_processes_retired, replacement=replacement,
                 )
             elif args.action == "retire-claimed-restore":
                 from .windows_restored_files import retire_claimed_restore

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bind one private, writable Windows restore before handing it to a provider."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
 from time import monotonic
@@ -242,18 +242,80 @@ def _open_claimed(
     return chain, files, record, reservation
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReplacementRequest:
+    """Keep the consumed state pin independent of the identity of the new copy."""
+
+    action: str
+    directory: str
+    state_sha256: str
+    copy_sha256: str | None = None
+
+    def target(self, protected: tuple[PurePosixPath, ...]) -> PurePosixPath:
+        _require(self.action in ("prepare-replacement", "verify-replacement"))
+        _require(type(self.state_sha256) is str and boot._SHA256.fullmatch(self.state_sha256) is not None)
+        if self.action == "prepare-replacement":
+            _require(self.copy_sha256 is None)
+        else:
+            _require(type(self.copy_sha256) is str and boot._SHA256.fullmatch(self.copy_sha256) is not None)
+        target = cold._path(self.directory)
+        for other in protected:
+            _require(not target.is_relative_to(other) and not other.is_relative_to(target))
+        return target
+
+
+def _replacement_copy(
+    stack: ExitStack, request: ReplacementRequest, target: PurePosixPath, budget: Budget,
+    original: list[boot._Directory], baseline_files: dict[str, cold._File], before: dict,
+    check_destination: Callable[[list[boot._Directory]], None],
+) -> str:
+    if request.action == "prepare-replacement":
+        outputs = cold._copy_outputs(baseline_files, before, budget)
+        inventory, copy_id = cold._publish(
+            stack, target, 0o600, outputs, budget, source=(original, baseline_files),
+            check_destination=check_destination,
+        )
+        _require(inventory == before["files"])
+        return copy_id
+
+    dirs, flags = boot._linux_flags()
+    chain = boot._directory_chain(str(target), os.geteuid(), dirs, stack)
+    _require(len(chain) >= 2)
+    parent, root = chain[-2:]
+    _require(stat.S_IMODE(root.initial.st_mode) == 0o700 and stat.S_IMODE(parent.initial.st_mode) == 0o700
+             and parent.initial.st_uid == os.geteuid() and parent.initial.st_dev == root.initial.st_dev)
+    check_destination(chain)
+    files = cold._open_state(stack, root.fd, flags, 0o600, capture=False)
+    copy_id = cold._copy_identity(parent.fd, root.fd, files)
+    _require(copy_id == request.copy_sha256)
+    for name, item in files.items():
+        expected = before["files"][name]
+        _require(item.info.st_size == expected["bytes"] and item.digest(budget) == expected["sha256"])
+    cold._check_set(root.fd, files)
+    boot._check_chain(chain)
+    check_destination(chain)
+    stack.callback(cold._confirm_copy, chain[:-1], target.name, root.fd, files, copy_id)
+    return copy_id
+
+
 def compare_claimed_restore(
     state: str, deployment: Path, deployment_sha256: str, snapshot_sha256: str, run_id: str, *,
     registry: Path | str, claim_sha256: str, baseline: str, confirm_processes_retired: bool,
+    replacement: ReplacementRequest | None = None,
 ) -> dict[str, object]:
-    """Compare current bytes under the active reservation. Never release or reuse the copy."""
+    """Compare the reserved copy and optionally prepare or recheck a separate restore."""
     _validate_claim(run_id, snapshot_sha256)
     _require(confirm_processes_retired is True and type(claim_sha256) is str
              and boot._SHA256.fullmatch(claim_sha256) is not None)
     plan = read_deployment(deployment, deployment_sha256)["deployment"]
     source = cold._path(baseline)
-    for other in (cold._path(state), cold._path(str(registry))):
+    protected = cold._path(state), cold._path(str(registry))
+    for other in protected:
         _require(not source.is_relative_to(other) and not other.is_relative_to(source))
+    extra = {}
+    if replacement is not None:
+        _require(type(replacement) is ReplacementRequest)
+        target = replacement.target((*protected, source))
     budget = Budget(run_id, monotonic() + 7200)
     try:
         with ExitStack() as stack:
@@ -271,18 +333,39 @@ def compare_claimed_restore(
             _check_layout(baseline_files["disk.raw"])
             # Even a damaged partition table is evidence. Never mount or interpret the used disk.
             after, actual = cold._snapshot_manifest(files, plan, deployment_sha256, budget)
+            if replacement is not None:
+                _require(actual == replacement.state_sha256)
+                excluded = (chain[-1], original[-1], *reservation.slot.chain[-2:])
+
+                def check_destination(parents: list[boot._Directory]) -> None:
+                    _require(not any(os.path.samestat(item.initial, guard.initial)
+                                     for item in parents for guard in excluded))
+                    cold._check_set(chain[-1].fd, files)
+                    boot._check_chain(chain)
+                    reservation.check()
+                    budget.check()
+
+                copy_id = _replacement_copy(
+                    stack, replacement, target, budget, original, baseline_files, before, check_destination,
+                )
+                extra = {"replacement_verified": True, "copy_sha256": copy_id}
             for path, inventory in ((original, baseline_files), (chain, files)):
                 cold._check_set(path[-1].fd, inventory)
                 boot._check_chain(path)
             reservation.check()
             budget.check()
-    except TimeoutError:
-        raise ConfigurationError("Windows state comparison timed out") from None
-    except (boot.BootArtifactError, OSError, OverflowError, ValueError):
+    except (boot.BootArtifactError, OSError, OverflowError, ValueError) as exc:
+        if replacement is not None and replacement.action == "prepare-replacement":
+            raise ConfigurationError(
+                "Windows replacement publication unconfirmed. Preserve all original, staged and final files"
+            ) from None
+        if isinstance(exc, TimeoutError):
+            raise ConfigurationError("Windows state comparison timed out") from None
         raise ConfigurationError("Cannot compare the reserved Windows copy with its pinned baseline") from None
     changed = sorted(name for name, item in before["files"].items() if item != after["files"][name])
     return {
-        "schema_version": 1, "action": "compare-claimed-restore", "ok": True, "run_id": run_id,
+        "schema_version": 1, "action": replacement.action if replacement else "compare-claimed-restore",
+        "ok": True, "run_id": run_id, **extra,
         "deployment_sha256": deployment_sha256, "claim_sha256": claim_sha256,
         "snapshot_sha256": expected, "state_sha256": actual, "baseline_files": before["files"],
         "files": after["files"], "changed_files": changed, "unchanged": not changed,
