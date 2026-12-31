@@ -16,6 +16,7 @@ from chameleon import windows_inspection_host as host
 from chameleon.controller import Budget, ContainmentRejected
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.link_topology import NetworkNamespaceIdentity
+from chameleon.qemu_descriptor_capacity import InsufficientDescriptorHeadroom
 from chameleon.windows_exec_guard import _provider_for
 from chameleon.windows_inspection_capacity import InspectionCapacity
 from chameleon.windows_provider import WindowsProviderPins
@@ -191,6 +192,23 @@ class LinuxHostTests(unittest.TestCase):
         cgroup = self.enterContext(patch.object(host, "open_current_cgroup", side_effect=lambda **kw: nullcontext(Mock())))
         access = self.enterContext(patch.object(host, "require_native_transport_access"))
         inspect = self.enterContext(patch.object(host, "inspect_paused_restore"))
+        slots = self.enterContext(patch.object(host, "require_inspection_descriptors"))
+        with patch.object(os, "supports_fd", set()), self.assertRaises(ContainmentRejected):
+            self.invoke()
+        namespace.assert_not_called()
+        self.enterContext(patch.object(os, "supports_fd", {os.execve}))
+        slots.side_effect = InsufficientDescriptorHeadroom("descriptor shortage")
+        with self.assertRaises(InsufficientDescriptorHeadroom):
+            self.invoke()
+        slots.assert_called_once_with(pinned, self.budget)
+        access.assert_not_called()
+        inspect.assert_not_called()
+        self.checks.preflight.assert_not_called()
+        self.spawn.assert_not_called()
+        namespace.reset_mock()
+        cgroup.reset_mock()
+        self.resources.observe.reset_mock()
+        slots.side_effect = None
         access.side_effect = ContainmentRejected("no private transport")
         with self.assertRaisesRegex(ContainmentRejected, "no private transport"):
             self.invoke()

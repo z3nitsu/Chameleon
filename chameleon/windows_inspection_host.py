@@ -20,7 +20,7 @@ from .qemu_runtime import _MAX_ARGV
 from .qemu_transport_preflight import _require_controller_apparmor, _require_platform, require_native_transport_access
 from .windows_deployment import require_operator
 from .windows_exec_guard import _provider_for, _spawn_guard
-from .windows_inspection_capacity import InspectionCapacity, InspectionResources
+from .windows_inspection_capacity import InspectionCapacity, InspectionResources, require_inspection_descriptors
 from .windows_inspection_channels import require_provider_profiles
 from .windows_inspection_threads import InspectionThreads, require_inspection_groups
 from .windows_installer_files import _check_budget
@@ -183,7 +183,7 @@ def inspect_linux_restore(
     _require(all(callable(getattr(checks, name, None)) for name in ("preflight", "verify_live", "verify_retired")))
     uid, _ = _require_platform()
     require_inspection_groups()
-    _require(uid == policy.capacity.uid and get_native_id() == os.getpid())
+    _require(uid == policy.capacity.uid and get_native_id() == os.getpid() and os.execve in os.supports_fd)
     # Keep errors in deployment checks out of cgroup acquisition diagnostics.
     with closing(ExitStack()) as stack:
         namespace = stack.enter_context(pin_network_namespace(expected=policy.namespace))
@@ -191,6 +191,7 @@ def inspect_linux_restore(
         group = stack.enter_context(open_current_cgroup(budget=budget, workload_controls=True))
         resources = InspectionResources(policy.capacity, group, namespace)
         resources.observe(budget)
+        require_inspection_descriptors(namespace, budget)
         probe = Budget(budget.run_id, min(budget.deadline, monotonic() + 60), budget.cancellation)
         try:
             require_native_transport_access(
