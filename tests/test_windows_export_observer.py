@@ -45,9 +45,9 @@ import os, select, struct, subprocess, sys
 from time import monotonic
 
 sys.path.insert(0, sys.argv[5])
-from chameleon.controller import Budget
+from chameleon.controller import Budget, ContainmentRejected
 from chameleon.qemu_runtime import _start_ticks
-from chameleon.windows_export_writer import handoff_export_writer
+from chameleon.windows_export_writer import handoff_export_writer, recheck_export_writer
 
 def stop(child):
     child.stdin.close()
@@ -95,6 +95,19 @@ with ExitStack() as stack:
     if fault == "extra-reader":
         os.dup(reader)
     os.write(1, struct.pack("!III32s", *pids, alias, digest))
+    if fault == "confirm":
+        if not select.select([0], [], [], 6)[0]:
+            raise TimeoutError("Observer did not reply")
+        observed = os.read(0, 32)
+        try:
+            recheck_export_writer(
+                handoff, observed_sha256=observed.hex(), budget=Budget("export-observer", monotonic() + 3),
+                operator_authorized=True,
+            )
+        except ContainmentRejected:
+            os.write(1, b"N")
+        else:
+            os.write(1, b"Y")
     if not select.select([0], [], [], 10)[0] or os.read(0, 1) != b"":
         raise RuntimeError("Observer did not retire")
 """
@@ -138,6 +151,7 @@ class WindowsExportObserverTests(unittest.TestCase):
                 stack.callback(self.stop, controller)
             self.assertTrue(select.select([controller.stdout], [], [], 7)[0])
             provider, tpm, alias, pin = struct.unpack("!III32s", controller.stdout.read(44))
+            self.controller = controller
             self.launcher_pin = pin.hex()
             proc = _open_directory(stack, "/proc")
             roles = tuple(_Process.hold(stack, proc, pid) for pid in (controller.pid, provider, tpm))
@@ -163,6 +177,17 @@ class WindowsExportObserverTests(unittest.TestCase):
                 self.assertNotEqual(changed.handoff_sha256, self.launcher_pin)
             self.assertGreater(sample.mount_id, 0)
             self.assertEqual(_sample_export_roles(*roles, **options), sample)
+
+    def test_controller_rechecks_the_independent_observation_over_its_own_control_pipe(self):
+        for altered in (False, True):
+            with self.subTest(altered=altered), self.group("confirm") as (roles, options, _, _):
+                observed = _sample_export_roles(*roles, **options)
+                if altered:
+                    observed = replace(observed, run_id="different")
+                self.controller.stdin.write(bytes.fromhex(observed.handoff_sha256))
+                self.controller.stdin.flush()
+                self.assertTrue(select.select([self.controller.stdout], [], [], 4)[0])
+                self.assertEqual(self.controller.stdout.read(1), b"N" if altered else b"Y")
 
     def test_tpm_and_observer_must_not_hold_either_endpoint(self):
         for fault in ("tpm-reader", "tpm-writer", "tpm-stdio", "observer-reader", "observer-writer"):

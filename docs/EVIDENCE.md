@@ -781,7 +781,18 @@ record = observe_export_handoff(
 
 Supply the controller's reader number as metadata. Never send the observer an open copy. Use independent copies of the prepared trial inputs, with `prelaunch=None`. The observer takes both live role and resource observations around two descriptor scans. It requires exactly one reader in the controller, the two provider writers and no endpoint in either the TPM process or the observer. It reconstructs the digest independently. A disagreement during the scans leaves only retirement available.
 
-Preserve the private record outside the controller. Independently verify provider arguments, hardware, isolation and quietness before any release. The site owns the final `retired` role check and cleanup even on error. The descriptor tests use inert Linux processes. Live Windows transport remains unqualified.
+Preserve the private record outside the controller. Check its origin, claim, trial pins, role observations and resource limits independently. Return the observer's handoff digest to the original launch thread over the protected host control channel. Keep the provider paused until that thread has repeated the descriptor and quietness checks.
+
+```python
+from chameleon.windows_export_writer import recheck_export_writer
+
+recheck_export_writer(
+    handoff, observed_sha256=confirmed_observer_digest,
+    budget=trial_budget, operator_authorized=operator_authorized,
+)
+```
+
+Perform this check before starting the receiver thread. Supply only the digest from the verified observer record. An error blocks the trial. Preserve the reader and any early bytes. The function never releases the provider. Independently verify provider arguments, hardware and isolation before any release. The site owns the final `retired` role check and cleanup even on error. The descriptor tests use inert Linux processes. Live Windows transport remains unqualified.
 
 #### Retain both exports on one open pipe
 

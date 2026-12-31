@@ -21,7 +21,7 @@ from chameleon.controller import Budget, ContainmentRejected, RunCancelled
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.qemu_runtime import _start_ticks
 from chameleon.windows_export_session import receive_guest_session
-from chameleon.windows_export_writer import handoff_export_writer
+from chameleon.windows_export_writer import handoff_export_writer, recheck_export_writer
 from test_windows_collector_profile import ARCHIVE
 from test_windows_export_frame import frame, transfer
 
@@ -57,10 +57,14 @@ elif fault == "threaded":
     worker = threading.Thread(target=stop.wait)
     worker.start()
 os.write(1, struct.pack("!II", writer, alias))
-if fault == "transfer":
+if fault in ("transfer", "move"):
     for line in sys.stdin.buffer:
-        raw = bytes.fromhex(line.decode("ascii"))
-        assert len(raw) <= 4096 and os.write(writer, raw) == len(raw)
+        if fault == "move":
+            previous, alias = alias, os.dup(writer)
+            os.close(previous)
+        else:
+            raw = bytes.fromhex(line.decode("ascii"))
+            assert len(raw) <= 4096 and os.write(writer, raw) == len(raw)
         os.write(1, b"W")
 eof = os.read(0, 1) == b""
 if fault == "threaded":
@@ -183,6 +187,50 @@ class WindowsExportWriterTests(unittest.TestCase):
         child.stdin.flush()
         self.assertTrue(select.select([child.stdout], [], [], 3)[0])
         self.assertEqual(child.stdout.read(1), b"W")
+
+    def recheck(self, sample, options, **changes):
+        pins = dict(observed_sha256=sample.handoff_sha256, budget=options["budget"], operator_authorized=True)
+        return recheck_export_writer(sample, **(pins | changes))
+
+    def test_recheck_requires_the_observed_pin_and_the_same_live_provider(self):
+        with self.provider("threaded") as (options, child, _):
+            sample = handoff_export_writer(**options)
+            self.assertIsNone(self.recheck(sample, options))
+            stale = replace(sample, provider_start_ticks=sample.provider_start_ticks + 1)
+            with self.assertRaises(ContainmentRejected):
+                self.recheck(sample, options, observed_sha256=stale.handoff_sha256)
+            with self.assertRaises(ContainmentRejected):
+                self.recheck(stale, options)
+            with self.assertRaises(ContainmentRejected):
+                self.recheck(sample, options, operator_authorized=1)
+            self.assertIsNone(child.poll())
+            self.stop(child)
+            with self.assertRaises(ContainmentRejected):
+                self.recheck(sample, options)
+            self.assertEqual(os.read(sample.reader, 1), b"")
+
+    def test_recheck_rejects_extra_reader_and_moved_writer_on_the_same_pipe(self):
+        with self.provider("move") as (options, child, _):
+            sample = handoff_export_writer(**options)
+            with os.fdopen(os.dup(sample.reader), "rb"), self.assertRaises(ContainmentRejected):
+                self.recheck(sample, options)
+            self.assertIsNone(self.recheck(sample, options))
+            # Keep exactly two aliases of the original description but move one to another slot.
+            self.send(child, b"move")
+            with self.assertRaises(ContainmentRejected):
+                self.recheck(sample, options)
+            self.assertIsNone(child.poll())
+            with self.assertRaises(BlockingIOError):
+                os.read(sample.reader, 1)
+
+    def test_recheck_does_not_consume_early_output(self):
+        with self.provider("transfer") as (options, child, _):
+            sample = handoff_export_writer(**options)
+            self.send(child, b"early")
+            with self.assertRaises(ContainmentRejected):
+                self.recheck(sample, options)
+            self.assertIsNone(child.poll())
+            self.assertEqual(os.read(sample.reader, 16), b"early")
 
     def test_output_during_final_scan_invalidates_handoff_and_keeps_the_prefix(self):
         scan = channel._slots

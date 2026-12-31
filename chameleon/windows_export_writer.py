@@ -129,6 +129,36 @@ def handoff_export_writer(
     Keep the provider paused and both descriptor tables stable. A failure after
     closure leaves the writer closed. Preserve the reader and abort the trial.
     """
+    _require(type(writer) is FileIO)
+    return _observe_writer(
+        reader=reader, writer=writer, provider_pid=provider_pid, provider_start_ticks=provider_start_ticks,
+        budget=budget, operator_authorized=operator_authorized,
+    )
+
+
+def recheck_export_writer(
+    handoff: ExportWriter, *, observed_sha256: str, budget: Budget, operator_authorized: bool,
+) -> None:
+    """Recheck a quiet pipe on the launch thread after the independent observer replies.
+
+    Supply the digest from the independently retained observation. The caller
+    still has to verify its source, trial assignment, role and containment checks.
+    """
+    _require(operator_authorized is True and type(handoff) is ExportWriter and type(observed_sha256) is str
+             and observed_sha256 == handoff.handoff_sha256)
+    _require(type(budget) is Budget and budget.run_id == handoff.run_id
+             and os.getpid() == handoff.controller_pid)
+    current = _observe_writer(
+        reader=handoff.reader, writer=None, provider_pid=handoff.provider_pid,
+        provider_start_ticks=handoff.provider_start_ticks, budget=budget, operator_authorized=operator_authorized,
+    )
+    _require(current == handoff)
+
+
+def _observe_writer(
+    *, reader: int, writer: FileIO | None, provider_pid: int, provider_start_ticks: int,
+    budget: Budget, operator_authorized: bool,
+) -> ExportWriter:
     try:
         require_operator()
         _check_budget(budget)
@@ -136,10 +166,12 @@ def handoff_export_writer(
                  and hasattr(os, "P_PIDFD") and type(budget.run_id) is str and bool(budget.run_id))
         _require(type(provider_pid) is int and 1 < provider_pid < 2**31 and provider_pid != os.getpid())
         _require(type(provider_start_ticks) is int and 0 < provider_start_ticks < 2**64)
-        _require(type(writer) is FileIO and writer.closefd and writer.writable() and not writer.readable())
-        origin = writer.fileno()
         identity = _pipe(reader, os.O_RDONLY)
-        _require(_pipe(origin, os.O_WRONLY | os.O_APPEND) == identity)
+        origin = None
+        if writer is not None:
+            _require(writer.closefd and writer.writable() and not writer.readable())
+            origin = writer.fileno()
+            _require(_pipe(origin, os.O_WRONLY | os.O_APPEND) == identity)
         poll = select.poll()
         poll.register(reader, select.POLLIN)
         with ExitStack() as stack:
@@ -158,19 +190,20 @@ def handoff_export_writer(
             _require(get_native_id() in launcher.tasks)
             initial = _tables(launcher, budget), _tables(provider, budget)
 
-            def observe(*, shared: bool) -> ExportWriter:
+            def observe(*, local_writer: int | None) -> ExportWriter:
                 budget.check()
                 child.check(proc, parent=os.getpid())
                 _require(_pipe(reader, os.O_RDONLY) == identity and not poll.poll(0))
                 local = _slots(owner, identity, budget, reader=reader)
                 remote = _slots(child.directory, identity, budget, reader=None)
-                _require(set(local) == ({reader, origin} if shared else {reader}) and len(remote) == 2)
+                expected = {reader, local_writer} if local_writer is not None else {reader}
+                _require(set(local) == expected and len(remote) == 2)
                 _require(set(local.values()) == set(remote.values()) == {local[reader]})
                 left, right = sorted(remote)
-                if shared:
-                    _require(writer.fileno() == origin and _pipe(origin, os.O_WRONLY | os.O_APPEND) == identity)
-                    _same(get_native_id(), child.pid, _KCMP_FILE, origin, left)
-                    _same(get_native_id(), child.pid, _KCMP_FILE, origin, right)
+                if local_writer is not None:
+                    _require(_pipe(local_writer, os.O_WRONLY | os.O_APPEND) == identity)
+                    _same(get_native_id(), child.pid, _KCMP_FILE, local_writer, left)
+                    _same(get_native_id(), child.pid, _KCMP_FILE, local_writer, right)
                 _same(child.pid, child.pid, _KCMP_FILE, left, right)
                 _require((_tables(launcher, budget), _tables(provider, budget)) == initial)
                 child.check(proc, parent=os.getpid())
@@ -181,9 +214,14 @@ def handoff_export_writer(
                     _boot_id(proc), os.getpid(), dict(initial[0])[os.getpid()],
                 )
 
-            observed = observe(shared=True)
-            writer.close()
-            _require(writer.closed and observe(shared=False) == observed)
+            observed = observe(local_writer=origin)
+            if writer is not None:
+                _require(writer.fileno() == origin and _pipe(origin, os.O_WRONLY | os.O_APPEND) == identity)
+                writer.close()
+                _require(writer.closed)
+            _require(observe(local_writer=None) == observed)
+            budget.check()
+            _require(_pipe(reader, os.O_RDONLY) == identity and not poll.poll(0))
             return observed
     except TimeoutError:
         raise
