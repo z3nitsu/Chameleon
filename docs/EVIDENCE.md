@@ -837,6 +837,37 @@ recheck_export_writer(
 
 Perform this check before starting the receiver thread. Supply only the digest from the verified observer record. An error blocks the trial. Preserve the reader and any early bytes. The function never releases the provider. Independently verify provider arguments, hardware and isolation before any release. The site owns the final `retired` role check and cleanup even on error. The descriptor tests use inert Linux processes. Live Windows transport remains unqualified.
 
+#### Bind a trial to both provider commands
+
+For a trial with an export port, use [observe_trial_handoff](../chameleon/windows_export_observer.py) in place of the pipe-only observation. Use a fresh enrollment. Before controller preflight, independently verify the active restore reservation and prepare the following private claim using the initial export binding.
+
+```python
+from hashlib import sha256
+from chameleon.windows_export_observer import observe_trial_handoff, trial_claim_record
+
+claim = trial_claim_record(
+    observer_binding, claim_sha256=reservation_digest,
+    inspection_policy_sha256=approved_policy_digest,
+)
+claim_record_sha256 = sha256(claim).hexdigest()
+```
+
+Retain the exact claim bytes. Enroll the digest as `SupervisorEnrollment.claim_record_sha256` and use the experiment ID as the run ID. The claim binds the reservation and host policy to the VM, baseline, provider, deployment, prepared copy, study assignment and registry collection choice. The disk-only inspection journal uses a different claim format.
+
+After controller-only preflight, obtain both argument digests from independently retained launch intents for these process generations. Never derive the trusted digests from the live command lines being checked. Keep the providers paused and execute one observation.
+
+```python
+record = observe_trial_handoff(
+    roles, reader=controller_reader_slot, qemu_pid=qemu_pid, swtpm_pid=swtpm_pid,
+    handoff_sha256=trusted_launcher_digest, binding=observer_binding,
+    deployment=deployment_path, qemu_arguments_sha256=qemu_intent,
+    swtpm_arguments_sha256=swtpm_intent, budget=trial_budget,
+    operator_authorized=operator_authorized,
+)
+```
+
+The observer reconstructs the complete commands and checks both argument digests before and after the pipe scans. Require a `windows-supervised-trial-handoff` record with the enrolled claim digest, both intent digests and the matching handoff digest. A failed authorized attempt leaves only retirement available. The site must verify the reservation, intent origin, socket peers, inherited storage and [paused hardware](#inspect-the-paused-windows-trial-port) separately. This observation cannot authorize a launch.
+
 #### Inspect the paused Windows trial port
 
 The [trial profile](../chameleon/windows_trial_hardware.py) adds one output-only COM1 device to a disconnected restore. Setup and disk-only inspection continue to reject this device. Before inspection, independently verify the deployment, the controller's exclusive QMP peer, both provider identities and the [writer handoff](#independently-check-the-export-pipe). The provider that owns the two writers must also own the monitor peer.

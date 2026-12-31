@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+from hashlib import sha256
 import os
 from pathlib import Path
 import select
@@ -16,11 +17,16 @@ from unittest.mock import Mock, call, patch
 from chameleon import windows_export_observer as export
 from chameleon import windows_supervisor_roles as roles
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
+from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.windows_inspection_policy import ControllerImage
 from chameleon.windows_inspection_threads import InspectionThreads, require_inspection_groups
+from chameleon.windows_installer import RestoredProfile
 from chameleon.windows_supervision import _Process
+from chameleon.windows_supervisor_arguments import intent_digests
+from chameleon.windows_trial_hardware import TrialProfile
 from test_windows_export_frame import transfer
+from test_windows_supervisor_arguments import PINS, commands, deployment
 import test_windows_supervisor_scope as scopes
 
 
@@ -79,7 +85,7 @@ class SupervisorRolesTests(unittest.TestCase):
         self.group.observe.return_value = self.base.sample(roster)
         return check.observe(stage, qemu, tpm, self.budget)
 
-    def export_case(self):
+    def export_case(self, *, trial=False, fault=None):
         if not hasattr(self, "binding"):
             self.binding, _, _, _ = self.enterContext(transfer())
             common, plan, _ = self.binding.expected()
@@ -90,6 +96,15 @@ class SupervisorRolesTests(unittest.TestCase):
                 self.base.enrollment, run_id=self.budget.run_id,
                 inspection_policy_sha256=self.policy.inspection_policy_sha256,
             )
+        if trial:
+            enrollment = self.base.enrollment
+            claim = export.trial_claim_record(
+                self.binding, claim_sha256=enrollment.claim_sha256,
+                inspection_policy_sha256=enrollment.inspection_policy_sha256,
+            )
+            self.base.enrollment = replace(enrollment, claim_record_sha256=sha256(claim).hexdigest())
+            if fault in ("claim_sha256", "claim_record_sha256"):
+                self.base.enrollment = replace(self.base.enrollment, **{fault: "0" * 64})
         check = self.start(1)
         self.group.observe.side_effect = lambda budget, *, expected_pids: self.base.sample(expected_pids)
         sample = export.ExportWriter(
@@ -98,6 +113,99 @@ class SupervisorRolesTests(unittest.TestCase):
         options = dict(reader=12, qemu_pid=19, swtpm_pid=2, handoff_sha256=sample.handoff_sha256, binding=self.binding,
                        budget=self.budget, operator_authorized=True)
         return check, sample, options
+
+    @contextmanager
+    def trial_case(self, fault=None):
+        check, sample, options = self.export_case(trial=True, fault=fault)
+        if fault == "archive":
+            options["binding"] = replace(self.binding, include_registry_values=True)
+        plan = deployment() | {"vm_uuid": self.binding.expected()[1]["lab"]["vm_uuid"]}
+        for role, pin in (("qemu", PINS.qemu), ("swtpm", PINS.swtpm)):
+            facts = getattr(self.provider, role).facts
+            facts.path, facts.sha256 = pin
+        base = RestoredProfile._from_plan(plan, monitor_fd=41, tpm_fd=42, code_fd=43, vars_fd=44, disk_fd=45)
+        machine = TrialProfile(base, 48)
+        qemu = b"".join(arg.encode("ascii") + b"\0" for arg in (PINS.qemu[0], *machine.qemu_arguments()))
+        tpm = commands(plan, range(41, 48))["swtpm"]
+        if fault == "extra":
+            qemu += b"-serial\0stdio\0"
+        pins = intent_digests(qemu, tpm)
+        options.update(deployment=Path("deployment.json"), qemu_arguments_sha256=pins["qemu"],
+                       swtpm_arguments_sha256=pins["swtpm"])
+        changed_writer = qemu.replace(b"fd=48,", b"fd=49,")
+        if fault == "writer":
+            qemu = changed_writer
+        reads = [qemu, tpm, changed_writer if fault == "drift" else qemu, tpm]
+        if fault == "missing":
+            reads[-1] = FileNotFoundError()
+        observations = Mock()
+        observations.argv.side_effect = reads
+        observations.pipe.return_value = sample
+        with (
+            patch.object(export.SupervisorCommands, "load", return_value=plan),
+            patch.object(export, "_read_generation_argv", observations.argv),
+            patch.object(export, "_sample_export_roles", observations.pipe),
+        ):
+            yield check, options, observations
+
+    def test_enrollment_pins_only_the_initial_trial_binding_and_independent_host_inputs(self):
+        pins = dict(claim_sha256="1" * 64, inspection_policy_sha256="2" * 64)
+        with transfer() as (binding, _, _, _):
+            common, plan, _ = binding.expected()
+            raw = export.trial_claim_record(binding, **pins)
+            self.assertEqual(raw, canonical_json({
+                "kind": "windows-trial-claim", "schema_version": 1, **common, **pins,
+                "vm_uuid": plan["lab"]["vm_uuid"], "snapshot_sha256": plan["lab"]["baseline_sha256"],
+                "deployment_sha256": plan["inputs"]["deployment_sha256"],
+                "provider_sha256": plan["inputs"]["provider_sha256"],
+            }))
+            for key in pins:
+                with self.subTest(key=key), self.assertRaises(ContainmentRejected):
+                    export.trial_claim_record(binding, **(pins | {key: "invalid"}))
+        with transfer(after=True) as (binding, _, _, _), self.assertRaises(ContainmentRejected):
+            export.trial_claim_record(binding, **pins)
+
+    def test_trial_claim_and_both_command_generations_bracket_the_export_pipe(self):
+        with self.trial_case() as (check, options, observations):
+            result = export.observe_trial_handoff(check, **options)
+        pair = [call.argv(49, 19, 310), call.argv(32, 2, 305)]
+        pipe = call.pipe(self.processes[27], self.processes[19], self.processes[2], reader=12, budget=self.budget)
+        self.assertEqual(observations.mock_calls, [*pair, pipe, *pair])
+        self.assertEqual(result["kind"], "windows-supervised-trial-handoff")
+        self.assertEqual(result["claim_record_sha256"], check.scope.enrollment.claim_record_sha256)
+        self.assertEqual(result["arguments_sha256"], {
+            role: options[role + "_arguments_sha256"] for role in ("qemu", "swtpm")
+        })
+        self.assertEqual(result["handoff_sha256"], options["handoff_sha256"])
+        for field in ("execution_allowed", "sender_verified", "live_verified"):
+            self.assertIs(result[field], False)
+        self.phase(check, 3)
+
+    def test_unmatched_trial_claim_prevents_provider_access(self):
+        for field in ("claim_sha256", "claim_record_sha256", "archive"):
+            with self.subTest(field=field), self.trial_case(field) as (check, options, observations):
+                with self.assertRaises(ContainmentRejected):
+                    export.observe_trial_handoff(check, **options)
+                self.assertTrue(check.failed)
+                with self.assertRaises(ContainmentRejected):
+                    export.observe_trial_handoff(check, **options)
+                for key in ("deployment", "qemu_arguments_sha256", "swtpm_arguments_sha256"):
+                    del options[key]
+                with self.assertRaises(ContainmentRejected):
+                    export.observe_export_handoff(check, **options)
+                self.assertEqual(observations.mock_calls, [])
+                self.phase(check, 3)
+
+    def test_trial_command_mismatch_or_loss_leaves_only_retirement(self):
+        for fault in ("writer", "extra", "drift", "missing"):
+            with self.subTest(fault=fault), self.trial_case(fault) as (check, options, observations):
+                with self.assertRaises(ContainmentRejected):
+                    export.observe_trial_handoff(check, **options)
+                self.assertEqual(observations.pipe.call_count, int(fault in ("drift", "missing")))
+                self.assertTrue(check.failed)
+                with self.assertRaises(ContainmentRejected):
+                    self.phase(check, 2)
+                self.phase(check, 3)
 
     def test_export_observation_brackets_external_pipe_checks_with_the_enrolled_roster(self):
         check, sample, options = self.export_case()
