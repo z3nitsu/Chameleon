@@ -22,7 +22,7 @@ _PRIVATE_IDENTITIES = {
     "--management-namespace", "--running-collector", "--trial-archive", "--trial-context", "--prelaunch-receipt-sha256",
     "--account-receipt", "--prelaunch-receipt", "--trial-preflight", "--study-collector", "--archive-directory",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx", "--trial-capture",
-    "--trial-export",
+    "--trial-export", "--trial-approval",
     "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
@@ -1073,6 +1073,10 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         metavar=("ID", "DIRECTORY", "SESSION_SHA256", "PRELAUNCH_RECEIPT_SHA256", "TRIAL_RECEIPT_SHA256",
                  "TRIAL_SHA256", "COPY_SHA256", "HANDOFF_SHA256_OR_NONE"),
         help="Reproduce a paired export per trial with --trial-evtx and --trial-preflight. Use none for a v1 session",
+    )
+    study.add_argument(
+        "--trial-approval", action="append", nargs=3, metavar=("ID", "DIRECTORY", "CONSUMED_SHA256"),
+        help="Match each dispatched export to both site records and an independently retained consumption digest",
     )
     study.add_argument(
         "--trial-preflight", action="append", nargs=2, metavar=("ID", "SHA256"),

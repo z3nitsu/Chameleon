@@ -21,6 +21,21 @@ from .windows_installer_files import _check_budget
 _ERROR = "Cannot confirm the single-use Windows dispatch approval"
 
 
+def approval_record(request: DispatchRequest, handoff_sha256: str) -> dict:
+    """Canonical site decision, reproducible from the verified export and its independent handoff."""
+    return {
+        "schema_version": 1, "kind": "windows-dispatch-approval",
+        "request": asdict(request), "handoff_sha256": handoff_sha256,
+    }
+
+
+def consumption_record(experiment_id: str, approval_sha256: str) -> dict:
+    return {
+        "schema_version": 1, "kind": "windows-dispatch-consumed",
+        "experiment_id": experiment_id, "approval_sha256": approval_sha256,
+    }
+
+
 def _require(ok: bool) -> None:
     if not ok:
         raise ContainmentRejected(_ERROR)
@@ -53,10 +68,7 @@ def hold_dispatch_approval(
         try:
             approved = derive()
             journal = InspectionJournal.open_empty(stack, directory)
-            journal.publish("approval.json", {
-                "schema_version": 1, "kind": "windows-dispatch-approval",
-                "request": asdict(approved), "handoff_sha256": handoff_sha256,
-            }, budget)
+            journal.publish("approval.json", approval_record(approved, handoff_sha256), budget)
         except TimeoutError:
             raise
         except (BootArtifactError, ValueError, OSError) as exc:
@@ -82,10 +94,8 @@ def hold_dispatch_approval(
             _require(request == approved)
             try:
                 check()
-                journal.publish("consumed.json", {
-                    "schema_version": 1, "kind": "windows-dispatch-consumed",
-                    "experiment_id": approved.experiment_id, "approval_sha256": journal.digests["approval.json"],
-                }, budget)
+                consumed = consumption_record(approved.experiment_id, journal.digests["approval.json"])
+                journal.publish("consumed.json", consumed, budget)
                 check()
                 _require(retain(journal.digests["consumed.json"], budget) is True)
                 check()

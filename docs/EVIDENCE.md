@@ -537,6 +537,18 @@ Review compares the frames with the guest lines, checks the extracted archives a
 
 The version 6 report records `guest_exports` by trial ID. When every trial carries a [dispatch receipt](#dispatch-the-reviewed-fixture-inside-the-windows-guest), the report uses version 7 and adds `dispatch_sha256` to each entry. This review requires the original preflight digests, the matching dispatch assignment and an exact match to the recorded Sysmon start. Mixing trials with and without dispatch receipts fails review. The report omits the private receipt and process ID. Coverage stays partial and `sender_verified` stays false. File agreement cannot establish sender identity, timing, isolation, successful execution or cleanup. Keep the report private.
 
+#### Reconcile site approvals across the study
+
+To review the [site decision](#record-a-single-use-dispatch-approval) alongside each dispatch, include the following option once per control and changed trial. Use a separate private copy of each site's two-file ledger. Obtain the consumption digest from the independent retention step before the site acknowledged the request.
+
+```sh
+--trial-approval "$CONTROL_1" "$C1_APPROVAL_DIR" "$C1_CONSUMED_SHA256"
+```
+
+The directory must contain only `approval.json` and `consumed.json`, both in their original canonical form without a trailing newline. Every trial must provide a dispatch receipt and a provider handoff digest. Review reconstructs the approval from the verified dispatch fields and the independently pinned handoff, then matches its digest to the consumption record. A missing trial, duplicate consumption digest, changed file identity or mismatched decision fails the entire review.
+
+The version 8 report adds `approval_sha256` and `consumption_sha256` to each `guest_exports` entry. It omits the ledger contents. Matching records cannot prove who requested approval, whether the reply arrived or whether a later retry occurred outside the ledger. Coverage stays partial. Preserve incomplete ledgers separately for incident review.
+
 ### Select one process from a mixed Sysmon export
 
 Use `--select-process` when the saved XML contains records from multiple processes on the same guest. First restrict the export to event IDs 1, 3, 5, 11, 12, 13, 23 and 26. Keep the version 2 context described above, with `trace_sha256` computed over the entire input file and `root_process_guid` set to the reviewed process. Supply registry views and value names only for the selected process. Keep the pinned context and the mixed source private.

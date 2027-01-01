@@ -2,7 +2,7 @@
 """Reconcile a retained export session with one independently selected Windows study trial."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from hashlib import sha256
 from io import BytesIO
 from itertools import islice
@@ -14,10 +14,12 @@ from .boot_artifacts import _state
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .local_input import local_evidence_root, read_local_input
+from .windows_dispatch_approval import approval_record, consumption_record
 from .windows_export_channel import MAX_FRAME_BYTES
 from .windows_export_frame import ExportBinding, inspect_frame
 from .windows_export_receiver import _session_receipt
 from .windows_guest_capture import TrialExport
+from .windows_guest_dispatch import DispatchRequest
 from .windows_guest_preflight import collector_claim, read_guest_receipt, reproduce_preflight
 from .windows_guest_prelaunch import prelaunch_receipt
 from .windows_observation import TrialArchive
@@ -47,6 +49,51 @@ def _phase(root: Path, stem: str, pin: str, binding: ExportBinding, artifacts: d
     return line
 
 
+def _inventory(directory: Path, names: set[str]) -> dict[str, tuple[int, ...]]:
+    """Check the exact file set and record identities across every archive render."""
+    with local_evidence_root(directory) as root:
+        with os.scandir(root) as entries:
+            if {p.name for p in islice(entries, len(names) + 1)} != names:
+                raise EvidenceError("Unexpected or missing files in the retained Windows evidence directory")
+        result = {".": _state(root.lstat(), exact=True)}
+        for name in names:
+            info = (root / name).lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise EvidenceError(_ERROR)
+            result[name] = _state(info, exact=True)
+        return result
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class StudyApproval:
+    experiment_id: str
+    directory: Path
+    consumption_sha256: str
+
+    def inventory(self) -> dict[str, tuple[int, ...]]:
+        return _inventory(self.directory, {"approval.json", "consumed.json"})
+
+    def read_pinned(self, approval_sha256: str) -> tuple[bytes, bytes]:
+        with local_evidence_root(self.directory) as root:
+            return (
+                read_guest_receipt(root / "approval.json", approval_sha256),
+                read_guest_receipt(root / "consumed.json", self.consumption_sha256),
+            )
+
+    def reproduce(self, dispatch: dict, handoff_sha256: str) -> dict[str, str]:
+        """Rebuild both records from the already checked dispatch, never from a path inside the ledger."""
+        request = DispatchRequest(**{field.name: dispatch[field.name] for field in fields(DispatchRequest)})
+        if request.experiment_id != self.experiment_id:
+            raise EvidenceError(_ERROR)
+        approval = canonical_json(approval_record(request, handoff_sha256))
+        approval_sha256 = sha256(approval).hexdigest()
+        consumed = canonical_json(consumption_record(self.experiment_id, approval_sha256))
+        if self.read_pinned(approval_sha256) != (approval, consumed):
+            raise EvidenceError("Windows dispatch differs from the independently pinned site decision")
+        return {"approval_sha256": approval_sha256, "consumption_sha256": self.consumption_sha256}
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class StudyExport:
     experiment_id: str
@@ -59,21 +106,12 @@ class StudyExport:
     handoff_sha256: str | None
 
     def inventory(self) -> dict[str, tuple[int, ...]]:
-        """Compare the operator's copies across all renders, including the first process selection."""
-        with local_evidence_root(self.directory) as root:
-            with os.scandir(root) as entries:
-                if {p.name for p in islice(entries, len(_FILES) + 1)} != _FILES:
-                    raise EvidenceError("Supply exactly the seven retained Windows session files")
-            result = {".": _state(root.lstat(), exact=True)}
-            for name in _FILES:
-                info = (root / name).lstat()
-                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                    raise EvidenceError(_ERROR)
-                result[name] = _state(info, exact=True)
-            return result
+        return _inventory(self.directory, _FILES)
 
-    def reproduce(self, *, trial: StudyTrialPin, preflight_sha256: str, computer: str, selection: dict) -> dict:
+    def reproduce(
+        self, *, trial: StudyTrialPin, preflight_sha256: str, computer: str, selection: dict,
+        approval: StudyApproval | None = None,
+    ) -> dict:
         from .windows_evtx import render_archive
 
         values = selection["policy"] == EVTX_VALUE_POLICY
@@ -124,6 +162,10 @@ class StudyExport:
                         "rendered_xml_sha256", "source_records", "collector_window",
                     ))):
                 raise EvidenceError(_ERROR)
+            if approval is not None:
+                if dispatch is None or self.handoff_sha256 is None:
+                    raise EvidenceError("Each site approval requires a dispatch receipt and a provider handoff")
+                review.update(approval.reproduce(framed["dispatch"], self.handoff_sha256))
         return {
             **review, "session_sha256": self.session_sha256, "handoff_sha256": self.handoff_sha256,
             "prelaunch_archive_sha256": before_pin, "prelaunch_receipt_sha256": self.prelaunch_receipt_sha256,
@@ -157,4 +199,21 @@ def index_exports(
         indexed[item.experiment_id] = item
     if indexed.keys() != sources.keys() or len({item.handoff_sha256 is None for item in exports}) != 1:
         raise EvidenceError("Supply every Windows export using one handoff policy")
+    return indexed
+
+
+def index_approvals(exports: dict[str, StudyExport], approvals: Sequence[StudyApproval]) -> dict[str, StudyApproval]:
+    indexed = {}
+    seen = set()
+    for item in approvals:
+        if (type(item) is not StudyApproval or type(item.experiment_id) is not str
+                or item.experiment_id not in exports or item.experiment_id in indexed
+                or exports[item.experiment_id].handoff_sha256 is None or not isinstance(item.directory, Path)
+                or type(item.consumption_sha256) is not str or not _SHA256.fullmatch(item.consumption_sha256)
+                or item.consumption_sha256 in seen):
+            raise EvidenceError("Supply one distinct approval per Windows export with a provider handoff")
+        seen.add(item.consumption_sha256)
+        indexed[item.experiment_id] = item
+    if not indexed or indexed.keys() != exports.keys():
+        raise EvidenceError("Supply every Windows trial approval or none")
     return indexed

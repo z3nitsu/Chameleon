@@ -10,7 +10,7 @@ from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .windows_observation import TrialArchive, _BASE, _CHANGE, _review_trial
 from .windows_observation_plan import check_collector_policy, computer_digest, read_observation_plan
 from .windows_study_capture import TrialCapture, index_captures, index_preflights
-from .windows_study_export import StudyExport, index_exports
+from .windows_study_export import StudyApproval, StudyExport, index_approvals, index_exports
 from .windows_study_trial import StudyTrialPin
 
 
@@ -44,6 +44,7 @@ def review_study(
     archives: Sequence[TrialArchive] | None = None,
     captures: Sequence[TrialCapture] | None = None,
     exports: Sequence[StudyExport] | None = None,
+    approvals: Sequence[StudyApproval] | None = None,
     preflights: Sequence[tuple[str, str]] | None = None,
     collector_files: tuple[Path, Path] | None = None,
 ) -> dict[str, object]:
@@ -53,11 +54,16 @@ def review_study(
         raise EvidenceError("Invalid Windows study digest")
     plan = None if study_plan is None else read_observation_plan(*study_plan)
     sources = {} if archives is None else _by_trial(plan, archives)
+    decisions = {}
     if exports is not None:
         if captures is not None or preflights is None:
             raise EvidenceError("Review Windows exports with all preflight digests and without separate captures")
         observations = index_exports(plan, sources, exports)
+        if approvals is not None:
+            decisions = index_approvals(observations, approvals)
     else:
+        if approvals is not None:
+            raise EvidenceError("Review site approvals with the corresponding Windows exports")
         observations = {} if captures is None else index_captures(plan, set(sources), captures)
     if (preflights is None) != (collector_files is None) or (
         collector_files is not None and (
@@ -98,6 +104,7 @@ def review_study(
         raise EvidenceError("World or lab identity differs from the Windows study plan")
 
     inventories = {item.experiment_id: item.inventory() for item in observations.values() if isinstance(item, StudyExport)}
+    decision_files = {run: item.inventory() for run, item in decisions.items()}
     settings = set()
     statuses = set()
     cohorts = {}
@@ -160,6 +167,7 @@ def review_study(
                         capture = observation.reproduce(
                             trial=preflight[0], preflight_sha256=preflight[1],
                             computer=trial.computer, selection=trial.selection,
+                            approval=decisions.get(run.experiment_id),
                         )
                     else:
                         capture = observation.reproduce(
@@ -216,6 +224,11 @@ def review_study(
             raise EvidenceError("Incomplete Windows study export verification")
         if any(observations[run].inventory() != original for run, original in inventories.items()):
             raise EvidenceError("A retained Windows session changed during study review")
+        # A later archive render can overlap an in-place edit without a visible metadata change.
+        for run, decision in decisions.items():
+            decision.read_pinned(guest_captures[run]["approval_sha256"])
+        if any(decisions[run].inventory() != original for run, original in decision_files.items()):
+            raise EvidenceError("A Windows site decision changed during study review")
         reported = sum("dispatch_sha256" in capture for capture in guest_captures.values())
         if reported not in (0, len(guest_captures)):
             raise EvidenceError("Use Windows dispatch reports for every trial or none")
@@ -223,6 +236,11 @@ def review_study(
         if reported:
             result["limitations"].append(
                 "Matching guest dispatch and Sysmon records cannot independently prove application success."
+            )
+        if decisions:
+            result.update(schema_version=8)
+            result["limitations"].append(
+                "Matching site records cannot establish caller identity, delivery of approval or exclusive use."
             )
         result["limitations"].append(
             "Reproduced exports cannot authenticate the sender, transfer time, service instance or live deployment."
