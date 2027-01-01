@@ -206,6 +206,7 @@ class TrialTransport:
             initial = dict(resources.initial)
             _require(initial.get(self.layout.control_fd) == self._control)
             self._pipe.check(self._budget)
+            resources._wait_tpm_idle(swtpm, self.layout, self._budget)
             resources.check_tpm_handoff(swtpm, self.layout, self._pipe.identity, self._budget)
             self._check(launched=True)
             profile = self.layout.profile.restored

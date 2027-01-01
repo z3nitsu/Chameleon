@@ -10,12 +10,15 @@ import select
 import socket
 import subprocess
 import sys
+from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from chameleon.controller import ContainmentRejected
-from chameleon.host_link_identity import _boot_id, _open_directory, pin_network_namespace
+from chameleon import windows_trial_resources as resources
+from chameleon.controller import ContainmentRejected, RunCancelled
+from chameleon.host_link_identity import _boot_id, _open_directory, _read_entry, pin_network_namespace
 from chameleon.windows_export_writer import recheck_export_writer
 from chameleon.windows_inspection_channels import OriginalChannels, inspect_windows_channels
 from chameleon.windows_inspection_storage import InspectionStorage
@@ -173,12 +176,96 @@ class TrialBeforeQemuTests(_TrialFixture):
             self.control.close()
         return process
 
-    def reject(self, process):
-        with self.assertRaises(ContainmentRejected):
+    def reject(self, process, error_type=ContainmentRejected):
+        with self.assertRaises(error_type):
             self.transport.recheck_before_qemu(resources=self.resources, swtpm=process)
         with self.assertRaises(OSError) as error:
             os.fstat(self.layout.profile.writer_fd)
         self.assertEqual(error.exception.errno, errno.EBADF)
+
+    def idle_samples(self, process, *states):
+        # Change only the requested fields in stat. The process anchor and all
+        # inherited descriptors are still checked against the live child.
+        header, sep, tail = _read_entry(process.directory, "stat", 4096).rpartition(b") ")
+        pending = iter(states)
+
+        def read(parent, name, limit):
+            if name != "stat":
+                return _read_entry(parent, name, limit)
+            self.assertEqual(parent, process.directory)
+            state = next(pending)
+            fields = tail.split()
+            if state == b"changed":
+                fields[0], fields[19] = b"S", str(process.ticks + 1).encode()
+            else:
+                fields[0] = state
+            return header + sep + b" ".join(fields) + b"\n"
+
+        self.enterContext(patch.object(resources, "_read_entry", side_effect=read))
+        pause = self.enterContext(patch.object(resources, "sleep"))
+        scan = self.enterContext(patch.object(TrialResources, "check_tpm_handoff",
+                                             wraps=self.resources.check_tpm_handoff))
+        return pause, scan
+
+    def test_runnable_sample_resets_consecutive_idle_requirement(self):
+        process = self.transfer()
+        pause, scan = self.idle_samples(process, b"S", b"R", b"S", b"S")
+        self.transport.recheck_before_qemu(resources=self.resources, swtpm=process)
+        self.assertEqual(pause.call_count, 3)
+        self.assertEqual([call.args[0] for call in pause.call_args_list], [0.025] * 3)
+        self.assertEqual(scan.call_count, 2)
+
+    def test_deadline_expires_during_idle_wait(self):
+        process = self.transfer()
+        pause, scan = self.idle_samples(process, b"S")
+        with patch("chameleon.controller.monotonic", wraps=monotonic) as clock:
+            # Expire the idle subdeadline while the enclosing trial still has time.
+            pause.side_effect = lambda _: setattr(clock, "return_value", monotonic() + 5)
+            self.reject(process, TimeoutError)
+        pause.assert_called_once()
+        scan.assert_not_called()
+
+    def test_cancelled_during_idle_wait(self):
+        process = self.transfer()
+        cancel = Event()
+        self.transport = replace(self.transport, _budget=replace(self.budget, cancellation=cancel))
+        pause, scan = self.idle_samples(process, b"S")
+        pause.side_effect = lambda _: cancel.set()
+        self.reject(process, RunCancelled)
+        pause.assert_called_once()
+        scan.assert_not_called()
+
+    def reject_second_sample(self, state):
+        process = self.transfer()
+        pause, scan = self.idle_samples(process, b"S", state)
+        self.reject(process)
+        pause.assert_called_once()
+        scan.assert_not_called()
+
+    def test_stopped_child_aborts_idle_wait(self):
+        self.reject_second_sample(b"T")
+
+    def test_malformed_stat_aborts_idle_wait(self):
+        self.reject_second_sample(b"SS")
+
+    def test_changed_start_ticks_abort_idle_wait(self):
+        self.reject_second_sample(b"changed")
+
+    def test_failed_descriptor_scan_never_restarts_idle_wait(self):
+        process = self.transfer(self.layout.profile.restored.disk_fd)
+        pause, scan = self.idle_samples(process, b"S", b"S")
+        self.reject(process)
+        pause.assert_called_once()
+        scan.assert_called_once()
+
+    def test_disappearing_descriptor_aborts_without_rescanning(self):
+        process = self.transfer()
+        pause, scan = self.idle_samples(process, b"S", b"S")
+        with patch.object(resources, "_inventory", side_effect=FileNotFoundError) as inventory:
+            self.reject(process)
+        pause.assert_called_once()
+        scan.assert_called_once()
+        inventory.assert_called_once()
 
     def test_control_transferred_and_state_borrowed_without_qemu(self):
         process = self.transfer()

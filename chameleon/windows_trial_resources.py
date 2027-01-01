@@ -6,11 +6,13 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 import os
 import socket
+from time import monotonic, sleep
 
 from .boot_artifacts import BootArtifactError
 from .controller import Budget, ContainmentRejected
 from .evidence_manifest import canonical_json
-from .host_link_identity import HostLinkIdentityError, _open_directory
+from .host_link_identity import HostLinkIdentityError, _identity, _open_directory, _read_entry
+from .qemu_runtime import QemuRuntimeError, _MAX_STAT, _start_ticks
 from .qemu_stream_attachment import QemuStreamAttachmentError
 from .tap_descriptor import _KCMP_FILE
 from .windows_boot_assignment import AssignmentSource
@@ -18,6 +20,7 @@ from .windows_export_writer import _same, _slots, _tables
 from .windows_inspection_channels import InspectionChannels, OriginalChannels, _inventory
 from .windows_inspection_storage import InspectionStorage
 from .windows_inspection_threads import InspectionThreads
+from .windows_paused_inspection import _waitable
 from .windows_supervision import _Process
 from .windows_supervisor_arguments import ProviderLayout, TrialProviderLayout
 from .windows_supervisor_files import StorageSample, _sample as _storage_slot, observe_inherited_storage
@@ -74,6 +77,41 @@ class TrialResources:
         _require((profile.monitor_fd, profile.tpm_fd, layout.control_fd)
                  == (by_inode[monitor], by_inode[link], by_inode[control]))
         return ProviderLayout(profile, layout.state_fd, layout.control_fd)
+
+    def _wait_tpm_idle(self, swtpm: _Process, layout: TrialProviderLayout, budget: Budget) -> None:
+        """Wait for two idle samples before inspecting every descriptor after exec."""
+        inherited = self._layout(layout)
+        lease = self.reservation
+        _require(type(swtpm) is _Process and self.assignment is not None)
+        _require(lease.controller.pid == os.getpid() and swtpm.pid != os.getpid())
+        lease.check(budget)
+        control = dict(self.initial)[inherited.control_fd]
+        limit = Budget(budget.run_id, min(budget.deadline, monotonic() + 4), budget.cancellation)
+        previous = False
+        try:
+            with ExitStack() as stack:
+                directory = _open_directory(stack, "fd", parent=swtpm.directory)
+                while True:
+                    limit.check()
+                    swtpm.check(lease.proc, parent=lease.controller.pid)
+                    _require(_waitable(swtpm.pidfd))
+                    _require(_identity(os.stat(str(inherited.control_fd), dir_fd=directory)) == control)
+                    _require(_identity(os.stat(str(inherited.state_fd), dir_fd=directory)) == lease.state_identity)
+                    raw = _read_entry(swtpm.directory, "stat", _MAX_STAT)
+                    _require(_start_ticks(raw, swtpm.pid) == swtpm.ticks)
+                    state = raw.rpartition(b") ")[2].split()[0]
+                    _require(state in (b"R", b"S", b"D"))
+                    swtpm.check(lease.proc, parent=lease.controller.pid)
+                    limit.check()
+                    # Sleeping is a scheduling hint only. All handoff checks still run in full.
+                    if previous and state == b"S":
+                        return
+                    previous = state == b"S"
+                    sleep(min(0.025, max(0, limit.deadline - monotonic())))
+        except TimeoutError:
+            raise
+        except (HostLinkIdentityError, QemuRuntimeError, QemuStreamAttachmentError, OSError, ValueError, OverflowError) as exc:
+            raise ContainmentRejected("Cannot confirm Windows TPM startup") from exc
 
     def check_tpm_handoff(
         self, swtpm: _Process, layout: TrialProviderLayout, pipe: tuple[int, int], budget: Budget,
