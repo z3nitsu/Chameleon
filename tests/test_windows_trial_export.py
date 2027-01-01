@@ -9,9 +9,14 @@ import unittest
 from unittest.mock import call, patch
 
 from chameleon import windows_guest_export as export
-from chameleon.evidence_manifest import EvidenceError
+from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.windows_bundle import select_saved_archive
 from chameleon.windows_event_reader import _query
+from chameleon.windows_guest_account import account_receipt
+from chameleon.windows_guest_preflight import preflight_receipt
+from chameleon.windows_guest_prelaunch import prelaunch_receipt
+from chameleon.windows_observation_plan import check_prelaunch_archive
+from chameleon.windows_study_trial import StudyTrialPin
 import test_windows_guest_capture as capture
 from test_windows_bundle import digest
 from test_windows_observation import CONTROL, SID
@@ -73,6 +78,8 @@ class WindowsTrialExportTests(unittest.TestCase):
         selected = select_saved_archive(context, self.path, context_sha256=digest(context), planned_trial=run)
         launch = self.case.control if run == FIRST else self.case.changed
         self.assertEqual(result["schema_version"], 1)
+        self.assertNotIn("dispatch", result)
+        self.assertNotIn("dispatch_sha256", result)
         self.assertEqual(result["mode"], "windows-guest-trial-export")
         self.assertEqual(result["condition"], self.case.condition)
         self.assertEqual(result["experiment_id"], run)
@@ -96,6 +103,88 @@ class WindowsTrialExportTests(unittest.TestCase):
 
     def test_changed_trial_missing_exit_stays_partial(self):
         self.check_export(CHANGE, exited=False, values=True)
+
+    def dispatch_command(self, *, run=FIRST, exited=True):
+        args = self.command(run, edits={} if exited else {9: None}, values=True)
+        case = self.case
+        trial = StudyTrialPin(
+            study_plan=case.study, experiment_id=run, trial_sha256=case.pin, application=case.app,
+            control=case.control, changed=case.changed, collector=case.exe, collector_config=case.config,
+        )
+        _, assignment = trial.verify_inputs_for_copy(case.copy)
+        saved = check_prelaunch_archive(
+            case.export, digest(case.export.read_bytes()), "LAB.example", study_plan=case.study, experiment_id=run,
+            application=(case.app, assignment["application_sha256"]), include_registry_values=True,
+        )
+        before = prelaunch_receipt(saved, case.copy, case.pin, case.instance.summary())
+        self.assertEqual(digest(canonical_json(before) + b"\n"), case.receipt_pin)
+        account = account_receipt(trial, assignment, case.copy, check_fixture_access=True, check_registry_access=True)
+        review = preflight_receipt(assignment, before, digest(canonical_json(account) + b"\n"), case.receipt_pin)
+        receipt = {
+            "ok": True, "schema_version": 1, "action": "dispatch-windows-observation",
+            "experiment_id": run, "condition": case.condition, "pid": 42, "exit_code": 0,
+            "created_filetime": "134412156001259999", "plan_sha256": case.study[1],
+            "trial_sha256": case.pin, "copy_sha256": case.copy, "prelaunch_receipt_sha256": case.receipt_pin,
+            "preflight_sha256": digest(canonical_json(review) + b"\n"),
+            "invocation_sha256": assignment["invocation_sha256"], "application_sha256": assignment["application_sha256"],
+            "live_verified": False, "execution_allowed": False,
+        }
+        return args, case.root / "private-dispatch.json", receipt
+
+    def check_dispatch_export(self, run, *, exited):
+        args, path, receipt = self.dispatch_command(run=run, exited=exited)
+        line = canonical_json(receipt) + b"\n"
+        path.write_bytes(line)
+        result = self.case.invoke(args + ["--dispatch-receipt", path, digest(line)])
+        self.assertEqual(result["schema_version"], 2)
+        self.assertEqual(result["dispatch"], receipt)
+        self.assertEqual(result["dispatch_sha256"], digest(line))
+        self.assertIs(result["exit_recorded"], exited)
+        self.assertEqual(result["coverage_status"], "partial")
+        for key in ("guest_started", "execution_allowed", "live_verified"):
+            self.assertIs(result[key], False)
+        self.assertEqual(path.read_bytes(), line)
+
+    def test_dispatch_export_preserves_the_exact_control_receipt(self):
+        self.check_dispatch_export(FIRST, exited=True)
+
+    def test_changed_dispatch_success_does_not_imply_a_recorded_exit(self):
+        self.check_dispatch_export(CHANGE, exited=False)
+
+    def test_missing_changed_or_duplicate_dispatch_input_prevents_export(self):
+        args, path, receipt = self.dispatch_command()
+        line = canonical_json(receipt) + b"\n"
+        option = ["--dispatch-receipt", path, digest(line)]
+        self.case.invoke(args + option, 1)
+        path.write_bytes(canonical_json(dict(receipt, pid=43)) + b"\n")
+        error = self.case.invoke(args + option, 1)
+        self.assertNotIn(digest(line), json.dumps(error))
+        path.write_bytes(line)
+        self.case.invoke(args + option + option, 2)
+        self.write.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def reject_dispatch(self, *, suffix=b"\n", **changes):
+        args, path, receipt = self.dispatch_command()
+        line = canonical_json(receipt | changes) + suffix
+        path.write_bytes(line)
+        error = self.case.invoke(args + ["--dispatch-receipt", path, digest(line)], 1)
+        for private in (digest(line), receipt["created_filetime"], receipt["preflight_sha256"], '"pid"'):
+            self.assertNotIn(private, json.dumps(error))
+        self.assertEqual(self.path.read_bytes(), self.archive)
+        self.assertEqual(path.read_bytes(), line)
+
+    def test_rehashed_dispatch_must_be_one_canonical_line(self):
+        self.reject_dispatch(suffix=b"\r\n")
+
+    def test_rehashed_dispatch_must_reproduce_the_preflight(self):
+        self.reject_dispatch(preflight_sha256="a" * 64)
+
+    def test_rehashed_dispatch_must_match_the_sysmon_pid(self):
+        self.reject_dispatch(pid=43)
+
+    def test_rehashed_dispatch_must_match_the_sysmon_start_millisecond(self):
+        self.reject_dispatch(created_filetime="134412156001260000")
 
     def test_receipt_and_collector_instance_are_checked_before_sampling_or_writing(self):
         args = self.command()

@@ -153,7 +153,7 @@ class WindowsGuestSerialTests(unittest.TestCase):
                 sender.prelaunch(source.parent)
 
     def test_second_frame_preserves_the_exact_dispatch_and_refuses_an_unrelated_pid(self):
-        for pid in (42, 43):
+        for pid, pinned in ((42, False), (43, False), (42, True), (43, True)):
             self.writes.clear()
             with self.inputs() as (source, options), open_com1_export(**options) as sender:
                 before = sender.prelaunch(source.parent)
@@ -174,16 +174,19 @@ class WindowsGuestSerialTests(unittest.TestCase):
                     "application_sha256": assignment["application_sha256"],
                     "live_verified": False, "execution_allowed": False,
                 }) + b"\n"
+                receipt = source.parent.parent / "dispatch.json"
+                receipt.write_bytes(dispatch)
+                report = {"dispatch_receipt": (receipt, digest(dispatch))} if pinned else {"dispatch": dispatch}
                 writes = len(self.writes)
                 with prepared(after=True) as (case, _, target, archive):
                     case.export = source
                     if pid == 43:
                         with self.assertRaises(EvidenceError):
-                            sender.after_trial(target.parent, dispatch=dispatch)
+                            sender.after_trial(target.parent, **report)
                         self.assertEqual(len(self.writes), writes)
                         self.assertEqual(target.read_bytes(), archive)
                         continue
-                    result = sender.after_trial(target.parent, dispatch=dispatch)
+                    result = sender.after_trial(target.parent, **report)
                     self.assertEqual(result["schema_version"], 2)
                     self.assertEqual(result["dispatch_sha256"], digest(dispatch))
                     self.assertEqual(canonical_json(result["dispatch"]) + b"\n", dispatch)
@@ -193,6 +196,41 @@ class WindowsGuestSerialTests(unittest.TestCase):
                                             include_registry_values=True)
                     self.assertEqual(inspect(b"".join(self.writes[writes:]), binding),
                                      (len(archive), digest(archive), canonical_json(result) + b"\n"))
+
+    def test_ambiguous_or_unpinned_dispatch_file_spends_the_second_export_without_writing(self):
+        for mode in ("both", "wrong-digest", "missing", "invalid-pair"):
+            with self.subTest(mode=mode), self.inputs() as (source, inputs), open_com1_export(**inputs) as sender:
+                sender.prelaunch(source.parent)
+                writes = len(self.writes)
+                data = b'{}\n'
+                path = source.parent.parent / "dispatch.json"
+                if mode != "missing":
+                    path.write_bytes(data)
+                pin = "0" * 64 if mode == "wrong-digest" else digest(data)
+                options = {"dispatch_receipt": (path,) if mode == "invalid-pair" else (path, pin)}
+                if mode == "both":
+                    options["dispatch"] = data
+                with patch("chameleon.windows_serial_export.compare_guest_prelaunch") as sample:
+                    with self.assertRaises(EvidenceError):
+                        sender.after_trial(source.parent, **options)
+                    with self.assertRaises(EvidenceError):
+                        sender.after_trial(source.parent)
+                    sample.assert_not_called()
+                self.assertEqual(len(self.writes), writes)
+
+    def test_reading_the_dispatch_file_counts_toward_the_second_export_deadline(self):
+        with self.inputs() as (source, inputs), open_com1_export(**inputs) as sender:
+            sender.prelaunch(source.parent)
+            receipt = source.parent.parent / "dispatch.json"
+            receipt.write_bytes(b"{}\n")
+            writes = len(self.writes)
+            with patch("chameleon.windows_serial_export.monotonic", side_effect=(10, 100)), patch(
+                "chameleon.windows_serial_export.compare_guest_prelaunch",
+            ) as sample:
+                with self.assertRaises(EvidenceError):
+                    sender.after_trial(source.parent, dispatch_receipt=(receipt, digest(receipt.read_bytes())))
+                sample.assert_not_called()
+            self.assertEqual(len(self.writes), writes)
 
     def test_wrong_order_authorization_or_trial_does_not_open_a_port(self):
         with self.inputs() as (source, inputs):

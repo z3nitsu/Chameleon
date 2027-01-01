@@ -12,6 +12,7 @@ from .config import MAX_CONFIG_BYTES
 from .evidence_manifest import EvidenceError, canonical_json
 from .windows_export_channel import DIGEST_BYTES, HEADER, MAGIC
 from .windows_guest_capture import TrialExport
+from .windows_guest_preflight import read_guest_receipt
 from .windows_guest_prelaunch import compare_guest_prelaunch
 from .windows_guest_serial import _BAUD, _TIMEOUT_MS, _Port, _open_port
 from .windows_study_trial import StudyTrialPin
@@ -34,16 +35,16 @@ class _Exports:
         self._inputs = inputs
         self._next: str | None = "prelaunch"
 
-    def _begin(self, phase: str) -> None:
+    def _begin(self, phase: str) -> float:
         if self._next != phase or current_thread() is not self._owner:
             self._owner = None
             self._next = None
             raise EvidenceError(_ERROR)
         # No retry even when the first write has yet to reach the UART.
         self._next = None
+        return monotonic() + 90
 
-    def _export(self, **options) -> dict:
-        deadline = monotonic() + 90
+    def _export(self, deadline: float, **options) -> dict:
         first = True
 
         def write(data: bytes) -> int:
@@ -73,19 +74,28 @@ class _Exports:
 
     def prelaunch(self, directory: Path) -> dict:
         """Keep the original archive and bind the second export to the exact first line."""
-        self._begin("prelaunch")
-        result = self._export(archive=None, export_directory=directory)
+        deadline = self._begin("prelaunch")
+        result = self._export(deadline, archive=None, export_directory=directory)
         self._archive = directory / "before.evtx", result["source_trace_sha256"]
         self._receipt = sha256(canonical_json(result) + b"\n").hexdigest()
         self._next = "trial"
         return result
 
-    def after_trial(self, directory: Path, *, dispatch: bytes | None = None) -> dict:
-        """Collect after a separately authorized trial. This method never dispatches it."""
-        self._begin("trial")
+    def after_trial(
+        self, directory: Path, *, dispatch: bytes | None = None, dispatch_receipt: tuple[Path, str] | None = None,
+    ) -> dict:
+        """Collect after a separately authorized trial, using one in-memory or pinned dispatch receipt."""
+        deadline = self._begin("trial")
         self._port.check()
+        if dispatch_receipt is not None:
+            if (dispatch is not None or type(dispatch_receipt) is not tuple or len(dispatch_receipt) != 2
+                    or not isinstance(dispatch_receipt[0], Path)):
+                raise EvidenceError(_ERROR)
+            dispatch = read_guest_receipt(*dispatch_receipt)
+        if monotonic() >= deadline:
+            raise EvidenceError(_ERROR)
         return self._export(
-            archive=self._archive,
+            deadline, archive=self._archive,
             capture=TrialExport(directory=directory, prelaunch_receipt_sha256=self._receipt, dispatch=dispatch),
         )
 

@@ -268,8 +268,12 @@ def main(argv: list[str] | None = None) -> int:
                             context=_pinned_input(args.trial_context), archive=_pinned_input(args.trial_archive),
                         )
                     elif args.action == "export-guest-trial":
+                        from .windows_guest_preflight import read_guest_receipt
+
+                        receipt = _optional_pin(args.dispatch_receipt)
                         capture = TrialExport(
                             directory=args.archive_directory, prelaunch_receipt_sha256=args.prelaunch_receipt_sha256,
+                            dispatch=read_guest_receipt(*receipt) if receipt is not None else None,
                         )
                     output = compare_guest_prelaunch(
                         trial=_guest_trial(args),

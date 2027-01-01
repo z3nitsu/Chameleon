@@ -780,6 +780,10 @@ $AfterDigest = $summary.source_trace_sha256
 $summary | Select-Object source_records, exit_recorded, collector_window, coverage_status
 ```
 
+For a trial with a [guest dispatch receipt](#dispatch-the-reviewed-fixture-inside-the-windows-guest), append `--dispatch-receipt .\dispatch.json $DispatchDigest` to the command before running it. Retain the exact canonical JSON line including the final LF and obtain its SHA-256 independently. A missing file or digest mismatch stops collection before the trial archive is written. A matching digest still requires the planned assignment, preflight review, PID and Sysmon start time to agree. Preserve any archive left by a failed check.
+
+The version 2 output includes the private dispatch record and its digest. Omitting the option produces version 1 without a dispatch claim. Never drop a failed receipt to retry an export.
+
 This creates `trial.evtx` with the same storage and time limits as the prelaunch export. Before sampling the live channel, the command verifies the original receipt against the running collector. It checks the saved query against both live samples, reproduces the prelaunch prefix and requires one matching application start with the planned invocation. An ambiguous start, inconsistent lifetime or later collector change prevents a successful receipt. A missing exit yields `exit_recorded: false` and an open observation window. A recorded exit does not establish its status.
 
 Retain both archives and the original receipt lines privately. Check `source_trace_sha256` against the binary file and `rendered_xml_sha256` against the [saved selection](#reproduce-a-windows-selection). Use the latter digest for `--trial-evtx`. Review the process identity, registry views and any registry value names before constructing the archive context. The export leaves those choices to the operator and creates no experiment bundle.
@@ -825,7 +829,7 @@ with open_com1_export(
     after = sender.after_trial(trial_directory)
 ```
 
-To retain a [guest dispatch](#dispatch-the-reviewed-fixture-inside-the-windows-guest) with its matching Sysmon window, pass the original canonical JSON bytes with one final line feed as `sender.after_trial(trial_directory, dispatch=dispatch_line)`. This produces a version 2 trial export with the dispatch receipt and its SHA-256. Omit the argument only for a version 1 export without a dispatch claim. Never retry a failed export by dropping the receipt.
+To match a separately retained [guest dispatch](#dispatch-the-reviewed-fixture-inside-the-windows-guest) to its Sysmon window, use `sender.after_trial(trial_directory, dispatch_receipt=(dispatch_path, dispatch_digest))`. The sender verifies the file against the independent digest before collecting the trial. If the trusted caller holds the original canonical JSON bytes with one final LF in memory, use `dispatch=dispatch_line` instead. Supplying both fails. Either input produces a version 2 trial export with the dispatch receipt and its SHA-256. Omitting both produces version 1. A failed attempt consumes the second export.
 
 The collector verifies the assignment, successful guest result and preflight digest. It requires the selected process ID and UTC creation time to match the Sysmon process start. The comparison truncates Windows FILETIME to milliseconds, with no tolerance for clock differences. A mismatch blocks transmission of the second frame. Preserve any local archive for inspection. The receiver can check the receipt and transfer without rendering the archive. Reproducing the process match requires [reviewing the retained study](#review-repeated-windows-observation-trials) on Windows.
 

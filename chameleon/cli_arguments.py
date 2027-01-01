@@ -22,7 +22,7 @@ _PRIVATE_IDENTITIES = {
     "--management-namespace", "--running-collector", "--trial-archive", "--trial-context", "--prelaunch-receipt-sha256",
     "--account-receipt", "--prelaunch-receipt", "--trial-preflight", "--study-collector", "--archive-directory",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx", "--trial-capture",
-    "--trial-export", "--trial-approval", "--dispatch-approval",
+    "--trial-export", "--trial-approval", "--dispatch-approval", "--dispatch-receipt",
     "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
@@ -292,6 +292,9 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             if action in ("compare-guest-capture", "export-guest-trial"):
                 trial.add_argument("--prelaunch-receipt-sha256", action=_Once, required=True,
                                    help="Digest of the original version 2 guest prelaunch output including its final LF")
+            if action == "export-guest-trial":
+                trial.add_argument("--dispatch-receipt", action=_Once, nargs=2, metavar=("JSON", "SHA256"),
+                                   help="Match a pinned guest dispatch receipt to the original Sysmon process start")
             if action == "compare-guest-capture":
                 trial.add_argument("--trial-context", action=_Once, nargs=2, required=True, metavar=("PATH", "SHA256"))
                 trial.add_argument("--trial-archive", action=_Once, nargs=2, required=True, metavar=("EVTX", "SHA256"))
