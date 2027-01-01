@@ -3,7 +3,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
-from dataclasses import replace
+from dataclasses import asdict, replace
 from io import StringIO
 from itertools import cycle
 import json
@@ -21,11 +21,16 @@ from chameleon.controller import Budget
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.host_link_identity import _identity, read_host_boot_id
 from chameleon.qemu_runtime import _start_ticks
+from chameleon.windows_dispatch_approval import hold_dispatch_approval
 from chameleon.windows_export_channel import DIGEST_BYTES
 from chameleon.windows_export_session import diagnose_guest_session, receive_guest_session, verify_guest_session
 from chameleon.windows_export_writer import ExportWriter
+from chameleon.windows_guest_account import account_receipt
+from chameleon.windows_guest_dispatch import prepare_dispatch_request
+from chameleon.windows_guest_preflight import preflight_receipt
 from test_windows_bundle import digest
 from test_windows_collector_profile import ARCHIVE
+from test_windows_dispatch_receipt import digest as receipt_pin
 from test_windows_export_frame import frame, transfer
 
 
@@ -160,7 +165,7 @@ class WindowsExportSessionTests(unittest.TestCase):
             result = diagnose_guest_session(**(options | changes))
         finally:
             self.assertEqual(self.inventory(), before)
-        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["schema_version"], 2 if changes.get("dispatch_approval") else 1)
         self.assertEqual(result["action"], "diagnose-export-session")
         self.assertIs(result["ok"], True)
         self.assertIs(result["requires_investigation"], True)
@@ -174,6 +179,102 @@ class WindowsExportSessionTests(unittest.TestCase):
             name: {"bytes": len(raw), "sha256": digest(raw)} for name, (_, _, raw) in before.items()
         })
         return result
+
+    def consume_approval(self, handoff):
+        directory = Path(self.enterContext(TemporaryDirectory(prefix="private-approval-"))).resolve()
+        trial = self.second.trial
+        _, assignment = trial.verify_inputs_for_copy(self.second.copy_sha256)
+        account = account_receipt(trial, assignment, self.second.copy_sha256,
+                                  check_fixture_access=True, check_registry_access=True)
+        preflight = receipt_pin(preflight_receipt(assignment, json.loads(self.line), receipt_pin(account),
+                                                  digest(self.line)))
+        reviewed = assignment["application_sha256"]
+        request, _ = prepare_dispatch_request(self.second, preflight, reviewed)
+        retain = Mock(return_value=True)
+        with hold_dispatch_approval(
+            directory=directory, binding=self.second, preflight_sha256=preflight,
+            reviewed_application_sha256=reviewed, handoff_sha256=handoff, budget=self.budget,
+            operator_authorized=True, retain=retain,
+        ) as claim:
+            self.assertIs(claim(request), True)
+            approval = directory, retain.call_args.args[0], preflight, handoff
+            with self.assertRaises(EvidenceError):
+                self.diagnose(dispatch_approval=approval)
+        return approval, request
+
+    def test_diagnosis_of_partial_trial_can_confirm_consumption_without_dispatch(self):
+        with self.channel() as sink:
+            def interrupt():
+                sink.write(self.trial[:32])
+                sink.close()
+
+            sink.write(self.before)
+            with self.assertRaises(EvidenceError):
+                self.receive(Mock(return_value=True), after_pin=interrupt)
+            self.assertEqual((self.folder / "trial.bin").read_bytes(), self.trial[:32])
+            approval, _ = self.consume_approval(digest(b"independent handoff"))
+            directory, consumption, preflight, handoff = approval
+            result = self.diagnose(dispatch_approval=approval)
+            self.assertEqual(result["approval_sha256"], digest((directory / "approval.json").read_bytes()))
+            self.assertEqual(result["consumption_sha256"], consumption)
+            self.assertEqual(result["preflight_sha256"], preflight)
+            self.assertEqual(result["handoff_sha256"], handoff)
+            self.assertIs(result["dispatch_approval_consumed"], True)
+            self.assertIs(result["dispatch_receipt_verified"], False)
+            args = [*self.prepared_args(), "--include-registry-values", "--session", self.folder,
+                    "--prelaunch-receipt-sha256", digest(self.line), "--dispatch-approval", *approval]
+            self.review_cli(args, 0, result, action="diagnose-export-session")
+            self.review_cli(args + args[-5:], 2, action="diagnose-export-session")
+            for index in (1, 2, 3):
+                wrong = list(approval)
+                wrong[index] = "0" * 64
+                with self.subTest(pin=index), self.assertRaises(EvidenceError):
+                    self.diagnose(dispatch_approval=tuple(wrong))
+            (directory / "consumed.json").unlink()
+            self.review_cli(args, 1, action="diagnose-export-session")
+
+    def test_diagnosis_rejects_ledger_replacement_during_final_input_check(self):
+        with self.recorded(version=2) as (_, pins):
+            (self.folder / "session.json").unlink()
+            approval, _ = self.consume_approval(pins["handoff_sha256"])
+            consumed = approval[0] / "consumed.json"
+            expected = type(self.binding).expected
+            checked_prelaunch = False
+            replaced = False
+
+            def substitute(binding):
+                nonlocal checked_prelaunch, replaced
+                result = expected(binding)
+                if binding.prelaunch is not None:
+                    checked_prelaunch = True
+                elif checked_prelaunch and binding is self.binding:
+                    replacement = consumed.with_suffix(".tmp")
+                    replacement.write_bytes(consumed.read_bytes())
+                    replacement.chmod(0o600)
+                    replacement.replace(consumed)
+                    replaced = True
+                return result
+
+            with patch.object(type(self.binding), "expected", substitute), self.assertRaises(EvidenceError):
+                self.diagnose(dispatch_approval=approval)
+            self.assertTrue(replaced)
+
+    def test_approval_diagnosis_requires_pinned_dispatch_to_verify_trial(self):
+        with self.recorded(version=2) as (_, pins):
+            (self.folder / "session.json").unlink()
+            approval, request = self.consume_approval(pins["handoff_sha256"])
+            with self.assertRaises(EvidenceError):
+                self.diagnose(dispatch_approval=approval, trial_receipt_sha256=pins["trial_receipt_sha256"])
+            dispatch = dict(asdict(request), ok=True, schema_version=1, action="dispatch-windows-observation",
+                            pid=8174, created_filetime="133485408009999999", exit_code=0,
+                            live_verified=False, execution_allowed=False)
+            trial = dict(self.receipt, schema_version=2, dispatch=dispatch, dispatch_sha256=receipt_pin(dispatch))
+            line = canonical_json(trial) + b"\n"
+            (self.folder / "trial.json").write_bytes(line)
+            (self.folder / "trial.bin").write_bytes(frame((self.folder / "trial.evtx").read_bytes(), line))
+            self.assertIs(self.diagnose(dispatch_approval=approval)["dispatch_receipt_verified"], False)
+            result = self.diagnose(dispatch_approval=approval, trial_receipt_sha256=digest(line))
+            self.assertIs(result["dispatch_receipt_verified"], True)
 
     def test_diagnosis_preserves_empty_or_partial_trial_frame_after_pipe_eof(self):
         for data in (b"", self.trial[:-1]):

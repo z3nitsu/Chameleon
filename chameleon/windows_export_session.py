@@ -2,7 +2,8 @@
 """Retain the two Windows trial exports while a single provider keeps its writer open."""
 
 from collections.abc import Callable
-from dataclasses import replace
+from contextlib import ExitStack
+from dataclasses import asdict, replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -10,17 +11,19 @@ import select
 from threading import Event
 
 from . import boot_artifacts as boot
-from .config import MAX_CONFIG_BYTES
+from .config import MAX_CONFIG_BYTES, decode_json_object
 from .controller import Budget, ContainmentRejected
 from .evidence_manifest import EvidenceError, canonical_json
 from .windows_deployment import require_operator
+from .windows_dispatch_approval import expected_ledger
 from .windows_evtx import MAX_ARCHIVE_BYTES
 from .windows_export_channel import MAX_FRAME_BYTES
 from .windows_export_frame import ExportBinding, inspect_frame
 from .windows_export_receiver import _capture, _extract, _receive, _require, _session_receipt
 from .windows_export_writer import ExportWriter
+from .windows_guest_dispatch import prepare_dispatch_request
 from .windows_inspection_journal import InspectionJournal
-from .windows_inspection_review import _locked_files, _read_bytes
+from .windows_inspection_review import _locked_files, _locked_records, _read_bytes
 from .windows_installer_files import _check_budget
 from .windows_snapshot import _File
 
@@ -60,32 +63,75 @@ def _verified_phase(
     }
 
 
+def _diagnose_approval(
+    stack: ExitStack, pins: tuple[Path, str, str, str], binding: ExportBinding, application_sha256: str,
+    trial_line: bytes | None, budget: Budget,
+) -> dict:
+    """Check an independently retained consumption even when no trial receipt survived."""
+    directory, consumption_pin, preflight_pin, handoff_pin = pins
+    budget.check()
+    records = stack.enter_context(_locked_records(
+        str(directory), ("approval.json", "consumed.json"), limit=MAX_CONFIG_BYTES,
+    ))
+    request, _ = prepare_dispatch_request(binding, preflight_pin, application_sha256)
+    approval, consumed, approval_pin = expected_ledger(request, handoff_pin)
+    _require(sha256(consumed).hexdigest() == consumption_pin)
+    _require(records == {"approval.json": approval, "consumed.json": consumed})
+    if trial_line is not None:
+        # Only an independently pinned, fully verified phase can supply this line.
+        dispatch = decode_json_object(trial_line).get("dispatch")
+        _require(type(dispatch) is dict and all(dispatch.get(k) == v for k, v in asdict(request).items()))
+    budget.check()
+    return {
+        "dispatch_approval_consumed": True, "dispatch_receipt_verified": trial_line is not None,
+        "approval_sha256": approval_pin, "consumption_sha256": consumption_pin,
+        "handoff_sha256": handoff_pin, "preflight_sha256": preflight_pin,
+    }
+
+
 def diagnose_guest_session(
     *, destination: Path, binding: ExportBinding, budget: Budget, prelaunch_receipt_sha256: str,
     trial_receipt_sha256: str | None = None,
+    dispatch_approval: tuple[Path, str, str, str] | None = None,
 ) -> dict:
     """Inventory a stopped, unpublished pair. Never infer sender status or repair a missing session."""
     try:
         pins = (prelaunch_receipt_sha256,)
         if trial_receipt_sha256 is not None:
             pins += (trial_receipt_sha256,)
+        if dispatch_approval is not None:
+            _require(type(dispatch_approval) is tuple and len(dispatch_approval) == 4
+                     and isinstance(dispatch_approval[0], Path))
+            pins += dispatch_approval[1:]
         expected = _review_inputs(destination, binding, budget, pins)
         # No session.json is admissible. Even an empty final file is evidence of an interrupted write.
-        with _locked_files(str(destination), _ARTIFACT_LIMITS, allow_prefix=True,
-                           allow_empty_tail=trial_receipt_sha256 is None) as files:
+        with ExitStack() as stack:
+            files = stack.enter_context(_locked_files(
+                str(destination), _ARTIFACT_LIMITS, allow_prefix=True, allow_empty_tail=trial_receipt_sha256 is None,
+            ))
             artifacts = _verified_phase(files, "before", prelaunch_receipt_sha256, binding, budget)
+            second = replace(binding, prelaunch=(destination / "before.json", prelaunch_receipt_sha256))
             if trial_receipt_sha256 is not None:
-                second = replace(binding, prelaunch=(destination / "before.json", prelaunch_receipt_sha256))
                 artifacts.update(_verified_phase(files, "trial", trial_receipt_sha256, second, budget))
             else:
                 # Do not parse an unpinned trial or treat a locally computed digest as a trusted receipt.
                 for name, item in files.items():
                     if name not in artifacts:
                         artifacts[name] = {"bytes": item.info.st_size, "sha256": item.digest(budget)}
+            decision = {}
+            if dispatch_approval is not None:
+                trial_line = None
+                if trial_receipt_sha256 is not None:
+                    trial_line = _read_bytes(files["trial.json"])
+                    _require(sha256(trial_line).hexdigest() == trial_receipt_sha256)
+                decision = _diagnose_approval(
+                    stack, dispatch_approval, second, expected[1]["inputs"]["application_sha256"], trial_line, budget,
+                )
             _require(binding.expected() == expected)
         budget.check()
         return {
-            **expected[0], "ok": True, "schema_version": 1, "action": "diagnose-export-session",
+            **expected[0], **decision, "ok": True, "schema_version": 2 if decision else 1,
+            "action": "diagnose-export-session",
             "artifacts": artifacts, "prelaunch_receipt_sha256": prelaunch_receipt_sha256,
             "trial_receipt_sha256": trial_receipt_sha256, "trial_verified": trial_receipt_sha256 is not None,
             "session_verified": False, "sender_verified": False, "coverage_status": "partial",

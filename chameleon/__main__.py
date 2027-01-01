@@ -215,6 +215,9 @@ def main(argv: list[str] | None = None) -> int:
                         trial_receipt_sha256=args.trial_receipt_sha256,
                     )
                     if args.action == "diagnose-export-session":
+                        if args.dispatch_approval is not None:
+                            directory, consumed, preflight, handoff = args.dispatch_approval
+                            review["dispatch_approval"] = (Path(directory), consumed, preflight, handoff)
                         output = diagnose_guest_session(destination=args.session, **review)
                     else:
                         destination, session_pin = _pinned_input(args.session)

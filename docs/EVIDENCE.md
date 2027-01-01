@@ -1111,6 +1111,16 @@ Omit `--include-registry-values` when the original query excluded event 13. The 
 
 If the observer also retained the trial line digest, supply `--trial-receipt-sha256 "$TRIAL_LINE_SHA256"`. This requires all three trial files and checks their consistency with the original prelaunch, trial and copy. Even then, `trial_verified` covers only the transfer of that phase. It cannot establish a process outcome, sender identity, event coverage, shutdown or successful publication.
 
+If the site recorded a [single-use approval](#record-a-single-use-dispatch-approval), add the following option to check whether the site consumed it before the interruption.
+
+```text
+--dispatch-approval "$APPROVAL_DIR" "$CONSUMED_SHA256" "$PREFLIGHT_SHA256" "$HANDOFF_SHA256"
+```
+
+Supply the original site directory and independently retained digests. The check reconstructs the request from the trial, copy, reviewed application, preflight and pinned prelaunch. It requires both site records to match that request and handoff. An active writer, missing record or different digest prevents verification.
+
+The version 2 report sets `dispatch_approval_consumed` when the site spent the approval. Only a separately pinned trial with a matching dispatch receipt can set `dispatch_receipt_verified`. Even a complete receipt cannot prove the guest ran the application. A lost reply or partial frame leaves the approval spent. Never retry it.
+
 A successful diagnosis leaves `session_verified` and `reusable` false. Keep the evidence quarantined and exclude it from completed studies. Never create a missing session receipt or infer an absent operation from a missing record. If any session receipt exists, preserve it and use the [complete session check](#recheck-both-retained-exports-on-linux) with independent pins.
 
 An interruption during publication can leave a hidden `.receipt-*.pending` file. Both checks reject this ambiguous inventory. Preserve the entire directory for investigation. Never rename or remove a staging file to make a check pass.

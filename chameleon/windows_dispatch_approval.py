@@ -4,13 +4,14 @@
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, fields
+from hashlib import sha256
 import os
 from pathlib import Path
 from threading import get_native_id
 
 from .boot_artifacts import BootArtifactError
 from .controller import Budget, ContainmentRejected, RunCancelled
-from .evidence_manifest import _SHA256
+from .evidence_manifest import _SHA256, canonical_json
 from .windows_deployment import require_operator
 from .windows_export_frame import ExportBinding
 from .windows_guest_dispatch import DispatchRequest, prepare_dispatch_request
@@ -34,6 +35,13 @@ def consumption_record(experiment_id: str, approval_sha256: str) -> dict:
         "schema_version": 1, "kind": "windows-dispatch-consumed",
         "experiment_id": experiment_id, "approval_sha256": approval_sha256,
     }
+
+
+def expected_ledger(request: DispatchRequest, handoff_sha256: str) -> tuple[bytes, bytes, str]:
+    """Reconstruct both original files from a verified request and an independent handoff."""
+    approval = canonical_json(approval_record(request, handoff_sha256))
+    pin = sha256(approval).hexdigest()
+    return approval, canonical_json(consumption_record(request.experiment_id, pin)), pin
 
 
 def _require(ok: bool) -> None:

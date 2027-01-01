@@ -22,7 +22,7 @@ _PRIVATE_IDENTITIES = {
     "--management-namespace", "--running-collector", "--trial-archive", "--trial-context", "--prelaunch-receipt-sha256",
     "--account-receipt", "--prelaunch-receipt", "--trial-preflight", "--study-collector", "--archive-directory",
     "--comparison", "--control-invocation", "--changed-invocation", "--study-plan", "--trial-evtx", "--trial-capture",
-    "--trial-export", "--trial-approval",
+    "--trial-export", "--trial-approval", "--dispatch-approval",
     "--trial-files", "--trial-sha256", "--copy-sha256", "--prelaunch-archive", "--experiment-id", "--inspection-policy-sha256",
     "--control-ids", "--changed-ids", "--collector-sha256", "--collector-config-sha256", "--collector", "--collector-config",
     "--computer", "--context-sha256", "--trace-sha256", "--select-process", "--saved-evtx",
@@ -268,6 +268,11 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
             else:
                 trial.add_argument("--session", action=_Once, type=Path, required=True, metavar="DIRECTORY",
                                    help="Private export directory with a retained prelaunch and no session.json")
+                trial.add_argument(
+                    "--dispatch-approval", action=_Once, nargs=4,
+                    metavar=("DIRECTORY", "CONSUMED_SHA256", "PREFLIGHT_SHA256", "HANDOFF_SHA256"),
+                    help="Check site consumption for an interrupted export using independently retained pins",
+                )
             trial.add_argument("--prelaunch-receipt-sha256", action=_Once, required=True,
                                help="Retained digest of the original prelaunch line including its final LF")
             trial.add_argument("--trial-receipt-sha256", action=_Once, required=verify,

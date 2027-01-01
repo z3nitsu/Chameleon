@@ -14,7 +14,7 @@ from .boot_artifacts import _state
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json
 from .local_input import local_evidence_root, read_local_input
-from .windows_dispatch_approval import approval_record, consumption_record
+from .windows_dispatch_approval import expected_ledger
 from .windows_export_channel import MAX_FRAME_BYTES
 from .windows_export_frame import ExportBinding, inspect_frame
 from .windows_export_receiver import _session_receipt
@@ -86,9 +86,7 @@ class StudyApproval:
         request = DispatchRequest(**{field.name: dispatch[field.name] for field in fields(DispatchRequest)})
         if request.experiment_id != self.experiment_id:
             raise EvidenceError(_ERROR)
-        approval = canonical_json(approval_record(request, handoff_sha256))
-        approval_sha256 = sha256(approval).hexdigest()
-        consumed = canonical_json(consumption_record(self.experiment_id, approval_sha256))
+        approval, consumed, approval_sha256 = expected_ledger(request, handoff_sha256)
         if self.read_pinned(approval_sha256) != (approval, consumed):
             raise EvidenceError("Windows dispatch differs from the independently pinned site decision")
         return {"approval_sha256": approval_sha256, "consumption_sha256": self.consumption_sha256}
