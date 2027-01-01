@@ -40,6 +40,32 @@ def _require(valid: bool) -> None:
         raise EvidenceError("Cannot dispatch the approved Windows observation fixture")
 
 
+def prepare_dispatch_request(
+    binding: ExportBinding, preflight_sha256: str, reviewed_application_sha256: str,
+) -> tuple[DispatchRequest, tuple[dict, dict, dict]]:
+    """Derive the request from local inputs on each side of the approval boundary."""
+    _require(type(binding) is ExportBinding and binding.prelaunch is not None)
+    for pin in (preflight_sha256, reviewed_application_sha256):
+        _require(type(pin) is str and _SHA256.fullmatch(pin) is not None)
+    common, plan, before = binding.expected()
+    _require(plan["schema_version"] == 4 and before is not None)
+    inputs = plan["inputs"]
+    _require(reviewed_application_sha256 == inputs["application_sha256"])
+    trial = binding.trial
+    condition = common["condition"]
+    _require(condition in ("control", "changed"))
+    invocation = inputs[condition + "_invocation_sha256"]
+    prelaunch_pin = binding.prelaunch[1]
+    reproduce_preflight(trial, before, prelaunch_pin, preflight_sha256)
+    request = DispatchRequest(
+        experiment_id=trial.experiment_id, condition=condition, plan_sha256=common["plan_sha256"],
+        trial_sha256=trial.trial_sha256, copy_sha256=binding.copy_sha256,
+        application_sha256=reviewed_application_sha256, invocation_sha256=invocation,
+        prelaunch_receipt_sha256=prelaunch_pin, preflight_sha256=preflight_sha256,
+    )
+    return request, (common, plan, before)
+
+
 def dispatch_observation(
     *, binding: ExportBinding, preflight_sha256: str, reviewed_application_sha256: str,
     claim: Callable[[DispatchRequest], bool], operator_authorized: bool,
@@ -51,30 +77,17 @@ def dispatch_observation(
     retry a claimed assignment, even if the guest reports a startup error.
     """
     _require(operator_authorized is True and sys.platform == "win32" and callable(claim))
-    _require(type(binding) is ExportBinding and binding.prelaunch is not None)
-    for pin in (preflight_sha256, reviewed_application_sha256):
-        _require(type(pin) is str and _SHA256.fullmatch(pin) is not None)
     limit = monotonic() + 60
-    common, plan, before = binding.expected()
-    _require(plan["schema_version"] == 4 and before is not None)
-    inputs = plan["inputs"]
-    _require(reviewed_application_sha256 == inputs["application_sha256"])
-    trial = binding.trial
-    condition = common["condition"]
-    _require(condition in ("control", "changed"))
-    invocation = inputs[condition + "_invocation_sha256"]
+    request, (common, plan, before) = prepare_dispatch_request(
+        binding, preflight_sha256, reviewed_application_sha256,
+    )
+    trial, inputs = binding.trial, plan["inputs"]
+    condition, invocation = request.condition, request.invocation_sha256
+    prelaunch_pin = request.prelaunch_receipt_sha256
     launch = read_windows_invocation(
         reviewed_application_sha256, trial.control if condition == "control" else trial.changed, invocation,
     )
     directory, _ = launch_setting(launch, condition)
-    prelaunch_pin = binding.prelaunch[1]
-    reproduce_preflight(trial, before, prelaunch_pin, preflight_sha256)
-    request = DispatchRequest(
-        experiment_id=trial.experiment_id, condition=condition, plan_sha256=common["plan_sha256"],
-        trial_sha256=trial.trial_sha256, copy_sha256=binding.copy_sha256,
-        application_sha256=reviewed_application_sha256, invocation_sha256=invocation,
-        prelaunch_receipt_sha256=prelaunch_pin, preflight_sha256=preflight_sha256,
-    )
     sid = inputs["user_sid_sha256"]
 
     def recheck() -> None:

@@ -729,6 +729,26 @@ The dispatcher checks the computer name, SMBIOS UUID and [boot assignment](#supp
 
 Keep the result and site decision private. Success reports the PID, creation time as decimal Windows FILETIME ticks, condition, assignment pins and zero exit code. Both `live_verified` and `execution_allowed` remain false. A process created suspended can generate a start event even when it never runs. Preserve partial evidence on any failure. Verify the process observation, archive and cleanup independently. See the [guest trust boundaries](THREAT_MODEL.md#assets-and-trust-boundaries).
 
+#### Record a single-use dispatch approval
+
+Use [hold_dispatch_approval](../chameleon/windows_dispatch_approval.py) on the trusted Linux site after independent preflight review. Keep the approval outside the guest, restore tree and evidence receiver. Reserve one stable, empty private directory (mode `0700`) for the entire lifetime of the trial. Supply the site's own binding with its pinned prelaunch receipt, the reviewed executable and preflight digests, and the writer handoff digest from the independent observation.
+
+```python
+from chameleon.windows_dispatch_approval import hold_dispatch_approval
+
+with hold_dispatch_approval(
+    directory=approval_directory, binding=site_binding,
+    preflight_sha256=review_pin, reviewed_application_sha256=application_pin,
+    handoff_sha256=observed_handoff_pin, budget=trial_budget,
+    operator_authorized=operator_authorized, retain=retain_consumption,
+) as claim:
+    approved = claim(authenticated_request)
+```
+
+Authenticate the request and its source separately, bind it to this handoff and check live containment before calling `claim` on the original thread. The site writes `approval.json` on entry. The first attempt consumes the callback even on a mismatch. An exact match writes and syncs `consumed.json` before calling `retain(digest, budget)`. Retain that SHA-256 independently of the directory and return exactly `True` only after durable storage. Both records and the prepared inputs must still match before acknowledgment.
+
+A failed or ambiguous result blocks dispatch. Preserve the directory even if only the approval exists. Never replace, empty or roll it back to retry the same assignment. Neither record proves that the guest received approval or started an application. This API provides local decision storage only. Deployment still requires a separately authorized path for the request and response.
+
 #### Save the trial archive in the guest
 
 After a separately authorized trial, use a **different empty directory** with the [prelaunch export permissions](#save-the-prelaunch-archive-in-the-guest). Use the original binary archive and independently retained version 2 receipt digest. Keep the service name, installed image and registry query choice unchanged.
