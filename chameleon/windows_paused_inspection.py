@@ -30,6 +30,8 @@ from .qemu_stream_attachment import QemuStreamAttachmentError, _read_generation_
 from .qemu_transport_preflight import _syscall
 from .route_netlink import require_loopback_only
 from .tap_descriptor import _native_abi
+from .windows_assignment_file import ASSIGNMENT_FDINFO
+from .windows_boot_assignment import AssignmentSource
 from .windows_deployment import require_operator
 from .windows_inspection_capacity import InspectionResources
 from .windows_inspection_channels import InspectionChannels, OriginalChannels, inspect_windows_channels
@@ -241,11 +243,17 @@ def _check_descriptions(pid: int, pidfd: int, numbers: set[int] | tuple[int, ...
 def _check_waiting_files(
     process: int, slots: int, pid: int, pidfd: int, observed: set[int], *,
     inherited: dict[int, tuple[int, int]], reader: int, executable: int,
+    assignment: AssignmentSource | None = None, writer_fd: int | None = None,
 ) -> None:
     """After the readiness pipe closes, a supervised guard has a fixed file table."""
     shared = {*inherited, reader, executable}
     _require(len(shared) == len(inherited) + 2 and min(shared) >= 3)
     _require(observed == {0, 1, 2, *shared})
+    _require((assignment is None) == (writer_fd is None))
+    if assignment is not None:
+        _require(type(assignment) is AssignmentSource and type(writer_fd) is int)
+        _require(assignment.fd != writer_fd and {assignment.fd, writer_fd} <= inherited.keys())
+        assignment.recheck()
     with ExitStack() as stack:
         fdinfo = _open_directory(stack, "fdinfo", parent=process)
         null = os.stat(os.devnull, follow_symlinks=False)
@@ -254,11 +262,19 @@ def _check_waiting_files(
             name = str(fd)
             info = os.stat(name, dir_fd=slots)
             # Socket fdinfo may include extra lines after the standard fields.
-            header = _FDINFO.match(_read_entry(fdinfo, name, _MAX_FDINFO))
+            raw = _read_entry(fdinfo, name, _MAX_FDINFO)
+            assigned = assignment is not None and fd == assignment.fd
+            header = ASSIGNMENT_FDINFO.fullmatch(raw) if assigned else _FDINFO.match(raw)
             _require(header is not None and int(header[4]) == info.st_ino)
             flags = int(header[2], 8)
             _require(bool(flags & os.O_CLOEXEC) == (fd == executable))
-            if fd < 3:
+            if assigned:
+                _require(assignment.matches(info) and _identity(info) == inherited[fd])
+                _require(flags & (os.O_PATH | os.O_ACCMODE | os.O_NONBLOCK | os.O_APPEND) == os.O_RDONLY)
+            elif fd == writer_fd:
+                _require(stat.S_ISFIFO(info.st_mode) and _identity(info) == inherited[fd])
+                _require(flags == os.O_WRONLY | os.O_NONBLOCK | os.O_APPEND)
+            elif fd < 3:
                 _require(os.path.samestat(null, info) and flags & (os.O_ACCMODE | os.O_PATH) == os.O_RDWR)
     _check_descriptions(pid, pidfd, shared)
 

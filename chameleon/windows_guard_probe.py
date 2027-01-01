@@ -9,15 +9,19 @@ from threading import get_native_id
 
 from .apparmor_label import _APPARMOR_NAME
 from .controller import Budget, ContainmentRejected, RecoveryRequired
-from .host_link_identity import PinnedNetworkNamespace, _open_directory
+from .host_link_identity import PinnedNetworkNamespace, _identity, _open_directory
 from .qemu_exec_guard import _ISOLATED_PYTHON
 from .qemu_native_launcher import _wait_child_exit_status
 from .qemu_transport_preflight import _reap_child, _require_controller_apparmor, _require_platform, _require_scope
+from .windows_boot_assignment import hold_boot_assignment
 from .windows_exec_guard import _GUARD
+from .windows_export_frame import ExportBinding
 from .windows_inspection_threads import InspectionThreads, require_inspection_groups
 from .windows_paused_inspection import (
     _ReleasePipe, _check_waiting_files, _require, _wait_guard_ready, _waitable,
 )
+from .windows_study_trial import StudyTrialPin
+from .windows_trial_transport import _prepare_pipe
 
 
 class GuardStartupRejected(ContainmentRejected):
@@ -32,6 +36,24 @@ def require_guard_startup(
     namespace: PinnedNetworkNamespace, budget: Budget, *, profile: str, operator_authorized: bool,
 ) -> None:
     """Hold a single guard through readiness and prove refusal when the empty gate closes."""
+    _probe(namespace, budget, profile, operator_authorized, None)
+
+
+def require_assigned_guard_startup(
+    namespace: PinnedNetworkNamespace, budget: Budget, *, profile: str, operator_authorized: bool,
+    binding: ExportBinding,
+) -> None:
+    """Exercise the assigned launch descriptors without consuming a restore or starting a provider."""
+    _require(operator_authorized)
+    _require(type(binding) is ExportBinding and binding.prelaunch is None and type(binding.trial) is StudyTrialPin)
+    _require(type(budget) is Budget and budget.run_id == binding.trial.experiment_id)
+    _probe(namespace, budget, profile, operator_authorized, binding)
+
+
+def _probe(
+    namespace: PinnedNetworkNamespace, budget: Budget, profile: str,
+    operator_authorized: bool, binding: ExportBinding | None,
+) -> None:
     _require(operator_authorized)
     _require(type(profile) is str and _APPARMOR_NAME.fullmatch(profile) is not None)
     budget.check()
@@ -43,7 +65,22 @@ def require_guard_startup(
     stage = "startup"
     try:
         with ExitStack() as stack, ExitStack() as release:
-            # An unexecutable device occupies the provider slot. No role arguments or guest files exist.
+            assignment = pair = None
+            inherited = {}
+            if binding is not None:
+                stage = "assignment"
+                assignment = stack.enter_context(hold_boot_assignment(binding))
+                pair = _prepare_pipe(stack, budget)
+                inherited = {fd: _identity(os.fstat(fd)) for fd in (assignment.fd, pair.writer)}
+
+            def check_inputs() -> None:
+                if assignment is not None:
+                    assignment.recheck(binding)
+                    pair.check(budget)
+                budget.check()
+
+            # The provider slot holds an unexecutable device. Never pass a disk or a release byte.
+            stage = "startup"
             placeholder = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
             stack.callback(os.close, placeholder)
             info = os.fstat(placeholder)
@@ -53,10 +90,10 @@ def require_guard_startup(
             release.callback(os.close, writer)
             _require(min(reader, writer) >= 3)
             gate = _ReleasePipe(reader, writer, os.fstat(reader))
-            budget.check()
+            check_inputs()
             child = subprocess.Popen(
                 (*_ISOLATED_PYTHON, _GUARD, str(os.getpid()), str(uid), str(gid), str(placeholder), str(reader), "0"),
-                executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(placeholder, reader),
+                executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(placeholder, reader, *inherited),
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
             owned = None
@@ -75,15 +112,20 @@ def require_guard_startup(
                 _require(len(observed) == 1)
                 stage = "waiting_files"
                 slots = _open_directory(stack, "fd", parent=process)
-                files = gate.check(process, slots, {})
-                _check_waiting_files(process, slots, child.pid, pidfd, files,
-                                     inherited={}, reader=reader, executable=placeholder)
+                check_inputs()
+                files = gate.check(process, slots, inherited)
+                _check_waiting_files(
+                    process, slots, child.pid, pidfd, files, inherited=inherited, reader=reader,
+                    executable=placeholder, assignment=assignment, writer_fd=pair.writer if pair else None,
+                )
+                check_inputs()
                 stage = "identity"
                 _require(threads.observe(namespace, budget, apparmor_profile=profile) == observed)
                 _require(_waitable(pidfd))
                 stage = "refusal"
                 release.close()
                 _wait_child_exit_status(child, pidfd, child.pid, budget, expected_status=126)
+                check_inputs()
             finally:
                 # Without a verified pidfd, closing the gate and bounded wait are the only safe cleanup.
                 try:
