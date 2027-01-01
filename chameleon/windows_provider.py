@@ -13,6 +13,7 @@ from .config import ConfigurationError
 from .controller import Budget, ContainmentRejected
 from .evidence_manifest import canonical_json
 from .qemu_executable import PinnedQemuExecutable, QemuExecutableError, open_qemu_launch_executable
+from .qemu_runtime import _MAX_NUMBER
 from .virtualization import _is_canonical_executable_path
 from .windows_deployment import require_operator
 from .windows_installer_files import _check_budget
@@ -44,6 +45,18 @@ class WindowsProviderPins:
 class PinnedWindowsProvider:
     qemu: PinnedQemuExecutable
     swtpm: PinnedQemuExecutable
+
+    def require_launch_slots(self, inherited: tuple[int, ...]) -> None:
+        """Check the two enrolled roles and every launch slot without opening a descriptor."""
+        if type(self.qemu) is not PinnedQemuExecutable or type(self.swtpm) is not PinnedQemuExecutable:
+            raise ContainmentRejected(_ERROR)
+        slots = (*inherited, self.qemu.fd, self.swtpm.fd)
+        if not all(type(fd) is int and 3 <= fd <= _MAX_NUMBER for fd in slots) or len(set(slots)) != len(slots):
+            raise ContainmentRejected(_ERROR)
+        q, t = self.qemu.facts, self.swtpm.facts
+        WindowsProviderPins((q.path, q.sha256), (t.path, t.sha256))
+        if (q.device, q.inode) == (t.device, t.inode):
+            raise ContainmentRejected(_ERROR)
 
     def recheck(self) -> None:
         self.qemu.recheck()

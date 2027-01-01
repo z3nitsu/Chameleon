@@ -17,9 +17,11 @@ import unittest
 from chameleon.controller import ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.qemu_runtime import _start_ticks
 from chameleon.windows_export_writer import ExportWriter
+from chameleon.windows_provider import WindowsProviderPins, open_windows_provider
 from chameleon.windows_trial_transport import TrialOutputPending, open_trial_transport
 from test_windows_deployment import VM_UUID
 from test_windows_export_writer import _CHILD
+import test_windows_provider as providers
 from test_windows_restored_files import MARKER
 from test_windows_trial_reservation import prepared
 
@@ -32,7 +34,7 @@ from test_windows_trial_reservation import prepared
 )
 class WindowsTrialTransportTests(unittest.TestCase):
     def setUp(self):
-        suite, self.options = prepared(self)
+        suite, self.options = prepared(self, provider=providers.PROVIDER_SHA256)
         control, peer = socket.socketpair(socket.AF_UNIX)
         self.enterContext(peer)
         self.options["control_fd"] = self.enterContext(control).fileno()
@@ -64,6 +66,53 @@ class WindowsTrialTransportTests(unittest.TestCase):
         with self.assertRaises(OSError) as error:
             os.fstat(fd)
         self.assertEqual(error.exception.errno, errno.EBADF)
+
+    @contextmanager
+    def images(self):
+        files = providers.WindowsProviderTests()
+        self.addCleanup(files.doCleanups)
+        files.setUp()
+        pins = WindowsProviderPins(providers.QEMU, providers.TPM)
+        with open_windows_provider(pins, self.options["budget"]) as provider:
+            yield provider
+        files.assert_released()
+
+    def test_guard_inputs_separate_the_assignment_from_the_controller_reader_and_registry(self):
+        with self.images() as provider, open_trial_transport(**self.options) as transport:
+            qemu, tpm = transport.prepare_guards(provider)
+            self.assertEqual(qemu.arguments, transport.layout.profile.qemu_arguments())
+            self.assertEqual(qemu.pass_fds, (*transport.layout.profile.retained_slots(), transport._pipe.writer))
+            self.assertEqual(tpm.pass_fds, (self.options["control_fd"], transport.restored.state_fd))
+            slots = set(qemu.pass_fds + tpm.pass_fds)
+            self.assertTrue(slots.isdisjoint({transport.reader, transport.restored.reservation_fd,
+                                             provider.qemu.fd, provider.swtpm.fd}))
+            self.assertTrue(all(not os.get_inheritable(fd) for fd in slots))
+            self.assertEqual(transport.prepare_guards(provider), (qemu, tpm))
+            self.assertEqual(self.marker.read_bytes(), self.active.read_bytes())
+
+    def test_guard_inputs_reject_a_provider_outside_the_study_and_consume_the_writer(self):
+        with self.images() as provider, open_trial_transport(**self.options) as transport:
+            qemu = replace(provider.qemu, facts=replace(provider.qemu.facts, sha256="f" * 64))
+            with self.assertRaises(ContainmentRejected):
+                transport.prepare_guards(replace(provider, qemu=qemu))
+            self.assertEqual(os.read(transport.reader, 1), b"")
+            with self.assertRaises(ContainmentRejected):
+                transport.prepare_guards(provider)
+
+    def test_guard_inputs_exclude_controller_only_descriptors_even_as_executables(self):
+        for slot in ("reader", "registry", "inheritable"):
+            suite, options = prepared(self, provider=providers.PROVIDER_SHA256)
+            options["control_fd"] = self.options["control_fd"]
+            with self.subTest(slot=slot), self.images() as provider, open_trial_transport(**options) as transport:
+                if slot == "inheritable":
+                    os.set_inheritable(provider.qemu.fd, True)
+                else:
+                    fd = transport.reader if slot == "reader" else transport.restored.reservation_fd
+                    provider = replace(provider, qemu=replace(provider.qemu, fd=fd))
+                with self.assertRaises(ContainmentRejected):
+                    transport.prepare_guards(provider)
+                self.assertEqual(os.read(transport.reader, 1), b"")
+                self.assertTrue((suite.fixture.state / MARKER).is_file())
 
     def test_handoff_retains_reader_until_provider_exit_and_preserves_claim(self):
         with open_trial_transport(**self.options) as transport:

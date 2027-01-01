@@ -9,14 +9,13 @@ from threading import get_native_id
 from .controller import Budget, ContainmentRejected
 from .host_link_identity import PinnedNetworkNamespace
 from .qemu_exec_guard import _ISOLATED_PYTHON
-from .qemu_executable import PinnedQemuExecutable
 from .qemu_runtime import _MAX_NUMBER
 from .qemu_transport_preflight import _require_platform
 from .windows_inspection_capacity import provider_file_extent
 from .windows_inspection_threads import require_inspection_groups
 from .windows_installer import RestoredProfile
 from .windows_paused_inspection import InspectionChild, InspectionPlan, _check_network, _inspection_children
-from .windows_provider import PinnedWindowsProvider, WindowsProviderPins
+from .windows_provider import PinnedWindowsProvider
 
 
 # The interpreter runs without site or import paths supplied by the controller.
@@ -127,15 +126,9 @@ def _provider_for(plan: InspectionPlan) -> PinnedWindowsProvider:
     _require(type(plan) is InspectionPlan and type(plan.profile) is RestoredProfile)
     q, t = plan.qemu, plan.tpm
     _require(type(q) is InspectionChild and type(t) is InspectionChild)
-    _require(type(q.executable) is PinnedQemuExecutable and type(t.executable) is PinnedQemuExecutable)
     _require(type(q.pass_fds) is tuple and type(t.pass_fds) is tuple and len(t.pass_fds) == 2)
-    descriptors = (*q.pass_fds, *t.pass_fds, q.executable.fd, t.executable.fd)
-    _require(all(type(fd) is int and 3 <= fd <= _MAX_NUMBER for fd in descriptors))
-    _require(len(set(descriptors)) == len(descriptors))
     provider = PinnedWindowsProvider(q.executable, t.executable)
-    a, b = provider.qemu.facts, provider.swtpm.facts
-    WindowsProviderPins((a.path, a.sha256), (b.path, b.sha256))
-    _require((a.device, a.inode) != (b.device, b.inode))
+    provider.require_launch_slots((*q.pass_fds, *t.pass_fds))
     control, state = t.pass_fds
     _require((q, t) == _inspection_children(plan.profile, state, control, provider))
     return provider

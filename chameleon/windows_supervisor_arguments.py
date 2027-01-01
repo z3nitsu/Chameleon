@@ -12,7 +12,7 @@ from .qemu_runtime import _MAX_ARGV
 from .windows_boot_assignment import AssignmentSource
 from .windows_deployment import read_deployment
 from .windows_installer import RestoredProfile
-from .windows_paused_inspection import _inspection_children, guard_arguments_sha256
+from .windows_paused_inspection import InspectionChild, _inspection_children, guard_arguments_sha256
 from .windows_provider import PinnedWindowsProvider, WindowsProviderPins
 from .windows_trial_hardware import TrialProfile
 
@@ -86,6 +86,18 @@ class TrialProviderLayout:
         slots = (*self.profile.retained_slots(), self.profile.writer_fd, self.state_fd, self.control_fd)
         _require(all(type(number) is int and 3 <= number < 2**31 for number in slots))
         _require(len(set(slots)) == len(slots))
+
+    def assigned_children(self, provider: PinnedWindowsProvider) -> tuple[InspectionChild, InspectionChild]:
+        """Compile a trial's exact descriptor sets. The caller must verify the live transport separately."""
+        self._check_slots()
+        _require(type(provider) is PinnedWindowsProvider and type(self.profile.assignment) is AssignmentSource)
+        _, tpm = _inspection_children(self.profile.restored, self.state_fd, self.control_fd, provider)
+        qemu = InspectionChild(
+            "qemu", self.profile.qemu_arguments(), (*self.profile.retained_slots(), self.profile.writer_fd),
+            provider.qemu,
+        )
+        provider.require_launch_slots((*qemu.pass_fds, *tpm.pass_fds))
+        return qemu, tpm
 
     def require_intents(self, qemu_sha256: str, swtpm_sha256: str) -> None:
         """Bind the controller's own machine settings and launch slots to both guard records."""

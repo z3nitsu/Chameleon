@@ -18,6 +18,8 @@ from .windows_export_frame import ExportBinding
 from .windows_export_writer import ExportWriter, _slots, handoff_export_writer
 from .windows_inspection_capacity import InspectionResources
 from .windows_installer_files import _channel, _check_budget
+from .windows_paused_inspection import InspectionChild
+from .windows_provider import PinnedWindowsProvider
 from .windows_restored_files import RestoredFiles
 from .windows_study_trial import StudyTrialPin
 from .windows_supervisor_arguments import TrialProviderLayout
@@ -167,6 +169,26 @@ class TrialTransport:
         _require(os.getpid() == self._pipe.owner == get_native_id())
         try:
             self._check(launched=False)
+        except BaseException:
+            self._pipe.close_writer()
+            raise
+
+    def prepare_guards(self, provider: PinnedWindowsProvider) -> tuple[InspectionChild, InspectionChild]:
+        """Bind the guarded child specifications to this live reservation before either socket transfer."""
+        _require(os.getpid() == self._pipe.owner == get_native_id())
+        try:
+            self._check(launched=False)
+            qemu, tpm = self.layout.assigned_children(provider)
+            provider.recheck()
+            plan, _ = self._binding.trial.verify_inputs_for_copy(self._binding.copy_sha256)
+            _require(provider.provider_sha256 == plan["inputs"]["provider_sha256"])
+            slots = (*qemu.pass_fds, *tpm.pass_fds, provider.qemu.fd, provider.swtpm.fd)
+            _require({self.reader, self.restored.reservation_fd}.isdisjoint(slots))
+            _require(not any(os.get_inheritable(fd) for fd in slots))
+            self._check(launched=False)
+            provider.recheck()
+            self._budget.check()
+            return qemu, tpm
         except BaseException:
             self._pipe.close_writer()
             raise

@@ -4,13 +4,18 @@
 from copy import deepcopy
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
+from chameleon.config import ConfigurationError
 from chameleon.controller import ContainmentRejected
 from chameleon.windows_boot_assignment import AssignmentSource
+from chameleon.windows_exec_guard import _provider_for
+from chameleon.windows_paused_inspection import InspectionChild
 from chameleon.windows_supervisor_arguments import (
     TrialProviderLayout, intent_digests, provider_layout, trial_provider_layout,
 )
 from chameleon.windows_trial_hardware import TrialProfile
+from test_windows_exec_guard import plan_for
 from test_windows_installer import inventory, profile
 from test_windows_restored_monitor import restored
 from test_windows_supervisor_arguments import PINS, commands, deployment
@@ -43,6 +48,59 @@ class TrialHardwareTests(unittest.TestCase):
 
     def check(self, replies, slots=(21, 22)):
         self.profile.check_inventory(replies, writer_slots=slots)
+
+    def test_assigned_children_match_independent_commands_but_fail_the_disk_only_gate(self):
+        disk = plan_for((4, 6, 7, 8, 9, 13, 14, 24, 25))
+        provider = _provider_for(disk)
+        layout = TrialProviderLayout(replace(self.profile, assignment=SOURCE), 14, 13)
+        with patch.object(AssignmentSource, "recheck", side_effect=AssertionError("unexpected descriptor access")):
+            qemu, tpm = layout.assigned_children(provider)
+        self.assertEqual(qemu, InspectionChild(
+            "qemu", layout.profile.qemu_arguments(), (4, 6, 7, 8, 9, 23, 15), provider.qemu,
+        ))
+        self.assertEqual(tpm, disk.tpm)
+        self.assertEqual(tpm.pass_fds, (13, 14))
+        self.assertIs(qemu.executable, provider.qemu)
+        self.assertIs(tpm.executable, provider.swtpm)
+        for child in (qemu, tpm):
+            child.executable.recheck.assert_not_called()
+        argv = {
+            child.role: b"".join(word.encode("ascii") + b"\0" for word in (
+                child.executable.facts.path, *child.arguments,
+            ))
+            for child in (qemu, tpm)
+        }
+        self.assertEqual(argv, self.base | {"qemu": self.qemu + FIRMWARE})
+        self.assertEqual(trial_provider_layout(self.plan, PINS, **argv, assignment=SOURCE), layout)
+        pins = intent_digests(**argv)
+        layout.require_intents(pins["qemu"], pins["swtpm"])
+        with self.assertRaises(ContainmentRejected):
+            _provider_for(replace(disk, qemu=qemu, tpm=tpm))
+
+    def test_assigned_children_require_firmware_and_distinct_executable_slots(self):
+        provider = _provider_for(plan_for((4, 6, 7, 8, 9, 13, 14, 24, 25)))
+        uart = TrialProviderLayout(self.profile, 14, 13)
+        with self.assertRaises(ContainmentRejected):
+            uart.assigned_children(provider)
+        layout = replace(uart, profile=replace(self.profile, assignment=SOURCE))
+        for role, other in (("qemu", provider.swtpm), ("swtpm", provider.qemu)):
+            for slot in (4, 6, 7, 8, 9, 13, 14, 15, SOURCE.fd, other.fd):
+                changed = replace(getattr(provider, role), fd=slot)
+                with self.subTest(role=role, slot=slot), self.assertRaises(ContainmentRejected):
+                    layout.assigned_children(replace(provider, **{role: changed}))
+
+    def test_assigned_children_reject_wrong_names_swapped_roles_and_aliased_images(self):
+        provider = _provider_for(plan_for((4, 6, 7, 8, 9, 13, 14, 24, 25)))
+        layout = TrialProviderLayout(replace(self.profile, assignment=SOURCE), 14, 13)
+        q, t = provider.qemu, provider.swtpm
+        for wrong in (
+            replace(provider, qemu=t, swtpm=q),
+            replace(provider, qemu=replace(q, facts=replace(q.facts, path="/usr/bin/other"))),
+            replace(provider, swtpm=replace(t, facts=replace(t.facts, path="/usr/bin/other"))),
+            replace(provider, swtpm=replace(t, facts=replace(t.facts, inode=q.facts.inode))),
+        ):
+            with self.subTest(provider=wrong), self.assertRaises((ContainmentRejected, ConfigurationError)):
+                layout.assigned_children(wrong)
 
     def test_exact_commands_are_exclusive_to_the_trial(self):
         layout = trial_provider_layout(self.plan, PINS, self.qemu, self.base["swtpm"])
