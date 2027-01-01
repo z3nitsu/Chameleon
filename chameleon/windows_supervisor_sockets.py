@@ -60,6 +60,17 @@ def preflight_sockets(controller_directory: int, budget: Budget) -> SocketTable:
     return _table(controller_directory, 4, budget, controller=True)
 
 
+def check_tpm_sockets(
+    controller_directory: int, swtpm_directory: int, control_fd: int, initial: SocketTable, budget: Budget,
+) -> None:
+    """Only the TPM control endpoint may have left the controller at this stage."""
+    original = dict(initial)
+    _require(len(initial) == len(original) == len(set(original.values())) == 4 and control_fd in original)
+    endpoint = original.pop(control_fd)
+    _require(_table(controller_directory, 3, budget, controller=True) == tuple(sorted(original.items())))
+    _require(_table(swtpm_directory, 1, budget) == ((control_fd, endpoint),))
+
+
 def live_sockets(
     controller_directory: int, qemu_directory: int, swtpm_directory: int, layout: ProviderLayout,
     initial: SocketTable, budget: Budget,

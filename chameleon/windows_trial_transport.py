@@ -22,10 +22,12 @@ from .windows_paused_inspection import InspectionChild
 from .windows_provider import PinnedWindowsProvider
 from .windows_restored_files import RestoredFiles
 from .windows_study_trial import StudyTrialPin
+from .windows_supervision import _Process
 from .windows_supervisor_arguments import TrialProviderLayout
 from .windows_supervisor_pipe import _pipe
 from .windows_trial_hardware import TrialProfile
 from .windows_trial_reservation import claim_trial_files
+from .windows_trial_resources import TrialResources
 
 
 _ERROR = "Cannot establish the Windows trial transport"
@@ -189,6 +191,29 @@ class TrialTransport:
             provider.recheck()
             self._budget.check()
             return qemu, tpm
+        except BaseException:
+            self._pipe.close_writer()
+            raise
+
+    def recheck_before_qemu(self, *, resources: TrialResources, swtpm: _Process) -> None:
+        """Recheck after closing the local control endpoint and before releasing the QEMU guard."""
+        _require(os.getpid() == self._pipe.owner == get_native_id())
+        try:
+            _require(type(resources) is TrialResources)
+            lease = resources.reservation
+            _require(lease.reservation_fd == self.restored.reservation_fd)
+            _require(lease.enrollment.claim_sha256 == self.restored.claim_sha256)
+            initial = dict(resources.initial)
+            _require(initial.get(self.layout.control_fd) == self._control)
+            self._pipe.check(self._budget)
+            resources.check_tpm_handoff(swtpm, self.layout, self._pipe.identity, self._budget)
+            self._check(launched=True)
+            profile = self.layout.profile.restored
+            for fd in (profile.monitor_fd, profile.tpm_fd):
+                _require(_channel(fd) == initial[fd])
+            resources.check_tpm_handoff(swtpm, self.layout, self._pipe.identity, self._budget)
+            self._pipe.check(self._budget)
+            self._budget.check()
         except BaseException:
             self._pipe.close_writer()
             raise

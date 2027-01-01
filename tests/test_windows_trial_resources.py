@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack
 from dataclasses import replace
+import errno
 import os
 from pathlib import Path
 import select
@@ -79,10 +80,13 @@ class _TrialFixture(unittest.TestCase):
     def observe(self):
         return self.resources.observe(self.qemu, self.swtpm, self.layout, self.budget)
 
-
-class TrialResourceTests(_TrialFixture):
-    def child(self, stack, proc, *slots):
-        script = "import os, signal; signal.alarm(12); os.write(1, b'R'); signal.pause()"
+    def child(self, stack, proc, *slots, remap=None):
+        script = "import os, signal; signal.alarm(12); "
+        if remap is not None:
+            source, target = remap
+            slots = (*slots, source)
+            script += f"os.dup2({source}, {target}); os.close({source}); "
+        script += "os.write(1, b'R'); os.dup2(0, 1); signal.pause()"
         child = subprocess.Popen(
             [sys.executable, "-I", "-S", "-B", "-c", script], pass_fds=slots,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -92,8 +96,12 @@ class TrialResourceTests(_TrialFixture):
         stack.callback(child.kill)
         self.assertTrue(select.select([child.stdout], [], [], 4)[0])
         self.assertEqual(child.stdout.read(1), b"R")
+        self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+        self.assertEqual(child.stdout.read(1), b"")
         return _Process.hold(stack, proc, child.pid)
 
+
+class TrialResourceTests(_TrialFixture):
     def setUp(self):
         super().setUp()
         local, monitor = (self.enterContext(s) for s in socket.socketpair(socket.AF_UNIX))
@@ -145,6 +153,90 @@ class TrialResourceTests(_TrialFixture):
                 self.layout = replace(self.layout, profile=replace(self.layout.profile, writer_fd=duplicate))
                 with self.assertRaises(ContainmentRejected):
                     self.observe()
+
+
+@unittest.skipUnless(sys.platform == "linux" and tuple(map(int, os.uname().release.split(".")[:2])) >= (6, 10),
+                     "Requires Linux 6.10+ for the sealed assignment")
+class TrialBeforeQemuTests(_TrialFixture):
+    def setUp(self):
+        super().setUp()
+        local, monitor = (self.enterContext(s) for s in socket.socketpair(socket.AF_UNIX))
+        self.link, self.control = (self.enterContext(s) for s in socket.socketpair(socket.AF_UNIX))
+        self.stack, self.proc = self.prepare(local, monitor, self.link, self.control, assigned=True)
+        self.transport.recheck()
+
+    def transfer(self, *extra, keep=False, missing=False, remap=None):
+        slots = () if missing else (self.layout.control_fd,)
+        # Retire the child before the transport, including when it holds a leaked writer.
+        process = self.child(self.stack, self.proc, *slots, self.layout.state_fd, *extra, remap=remap)
+        if not keep:
+            self.control.close()
+        return process
+
+    def reject(self, process):
+        with self.assertRaises(ContainmentRejected):
+            self.transport.recheck_before_qemu(resources=self.resources, swtpm=process)
+        with self.assertRaises(OSError) as error:
+            os.fstat(self.layout.profile.writer_fd)
+        self.assertEqual(error.exception.errno, errno.EBADF)
+
+    def test_control_transferred_and_state_borrowed_without_qemu(self):
+        process = self.transfer()
+        for _ in range(2):
+            self.assertIsNone(self.transport.recheck_before_qemu(resources=self.resources, swtpm=process))
+        with self.assertRaises(BlockingIOError):
+            os.read(self.transport.reader, 1)
+
+    def test_controller_cannot_keep_control(self):
+        self.reject(self.transfer(keep=True))
+
+    def test_missing_control(self):
+        self.reject(self.transfer(missing=True))
+
+    def test_wrong_socket_in_control_slot(self):
+        self.reject(self.transfer(remap=(self.link.fileno(), self.layout.control_fd)))
+
+    def test_changed_generation(self):
+        process = self.transfer()
+        self.reject(replace(process, ticks=process.ticks + 1))
+
+    def test_swapped_monitor_and_link_enrollment(self):
+        local, monitor, link, control = self.resources.expected_inodes
+        self.resources = replace(self.resources, expected_inodes=(local, link, monitor, control))
+        self.reject(self.transfer())
+
+    def test_disk_leaked_to_tpm(self):
+        self.reject(self.transfer(self.layout.profile.restored.disk_fd))
+
+    def test_reservation_leaked_to_tpm(self):
+        self.reject(self.transfer(self.reservation_fd))
+
+    def test_duplicate_state_leaked_to_tpm(self):
+        duplicate = os.dup(self.layout.state_fd)
+        self.addCleanup(os.close, duplicate)
+        self.reject(self.transfer(duplicate))
+
+    def test_assignment_leaked_to_tpm(self):
+        self.reject(self.transfer(self.layout.profile.assignment.fd))
+
+    def test_writer_leaked_to_tpm(self):
+        self.reject(self.transfer(self.layout.profile.writer_fd))
+        with self.assertRaises(BlockingIOError):
+            os.read(self.transport.reader, 1)
+
+    def reject_state(self, path, same_inode):
+        state = self.layout.state_fd
+        with ExitStack() as handoff:
+            other = _open_directory(handoff, path, parent=state)
+            self.assertIs(os.path.samestat(os.fstat(state), os.fstat(other)), same_inode)
+            process = self.transfer(remap=(other, state))
+        self.reject(process)
+
+    def test_reopened_state_in_same_slot(self):
+        self.reject_state(".", True)
+
+    def test_other_directory_in_state_slot(self):
+        self.reject_state("..", False)
 
 
 class TrialPeerTests(_TrialFixture):

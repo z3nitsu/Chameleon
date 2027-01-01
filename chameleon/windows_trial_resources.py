@@ -1,19 +1,27 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Match a paused trial's inherited storage and socket slots to its original reservation."""
 
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import os
 import socket
 
+from .boot_artifacts import BootArtifactError
 from .controller import Budget, ContainmentRejected
 from .evidence_manifest import canonical_json
+from .host_link_identity import HostLinkIdentityError, _open_directory
+from .qemu_stream_attachment import QemuStreamAttachmentError
+from .tap_descriptor import _KCMP_FILE
 from .windows_boot_assignment import AssignmentSource
-from .windows_inspection_channels import InspectionChannels, OriginalChannels
+from .windows_export_writer import _same, _slots, _tables
+from .windows_inspection_channels import InspectionChannels, OriginalChannels, _inventory
+from .windows_inspection_storage import InspectionStorage
+from .windows_inspection_threads import InspectionThreads
 from .windows_supervision import _Process
 from .windows_supervisor_arguments import ProviderLayout, TrialProviderLayout
-from .windows_supervisor_files import StorageSample, observe_inherited_storage
-from .windows_supervisor_sockets import LiveSockets, SocketTable, live_sockets
+from .windows_supervisor_files import StorageSample, _sample as _storage_slot, observe_inherited_storage
+from .windows_supervisor_sockets import LiveSockets, SocketTable, check_tpm_sockets, live_sockets
 from .windows_trial_hardware import TrialProfile
 from .windows_trial_leases import TrialReservation
 
@@ -44,14 +52,10 @@ class TrialResources:
         """Return a private comparison digest, without claiming that socket peers were verified."""
         return self._sample(qemu, swtpm, layout, budget)[0]
 
-    def _sample(
-        self, qemu: _Process, swtpm: _Process, layout: TrialProviderLayout, budget: Budget,
-    ) -> tuple[str, StorageSample, LiveSockets]:
+    def _layout(self, layout: TrialProviderLayout) -> ProviderLayout:
         lease = self.reservation
         _require(type(layout) is TrialProviderLayout and type(layout.profile) is TrialProfile)
         _require(type(lease) is TrialReservation and layout.state_fd == lease.state_fd)
-        _require(type(qemu) is _Process and type(swtpm) is _Process)
-        controller = lease.controller
         profile = layout.profile.restored
         # The four original sockets also include the endpoint kept by the controller.
         launches = (
@@ -69,7 +73,51 @@ class TrialResources:
         _, monitor, link, control = self.expected_inodes
         _require((profile.monitor_fd, profile.tpm_fd, layout.control_fd)
                  == (by_inode[monitor], by_inode[link], by_inode[control]))
-        inherited = ProviderLayout(profile, layout.state_fd, layout.control_fd)
+        return ProviderLayout(profile, layout.state_fd, layout.control_fd)
+
+    def check_tpm_handoff(
+        self, swtpm: _Process, layout: TrialProviderLayout, pipe: tuple[int, int], budget: Budget,
+    ) -> None:
+        """Check the first transfer while the controller still owns both QEMU sockets."""
+        inherited = self._layout(layout)
+        lease = self.reservation
+        controller = lease.controller
+        _require(type(swtpm) is _Process and self.assignment is not None)
+        _require(controller.pid == os.getpid() and swtpm.pid != controller.pid)
+        lease.check(budget)
+        try:
+            swtpm.check(lease.proc, parent=controller.pid)
+            with ExitStack() as stack:
+                group = InspectionThreads.hold(stack, swtpm.directory, swtpm.pid, budget)
+                before = _tables(group, budget)
+                check_tpm_sockets(controller.directory, swtpm.directory, inherited.control_fd, self.initial, budget)
+                state = inherited.state_fd
+                p = inherited.profile
+                storage = InspectionStorage(p.code_fd, p.vars_fd, p.disk_fd, state, self.assignment)
+                slots = _open_directory(stack, "fd", parent=swtpm.directory)
+                sockets, _ = _inventory(swtpm.directory, slots, budget, "swtpm", storage)
+                _require(sockets == {inherited.control_fd: self.expected_inodes[3]})
+                _require(not _slots(swtpm.directory, pipe, budget, reader=None))
+                held = _storage_slot(controller.directory, state, expected=lease.state, size=None, controller=True)
+                child = _storage_slot(swtpm.directory, state, expected=lease.state, size=None, controller=False)
+                _require(held.metadata[:2] == lease.state_identity and held.metadata == child.metadata)
+                _require(held.mount == child.mount and (held.flags ^ child.flags) & ~os.O_CLOEXEC == 0)
+                _same(controller.pid, swtpm.pid, _KCMP_FILE, state, state)
+                _require(_tables(group, budget) == before)
+            swtpm.check(lease.proc, parent=controller.pid)
+        except TimeoutError:
+            raise
+        except (BootArtifactError, HostLinkIdentityError, QemuStreamAttachmentError, OSError, ValueError, OverflowError) as exc:
+            raise ContainmentRejected("Cannot confirm Windows TPM descriptor transfer") from exc
+        lease.check(budget)
+
+    def _sample(
+        self, qemu: _Process, swtpm: _Process, layout: TrialProviderLayout, budget: Budget,
+    ) -> tuple[str, StorageSample, LiveSockets]:
+        _require(type(qemu) is _Process and type(swtpm) is _Process)
+        inherited = self._layout(layout)
+        lease = self.reservation
+        controller = lease.controller
         lease.check(budget)
         for process in (qemu, swtpm):
             process.check(lease.proc, parent=controller.pid)
